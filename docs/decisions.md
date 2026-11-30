@@ -65,6 +65,22 @@ Stan: 2026-11-30. Kontekst i źródła: `docs/research.md`.
 | 10 | Historia po podpięciu | Ekran + 10 000 linii |
 | 11 | Systemy serwerów w M0 | Linux (x86_64, aarch64) i macOS — test na Macu (laptop) właściciela |
 
+## Odpowiedzi właściciela (runda 5 — przed spec'ami M1)
+
+| # | Temat | Decyzja |
+|---|---|---|
+| 1 | Podział M1 | 003 statusy agentów (najpierw), potem 004 CLI dla agentów + skill i 005 TUI |
+| 2 | Źródła statusu | OSC 7501 → hooki (Claude Code) → odczyt ekranu jako ostatni fallback, oznaczony „domniemany” |
+| 3 | Hooki w `run claude` | Tak: `--settings` tylko dla sesji, bez ruszania plików użytkownika |
+| 4 | Raporty pomocników do agenta-rodzica | Domyślnie włączone, ochrona szkicu, ramka „raport pomocnika”; da się wyłączyć |
+| 5 | Pomocnicy a rodzic | Kończą się z rodzicem; `--outlive-parent` wyłącza |
+| 6 | Nazwa komendy | `divider` + alias `dv` instalowany tylko, gdy nazwa wolna (kolizja z darrenburns/dv) |
+| 7 | Prefiks TUI | `Ctrl+B`, konfigurowalny, stały pasek podpowiedzi |
+| 8 | Gdzie TUI | Na serwerze i z laptopa przez SSH (`divider tui --host`) |
+| 9 | `run --on <host>` | W M2 |
+
+Research M1 (hc/herdr-core, OSC 7501 rev 0.4, hooki, TUI herdr, skille, nazwa): `docs/research-m1.md`.
+
 ---
 
 ## ADR-001 — Serwer jest właścicielem workspace'u
