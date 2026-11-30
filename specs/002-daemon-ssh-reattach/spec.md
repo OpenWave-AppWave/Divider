@@ -17,6 +17,14 @@ disconnects and logouts, and reattach with a perfect screen. The desktop view fr
 it once its gate passes; until then the client is a command-line attach that runs in any local
 terminal (Windows Terminal, Linux, macOS).
 
+## Clarifications
+
+### Session 2026-11-30
+
+- Q: Which key detaches from a session in the terminal client while the program keeps running? → A: `Ctrl+\`; pressing it twice in a row sends a literal `Ctrl+\` to the program.
+- Q: With several clients of different window sizes attached, which size does the program get? → A: The size of the most recently active client (last to type or resize); other clients show the session scrolled or framed, never cropped.
+- Q: How much server memory may one session use for history and resume buffer? → A: At most 32 MB per session, including a 4 MB raw-output resume buffer.
+
 ## User Scenarios & Testing *(mandatory)*
 
 ### User Story 1 - Work survives disconnect (Priority: P1)
@@ -130,7 +138,7 @@ TUI clients.
 - Home directory on a network filesystem, or socket path too long: the client reports a clear error with the fix.
 - Disk full during install: install fails cleanly, previous version untouched.
 - Unsupported OS or architecture: clear message naming the detected platform.
-- Two clients resizing the same session differently: the session uses one agreed size and both clients display it correctly.
+- Two clients with different window sizes on the same session: the program gets the size of the most recently active client (last to type or resize); the other client displays that size scrolled or framed, never cropped.
 - Client machine sleeps for hours: on wake the dead connection is detected and the client reconnects.
 
 ## Requirements *(mandatory)*
@@ -142,11 +150,11 @@ TUI clients.
 - **FR-003**: Concurrent first connects from several clients MUST result in one intact installation and one running daemon per user per version.
 - **FR-004**: The daemon MUST run detached from any SSH session, survive disconnects and logouts, and refuse to start a second instance for the same user and version.
 - **FR-005**: The client MUST detect hosts that kill user processes at logout without keep-alive enabled, and offer to enable keep-alive; it MUST NOT change the setting without consent.
-- **FR-006**: Users MUST be able to create (command, working directory, size, name), list, attach, detach, rename and kill sessions; exited sessions stay listed with exit status until removed.
+- **FR-006**: Users MUST be able to create (command, working directory, size, name), list, attach, detach, rename and kill sessions; exited sessions stay listed with exit status until removed. In the terminal client, `Ctrl+\` detaches; pressing it twice sends a literal `Ctrl+\` to the program.
 - **FR-007**: On attach, the client MUST receive the current screen state (including alternate-screen state, cursor and modes) plus the last 10,000 lines of history, followed by live output with no gaps or duplicates.
 - **FR-008**: After a connection drop, the client MUST reconnect automatically with backoff and resume each attached session from the exact next byte, or from a fresh screen snapshot when that byte is no longer retained.
-- **FR-009**: A slow, stalled or disconnected client MUST NOT slow down or block any session's program; memory used per session for retained output MUST be bounded.
-- **FR-010**: Multiple clients MUST be able to attach to the same session at once, all seeing the same screen; input from any of them is delivered.
+- **FR-009**: A slow, stalled or disconnected client MUST NOT slow down or block any session's program; memory used per session (history plus resume buffer) MUST stay at or below 32 MB, of which 4 MB is the raw-output resume buffer.
+- **FR-010**: Multiple clients MUST be able to attach to the same session at once, all seeing the same screen; input from any of them is delivered; the session size follows the most recently active client.
 - **FR-011**: The daemon MUST answer terminal queries from programs (capability, cursor position, colours) whether or not a client is attached.
 - **FR-012**: The system MUST detect a dead connection within 45 seconds and report the connection state to the owner.
 - **FR-013**: Password, 2FA and host-key prompts MUST be presented by the client on Windows, Linux and macOS; a password MAY be kept in memory for the lifetime of the client process only, never written to disk.
@@ -172,9 +180,9 @@ TUI clients.
 - **SC-003**: Reattach (screen + 10,000 lines) is displayed within 1 second of the connection being established, on a link with ≤ 100 ms round-trip time.
 - **SC-004**: Connecting to a host with Divider already installed opens a session within 2 seconds of authentication; first install completes within 30 seconds on a 20 Mbit/s uplink.
 - **SC-005**: Each connection shows at most one authentication prompt; automatic reconnects within one client run show none.
-- **SC-006**: A client stalled for 60 seconds while a session produces 1 GB of output slows that program by less than 10%, and the session's retained-output memory stays within its configured bound.
+- **SC-006**: A client stalled for 60 seconds while a session produces 1 GB of output slows that program by less than 10%, and the session's memory stays at or below 32 MB.
 - **SC-007**: A dead connection is detected within 45 seconds; after the network returns, the client is reattached within 10 seconds without user action.
-- **SC-008**: Idle daemon memory below 30 MB plus a documented per-session cost.
+- **SC-008**: Idle daemon memory below 30 MB, plus at most 32 MB per session.
 - **SC-009**: Two clients starting a first connect at the same second produce one installation and one daemon in 20 out of 20 trials.
 - **SC-010**: All scenarios pass from a Windows 11 client to a Linux aarch64 host; the x86_64 Linux build passes the automated suite; macOS host support passes the same scenarios on the owner's Mac laptop (reachable over SSH during test runs).
 
