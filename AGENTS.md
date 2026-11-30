@@ -1,0 +1,53 @@
+# AGENTS.md — Divider
+
+Divider is a remote-first, agent-first workspace: a daemon on each server (`dividerd`) that owns
+terminals, agents, files and git, plus a native desktop client (GPUI), a TUI and a CLI that talk to it
+over SSH. Read before working here:
+
+- `.specify/memory/constitution.md` — the rules. This file never overrides it.
+- `docs/decisions.md` — ADRs and the roadmap.
+- `docs/research.md` — landscape and prior art (herdr, OMP, T3 Code, Zed, OSC 7501, ACP).
+- `docs/stack.md` — chosen packages and installed skills.
+
+## Workflow (mandatory)
+
+1. **Size it.** Large feature (new capability, protocol change, new crate/module, new dependency,
+   > ~1 day) → full Spec Kit: `/speckit-specify` → `/speckit-clarify` → `/speckit-plan` →
+   `/speckit-tasks` → `/speckit-analyze` → `/speckit-implement`. Small change (bug fix, wording,
+   refactor inside one module, config) → just make it.
+2. **Before writing any code:** research how to do it well → look for skills (`npx skills find <q>`)
+   and crates that help → ask the owner **at least 3** questions that change the outcome. Write the
+   answers into the spec or `docs/decisions.md`.
+3. **Ponytail is always on** (`.claude/skills/ponytail`): the smallest complete change, no speculative
+   code, never cut validation, data-loss handling, security or accessibility. End replies with what
+   was skipped or unchecked and any risk.
+4. Lasting decisions → new ADR in `docs/decisions.md`.
+5. Before committing: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, tests of the
+   touched crates. Conventional Commits.
+
+The owner writes in Polish; reply in Polish. Code, identifiers, commits and specs are in English.
+
+## Skills in this repo (`.claude/skills`, also read by omp)
+
+| Skill | Use for |
+|---|---|
+| `speckit-*` | Spec-driven flow, git feature branches, agent-context refresh |
+| `ponytail`, `ponytail-review`, `ponytail-audit`, `ponytail-debt` | Minimal changes, reviews, repo audits |
+| `gpui-kit`, `gpui-kit-design-guides` | Any desktop UI work (read the Coding/Design Guides first) |
+| `rust-best-practices` | Rust idioms, error handling, ownership |
+
+Pinned versions: `skills-lock.json` (restore with `npx skills experimental_install`).
+
+## Layout
+
+```
+.specify/          Spec Kit: constitution, templates, scripts, extensions (git, agent-context)
+.claude/skills/    Skills (Claude Code + omp)
+.omp/commands/     Spec Kit commands for omp
+docs/              research, decisions (ADR), stack
+specs/NNN-*/       Feature specs, plans, tasks (created by /speckit-specify)
+crates/            Rust workspace (created by the first feature, see ADR-010)
+```
+
+<!-- SPECKIT START -->
+<!-- SPECKIT END -->

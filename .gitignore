@@ -1,0 +1,9 @@
+/target/
+**/*.rs.bk
+.DS_Store
+Thumbs.db
+
+# per-user agent state (may hold credentials)
+.claude/settings.local.json
+.claude/.ponytail-active
+.omp/settings.local.*

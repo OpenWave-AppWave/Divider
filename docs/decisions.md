@@ -1,0 +1,136 @@
+# Divider — decyzje (ADR) i plan
+
+Stan: 2026-11-30. Kontekst i źródła: `docs/research.md`.
+
+## Odpowiedzi właściciela (runda 1)
+
+| # | Temat | Decyzja |
+|---|---|---|
+| 1 | Relacja do herdr | Budujemy własny core od zera |
+| 2 | OMP | OMP jako jeden z wielu agentów (nie wbudowany harness) |
+| 3 | Platformy desktop | Linux, macOS, Windows |
+| 4 | Technologia GUI | „najlżejsze i najlepsze” → ADR-004 |
+| 5 | Daemon na VPS | Tak; agent ma chodzić po rozłączeniu |
+| 6 | Explorer/edytor | Wszystko: drzewo + podgląd + diff + edycja + LSP |
+| 7 | Widok agenta | Oba: terminal i strukturalny |
+| 8 | Providerzy | Wszystko: subskrypcje, API, lokalne |
+| 9 | Praca równoległa | Wszystko: worktree, inbox, kanban, PR+CI, review drugim modelem |
+| 10 | TUI | Działa na VPS, uproszczony GUI (jak herdr) |
+| 11 | Customizacja | Pliki + AGENTS.md; język pluginów → ADR-007 |
+| 12 | Porty | Auto-forwarding + podgląd |
+| 13 | SSH | Zwykły OpenSSH; dużo serwerów i agentów |
+| 14 | Bezpieczeństwo | Pełne uprawnienia agentów; współpraca możliwa |
+| 15 | Trwałość | Wznawianie po reboocie + push na telefon |
+| 16 | Zespół | Właściciel + agenci; forki społeczności |
+
+## Odpowiedzi właściciela (runda 2)
+
+| # | Temat | Decyzja |
+|---|---|---|
+| 1 | GUI | GPUI zaakceptowane (ADR-004) |
+| 2 | Licencja | Apache-2.0 (ADR-010) |
+| 3 | Główny system lokalny | Windows → spike M0 i desktop najpierw na Windows |
+| 4 | Start M0 | Tak, poprzedzony inicjalizacją repo i workflow (ADR-011) |
+
+---
+
+## ADR-001 — Serwer jest właścicielem workspace'u
+Na każdym hoście działa `dividerd`: PTY, procesy agentów, pliki, git, worktree, LSP, porty, stan sesji. Klienci (desktop, TUI, `dv`) są cienkimi widokami jednego protokołu. Rozłączenie klienta niczego nie zabija. Ten sam model co VS Code Server, Zed remote i T3 Code.
+
+## ADR-002 — Transport: systemowy OpenSSH, zero otwartych portów
+- Klient woła systemowe `ssh` (pełne `~/.ssh/config`, ssh-agent, ProxyJump, 2FA). **Jeden długo żyjący proces `ssh` na host** niesie cały zmultipleksowany protokół (terminale, pliki, port forwarding). Nie polegamy na `ControlMaster` — Win32-OpenSSH go nie obsługuje (PowerShell/Win32-OpenSSH#1328; ten sam błąd wywraca Hermes i XPipe na Windows), a jedno połączenie oznacza też jedno pytanie o hasło/2FA (por. opencode#51182: 4 prompty).
+- Bootstrap: `uname -m` → wgranie statycznej binarki (musl, x86_64/aarch64) do `~/.divider/bin/<wersja>/` → `divider proxy --stdio`. Proxy łączy stdio kanału SSH z unix socketem trwałego daemona (daemon odpięty przez `setsid`; opcjonalnie unit `systemd --user` + `loginctl enable-linger` dla startu po reboocie).
+- Sesja SSH umiera → umiera tylko proxy, daemon i agenci żyją dalej.
+- Port forwarding idzie przez nasz protokół (daemon łączy się z `localhost:<port>` na serwerze, klient nasłuchuje lokalnie), a nie przez `ssh -L`, więc nie wymaga nowych połączeń SSH.
+
+## ADR-003 — Protokół
+- JSON-RPC 2.0 w ramkach z prefiksem długości; schemat w crate `divider-proto` (Rust jako źródło prawdy, generowane `.d.ts` dla pluginów).
+- Dane PTY jako osobne binarne strumienie z numerami sekwencji → resume po zerwaniu bez dziur i duplikatów.
+- Skalowanie na wiele agentów: klient subskrybuje pełny output tylko widocznych terminali; reszta wysyła wyłącznie status (OSC 7501) i metadane. Stan ekranu po reattach odtwarza serwerowy `libghostty-vt`, nie replay całego logu.
+- Wersjonowanie: klient przynosi pasującą wersję daemona; daemon z nowszą wersją przejmuje PTY starego (przekazanie fd przez `SCM_RIGHTS`), więc aktualizacja nie zabija agentów. Do zrobienia w późniejszym milestone, ale protokół musi to od początku przewidywać.
+
+## ADR-004 — GUI: GPUI + GPUI Kit (natywny Rust) — zaakceptowane
+Porównanie pod kątem „najlżejsze i najlepsze”:
+
+| | GPUI + GPUI Kit | Tauri 2 (wry) | Tauri 3 + CEF | Electron |
+|---|---|---|---|---|
+| Rendering | natywny GPU (jak Zed), cel 120 Hz | systemowy webview; Linux = WebKitGTK (limit 60 fps na GTK3, problemy z NVIDIA/WebGL) | spójny Chromium | spójny Chromium |
+| Rozmiar / RAM | ~13 MiB binarki bez runtime'u JS, ~26 MiB / 81 MiB RSS z QuickJS (pomiary GPUI Kit, M3) | mały | duży (własny Chromium), wersja alpha | duży, ~150 MB+ RAM |
+| Język | Rust — ten sam co daemon i TUI | Rust + TS | Rust + TS | TS |
+| Gotowe klocki | dock layout, virtual lists, edytor kodu (tree-sitter, diagnostyka, completion, 200k linii), markdown, wtyczki JS (`gpui-shell`) | cały ekosystem web (Monaco, xterm.js) | j.w. | j.w. |
+| Ryzyko | API GPUI się zmienia (przypięty `gpui-pre`); widok terminala trzeba napisać samemu; `gpui-shell` w stadium M0; agenci słabiej znają GPUI niż React | jakość na Linuksie | alpha | waga |
+
+**Decyzja:** GPUI + GPUI Kit. Jest najlżejsze, najszybsze i daje jeden język (Rust) w daemonie, TUI i desktopie, z współdzielonym crate'em klienta. Web/mobile klient nie jest wymagany (pkt 3), więc tracimy mało.
+**Bramka (spike M0):** widok terminala w GPUI renderujący komórki z `libghostty-vt`; test throughputu (`cat` dużego pliku, TUI Claude Code/OMP, 20 jednoczesnych paneli) **najpierw na Windows** (główny system właściciela), potem Linux (X11 + Wayland) i macOS. Jeśli spike nie przejdzie → fallback Tauri 3 + CEF z ghostty-web.
+
+## ADR-005 — TUI na VPS
+`divider tui` (ratatui) łączy się lokalnie z daemonem przez unix socket. Uproszczona wersja GUI w stylu herdr: sidebar z serwerami/workspace'ami/agentami i ich statusem, zakładki i splity terminali, inbox, prosty podgląd plików i diffów, mysz + skróty z prefiksem. Ten sam `divider-client` co desktop. Działa także jako klient zdalny (`divider tui --host vps`).
+
+## ADR-006 — Agenci: dwa tryby, Divider nie jest harnessem
+- **Terminal:** dowolne CLI (Claude Code, Codex, OMP, opencode, Gemini, Cursor, Amp…) w prawdziwym PTY. Kolejność źródeł statusu: OSC 7501 → hooki agenta (Claude Code hooks, Codex notify) → heurystyki w plikach TOML (manifesty per agent, aktualizowalne bez release'u).
+- **Strukturalny:** ACP (Claude przez adapter, Codex, Gemini, OMP), `codex app-server`, `omp --mode rpc-ui`. Natywne karty narzędzi, diff przed zapisem, prompty uprawnień (domyślnie auto-allow, pkt 14), wątki, koszty.
+- **Providerzy (pkt 8):** Divider nie proxuje tokenów. Logowania (`claude login`, `codex login`, `omp /login`) robi agent na serwerze; Divider daje UI do tego, sejf zmiennych środowiskowych/kluczy per host i profile agentów (komenda, model, flagi, env). Modele lokalne i API przez OMP/opencode (`models.yml`). Ryzyko ToS subskrypcji omijamy, bo zawsze uruchamiamy oficjalne CLI.
+- Resume po reboocie: profil agenta zawiera komendę resume (`claude --resume <id>`, `codex resume`, `omp --resume`); daemon zapisuje layout i ID sesji.
+
+## ADR-007 — Customizacja i pluginy: TypeScript + pliki konfiguracyjne
+- **Konfiguracja deklaratywna:** `~/.config/divider/` (`settings.toml`, `keys.toml`, `themes/`, `layouts/`, `agents/*.toml`) + `AGENTS.md`, który opisuje agentowi, co i jak może zmieniać (wzorzec herdr-app). Projektowo: `.divider/` w repo (setup script worktree, porty, agenci).
+- **Pluginy: TypeScript** (kompilowany do JS):
+  - GUI: panele i widoki przez `gpui-shell` (QuickJS, capabilities domyślnie puste, hot reload, generowane `.d.ts`).
+  - Daemon: hooki i automatyzacje (np. „po zakończeniu agenta odpal review”) w osadzonym QuickJS (`rquickjs`) z tym samym modelem capabilities.
+  - Dlaczego TS: agenci piszą go najlepiej, typy z `divider-proto` dają autouzupełnianie i walidację, jeden język pluginów po obu stronach. Lua odrzucona (gorsza biegłość modeli, druga konwencja). WASM ewentualnie później dla ciężkich pluginów w dowolnym języku.
+
+## ADR-008 — Git i praca równoległa
+Worktree na zadanie (+ `.divider/setup.sh`), checkpointy jako ukryte git refs (`refs/divider/checkpoints/*`, bez commitów na gałęzi użytkownika), diff review per tura i per zadanie, commit/push/PR (`gh`/API), pętla CI i review comments → agent-autor, review drugim modelem (osobny agent na diffie), kanban zadań (Todo / Working / Needs you / Review / Done) na bazie stanów OSC 7501.
+
+## ADR-009 — Współpraca
+Wiele klientów może jednocześnie podłączyć się do tego samego daemona i sesji (dostęp = dostęp SSH do hosta). Później: link tylko do odczytu lub do odczytu i zapisu przez relay z szyfrowaniem E2E (wzorzec `/collab` z OMP).
+
+## ADR-010 — Licencja i repo
+Licencja: **Apache-2.0** (zatwierdzone; ochrona patentowa, zgodna z ekosystemem herdr/GPUI Kit, przyjazna forkom). Monorepo Cargo workspace (docelowo; crate'y powstają dopiero, gdy feature ich potrzebuje):
+
+```
+crates/
+  divider-proto     # typy protokołu, JSON-RPC, generowanie .d.ts
+  divider-vt        # bindingi libghostty-vt
+  divider-core      # dividerd: sesje, PTY, fs, git, agenci, porty, LSP proxy
+  divider-client    # połączenia, SSH bootstrap, reconnect, stan wielu hostów
+  divider-cli       # binarka `divider` (daemon | proxy | tui | dv-komendy), statyczna musl
+  divider-tui       # ratatui
+  divider-desktop   # GPUI Kit
+plugins/            # przykładowe pluginy TS
+docs/
+```
+Dwa artefakty: `divider` (headless, na serwery, również CLI/TUI) i `Divider` (desktop).
+
+## ADR-011 — Workflow: Spec Kit + Ponytail
+- **Spec Kit 1.4.5** (`specify init --integration claude`, dodatkowo integracja `omp`; rozszerzenia `git` — gałęzie `NNN-slug`, Conventional Commits — i `agent-context` — sekcja w `AGENTS.md`).
+- **Duży feature** (nowa funkcja, zmiana protokołu, nowy crate/moduł, nowa zależność, > ~1 dzień) → pełny flow: specify → clarify → plan → tasks → analyze → implement. **Mała zmiana** → po prostu zmiana.
+- **Przed każdym kodowaniem:** research → szukanie skilli i paczek → co najmniej 3 pytania do właściciela.
+- **Ponytail 5** (MIT) zainstalowany jako skille projektu; jego reguły są wpisane w konstytucję (zasada III) i `AGENTS.md`, więc działają też w agentach bez pluginu.
+- Źródło prawdy: `.specify/memory/constitution.md` (v1.0.0). `AGENTS.md` = przewodnik runtime, `CLAUDE.md` importuje `AGENTS.md`.
+
+## ADR-012 — Skille i paczki
+Inwentarz i uzasadnienia: `docs/stack.md`. Skille są przypięte w `skills-lock.json` i commitowane w `.claude/skills`, żeby forki dostały to samo środowisko.
+
+---
+
+## Plan
+
+```mermaid
+flowchart LR
+  M0[M0 Spike<br/>terminal w GPUI + bootstrap SSH] --> M1[M1 Core + TUI]
+  M1 --> M2[M2 Desktop]
+  M1 --> M3[M3 Agenci]
+  M2 --> M4[M4 Git + równoległość]
+  M3 --> M4
+  M4 --> M5[M5 Pluginy + customizacja]
+  M4 --> M6[M6 Współpraca + trwałość]
+```
+
+- **M0 — Spike (bramki decyzyjne):** terminal GPUI + `libghostty-vt` + benchmark (ADR-004); `divider proxy` przez SSH do odpiętego daemona, kill SSH → proces żyje → reattach z odtworzonym ekranem.
+- **M1 — Core + TUI:** `dividerd` (sesje PTY, scrollback, OSC 7501, JSON-RPC), komendy `dv run/ls/attach/send/wait/read`, TUI na VPS, skill dla agentów (`dv --skill`). Efekt: zastępuje tmux/herdr na serwerze.
+- **M2 — Desktop:** lista hostów z `~/.ssh/config`, bootstrap jednym kliknięciem, zakładki/splity/dock, sidebar-inbox wielu hostów, explorer (drzewo, fuzzy find, upload/download), edytor GPUI Kit, auto port forwarding + otwieranie w przeglądarce. Efekt: zastępuje VS Code Remote-SSH w codziennym workflow.
+- **M3 — Agenci:** profile agentów, statusy (OSC 7501/hooki/heurystyki), powiadomienia desktop/dźwięk, tryb strukturalny (ACP + omp RPC), menedżer logowań i kluczy, resume po reboocie.
+- **M4 — Git + równoległość:** worktree na zadanie, checkpointy, diff review, PR + pętla CI, review drugim modelem, kanban, LSP przez daemon (diagnostyka/definicje w edytorze).
+- **M5 — Pluginy + customizacja:** konfiguracja w plikach + `AGENTS.md`, motywy, keymapy, pluginy TS (GUI i daemon), przykładowe pluginy.
+- **M6 — Współpraca + trwałość:** multi-attach, linki share przez relay E2E, push (ntfy/natywne), upgrade daemona bez zabijania PTY.
