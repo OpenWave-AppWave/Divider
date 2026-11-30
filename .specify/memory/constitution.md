@@ -1,10 +1,12 @@
 <!--
 Sync Impact Report
-- Version: (template) → 1.0.0
-- Added principles: I–VII (all new)
-- Added sections: Technology Constraints, Development Workflow, Governance
-- Templates: plan-template.md "Constitution Check" reads this file at plan time — no edit needed
-- Deferred: performance budget numbers are initial targets, to be confirmed by the M0 spike
+- Version: 1.0.0 → 1.1.0 (2026-11-30)
+- Modified principle: VII "Cross-Platform Clients, Linux-First Servers" → "Every Machine Is a Host"
+  (the owner's own computer — Windows natively and WSL distros, macOS, Linux — is a host like any
+  server; sessions survive closing the client there too)
+- Templates: no changes needed
+- Earlier: (template) → 1.0.0 added principles I–VII, Technology Constraints, Development Workflow,
+  Governance; performance budgets are initial targets confirmed by the M0 spike
 -->
 
 # Divider Constitution
@@ -50,11 +52,13 @@ metadata. Initial budgets (confirmed or revised by the M0 spike): `dividerd` idl
 per-session cost, desktop frame work within the 120 Hz budget (~8.3 ms) during heavy terminal output,
 single static `divider` binary for servers.
 
-### VII. Cross-Platform Clients, Linux-First Servers
+### VII. Every Machine Is a Host
 The desktop client is first-class on Windows, macOS and Linux; Windows is the primary development
-client. The daemon targets Linux (x86_64, aarch64) first. Platform differences (ConPTY vs Unix PTY,
-named pipes vs Unix sockets, Win32-OpenSSH limits) are handled in one place per concern, never
-scattered through features.
+client. The daemon runs on servers (Linux x86_64/aarch64, macOS) and on the owner's own computer —
+natively on Windows, inside WSL distros, and on local macOS/Linux — with the same session model:
+closing a client never stops work. Platform differences (ConPTY vs Unix PTY, named pipes vs Unix
+sockets, Win32-OpenSSH limits, WSL transport) are handled in one place per concern, never scattered
+through features.
 
 ## Technology Constraints
 
@@ -90,4 +94,4 @@ contradict it. Amendments go through `/speckit-constitution`, are versioned sema
 recorded in the Sync Impact Report above. Every plan's Constitution Check gates on these principles;
 a violation must be justified in the plan's Complexity Tracking table or the plan is rejected.
 
-**Version**: 1.0.0 | **Ratified**: 2026-11-30 | **Last Amended**: 2026-11-30
+**Version**: 1.1.0 | **Ratified**: 2026-11-30 | **Last Amended**: 2026-11-30

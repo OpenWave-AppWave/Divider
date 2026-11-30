@@ -81,6 +81,20 @@ Stan: 2026-11-30. Kontekst i źródła: `docs/research.md`.
 
 Research M1 (hc/herdr-core, OSC 7501 rev 0.4, hooki, TUI herdr, skille, nazwa): `docs/research-m1.md`.
 
+## Odpowiedzi właściciela (runda 6 — lokalny host)
+
+Wymaganie: Divider działa nie tylko na serwerach, ale też na samym komputerze właściciela.
+
+| # | Temat | Decyzja |
+|---|---|---|
+| 1 | „Lokalnie” na Windows | Natywny Windows **i** dystrybucje WSL jako lokalne hosty (przez `wsl.exe`, bez sshd) |
+| 2 | Trwałość lokalnych sesji | Tak: lokalny daemon w tle, zamknięcie okna nie zatrzymuje agentów (bez autostartu przy logowaniu) |
+| 3 | Kolejność | Spec 006 „lokalny host” zaraz po 003, przed 004 i 005 |
+| 4 | Lokalny macOS/Linux | W tym samym spec'u (daemon lokalnie, klient bez SSH) |
+| 5 | Desktop | „Ten komputer” jako host na górze listy; lokalne panele = trwałe sesje daemona; jednorazowe panele ConPTY usuwamy |
+
+Konstytucja 1.1.0: zasada VII „Every Machine Is a Host”.
+
 ---
 
 ## ADR-001 — Serwer jest właścicielem workspace'u
