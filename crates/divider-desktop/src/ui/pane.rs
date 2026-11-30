@@ -32,7 +32,8 @@ pub struct TerminalPane {
 }
 
 impl TerminalPane {
-    /// A pane with a local shell (pwsh, else Windows PowerShell).
+    /// A pane with a local shell (pwsh, else Windows PowerShell), not a daemon session: it ends
+    /// with the window (Windows until spec 007; the fallback shell elsewhere).
     pub fn local(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let config = TerminalConfig::default().with_colors(Pryzmat::get(cx).terminal_colors());
         let options = LocalTerminalOptions::default().with_engine(engine_options());
@@ -138,13 +139,20 @@ impl TerminalPane {
 
     fn label(&self, cx: &App) -> SharedString {
         let title = self.terminal.read(cx).title();
-        if !title.is_empty() {
-            return title.clone();
-        }
         match &self.kind {
-            SourceKind::Local => "Local shell".into(),
+            // Always say it: this pane does not survive the window (spec 006 FR-007).
+            SourceKind::Local if title.is_empty() => {
+                let shell = if cfg!(windows) {
+                    "PowerShell"
+                } else {
+                    "Local shell"
+                };
+                format!("{shell} · not persistent").into()
+            }
+            SourceKind::Local => format!("{title} · not persistent").into(),
+            _ if !title.is_empty() => title.clone(),
             SourceKind::Replay(name) => format!("Replay · {name}").into(),
-            SourceKind::Remote(host) => host.clone().into(),
+            SourceKind::Remote(host) => crate::remote::host_label(host).into(),
         }
     }
 }
@@ -196,10 +204,14 @@ impl Render for TerminalPane {
                 .border_t_1()
                 .border_color(look.border)
         };
+        let host = match &self.kind {
+            SourceKind::Remote(host) => host.as_str(),
+            _ => "",
+        };
         let status = self
             .remote_status
             .as_ref()
-            .and_then(RemoteStatus::label)
+            .and_then(|s| s.label_on(host))
             .map(|(text, tone)| {
                 let dot = match tone {
                     Tone::Muted => look.muted,
