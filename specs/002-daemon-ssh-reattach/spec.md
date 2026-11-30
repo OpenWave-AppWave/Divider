@@ -176,7 +176,7 @@ TUI clients.
 - **SC-007**: A dead connection is detected within 45 seconds; after the network returns, the client is reattached within 10 seconds without user action.
 - **SC-008**: Idle daemon memory below 30 MB plus a documented per-session cost.
 - **SC-009**: Two clients starting a first connect at the same second produce one installation and one daemon in 20 out of 20 trials.
-- **SC-010**: All scenarios pass from a Windows 11 client to a Linux aarch64 host; the x86_64 Linux build passes the automated suite; macOS host support is verified on [NEEDS CLARIFICATION: is a macOS machine available as a test host in M0, and which architecture?].
+- **SC-010**: All scenarios pass from a Windows 11 client to a Linux aarch64 host; the x86_64 Linux build passes the automated suite; macOS host support passes the same scenarios on the owner's Mac laptop (reachable over SSH during test runs).
 
 ## Assumptions
 

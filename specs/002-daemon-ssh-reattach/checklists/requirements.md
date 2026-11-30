@@ -13,7 +13,7 @@
 
 ## Requirement Completeness
 
-- [ ] No [NEEDS CLARIFICATION] markers remain — 1 marker: macOS test host
+- [x] No [NEEDS CLARIFICATION] markers remain — macOS test host resolved: owner's Mac laptop
 - [x] Requirements are testable and unambiguous
 - [x] Success criteria are measurable
 - [x] Success criteria are technology-agnostic (no implementation details)
@@ -33,4 +33,4 @@
 
 1. Transport choices already decided in ADR-002/003 are referenced, not re-specified; technology
    names appear only in Context and Assumptions.
-2. Remaining marker affects only how macOS host support is verified, not scope.
+2. All markers resolved (2026-11-30). Spec ready for `/speckit-clarify`.
