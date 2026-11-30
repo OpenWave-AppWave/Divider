@@ -2,6 +2,7 @@
 //! reconnect, reattach exactness, flow control, prompts and the CLI.
 #![cfg(unix)]
 
+mod common;
 mod sshd;
 
 use std::io::{Read, Write};
@@ -9,16 +10,14 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use common::{COLS, ROWS, Screen, create, next_status, reconnected};
 use divider_client::{
-    AttachEvent, Attachment, Client, ConnectionState, CreateParams, Error, PromptKind, SessionState,
+    AgentState, AttachEvent, Attachment, BlockedKind, Client, CreateOptions, CreateParams, Error,
+    PromptKind, SessionState, StatusEvent, StatusSource,
 };
-use divider_core::testkit::{Rng, Workload, assert_same, state, workload};
+use divider_core::testkit::{Rng, Workload, assert_same, state, visible, with_probes, workload};
 use divider_core::vt::new_terminal;
-use ghostty_vt::Terminal;
 use sshd::{Home, Sshd, answering, daemon_pids, divider_bin, kill_tree, no_prompts, rss_kib};
-
-const COLS: u16 = 80;
-const ROWS: u16 = 24;
 
 async fn connect(sshd: &Sshd, home: &Home) -> Client {
     Client::connect(sshd.options(home), no_prompts())
@@ -34,82 +33,6 @@ fn installed(home: &Home) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
-}
-
-async fn create(client: &Client, name: &str, command: &[&str]) -> divider_client::SessionInfo {
-    client
-        .create_session(CreateParams {
-            name: Some(name.into()),
-            command: command.iter().map(|s| s.to_string()).collect(),
-            cwd: None,
-            cols: COLS,
-            rows: ROWS,
-        })
-        .await
-        .expect("create session")
-}
-
-/// Waits for the client to report `Connected` after a drop.
-async fn reconnected(client: &Client) {
-    let mut state = client.state();
-    let deadline = Duration::from_secs(30);
-    tokio::time::timeout(deadline, async {
-        state
-            .wait_for(|s| matches!(s, ConnectionState::Reconnecting { .. }))
-            .await
-            .unwrap();
-        state
-            .wait_for(|s| *s == ConnectionState::Connected)
-            .await
-            .unwrap();
-    })
-    .await
-    .expect("reconnected within 30 s");
-}
-
-/// A client-side emulator following an attachment, checking contiguity.
-struct Screen {
-    term: Terminal,
-    next: Option<u64>,
-    snapshots: usize,
-}
-
-impl Screen {
-    fn new() -> Screen {
-        Screen {
-            term: new_terminal(COLS, ROWS).unwrap(),
-            next: None,
-            snapshots: 0,
-        }
-    }
-
-    fn apply(&mut self, event: &AttachEvent) {
-        match event {
-            AttachEvent::Snapshot { seq, bytes } => {
-                self.term = new_terminal(COLS, ROWS).unwrap();
-                self.term.vt_write(bytes);
-                self.next = Some(*seq);
-                self.snapshots += 1;
-            }
-            AttachEvent::Output { seq, bytes } => {
-                assert_eq!(Some(*seq), self.next, "gap or duplicate in output");
-                self.term.vt_write(bytes);
-                self.next = Some(seq + bytes.len() as u64);
-            }
-            _ => {}
-        }
-    }
-
-    /// Applies events until the stream reaches `end`.
-    async fn follow_to(&mut self, att: &mut Attachment, end: u64) {
-        while self.next.is_none_or(|n| n < end) {
-            let event = tokio::time::timeout(Duration::from_secs(30), att.next())
-                .await
-                .expect("output within 30 s")
-                .expect("attachment open");
-            self.apply(&event);
-        }
-    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -301,9 +224,16 @@ async fn reattach_through_ssh(cycles: usize, seed: u64) {
     let client = connect(&sshd, &home).await;
     let mut rng = Rng::new(seed);
     let kind = Workload::ALL[seed as usize % 3];
-    let data = workload(kind, seed, 300 + 40 * cycles as u64, COLS, ROWS);
+    // Agents' status traffic, probes included (spec 003): the daemon removes
+    // the probes, so clients follow the visible stream.
+    let data = with_probes(
+        &workload(kind, seed, 300 + 40 * cycles as u64, COLS, ROWS),
+        seed,
+    );
+    let shown = visible(&data);
+    assert!(shown.len() < data.len(), "the workload carries probes");
     let mut reference = new_terminal(COLS, ROWS).unwrap();
-    reference.vt_write(&data);
+    reference.vt_write(&shown);
 
     let fifo = home.dir.join("w.fifo");
     assert!(
@@ -345,7 +275,7 @@ async fn reattach_through_ssh(cycles: usize, seed: u64) {
         }
     }
     writer.join().unwrap();
-    screen.follow_to(&mut att, data.len() as u64).await;
+    screen.follow_to(&mut att, shown.len() as u64).await;
     assert_same(
         &state(&screen.term),
         &state(&reference),
@@ -940,4 +870,233 @@ async fn oversized_create_is_refused_and_the_daemon_lives() {
     assert!(matches!(&err, Error::Rpc(e) if e.code == -32602), "{err}");
     create(&client, "ok", &["echo", &"y".repeat(10_000)]).await;
     assert_eq!(client.list_sessions().await.unwrap().len(), 1);
+}
+
+/// Spec 003 US2: a subscriber sees every session's transitions in order,
+/// fast, with a turn counter, and a fresh snapshot after a reconnect; the
+/// CLI shows the same status.
+#[tokio::test(flavor = "multi_thread")]
+async fn status_feed_is_ordered_fast_and_resumes_after_reconnect() {
+    let mut sshd = Sshd::start();
+    let home = sshd.home("status", &[], "", true);
+    let client = connect(&sshd, &home).await;
+    let mut feed = client.subscribe_status().await.unwrap();
+    assert_eq!(next_status(&mut feed).await, StatusEvent::Snapshot(vec![]));
+    let mut atts = Vec::new();
+    for name in ["a", "b", "c"] {
+        let info = create(&client, name, &["sh", "-c", "stty raw -echo; exec cat"]).await;
+        atts.push((info.id, client.attach(name, COLS, ROWS).await.unwrap()));
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut seen: std::collections::HashMap<u64, Vec<AgentState>> = Default::default();
+    let mut slowest = Duration::ZERO;
+    let steps = [
+        ("state=working", AgentState::Working),
+        ("state=blocked:kind=permission", AgentState::Blocked),
+        ("state=working", AgentState::Working),
+        ("state=done", AgentState::Done),
+    ];
+    for (report, want) in steps {
+        for (id, att) in &atts {
+            let sent = Instant::now();
+            // `cat` echoes it: the agent's own report.
+            att.send_input(format!("\x1b]7501;{report}:app=t\x07").as_bytes());
+            loop {
+                if let StatusEvent::Changed { session, status } = next_status(&mut feed).await {
+                    let states = seen.entry(session).or_default();
+                    if states.last() != Some(&status.state) {
+                        states.push(status.state);
+                    }
+                    if session == *id && status.state == want {
+                        slowest = slowest.max(sent.elapsed());
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    for (id, _) in &atts {
+        assert_eq!(
+            seen[id],
+            [
+                AgentState::Unknown,
+                AgentState::Working,
+                AgentState::Blocked,
+                AgentState::Working,
+                AgentState::Done
+            ],
+            "session {id}"
+        );
+    }
+    assert!(slowest < Duration::from_millis(200), "SC-003: {slowest:?}");
+    // A new task is a new turn.
+    atts[0].1.send_input(b"\x1b]7501;state=working:app=t\x07");
+    loop {
+        if let StatusEvent::Changed { session, status } = next_status(&mut feed).await
+            && session == atts[0].0
+            && status.state == AgentState::Working
+        {
+            assert_eq!(status.turn, 2);
+            break;
+        }
+    }
+    // The CLI shows it: JSON when piped.
+    let json: serde_json::Value =
+        serde_json::from_str(&cli(&sshd, &["status", &home.alias])).unwrap();
+    assert_eq!(json[0]["name"], "a");
+    assert_eq!(json[0]["status"]["state"], "working");
+    assert_eq!(json[1]["status"]["state"], "done");
+    assert_eq!(json[1]["status"]["agent"], "t");
+    let detail: serde_json::Value =
+        serde_json::from_str(&cli(&sshd, &["status", &home.alias, "b"])).unwrap();
+    assert_eq!(detail["records"][0]["source"], "program");
+    let list = cli(&sshd, &["list", &home.alias]);
+    assert!(
+        list.contains("STATUS") && list.contains("done") && list.contains("working"),
+        "{list}"
+    );
+    // After a drop the feed starts again from a snapshot, then changes.
+    sshd.kill_ssh(&home);
+    reconnected(&client).await;
+    let snapshot = loop {
+        if let StatusEvent::Snapshot(all) = next_status(&mut feed).await {
+            break all;
+        }
+    };
+    let states: Vec<_> = snapshot.iter().map(|(_, s)| (s.state, s.turn)).collect();
+    assert_eq!(
+        states,
+        [
+            (AgentState::Working, 2),
+            (AgentState::Done, 1),
+            (AgentState::Done, 1)
+        ]
+    );
+    atts[0].1.send_input(b"\x1b]7501;state=done:app=t\x07");
+    loop {
+        if let StatusEvent::Changed { session, status } = next_status(&mut feed).await
+            && session == atts[0].0
+        {
+            assert_eq!(status.state, AgentState::Done);
+            break;
+        }
+    }
+    client.kill_session("c").await.unwrap();
+    loop {
+        if let StatusEvent::Removed { session } = next_status(&mut feed).await {
+            assert_eq!(session, atts[2].0);
+            break;
+        }
+    }
+}
+
+/// Spec 003 US3: the daemon's hook files, the hook command reporting into a
+/// session, the per-session switch, and owner files left alone (SC-007).
+#[tokio::test(flavor = "multi_thread")]
+async fn hooks_report_and_leave_owner_files_alone() {
+    let mut sshd = Sshd::start();
+    let home = sshd.home("hooks", &[], "", true);
+    let owner = home.dir.join(".claude/settings.json");
+    std::fs::create_dir_all(owner.parent().unwrap()).unwrap();
+    std::fs::write(&owner, b"{\"model\": \"x\", \"hooks\": {}}\n").unwrap();
+    let before = std::fs::read(&owner).unwrap();
+    let client = connect(&sshd, &home).await;
+    let install = client.connect_report().unwrap().install_id;
+    let run = home.dir.join(format!(".divider/run/{install}"));
+    assert!(run.join("agent-bin/claude").exists());
+    assert!(run.join("claude-settings.json").exists());
+    let probe = [
+        // bash imports the exported `claude` function (dash drops such names).
+        "bash",
+        "-c",
+        "echo \"N=$(type -t claude || echo none) A=$(case \":$PATH:\" in *agent-bin*) echo y;; *) echo n;; esac)\"; sleep 600",
+    ];
+    let on = create(&client, "on", &probe).await;
+    let mut off_opts = CreateOptions::default();
+    off_opts.hooks = false;
+    let off = client
+        .create_session_with(
+            CreateParams {
+                name: Some("off".into()),
+                command: probe.iter().map(|s| s.to_string()).collect(),
+                cwd: None,
+                cols: COLS,
+                rows: ROWS,
+            },
+            off_opts,
+        )
+        .await
+        .unwrap();
+    for (name, want) in [("on", "N=function A=y"), ("off", "N=none A=n")] {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let text = loop {
+            let mut att = client.attach(name, COLS, ROWS).await.unwrap();
+            let mut screen = Screen::new();
+            if let Some(ev) = next_event(&mut att).await {
+                screen.apply(&ev);
+            }
+            let text = state(&screen.term).content.concat();
+            if text.contains("N=") || Instant::now() > deadline {
+                break text;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        assert!(text.contains(want), "{name}: {text}");
+    }
+    // The hook command, as Claude Code runs it inside session "on".
+    let hook = |session: &str, socket: &std::path::Path, input: &str| {
+        let mut child = Command::new(home.dir.join(format!(".divider/bin/{install}/divider")))
+            .args(["hook", "claude"])
+            .env("HOME", &home.dir)
+            .env("DIVIDER_SESSION", session)
+            .env("DIVIDER_SOCKET", socket)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "the hook never fails the agent");
+        assert!(out.stdout.is_empty(), "the hook never answers Claude Code");
+    };
+    let sock = socket(&home, &install);
+    hook(
+        &on.id.to_string(),
+        &sock,
+        r#"{"hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{"command":"ls"}}"#,
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let s = client.list_sessions().await.unwrap()[0].status.clone();
+        if s.state == AgentState::Blocked {
+            assert_eq!(s.kind, Some(BlockedKind::Permission));
+            assert_eq!(s.source, Some(StatusSource::Hook));
+            assert_eq!(s.message.as_deref(), Some("Permission to use Bash"));
+            assert_eq!(s.agent.as_deref(), Some("claude"));
+            break;
+        }
+        assert!(Instant::now() < deadline, "hook report not seen: {s:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // An unreachable daemon: exit 0 and one line in the daemon log.
+    hook(
+        &off.id.to_string(),
+        &home.dir.join("nowhere.sock"),
+        r#"{"hook_event_name":"Stop"}"#,
+    );
+    let log = std::fs::read_to_string(home.dir.join(format!(".divider/log/daemon-{install}.log")))
+        .unwrap();
+    assert!(log.contains("hook claude: connect"), "{log}");
+    assert_eq!(
+        std::fs::read(&owner).unwrap(),
+        before,
+        "owner settings are byte-identical"
+    );
+    let entries = std::fs::read_dir(home.dir.join(".claude")).unwrap().count();
+    assert_eq!(entries, 1, "nothing was added next to the owner's settings");
 }

@@ -1,8 +1,11 @@
-//! The GPUI application: window, glass title bar, dock, Pryzmat look.
+//! The GPUI application: window, glass title bar, sidebar, dock, the Obserwatorium look.
 
+pub mod marks;
+pub mod palette_view;
 pub mod pane;
 pub mod platform;
 pub mod prompt;
+pub mod sidebar;
 pub mod theme;
 pub mod workspace;
 
@@ -12,18 +15,21 @@ use gpui_kit::component::TitleBar;
 use gpui_kit::*;
 
 use crate::cli::Options;
+use crate::glass::Glass;
+use crate::settings::Settings;
 use crate::ui::pane::TerminalPane;
-use crate::ui::workspace::Workspace;
+use crate::ui::theme::Look;
+use crate::ui::workspace::{Kind, Workspace};
 
-/// The bundled fonts (OFL, `assets/fonts`).
+/// The bundled fonts (Geist 1.9.2, SIL OFL 1.1, `assets/fonts`).
 const FONTS: &[&[u8]] = &[
-    include_bytes!("../../assets/fonts/InstrumentSans-Regular.ttf"),
-    include_bytes!("../../assets/fonts/InstrumentSans-Medium.ttf"),
-    include_bytes!("../../assets/fonts/InstrumentSans-SemiBold.ttf"),
-    include_bytes!("../../assets/fonts/MonaspaceNeon-Regular.otf"),
-    include_bytes!("../../assets/fonts/MonaspaceNeon-Bold.otf"),
-    include_bytes!("../../assets/fonts/MonaspaceNeon-Italic.otf"),
-    include_bytes!("../../assets/fonts/MonaspaceNeon-BoldItalic.otf"),
+    include_bytes!("../../assets/fonts/Geist-Regular.ttf"),
+    include_bytes!("../../assets/fonts/Geist-Medium.ttf"),
+    include_bytes!("../../assets/fonts/Geist-SemiBold.ttf"),
+    include_bytes!("../../assets/fonts/GeistMono-Regular.ttf"),
+    include_bytes!("../../assets/fonts/GeistMono-Bold.ttf"),
+    include_bytes!("../../assets/fonts/GeistMono-Italic.ttf"),
+    include_bytes!("../../assets/fonts/GeistMono-BoldItalic.ttf"),
 ];
 
 /// Opens the window and runs until it closes (or the benchmark exits the process).
@@ -39,26 +45,53 @@ pub fn run(options: Options) {
                 eprintln!("divider: bundled fonts not loaded: {error}");
             }
             cx.bind_keys(crate::terminal::default_key_bindings());
+            cx.bind_keys(workspace::key_bindings(options.demo));
             let mut window_options = TitleBar::window_options();
             window_options.window_bounds = Some(WindowBounds::Windowed(Bounds::centered(
                 None,
                 size(px(1440.), px(900.)),
                 cx,
             )));
+            let kind = if options.bench.is_some() {
+                Kind::Bench
+            } else if options.demo {
+                Kind::Demo
+            } else {
+                Kind::Live
+            };
+            // The demo and the benchmark always show the default glass; only normal use reads
+            // the owner's slider value.
+            let level = match kind {
+                Kind::Live => Settings::load().terminal_level(),
+                Kind::Demo | Kind::Bench => crate::glass::TERMINAL_DEFAULT,
+            };
             let opaque = options.opaque;
             let result = gpui_kit::open_window(window_options, cx, move |window, cx| {
-                let look = theme::current(opaque, window);
+                let solid = opaque || !platform::glass_available();
+                let look = Look::new(
+                    theme::mode_for(window.appearance()),
+                    Glass::new(level, solid),
+                    kind == Kind::Bench || platform::reduced_motion(),
+                );
                 window.set_background_appearance(look.window_background());
                 theme::install(look, window, cx);
                 let bench = options.bench.clone();
                 let replays = options.replays.clone();
                 let remote = options.remote.clone();
                 let workspace = cx.new(|cx| {
-                    let mut workspace = Workspace::new(opaque, window, cx);
-                    if bench.is_none() {
+                    let mut workspace = Workspace::new(kind, opaque, level, window, cx);
+                    if kind == Kind::Live {
                         if replays.is_empty() && remote.is_none() {
-                            let pane = cx.new(|cx| TerminalPane::local(window, cx));
-                            workspace.add_pane(pane, window, cx);
+                            // This computer: its daemon's sessions outlive the app (spec 006);
+                            // on Windows the PowerShell pane until spec 007.
+                            if cfg!(windows) {
+                                let pane = cx.new(|cx| TerminalPane::local(window, cx));
+                                workspace.add_pane(pane, window, cx);
+                            } else {
+                                workspace.reopen("local", true, window, cx);
+                            }
+                        } else if !cfg!(windows) {
+                            workspace.watch_local(cx);
                         }
                         if let Some(host) = &remote {
                             workspace.add_remote(host, window, cx);

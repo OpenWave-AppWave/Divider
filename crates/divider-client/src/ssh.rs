@@ -1,4 +1,5 @@
-//! Running the system `ssh` (one long-lived process per host connection).
+//! Running the system `ssh` (one long-lived process per host connection),
+//! and the stderr tail every transport keeps for its error messages.
 
 use std::collections::VecDeque;
 use std::process::Stdio;
@@ -20,6 +21,34 @@ impl StderrTail {
     pub fn text(&self) -> String {
         let lines = self.0.lock().expect("stderr");
         lines.iter().cloned().collect::<Vec<_>>().join("\n")
+    }
+
+    /// Keeps the last lines of `child`'s piped stderr. Bytes are decoded
+    /// leniently (NULs of UTF-16 text dropped), so no line stops the reader.
+    pub fn capture(child: &mut Child) -> StderrTail {
+        let tail = StderrTail::default();
+        let Some(stderr) = child.stderr.take() else {
+            return tail;
+        };
+        let lines = tail.clone();
+        tokio::spawn(async move {
+            let mut reader = BufReader::new(stderr);
+            let mut line = Vec::new();
+            while matches!(reader.read_until(b'\n', &mut line).await, Ok(n) if n > 0) {
+                let text = String::from_utf8_lossy(&line).replace('\0', "");
+                line.clear();
+                let text = text.trim_end();
+                if text.is_empty() {
+                    continue;
+                }
+                let mut q = lines.0.lock().expect("stderr");
+                if q.len() == STDERR_LINES {
+                    q.pop_front();
+                }
+                q.push_back(text.to_owned());
+            }
+        });
+        tail
     }
 }
 
@@ -57,18 +86,6 @@ pub(crate) fn spawn(
     let mut child = cmd
         .spawn()
         .map_err(|e| Error::Ssh(format!("cannot run {}: {e}", opts.ssh_program.display())))?;
-    let tail = StderrTail::default();
-    let stderr = child.stderr.take().expect("piped stderr");
-    let lines = tail.clone();
-    tokio::spawn(async move {
-        let mut reader = BufReader::new(stderr).lines();
-        while let Ok(Some(line)) = reader.next_line().await {
-            let mut q = lines.0.lock().expect("stderr");
-            if q.len() == STDERR_LINES {
-                q.pop_front();
-            }
-            q.push_back(line);
-        }
-    });
+    let tail = StderrTail::capture(&mut child);
     Ok((child, tail))
 }

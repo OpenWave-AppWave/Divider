@@ -9,10 +9,17 @@ license.workspace = true
 name = "divider"
 path = "src/main.rs"
 
+# Spec 006 end to end on this computer: sets HOME before any thread, so it
+# runs its tests itself (see the file's header).
+[[test]]
+name = "local"
+harness = false
+
 [dependencies]
 clap = { version = "4", features = ["derive"] }
 crossterm = "0.29"
 divider-client = { path = "../divider-client" }
+serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
 
 [target.'cfg(unix)'.dependencies]

@@ -8,7 +8,7 @@ over SSH. Read before working here:
 - `docs/decisions.md` — ADRs and the roadmap.
 - `docs/research.md` — landscape and prior art (herdr, OMP, T3 Code, Zed, OSC 7501, ACP).
 - `docs/stack.md` — chosen packages and installed skills.
-- `DESIGN.md` — the visual system ("Pryzmat" glass). Any UI, TUI or CLI output follows it.
+- `DESIGN.md` — the visual system ("Obserwatorium" night-observatory glass, spec 008). Any UI, TUI or CLI output follows it.
 
 ## Workflow (mandatory)
 
@@ -64,5 +64,5 @@ crates/            Rust workspace members (`Cargo.toml` at root globs `crates/*`
 <!-- SPECKIT START -->
 For additional context about technologies to be used, project structure,
 shell commands, and other important information, read the current plan
-at specs/002-daemon-ssh-reattach/plan.md
+at specs/008-ui-observatory/plan.md
 <!-- SPECKIT END -->

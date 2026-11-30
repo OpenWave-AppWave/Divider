@@ -1,0 +1,8 @@
+# OpenCode (>= 2.1) status stream, synthesized from its documented OSC 7501 use
+# (docs/research-m1.md §2: no done or error; it returns to idle). Format as in codex.txt.
+# expect: idle working blocked working idle
+\e]7501;state=idle:app=opencode\a┃ Ask anything\r\n
+\e]7501;state=working:app=opencode\a⠋ Generating\r\n
+\e]7501;state=blocked:kind=permission:app=opencode:msg=UnVuIGNhcmdvIHRlc3Q/\aPermission required: Run cargo test? [allow/deny]\r\n
+\e]7501;state=working:app=opencode\a⠙ Running\r\n
+\e]7501;state=idle:app=opencode\a┃ Ask anything\r\n

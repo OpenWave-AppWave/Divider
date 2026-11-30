@@ -1,164 +1,209 @@
 ---
 name: Divider
-description: Remote-first workspace for coding agents — glass that divides light.
+description: Remote-first workspace for coding agents — a night observatory where the only warm light is the agent that needs you.
 colors:
-  # dark (default) — "Pryzmat"
-  ink-glass: "#0D1320"
-  frost-text: "#E9EEF7"
-  slate-muted: "#8F9BB3"
-  band-blue: "#5BC8FF"
-  band-amber: "#FFB547"
-  band-green: "#6FE3A0"
-  band-red: "#FF6B8A"
-  band-violet: "#A78BFA"
-  # light — "Pryzmat jasny"
-  clear-glass: "#EEF2F8"
-  graphite-text: "#121826"
-  steel-muted: "#55607A"
-  band-blue-deep: "#0A6FA8"
-  band-amber-deep: "#9A5A00"
-  band-green-deep: "#18794A"
-  band-red-deep: "#C42A50"
-  band-violet-deep: "#6D4ED8"
+  # night (dark, default)
+  night-ink: "#0D1324"
+  night-content: "#0F1526"
+  night-raised: "#1A2236"
+  night-text: "#E8ECF5"
+  night-muted: "#9098B1"
+  night-faint: "#6E7792"      # non-text only
+  night-red-light: "#FF8A5C"  # needs you — the only warm colour
+  night-done: "#9FE3FF"
+  night-error: "#F0508A"
+  night-terminal-fg: "#C9D1E3"
+  # dawn (light)
+  dawn-ink: "#E9EEF6"
+  dawn-content: "#F4F7FB"
+  dawn-raised: "#FFFFFF"
+  dawn-text: "#141A2C"
+  dawn-muted: "#555E75"
+  dawn-faint: "#727A91"       # non-text only
+  dawn-red-light: "#A13A20"
+  dawn-done: "#0E7490"
+  dawn-error: "#BE185D"
+  dawn-terminal-fg: "#1F2740"
 rounded:
-  sm: 6px
-  md: 10px
-  lg: 14px
+  sm: 8px    # rows, chips, inputs, buttons
+  md: 12px   # cards
+  lg: 14px   # overlays
+spacing: 4px rhythm — 4, 8, 12, 16, 24
+fonts:
+  ui: Geist 1.9.2 (Regular, Medium, SemiBold)
+  mono: Geist Mono 1.9.2 (Regular, Bold, Italic, Bold Italic)
 ---
 
-# Design System: Divider
+# Design System: Divider — "Obserwatorium"
 
-Status: v0 (2026-11-30). Decided: palette, material, modes, TUI background (ADR-013). Fonts and
-exact opacities are proposals, confirmed in the first UI spec on real Windows hardware.
+Built in spec 008 (`specs/008-ui-observatory/`) from the direction contract
+(`.impeccable/surfaces/crates-divider-desktop-src-ui-mod-rs.md`) and the owner-approved mocks
+(`.impeccable/mocks/008/`). Replaces the v0 "Pryzmat" document. The code is the source of truth:
+tokens in `crates/divider-desktop/src/palette.rs`, glass in `glass.rs`, status model in
+`roster.rs`, GPUI mapping in `ui/theme.rs` and `ui/marks.rs`. Every number below is tested there.
 
-## Overview
+## Thesis
 
-**Creative North Star: "The Prism"**
+A night observatory where instruments track for hours on their own. The window is dark, clear
+glass; the desktop glows through the chrome. Text is starlight. The only warm pixels on screen
+are the red-light marks of agents waiting for the owner. Working agents are colourless, only a
+thin arc tracks. Names fade with time, like stars toward dawn.
 
-Divider is a sheet of glass between you and your servers. Glass that divides white light into its
-spectrum is the whole idea: the window is one clear, cool pane, and colour appears only where light is
-split — an agent's status, the active pane's edge, a selection. Everything else stays quiet, frosted
-and grey-blue, so a screen full of thirty agents reads at a glance by colour alone.
+## Colour
 
-This is an Operate surface: dense, keyboard-first, scanned more than read. Brand lives in precise
-details (the spectral edge, the status bands), never in decoration.
+Tokens are sRGB values taken from the approved mocks, each documented in OKLCH next to its
+constant (a test keeps the documentation honest). Four values were moved from the mocks so the
+worst-case glass contrast holds: night muted (L .671 → .680), both faints (non-text only), dawn
+muted (L .503 → .483) and dawn red-light (`#C2410C` → `#A13A20`).
 
-**Key Characteristics:**
-- One blurred window backdrop; panels are tinted translucent layers over it (GPUI has no per-element
-  backdrop blur — ADR-013).
-- Colour is information: the five spectrum bands are the status system.
-- Dark and light, following the OS setting.
-- Same palette in the desktop app, TUI and CLI output.
-
-## Colors
-
-A cool, near-colourless glass with five spectral bands that are reserved for meaning.
-
-### Spectrum bands (status)
-| Band | Dark | Light | Meaning |
+| Role | Night | Dawn | Used for |
 |---|---|---|---|
-| **Blue** | `#5BC8FF` | `#0A6FA8` | working |
-| **Amber** | `#FFB547` | `#9A5A00` | blocked — needs you |
-| **Green** | `#6FE3A0` | `#18794A` | done, unseen |
-| **Red** | `#FF6B8A` | `#C42A50` | error |
-| **Violet** | `#A78BFA` | `#6D4ED8` | focus, selection, links |
+| ink | `#0D1324` | `#E9EEF6` | title bar and sidebar tint |
+| content | `#0F1526` | `#F4F7FB` | terminal card, terminal background |
+| raised | `#1A2236` | `#FFFFFF` | active tab chip, overlays, in-pane cards |
+| text | `#E8ECF5` | `#141A2C` | primary text, focus ring, tracking arc |
+| muted | `#9098B1` | `#555E75` | secondary text, ages, idle ring |
+| faint | `#6E7792` | `#727A91` | exited ring, never text |
+| red-light | `#FF8A5C` | `#A13A20` | needs you: diamond, header, count, "Waiting for you" |
+| done | `#9FE3FF` | `#0E7490` | done check and its 16 % disc |
+| error | `#F0508A` | `#BE185D` | error × |
+| terminal fg | `#C9D1E3` | `#1F2740` | default terminal text |
 
-Idle uses the muted neutral, not a band.
+### Named rules
 
-### Neutral
-- **Ink Glass** (`#0D1320`, dark) / **Clear Glass** (`#EEF2F8`, light): the tint laid over the blurred
-  backdrop, and the opaque fallback when blur is unavailable.
-- **Frost Text** (`#E9EEF7`) / **Graphite Text** (`#121826`): primary text. 15.9:1 / 15.8:1.
-- **Slate Muted** (`#8F9BB3`) / **Steel Muted** (`#55607A`): secondary text, idle state. 6.6:1 / 5.6:1.
-- Borders: primary text colour at 10% alpha; inner top highlight: white at 8% (dark) / 60% (light).
+- **One warm hue.** Red-light means "needs you" and nothing else. No other token is warm (tested).
+- **Working is colourless.** The most common state carries motion, not colour.
+- **Colour lives in marks.** Status colour is never a row fill or a background; rows differ by
+  shape, weight and brightness. Selection is a neutral 7 % text-coloured fill.
+- **ANSI is not status.** Terminals get their own palette (below), kept at least ΔE_ok 0.06 from
+  red-light, done and error.
 
-Measured against the fallback tint, every band passes WCAG AA for text (dark ≥ 6.8:1, light ≥ 4.8:1).
-Translucent surfaces must keep text at or above these values; when the backdrop would push contrast
-below 4.5:1, the surface opacity rises, never the text weight.
+## Glass
 
-### Named Rules
-**The Spectrum Is Reserved Rule.** Band colours mean status or focus and nothing else. No band colour
-as decoration, brand fill or illustration.
+One blurred window (Acrylic on Windows 11 through the vendored GPUI patch; the system material
+does the blur), tinted layers over it, no per-element blur, no glass on glass.
 
-**The One Edge Rule.** The full spectral gradient (red → amber → green → blue → violet) appears in
-exactly one place at a time: the 1–2 px top edge of the focused pane.
+| Surface | Tint | Opacity at default (terminal 85 %) | Follows the slider |
+|---|---|---|---|
+| Window gaps | none | 0 % | — |
+| Status line | ink | 18 % (as the title bar) | × t / 0.85 |
+| Title bar | ink | 18 % | × t / 0.85 |
+| Sidebar card | ink | 30 % | × t / 0.85 |
+| Terminal / content card | content | 85 % | = t (70–100 %) |
+| Active tab chip | raised | 55 % | × t / 0.85 |
+| Overlays (palette, dialogs, popovers) | raised | 97 % | fixed |
 
-## Typography (proposal)
+- **Solid fallback**: Windows transparency effects off, Remote Desktop, `--opaque` → every
+  layer opaque, same layout and colours.
+- **Contrast floor**: every text colour is tested on every surface it is drawn on, over the
+  system material on a pure white and a pure black wallpaper, at 70 %, 85 %, 100 % and solid:
+  text ≥ 4.5:1, marks and hairlines ≥ 3:1. The material model (Fluent Acrylic: night `#2C2C2C` at
+  luminosity 0.96, dawn `#FCFCFC` at 0.85) awaits confirmation on real captures.
+- **Overlays are thicker than chrome**, always (97 % ≥ any chrome level).
 
-**UI Font:** Instrument Sans (OFL), fallback system UI.
-**Mono Font:** Monaspace Neon (OFL, texture healing), fallback Cascadia Mono / Menlo / DejaVu Sans Mono.
+## Edges and depth
 
-**Character:** a crisp, slightly condensed grotesk for chrome next to a mono with real texture for
-terminals and code. Both bundled with the app so Windows, macOS and Linux render the same. To confirm
-in the first UI spec: licence files, Polish diacritics, hinting at 13 px on Windows.
+- Every card: 1 px outer hairline (night black 45 %, dawn ink 12 %) plus a 1 px inner
+  catch-light drawn as an inset shadow (night white 8 %, dawn white 70 %).
+- The focused pane's top edge carries a catch-light gradient (transparent → white 35 % (night) /
+  90 % (dawn) → transparent), two 2-stop gradients side by side.
+- Overlays add a shadow that deepens with height: `0 18 36` black 35 % and `0 2 6` black 25 %,
+  over a black 28 % scrim.
+- No glow, no neon, no coloured halo.
 
-### Hierarchy
-- **Title** (600, 15 px, 1.3): pane and panel titles.
-- **Body** (400, 13 px, 1.45): lists, sidebar, dialogs.
-- **Label** (500, 11 px, +0.02em): status pills, shortcuts, metadata.
-- **Mono** (400, 13 px, 1.35): terminals, editor, diffs.
+## Type
 
-## Layout
+Geist for the UI, Geist Mono for terminals and code, bundled (OFL 1.1), Polish letters verified.
+One size family, rank by weight: 13 px names and body (SemiBold for agent names), 12 px second
+lines, ages and the status line, 11 px SemiBold uppercase group headers, 16 px SemiBold only for
+the empty-state heading. Terminal: Geist Mono 13.5 px, ligatures off; glyphs Geist Mono lacks (⎿ ❯
+✓ ◆) fall back to Cascadia Mono / Consolas / Segoe UI Symbol.
 
-Dock layout from GPUI Kit: sidebar (hosts → workspaces → agents), central split panes (terminals,
-editor, diffs), optional right panel (files, git). 4 px spacing grid; dense by default, comfortable
-density as a setting.
+## Layout (1440 × 900 reference)
 
-## Elevation & Depth
+- Title bar 44 px: app mark (ring with a red-light dot while someone needs you), tab strip, `+`,
+  then hosts and glass buttons before the window controls.
+- Sidebar card 300 px wide, 8 px from the window edge; content card fills the rest, 8 px gap.
+- Status line 36 px: hosts · sessions · connection on the left; drawn-mark counts on the right.
+- Panes: the content area is the dock's split tree of cards (splits, draggable dividers, drag a
+  card's header onto another card's edge to split there), 8 px between cards, no tab strip inside
+  a card; the title-bar strip has one tab per card and marks the focused one.
 
-Depth is opacity, not shadow. Three glass levels over the window backdrop (dark values; light mirrors
-them):
+## Status marks
 
-| Level | Use | Tint opacity |
-|---|---|---|
-| 0 Backdrop | window (Acrylic on Windows 11, `NSVisualEffectView` on macOS) | system |
-| 1 Chrome | sidebar, tab bar, status bar | 55% |
-| 2 Content | terminal, editor, diff | 86% (setting: 70–100%) |
-| 3 Overlay | palette, menus, dialogs, toasts | 72% + soft ambient shadow |
+Drawn, 13 px box, never glyphs.
 
-Without blur (Linux without `ext-background-effect`, X11, Windows 10, remote desktop) every level
-falls back to opaque Ink Glass / Clear Glass with the same borders, so layouts never depend on blur.
+| State | Mark | Colour | Motion |
+|---|---|---|---|
+| Needs you (blocked) | filled diamond | red-light | none |
+| Working | faint ring + 90° tracking arc | text | one sweep per 2.4 s; still when animation effects are off |
+| Done (not seen) | check on a 16 % disc | done | none; becomes a ring once viewed |
+| Error | × | error | none |
+| Idle | hollow ring | muted 62 % | none |
+| Exited | dashed ring | faint | none |
 
-## Shapes
+Groups: **Needs you** (pinned at the top), **Working**, **Done**, **Idle** (idle, seen done,
+error, exited). Most recent first; exited last.
 
-Radii `sm 6 / md 10 / lg 14` px. Hairline 1 px borders with the inner top highlight on every glass
-surface — the highlight is what makes a translucent panel read as glass rather than as fog.
+## Brightness is recency
+
+An agent name is interpolated in OKLab from text toward a *floor* colour: full brightness up to
+5 minutes since its last change, fading logarithmically to the floor at 24 hours. The floor is the
+dimmest colour that still keeps 4.5:1 on the sidebar at the thinnest glass, so fading never costs
+legibility. Needs-you and done rows never dim; exited rows sit on the floor.
 
 ## Components
 
-### Status band (signature)
-A 3 px vertical band on the left of each agent row in the sidebar, in the agent's band colour. While
-working it carries a slow light sweep (one pass per ~2 s); static when the OS asks for reduced motion.
-Blocked agents also raise an amber dot on their host and on the window/taskbar badge.
+- **Sidebar row**: 46 px, two lines. Line 1: mark · agent (SemiBold, recency colour) · project
+  (muted) · age (right, muted). Line 2: host · question / task / "exited" (muted; needs-you rows
+  in text). Hover: text 4 %; selected: text 7 %, plus a 2 × 22 px red-light tick when it needs you.
+  Ellipsis truncation, full text in a tooltip, never a fade mask.
+- **Jump field**: an input-shaped button ("Jump to agent or host…", "Ctrl Shift K" / "⌘ K")
+  opening the palette. Plain Ctrl K always goes to the focused terminal.
+- **Tab**: 28 px, mark + label, max 200 px; active = raised chip with hairline and catch-light and
+  a close button (the session keeps running).
+- **Pane header**: 42 px — mark · agent · project · host · cwd · status phrase ("Waiting for you · 2m"
+  in red-light, "Working · 4m", "Done · 1m", connection states; disconnected in error colour).
+- **Command palette** (Ctrl Shift K, ⌘ K on macOS): gpui-kit `Command`, 600 px, overlay glass; Agents (needs you →
+  working → done → idle, two-line rows with mark and host), Hosts, Commands; footer key hint.
+- **Glass dialog**: gpui-kit `Slider` 70–100 % for the terminal layer; disabled with an
+  explanation when glass is unavailable; persisted in `desktop.json`.
+- **Empty state**: inside the content card — "No sessions yet", one sentence, primary "Open a
+  terminal on this computer", ghost "Add a host…", a hint where hosts come from.
+- **Buttons, inputs, sliders, dialogs, notifications**: gpui-kit components themed through
+  `Theme::update` (primary = text on ink, no accent hue; focus ring = text colour).
 
-### Focused pane edge
-The spectral gradient as a 2 px top edge (One Edge Rule). Unfocused panes: neutral hairline.
+## Terminals
 
-### Buttons
-Glass level 1 surface, `md` radius, text in primary colour; primary action uses violet text and a
-violet 1 px border, never a violet fill. Focus: 2 px violet ring, always visible on keyboard focus.
+- Default background: the content tint at the slider's opacity (opaque when solid).
+- ANSI-16, night: normal OKLCH L 0.76 / C 0.115, bright L 0.83 / C 0.095; hues red 20°, green 150°,
+  yellow 95°, blue 255°, magenta 320°, cyan 205°; black `#2F3546`, white `#CDD1DF`, bright black
+  `#848CA2`, bright white = text. Dawn: normal L 0.50 / C 0.12, bright (deeper) L 0.44, red 5°,
+  cyan 180°, slate neutrals. Every text colour ≥ 4.5:1 on the terminal layer's worst case.
+- Minimum contrast: a run whose program-set foreground falls under 3:1 against its background is
+  moved toward white or black until it reaches it (default, faint and invisible runs untouched).
+- Selection: text mixed 22 % into the content colour; cursor: text.
 
-### Inputs
-Level 2 surface, `sm` radius, neutral hairline; focus switches the border to violet.
+## Motion
 
-## TUI / CLI
+Only the tracking arc moves (≤ 24 frames/s, the sidebar view alone re-renders); everything else
+changes state without animation. Windows "Animation effects" off stops it.
 
-- Background is never painted: the terminal's own Acrylic/blur shows through (Windows Terminal,
-  Ghostty, WezTerm). Divider ships matching colour schemes and glass settings for those three.
-- Truecolor palette identical to the desktop; automatic 256-colour fallback.
-- Rounded box drawing (`╭─╮`); the focused pane's top border is drawn as the spectral gradient,
-  one colour step per cell.
-- CLI output uses band colours only for status words (`working`, `blocked`, `done`, `error`).
+## TUI / CLI (spec 005)
 
-## Do's and Don'ts
+The TUI keeps the terminal's own background (so the terminal's blur shows) and maps: text → default
+foreground, muted → `#9098B1`/`#555E75` truecolor, status marks as ◆ (red-light) ◔ ✓ (done) × (error)
+○ ◌ with the same colours, ANSI output untouched. Shape is mandatory; colour is a second signal.
 
-### Do:
-- **Do** keep text contrast ≥ 4.5:1 on every translucent surface; raise opacity to get there.
-- **Do** design every screen so it works with blur turned off.
-- **Do** respect reduced motion and OS light/dark changes live, without restart.
+## Do
 
-### Don't:
-- **Don't** use band colours for anything but status and focus.
-- **Don't** stack translucent panels more than three levels deep — the result is fog, not glass.
-- **Don't** use purple-to-blue gradient fills, glowing neon edges or large blurred colour blobs; the
-  glass is clear, the colour is a thin line of light.
+- Read the sidebar top-down: red-light first, quiet arcs, fading names.
+- Put new status colour only in marks; prove contrast with a test in `glass.rs` before shipping a
+  new text colour or surface.
+- Keep overlays at 97 % and above chrome.
+
+## Don't
+
+- No second warm colour, no rainbow, no coloured row fills, no glow or neon edges.
+- No glass on glass, no translucent popovers, no alpha fade masks.
+- No Unicode glyphs or emoji as icons in the UI; marks are drawn, icons come from the gpui-kit set.

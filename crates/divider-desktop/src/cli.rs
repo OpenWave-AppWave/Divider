@@ -7,6 +7,8 @@ use std::path::PathBuf;
 pub struct Options {
     /// Force the opaque fallback.
     pub opaque: bool,
+    /// The demo workspace (spec 008): canned sessions, no host connection.
+    pub demo: bool,
     /// Replay panes to open instead of the local shell.
     pub replays: Vec<PathBuf>,
     /// SSH host (config name or `user@host`) of a remote pane opened at start; in `--bench`
@@ -38,6 +40,7 @@ pub enum Command {
 pub const USAGE: &str = "\
 Usage:
   divider-desktop [--opaque] [--remote <ssh-host>] [--replay <file>]...
+  divider-desktop --demo [--opaque]
   divider-desktop --bench [--workloads <dir>] [--out <dir>] [--only <id>[,<id>...]]
                   [--wt-dump-secs <seconds>] [--remote <ssh-host>] [--opaque]
   divider-desktop --help | --version";
@@ -58,6 +61,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
         match arg.as_str() {
             "--help" | "-h" => return Ok(Command::Help),
             "--version" | "-V" => return Ok(Command::Version),
+            "--demo" => options.demo = true,
             "--opaque" => options.opaque = true,
             "--replay" => options.replays.push(PathBuf::from(value("--replay")?)),
             "--remote" => {
@@ -102,6 +106,9 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
             }
             other => return Err(format!("unknown argument {other:?}")),
         }
+    }
+    if options.demo && (bench || options.remote.is_some() || !options.replays.is_empty()) {
+        return Err("--demo cannot be combined with --bench, --remote or --replay".into());
     }
     if bench {
         if !options.replays.is_empty() {
@@ -198,6 +205,21 @@ mod tests {
         for (args, expected) in cases {
             let error = run(args).unwrap_err();
             assert!(error.contains(expected), "{args:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn demo_stands_alone() {
+        let Ok(Command::Run(options)) = run(&["--demo", "--opaque"]) else {
+            panic!("expected a run");
+        };
+        assert!(options.demo && options.opaque);
+        for args in [
+            &["--demo", "--bench"][..],
+            &["--demo", "--remote", "vps"],
+            &["--replay", "a.vt", "--demo"],
+        ] {
+            assert!(run(args).unwrap_err().contains("--demo cannot"), "{args:?}");
         }
     }
 

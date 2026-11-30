@@ -92,12 +92,12 @@ impl RenderOnce for Terminal {
         };
         let focused = focus.is_focused(window);
         let status_id = ElementId::NamedChild(Arc::new(self.id.clone()), "status".into());
-        let look = crate::ui::theme::Pryzmat::get(cx);
+        let look = crate::ui::theme::Look::get(cx);
         // Glass level 2: the terminal's default background is the content tint over the
         // window backdrop (opaque when blur is unavailable). Cell backgrounds stay opaque.
         let background = background.opacity(look.content_opacity());
         let (pill, pill_text, radius, text_size) = (
-            look.overlay,
+            look.fill(crate::glass::Surface::Overlay),
             look.text,
             px(crate::ui::theme::RADIUS_SM),
             px(11.),

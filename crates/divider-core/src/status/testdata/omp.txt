@@ -1,0 +1,8 @@
+# omp 19.3.0, recorded live through dividerd on 2026-11-30 (spec 003 live run,
+# client attached, same prompt as claude.txt; omp runs the shell tool without
+# asking, so there is no blocked state), reduced to its status sequences in
+# order (no screen text). Format as in codex.txt.
+# expect: idle working done
+\e]7501;state=idle:app=omp\e\\
+\e]7501;state=working:app=omp\e\\
+\e]7501;state=done:app=omp\e\\
