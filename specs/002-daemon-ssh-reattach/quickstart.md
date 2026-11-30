@@ -8,11 +8,11 @@ Details: [protocol](contracts/protocol.md), [methods](contracts/rpc-methods.md),
 Built on the VPS into `$DIVIDER_ARTIFACTS/002/` (`/mnt/HC_Volume_106431990/divider-artifacts/002/`):
 
 ```text
-divider.exe                               # Windows 11 client (x86_64)
-divider-linux-aarch64, divider-linux-x86_64  # static clients/hosts for Linux
-divider-hosts/linux-aarch64/divider       # host binaries the client uploads
-divider-hosts/linux-x86_64/divider
-divider-hosts/macos-aarch64/divider       # see section 6
+divider.exe                                  # Windows 11 client (x86_64)
+divider-linux-aarch64, divider-linux-x86_64  # static Linux clients (also the host binaries)
+divider-macos-aarch64, divider-macos-x86_64  # macOS clients (also the host binaries)
+divider-hosts/<platform>/divider             # what the client uploads: linux-aarch64, linux-x86_64,
+                                             # macos-aarch64, macos-x86_64
 SHA256SUMS
 ```
 
@@ -26,7 +26,12 @@ Rebuild (VPS, after `. /mnt/HC_Volume_106431990/divider-env.sh`):
 cargo zigbuild --release -p divider-cli --target aarch64-unknown-linux-musl
 cargo zigbuild --release -p divider-cli --target x86_64-unknown-linux-musl
 cargo xwin build --release -p divider-cli --target x86_64-pc-windows-msvc
+MACOSX_DEPLOYMENT_TARGET=13.0 cargo zigbuild --release -p divider-cli --target aarch64-apple-darwin
+MACOSX_DEPLOYMENT_TARGET=13.0 cargo zigbuild --release -p divider-cli --target x86_64-apple-darwin
 ```
+
+Then copy each `target/<triple>/release/divider` to `divider-hosts/<platform>/divider` next to the
+client binary.
 
 ## 2. Automated checks (VPS)
 
@@ -80,4 +85,16 @@ daemon detaches with `setsid` and survives logout of SSH sessions.
 
 ### macOS build
 
-Recorded during implementation (see the end of this file).
+Cross-building from the VPS works: the two `cargo zigbuild` commands above produce ad-hoc signed
+Mach-O binaries for macOS 13+ (the `ghostty-vt` build downloads the official prebuilt XCFramework,
+so no Xcode SDK is needed; the `xcrun` warning during the build is harmless). They have not run on a
+Mac yet. If macOS refuses the binary, build on the Mac instead (Rust ≥ 1.96, Xcode command line
+tools):
+
+```sh
+cargo build --release -p divider-cli          # → target/release/divider
+```
+
+and copy it to `divider-hosts/macos-aarch64/divider` next to `divider.exe`. To use the Mac as a
+client too, run `divider-macos-aarch64` from Terminal (`xattr -d com.apple.quarantine <file>` if it
+was downloaded through a browser).

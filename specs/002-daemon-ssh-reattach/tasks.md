@@ -92,10 +92,10 @@ a reference emulator, 100 times.
 
 ## Phase 8: Polish & cross-cutting
 
-- [ ] T032 `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` for the four crates
-- [ ] T033 `cargo xwin clippy --target x86_64-pc-windows-msvc -p divider-client -p divider-cli -- -D warnings`
-- [ ] T034 Release builds: static musl aarch64/x86_64 (`cargo zigbuild`), `divider.exe` (`cargo xwin`), macOS attempt; copy to `$DIVIDER_ARTIFACTS/002/` with `divider-hosts/` layout and `SHA256SUMS`
-- [ ] T035 Update `quickstart.md` (macOS build result, verified commands) and `research.md` (results, open risks)
+- [X] T032 `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` for the four crates
+- [X] T033 `cargo xwin clippy --target x86_64-pc-windows-msvc -p divider-client -p divider-cli -- -D warnings`
+- [X] T034 Release builds: static musl aarch64/x86_64 (`cargo zigbuild`), `divider.exe` (`cargo xwin`), macOS attempt; copy to `$DIVIDER_ARTIFACTS/002/` with `divider-hosts/` layout and `SHA256SUMS`
+- [X] T035 Update `quickstart.md` (macOS build result, verified commands) and `research.md` (results, open risks)
 
 ## Dependencies & execution order
 

@@ -278,7 +278,7 @@ on localhost (`crates/divider-cli/tests/e2e.rs`, `--nocapture` prints the number
 | SC-009 concurrent first connects | 20 of 20 trials (3 clients each): one installation, one daemon. |
 | SC-006 stalled client | 64 MB flood: 437 ms with no client, 465 ms with a client that never reads (+6 %); the stalled client receives ≤ 512 KiB, then catches up by snapshot. |
 | FR-009 / SC-008 memory | Daemon RSS 5 MiB idle, 33.5 MiB after two sessions each flooded with 64 MB (≤ 32 MiB per session). |
-| SC-004 connect | 2.3 s with the binary installed, 2.6 s with a 29 MB install, in debug builds where hashing the unoptimised host binary dominates; the < 2 s assertion runs only in release builds. |
+| SC-004 connect | Release static binary (`divider-linux-aarch64 -F cfg connect`) through the throwaway sshd: 0.47 s with a 4 MB install, 0.24 s with the binary installed. Debug builds take 2.3–2.6 s (hashing the unoptimised 29 MB host binary), so the test asserts < 2 s only in release builds. |
 | FR-012 dead link | Paused-clock test: a silent peer is declared dead after 25–30 s (5 × 5 s pings). |
 | Keep-alive offer | With a fake `loginctl` reporting `KillUserProcesses=yes`: asked once; `yes` runs `loginctl enable-linger <user>`, `no` changes nothing. |
 | Prompts | Host-key confirmation and key passphrase asked once each; a reconnect asks nothing; a refused host key aborts before the bootstrap. |
@@ -295,7 +295,10 @@ test can fake).
    owner's run (quickstart.md section 3).
 2. **x86_64 Linux suite not run**: no qemu-user and no x86_64 machine on the VPS; the static x86_64
    binary is built but only exercised by the owner (quickstart.md section 4) or CI.
-3. **macOS host**: see quickstart.md "macOS build".
+3. **macOS host binaries are cross-built but never run**: `cargo zigbuild` with
+   `MACOSX_DEPLOYMENT_TARGET=13.0` produced ad-hoc signed Mach-O binaries (arm64 and x86_64) that link
+   only `libSystem`, `libiconv`, `libcharset` and the prebuilt libghostty-vt XCFramework; the owner's
+   Mac run (quickstart.md section 6) is the first execution.
 4. **Real logout on a `KillUserProcesses=yes` host** was simulated (fake `loginctl`); the
    `systemd-run --user --scope` path runs only with PAM sessions (not in the test sshd).
 5. **Session environment** inherits the first SSH login's variables (e.g. a stale `SSH_AUTH_SOCK`).
