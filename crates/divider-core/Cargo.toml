@@ -1,0 +1,19 @@
+[package]
+name = "divider-core"
+description = "dividerd: the per-user daemon that owns terminal sessions"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+# Workload generator and terminal-state comparison for tests of dependent crates.
+testkit = []
+
+[dependencies]
+divider-proto = { path = "../divider-proto" }
+ghostty-vt = "=0.9.0+ghostty-vt.1.0.1"
+libc = "0.2"
+portable-pty = "0.9"
+serde = "1"
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros"] }

@@ -1,0 +1,392 @@
+//! JSON-RPC 2.0 control messages and the typed parameters of each method.
+//! See `specs/002-daemon-ssh-reattach/contracts/rpc-methods.md`.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// Wire protocol version, exchanged in `hello`. Bump on any breaking change.
+pub const PROTOCOL_VERSION: u32 = 1;
+
+/// Method and notification names.
+pub mod method {
+    pub const HELLO: &str = "hello";
+    pub const SESSION_LIST: &str = "session.list";
+    pub const SESSION_CREATE: &str = "session.create";
+    pub const SESSION_RENAME: &str = "session.rename";
+    pub const SESSION_KILL: &str = "session.kill";
+    pub const SESSION_ATTACH: &str = "session.attach";
+    pub const SESSION_DETACH: &str = "session.detach";
+    pub const SESSION_RESIZE: &str = "session.resize";
+    /// Daemon → client: the session's size changed.
+    pub const SESSION_RESIZED: &str = "session.resized";
+    /// Daemon → client: the session's program exited.
+    pub const SESSION_EXITED: &str = "session.exited";
+    /// Daemon → client: this attachment was detached by someone else.
+    pub const SESSION_DETACHED: &str = "session.detached";
+}
+
+/// Error codes: JSON-RPC's own, then Divider's (positive).
+pub mod code {
+    pub const PARSE_ERROR: i64 = -32700;
+    pub const INVALID_REQUEST: i64 = -32600;
+    pub const METHOD_NOT_FOUND: i64 = -32601;
+    pub const INVALID_PARAMS: i64 = -32602;
+    pub const INTERNAL: i64 = -32603;
+    pub const PROTOCOL_MISMATCH: i64 = 1;
+    pub const NO_SUCH_SESSION: i64 = 2;
+    pub const NAME_TAKEN: i64 = 3;
+    pub const SPAWN_FAILED: i64 = 4;
+    pub const CHANNEL_IN_USE: i64 = 5;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RpcError {
+    pub code: i64,
+    pub message: String,
+}
+
+impl RpcError {
+    pub fn new(code: i64, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for RpcError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} (code {})", self.message, self.code)
+    }
+}
+
+impl std::error::Error for RpcError {}
+
+/// One JSON-RPC 2.0 message. Batches are not used.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Message {
+    Request {
+        id: u64,
+        method: String,
+        params: Value,
+    },
+    Notification {
+        method: String,
+        params: Value,
+    },
+    Response {
+        id: u64,
+        result: Result<Value, RpcError>,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+struct Raw {
+    jsonrpc: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    method: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    params: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    result: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    error: Option<RpcError>,
+}
+
+impl Message {
+    pub fn request(id: u64, method: &str, params: impl Serialize) -> Self {
+        Self::Request {
+            id,
+            method: method.to_owned(),
+            params: serde_json::to_value(params).expect("params serialize"),
+        }
+    }
+
+    pub fn notification(method: &str, params: impl Serialize) -> Self {
+        Self::Notification {
+            method: method.to_owned(),
+            params: serde_json::to_value(params).expect("params serialize"),
+        }
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut raw = Raw {
+            jsonrpc: "2.0".into(),
+            id: None,
+            method: None,
+            params: None,
+            result: None,
+            error: None,
+        };
+        match self {
+            Self::Request { id, method, params } => {
+                raw.id = Some(*id);
+                raw.method = Some(method.clone());
+                raw.params = Some(params.clone());
+            }
+            Self::Notification { method, params } => {
+                raw.method = Some(method.clone());
+                raw.params = Some(params.clone());
+            }
+            Self::Response { id, result } => {
+                raw.id = Some(*id);
+                match result {
+                    Ok(v) => raw.result = Some(v.clone()),
+                    Err(e) => raw.error = Some(e.clone()),
+                }
+            }
+        }
+        serde_json::to_vec(&raw).expect("message serialize")
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, RpcError> {
+        let raw: Raw = serde_json::from_slice(bytes).map_err(|e| {
+            RpcError::new(code::PARSE_ERROR, format!("invalid JSON-RPC message: {e}"))
+        })?;
+        if raw.jsonrpc != "2.0" {
+            return Err(RpcError::new(
+                code::INVALID_REQUEST,
+                "jsonrpc must be \"2.0\"",
+            ));
+        }
+        let params = raw.params.unwrap_or(Value::Null);
+        Ok(match (raw.method, raw.id) {
+            (Some(method), Some(id)) => Self::Request { id, method, params },
+            (Some(method), None) => Self::Notification { method, params },
+            (None, Some(id)) => Self::Response {
+                id,
+                result: match raw.error {
+                    Some(e) => Err(e),
+                    None => Ok(raw.result.unwrap_or(Value::Null)),
+                },
+            },
+            (None, None) => {
+                return Err(RpcError::new(
+                    code::INVALID_REQUEST,
+                    "message has neither method nor id",
+                ));
+            }
+        })
+    }
+}
+
+/// Parses method params, mapping failures to `INVALID_PARAMS`.
+pub fn params<T: for<'de> Deserialize<'de>>(value: Value) -> Result<T, RpcError> {
+    serde_json::from_value(value).map_err(|e| RpcError::new(code::INVALID_PARAMS, e.to_string()))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HelloParams {
+    pub protocol: u32,
+    pub client_version: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HelloResult {
+    pub protocol: u32,
+    pub daemon_version: String,
+    /// `<version>-<sha16>` of the running binary.
+    pub instance: String,
+    pub pid: u32,
+    /// Sessions a previous daemon of this instance had when it ended
+    /// without shutting down (host reboot, kill): they are gone.
+    pub lost_sessions: u32,
+    /// Other Divider daemons of this user still running on the host.
+    pub other_daemons: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SessionState {
+    Running,
+    Exited,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionInfo {
+    pub id: u64,
+    pub name: String,
+    /// argv; empty means the user's login shell.
+    pub command: Vec<String>,
+    pub cwd: String,
+    pub cols: u16,
+    pub rows: u16,
+    pub state: SessionState,
+    pub exit_code: Option<u32>,
+    /// Unix epoch milliseconds.
+    pub created_ms: u64,
+    pub last_activity_ms: u64,
+    /// Number of attached clients.
+    pub attached: u32,
+    /// Output position: total bytes the program has produced.
+    pub seq: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateParams {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub command: Vec<String>,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    pub cols: u16,
+    pub rows: u16,
+}
+
+/// A session by id (decimal) or name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionRef {
+    pub session: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RenameParams {
+    pub session: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachParams {
+    pub session: String,
+    /// Chosen by the client, non-zero, unique on its connection.
+    pub channel: u32,
+    pub cols: u16,
+    pub rows: u16,
+    /// Resume from this output position if the daemon still holds it.
+    #[serde(default)]
+    pub last_seq: Option<u64>,
+    /// Output of visible terminals drains before background ones.
+    #[serde(default = "yes")]
+    pub visible: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Resume {
+    /// Output frames continue from the requested `last_seq`.
+    Replay,
+    /// A snapshot tagged with its position comes first.
+    Snapshot,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachResult {
+    pub session: SessionInfo,
+    pub resume: Resume,
+}
+
+/// Detach one attachment (`channel`) or every client of a `session`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DetachParams {
+    #[serde(default)]
+    pub channel: Option<u32>,
+    #[serde(default)]
+    pub session: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResizeParams {
+    pub channel: u32,
+    pub cols: u16,
+    pub rows: u16,
+}
+
+/// Body of `session.resized`.
+pub type ResizedNotice = ResizeParams;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExitedNotice {
+    pub channel: u32,
+    pub exit_code: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DetachedNotice {
+    pub channel: u32,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn round_trips() {
+        let msgs = [
+            Message::request(
+                1,
+                method::HELLO,
+                HelloParams {
+                    protocol: PROTOCOL_VERSION,
+                    client_version: "0.0.1".into(),
+                },
+            ),
+            Message::notification(
+                method::SESSION_EXITED,
+                ExitedNotice {
+                    channel: 3,
+                    exit_code: Some(0),
+                },
+            ),
+            Message::Response {
+                id: 9,
+                result: Ok(json!({"a": 1})),
+            },
+            Message::Response {
+                id: 9,
+                result: Ok(Value::Null),
+            },
+            Message::Response {
+                id: 10,
+                result: Err(RpcError::new(code::NO_SUCH_SESSION, "no session x")),
+            },
+        ];
+        for m in msgs {
+            assert_eq!(Message::decode(&m.encode()), Ok(m));
+        }
+    }
+
+    #[test]
+    fn rejects_malformed() {
+        assert_eq!(Message::decode(b"{").unwrap_err().code, code::PARSE_ERROR);
+        assert_eq!(
+            Message::decode(br#"{"jsonrpc":"1.0","id":1,"method":"x"}"#)
+                .unwrap_err()
+                .code,
+            code::INVALID_REQUEST
+        );
+        assert_eq!(
+            Message::decode(br#"{"jsonrpc":"2.0"}"#).unwrap_err().code,
+            code::INVALID_REQUEST
+        );
+    }
+
+    #[test]
+    fn attach_defaults_and_param_errors() {
+        let p: AttachParams =
+            params(json!({"session": "s1", "channel": 1, "cols": 80, "rows": 24})).unwrap();
+        assert!(p.visible);
+        assert_eq!(p.last_seq, None);
+        let err = params::<AttachParams>(json!({"session": "s1"})).unwrap_err();
+        assert_eq!(err.code, code::INVALID_PARAMS);
+    }
+
+    #[test]
+    fn session_state_is_lowercase() {
+        assert_eq!(
+            serde_json::to_value(SessionState::Exited).unwrap(),
+            json!("exited")
+        );
+        assert_eq!(
+            serde_json::to_value(Resume::Snapshot).unwrap(),
+            json!("snapshot")
+        );
+    }
+}
