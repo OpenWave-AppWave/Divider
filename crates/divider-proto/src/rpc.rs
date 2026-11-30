@@ -4,6 +4,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::frame::{Frame, FrameError};
+
 /// Wire protocol version, exchanged in `hello`. Bump on any breaking change.
 pub const PROTOCOL_VERSION: u32 = 1;
 
@@ -169,6 +171,29 @@ impl Message {
                 ));
             }
         })
+    }
+}
+
+/// Encodes `msg` as a control frame. A response too large for one frame is
+/// replaced by an `INTERNAL` error response, so the peer still gets an
+/// answer; other messages that are too large are an error.
+pub fn control_frame(msg: &Message) -> Result<Vec<u8>, FrameError> {
+    match Frame::Control(msg.encode()).to_bytes() {
+        Err(e) => match msg {
+            Message::Response { id, .. } => Frame::Control(
+                Message::Response {
+                    id: *id,
+                    result: Err(RpcError::new(
+                        code::INTERNAL,
+                        format!("response too large: {e}"),
+                    )),
+                }
+                .encode(),
+            )
+            .to_bytes(),
+            _ => Err(e),
+        },
+        ok => ok,
     }
 }
 
@@ -376,6 +401,28 @@ mod tests {
         assert_eq!(p.last_seq, None);
         let err = params::<AttachParams>(json!({"session": "s1"})).unwrap_err();
         assert_eq!(err.code, code::INVALID_PARAMS);
+    }
+
+    #[test]
+    fn oversized_response_becomes_internal_error() {
+        let big = Message::Response {
+            id: 7,
+            result: Ok(json!({"x": "y".repeat(crate::MAX_PAYLOAD)})),
+        };
+        let bytes = control_frame(&big).unwrap();
+        let (frame, _) = Frame::decode(&bytes).unwrap().unwrap();
+        let Frame::Control(json) = frame else {
+            panic!("control frame")
+        };
+        match Message::decode(&json).unwrap() {
+            Message::Response {
+                id: 7,
+                result: Err(e),
+            } => assert_eq!(e.code, code::INTERNAL),
+            other => panic!("{other:?}"),
+        }
+        let note = Message::notification("x", json!({"x": "y".repeat(crate::MAX_PAYLOAD)}));
+        assert!(control_frame(&note).is_err());
     }
 
     #[test]

@@ -3,6 +3,7 @@
 # until a step asks for it, so no shell or `head` can swallow the next step's bytes.
 main() {
   set -u
+  login_umask=$(umask)
   umask 077
   d="$HOME/.divider"
   say() { printf 'DIVIDER1 %s\n' "$*"; }
@@ -60,6 +61,8 @@ main() {
       if loginctl enable-linger "$user" >/dev/null 2>&1; then say LINGER on; else say LINGER failed; fi
     fi
   fi
+  # The daemon tightens its own umask but gives sessions this one.
+  umask "$login_umask"
   exec "$bin" proxy --stdio
 }
 main

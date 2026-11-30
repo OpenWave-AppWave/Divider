@@ -303,3 +303,40 @@ test can fake).
    `systemd-run --user --scope` path runs only with PAM sessions (not in the test sshd).
 5. **Session environment** inherits the first SSH login's variables (e.g. a stale `SSH_AUTH_SOCK`).
 6. **Debug-build hashing** makes connects slow in development only (see SC-004 row).
+
+# Review fixes (2026-11-30, after merge)
+
+1. **Umask**: the bootstrap saves the login umask and restores it before `exec proxy`; the daemon
+   records the umask it finds before tightening its own to 077 and passes it to every session
+   (`CommandBuilder::umask`). Sessions get the login's umask, not 077.
+2. **Replay vs resize**: bytes produced before a resize were laid out for another size, so a replay
+   is only exact if nothing was resized since `last_seq` and the client asks for the current size.
+   The owner records the ring position of the last resize; otherwise the client gets a snapshot.
+3. **Daemon restart**: session ids restart at 1 per daemon, so the client compares `hello.pid` and
+   `instance` with the previous connection and, if they differ, ends every attachment with
+   `Detached` instead of re-attaching by id. Ids stay small integers (they are typed in the CLI);
+   the identity check is what makes them safe.
+4. **Kill**: the owner sends `session.detached` to every subscriber when it ends after a kill
+   (after `session.exited` for a running program).
+5. **Windows Ctrl+Z**: std's console reader strips a trailing 0x1A and returns 0 bytes for a lone
+   Ctrl+Z; on a console a 0-byte read is now passed on as 0x1A instead of ending the attach.
+6. **Windows output**: attach output goes to the console handle with `WriteFile` (std rejects
+   non-UTF-8 bytes on a console), with the UTF-8 code page set for input and output while attached
+   (restored after); if writing fails, a lossy UTF-8 copy is written instead of nothing.
+7. **Query replies with several clients**: every attached terminal answers a program's queries.
+   Input that consists only of terminal replies is not activity (no size change) and, with more
+   than one client attached, is passed on only from the most recently active client. Shortcut: an
+   xterm Shift+F3 (`CSI 1;2 R`) looks like a cursor-position reply and is treated as one.
+8. **Reattach isolation**: a failed re-attach ends only that attachment (`Detached`); only a lost
+   link stops the loop (the supervisor retries it all).
+9. **Oversized messages**: `Frame::encode` returns `FrameError::TooLarge` instead of panicking;
+   responses that do not fit become `INTERNAL` errors (`rpc::control_frame`), oversized requests
+   fail on the client with `Error::Protocol`; `session.create` caps command (16 KiB) and cwd
+   (4 KiB). Input from `send_input` is chunked to 64 KiB frames. Shortcut: many sessions with
+   near-limit commands could still make `session.list` exceed a frame; it then answers `INTERNAL`
+   rather than crashing.
+10. **Other daemons**: probed through their pid file and `kill(pid, 0)`, never by taking their
+    lock (which could make a starting daemon of that version lose the lock and exit).
+11. **Askpass**: each connection is served in its own task with a 5 s read timeout, so a local
+    process that connects and stalls cannot block ssh's prompt. The helper writes its answer with
+    the inherited stdout handle (no console needed), so a GUI-subsystem binary works as helper.

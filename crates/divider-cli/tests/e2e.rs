@@ -691,3 +691,253 @@ fn cli_manages_sessions_and_the_detach_key() {
     wait_output(&out, "[detached by another client]");
     assert!(wait_child(&mut child));
 }
+
+/// The next event within 30 s.
+async fn next_event(att: &mut Attachment) -> Option<AttachEvent> {
+    tokio::time::timeout(Duration::from_secs(30), att.next())
+        .await
+        .expect("an event within 30 s")
+}
+
+/// The next event that is not output, checking skipped output with `check`.
+async fn next_control(att: &mut Attachment, mut check: impl FnMut(&[u8])) -> Option<AttachEvent> {
+    loop {
+        match next_event(att).await {
+            Some(AttachEvent::Output { bytes, .. } | AttachEvent::Snapshot { bytes, .. }) => {
+                check(&bytes)
+            }
+            other => return other,
+        }
+    }
+}
+
+fn socket(home: &Home, install_id: &str) -> std::path::PathBuf {
+    home.dir.join(format!(".divider/run/{install_id}/d.sock"))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sessions_get_the_login_umask() {
+    let mut sshd = Sshd::start();
+    let home = sshd.home("umask", &[], "", true);
+    let client = connect(&sshd, &home).await;
+    create(
+        &client,
+        "u",
+        &["sh", "-c", "umask; touch probe; ls -l probe"],
+    )
+    .await;
+    wait_exited(&client, "u").await;
+    let mut att = client.attach("u", COLS, ROWS).await.unwrap();
+    let mut screen = Screen::new();
+    let end = client.list_sessions().await.unwrap()[0].seq;
+    screen.follow_to(&mut att, end).await;
+    // sshd hands the login this test process's umask (no PAM).
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let mine = status
+        .lines()
+        .find_map(|l| l.strip_prefix("Umask:"))
+        .unwrap()
+        .trim()
+        .to_owned();
+    let text = state(&screen.term).content.concat();
+    assert!(
+        text.contains(&mine),
+        "session umask is not the login's {mine}: {text}"
+    );
+    assert_ne!(
+        mine, "0077",
+        "the test needs a login umask other than the daemon's"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn kill_detaches_attached_clients() {
+    let mut sshd = Sshd::start();
+    let home = sshd.home("killdet", &[], "", true);
+    let client = connect(&sshd, &home).await;
+    create(&client, "k", &["sleep", "600"]).await;
+    let mut att = client.attach("k", COLS, ROWS).await.unwrap();
+    client.kill_session("k").await.unwrap();
+    assert!(matches!(
+        next_control(&mut att, |_| {}).await,
+        Some(AttachEvent::Exited { .. })
+    ));
+    assert_eq!(
+        next_control(&mut att, |_| {}).await,
+        Some(AttachEvent::Detached)
+    );
+    assert_eq!(next_event(&mut att).await, None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restarted_daemon_is_never_reattached_by_session_id() {
+    let mut sshd = Sshd::start();
+    let home = sshd.home("restart", &[], "", true);
+    let client = connect(&sshd, &home).await;
+    let install = client.connect_report().unwrap().install_id;
+    let old = create(
+        &client,
+        "old",
+        &["sh", "-c", "while :; do echo old; sleep 0.1; done"],
+    )
+    .await;
+    let mut att = client.attach("old", COLS, ROWS).await.unwrap();
+    let pid = client.info().pid;
+    kill_tree(pid as i32);
+    // A new daemon gets a session with the same id before the client is back.
+    let bin = home.dir.join(format!(".divider/bin/{install}/divider"));
+    assert!(
+        Command::new(&bin)
+            .arg("daemon")
+            .env("HOME", &home.dir)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let other = loop {
+        if let Ok(c) = Client::connect_unix(socket(&home, &install)).await {
+            break c;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let new = create(
+        &other,
+        "new",
+        &["sh", "-c", "while :; do echo NEW; sleep 0.1; done"],
+    )
+    .await;
+    assert_eq!(new.id, old.id, "ids restart with the daemon");
+    let event = next_control(&mut att, |bytes| {
+        assert!(
+            !String::from_utf8_lossy(bytes).contains("NEW"),
+            "reattached to another session"
+        );
+    })
+    .await;
+    assert_eq!(event, Some(AttachEvent::Detached));
+    assert_eq!(next_event(&mut att).await, None);
+    assert_ne!(client.info().pid, pid);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_failed_reattach_does_not_stop_the_others() {
+    let mut sshd = Sshd::start();
+    let home = sshd.home("isolate", &[], "", true);
+    let client = connect(&sshd, &home).await;
+    create(
+        &client,
+        "x",
+        &["sh", "-c", "while :; do echo x; sleep 0.05; done"],
+    )
+    .await;
+    create(
+        &client,
+        "y",
+        &["sh", "-c", "while :; do echo y; sleep 0.05; done"],
+    )
+    .await;
+    let mut ax = client.attach("x", COLS, ROWS).await.unwrap();
+    let mut ay = client.attach("y", COLS, ROWS).await.unwrap();
+    // The daemon refuses this size, so re-attaching x fails after the drop.
+    ax.resize(0, 0);
+    sshd.kill_ssh(&home);
+    reconnected(&client).await;
+    assert_eq!(
+        next_control(&mut ax, |_| {}).await,
+        Some(AttachEvent::Detached)
+    );
+    // y resumed: output produced after the reconnect arrives.
+    let after = client
+        .list_sessions()
+        .await
+        .unwrap()
+        .iter()
+        .find(|s| s.name == "y")
+        .unwrap()
+        .seq;
+    let mut screen = Screen::new();
+    screen.follow_to(&mut ay, after + 1).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn resume_after_a_resize_during_the_drop_is_exact() {
+    let mut sshd = Sshd::start();
+    let home = sshd.home("resize", &[], "", true);
+    let client = connect(&sshd, &home).await;
+    let install = client.connect_report().unwrap().install_id;
+    // A second client on the host itself, unaffected by killing ssh.
+    let local = Client::connect_unix(socket(&home, &install)).await.unwrap();
+    let fifo = home.dir.join("w.fifo");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let cmd = format!("stty raw -echo; exec cat {}", fifo.display());
+    create(&client, "w", &["sh", "-c", &cmd]).await;
+    let mut a = client.attach("w", COLS, ROWS).await.unwrap();
+    let mut writer = std::fs::OpenOptions::new().write(true).open(&fifo).unwrap();
+    writer.write_all(b"before\r\n").unwrap();
+    let mut screen = Screen::new();
+    screen.follow_to(&mut a, 8).await;
+
+    sshd.kill_ssh(&home);
+    // While `a` is away, another client makes the session wider and draws
+    // where only a wide terminal can.
+    let wide = local.attach("w", 100, 30).await.unwrap();
+    let drawing = b"\x1b[5;90HX\x1b[30;1Hwide";
+    writer.write_all(drawing).unwrap();
+    let end = loop {
+        let seq = local.list_sessions().await.unwrap()[0].seq;
+        if seq >= 8 + drawing.len() as u64 {
+            break seq;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    drop(wide);
+    reconnected(&client).await;
+    screen.follow_to(&mut a, end).await;
+    // Reference: a fresh attachment at a's size.
+    let mut fresh = local.attach("w", COLS, ROWS).await.unwrap();
+    let mut reference = Screen::new();
+    reference.follow_to(&mut fresh, end).await;
+    assert_same(
+        &state(&screen.term),
+        &state(&reference.term),
+        "resumed after a resize vs fresh",
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn oversized_create_is_refused_and_the_daemon_lives() {
+    let mut sshd = Sshd::start();
+    let home = sshd.home("big", &[], "", true);
+    let client = connect(&sshd, &home).await;
+    let huge = "x".repeat(20_000);
+    let err = client
+        .create_session(CreateParams {
+            name: None,
+            command: vec!["echo".into(), huge],
+            cwd: None,
+            cols: COLS,
+            rows: ROWS,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(&err, Error::Rpc(e) if e.code == -32602), "{err}");
+    let err = client
+        .create_session(CreateParams {
+            name: None,
+            command: vec![],
+            cwd: Some("/".repeat(5000)),
+            cols: COLS,
+            rows: ROWS,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(&err, Error::Rpc(e) if e.code == -32602), "{err}");
+    create(&client, "ok", &["echo", &"y".repeat(10_000)]).await;
+    assert_eq!(client.list_sessions().await.unwrap().len(), 1);
+}

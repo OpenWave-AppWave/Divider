@@ -20,6 +20,7 @@ divider-core = { path = "../divider-core" }
 
 [target.'cfg(windows)'.dependencies]
 crossterm_winapi = "0.9"
+windows-sys = { version = "0.61", features = ["Win32_System_Console"] }
 
 [target.'cfg(unix)'.dev-dependencies]
 divider-core = { path = "../divider-core", features = ["testkit"] }

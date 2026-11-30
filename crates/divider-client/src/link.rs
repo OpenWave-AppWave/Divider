@@ -74,7 +74,11 @@ impl Link {
 
     /// Queues a frame; dropped silently once the link is dead.
     pub fn send(&self, priority: Priority, frame: Frame) {
-        let _ = self.out.send((priority, frame.to_bytes()));
+        // Only control frames can be too large; callers of `send` pass
+        // input (chunked by the caller's reads), acks and small requests.
+        if let Ok(bytes) = frame.to_bytes() {
+            let _ = self.out.send((priority, bytes));
+        }
     }
 
     /// Sends a request whose response nobody waits for.
@@ -98,7 +102,15 @@ impl Link {
             return Err(Error::Disconnected);
         }
         let msg = Message::request(id, method, params);
-        self.send(Priority::Control, Frame::Control(msg.encode()));
+        match Frame::Control(msg.encode()).to_bytes() {
+            Ok(bytes) => {
+                let _ = self.out.send((Priority::Control, bytes));
+            }
+            Err(e) => {
+                self.pending.lock().expect("pending").remove(&id);
+                return Err(Error::Protocol(format!("{method} request: {e}")));
+            }
+        }
         let value = rx.await.map_err(|_| Error::Disconnected)??;
         serde_json::from_value(value).map_err(|e| Error::Protocol(format!("{method} result: {e}")))
     }
@@ -318,7 +330,7 @@ mod tests {
                         },
                         _ => continue,
                     };
-                    pwr.write_all(&reply.to_bytes()).await.unwrap();
+                    pwr.write_all(&reply.to_bytes().unwrap()).await.unwrap();
                 }
             }
         });

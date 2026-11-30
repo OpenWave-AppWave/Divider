@@ -72,11 +72,9 @@ impl fmt::Display for FrameError {
 impl std::error::Error for FrameError {}
 
 impl Frame {
-    /// Appends the encoded frame to `out`.
-    ///
-    /// # Panics
-    /// If the payload exceeds [`MAX_PAYLOAD`]; senders chunk data first.
-    pub fn encode(&self, out: &mut Vec<u8>) {
+    /// Appends the encoded frame to `out`; a payload over [`MAX_PAYLOAD`] is
+    /// an error and leaves `out` unchanged (data senders chunk first).
+    pub fn encode(&self, out: &mut Vec<u8>) -> Result<(), FrameError> {
         // After the header: an optional u64 (position or token) and, for
         // snapshots, a flag byte.
         let (kind, channel, num, flag, data): (u8, u32, Option<u64>, Option<bool>, &[u8]) =
@@ -97,7 +95,9 @@ impl Frame {
                 } => (KIND_SNAPSHOT, *channel, Some(*seq), Some(*last), data),
             };
         let len = 8 * usize::from(num.is_some()) + usize::from(flag.is_some()) + data.len();
-        assert!(len <= MAX_PAYLOAD, "frame payload too large");
+        if len > MAX_PAYLOAD {
+            return Err(FrameError::TooLarge(len));
+        }
         out.extend_from_slice(&(len as u32).to_be_bytes());
         out.push(kind);
         out.extend_from_slice(&channel.to_be_bytes());
@@ -108,13 +108,14 @@ impl Frame {
             out.push(u8::from(f));
         }
         out.extend_from_slice(data);
+        Ok(())
     }
 
     /// The frame encoded into a new buffer.
-    pub fn to_bytes(&self) -> Vec<u8> {
+    pub fn to_bytes(&self) -> Result<Vec<u8>, FrameError> {
         let mut out = Vec::new();
-        self.encode(&mut out);
-        out
+        self.encode(&mut out)?;
+        Ok(out)
     }
 
     /// Decodes one frame from the front of `buf`. Returns the frame and the
@@ -261,7 +262,7 @@ mod tests {
     #[test]
     fn round_trip_every_kind() {
         for frame in all_kinds() {
-            let bytes = frame.to_bytes();
+            let bytes = frame.to_bytes().unwrap();
             assert_eq!(Frame::decode(&bytes), Ok(Some((frame, bytes.len()))));
         }
     }
@@ -271,7 +272,7 @@ mod tests {
         let frames = all_kinds();
         let mut stream = Vec::new();
         for f in &frames {
-            f.encode(&mut stream);
+            f.encode(&mut stream).unwrap();
         }
         for split in 0..stream.len() {
             let mut buf = stream[..split].to_vec();
@@ -292,7 +293,7 @@ mod tests {
 
     #[test]
     fn header_only_is_incomplete() {
-        let bytes = Frame::Ping(5).to_bytes();
+        let bytes = Frame::Ping(5).to_bytes().unwrap();
         for end in 0..bytes.len() {
             assert_eq!(Frame::decode(&bytes[..end]), Ok(None));
         }
@@ -330,8 +331,29 @@ mod tests {
             channel: 1,
             data: vec![b'x'; MAX_PAYLOAD],
         };
-        let bytes = frame.to_bytes();
+        let bytes = frame.to_bytes().unwrap();
         assert_eq!(Frame::decode(&bytes).unwrap().unwrap().1, bytes.len());
+    }
+
+    #[test]
+    fn oversized_payload_is_an_error_not_a_panic() {
+        let frame = Frame::Control(vec![b' '; MAX_PAYLOAD + 1]);
+        let mut out = vec![1, 2];
+        assert_eq!(
+            frame.encode(&mut out),
+            Err(FrameError::TooLarge(MAX_PAYLOAD + 1))
+        );
+        assert_eq!(out, vec![1, 2]);
+        let snapshot = Frame::Snapshot {
+            channel: 1,
+            seq: 0,
+            last: true,
+            data: vec![0; MAX_PAYLOAD - 8],
+        };
+        assert_eq!(
+            snapshot.to_bytes(),
+            Err(FrameError::TooLarge(MAX_PAYLOAD + 1))
+        );
     }
 
     #[test]

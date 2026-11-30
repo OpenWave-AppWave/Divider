@@ -18,9 +18,18 @@ impl Input {
         let (tx, rx) = mpsc::unbounded_channel();
         std::thread::spawn(move || {
             let mut stdin = std::io::stdin();
+            // std's Windows console reader strips a trailing Ctrl+Z (0x1A)
+            // and reports a lone one as a 0-byte read: on a console that is
+            // a key press, not end of input.
+            let console_ctrl_z = cfg!(windows) && stdin.is_terminal();
             let mut buf = [0u8; 4096];
             loop {
                 match stdin.read(&mut buf) {
+                    Ok(0) if console_ctrl_z => {
+                        if tx.send(vec![0x1a]).is_err() {
+                            return;
+                        }
+                    }
                     Ok(0) | Err(_) => return,
                     Ok(n) => {
                         if tx.send(buf[..n].to_vec()).is_err() {
@@ -70,10 +79,36 @@ impl Drop for RawMode {
     }
 }
 
-/// Keys as VT sequences on stdin and VT sequences honoured on stdout, so
-/// bytes pass through unchanged as on Unix terminals.
+/// Keys as VT sequences on stdin, VT sequences honoured on stdout, and
+/// UTF-8 code pages both ways, so bytes pass through unchanged as on Unix
+/// terminals. The previous code pages come back on drop.
 #[cfg(windows)]
 fn windows_vt(on: bool) {
+    use std::sync::atomic::AtomicU32;
+    use windows_sys::Win32::System::Console::{
+        GetConsoleCP, GetConsoleOutputCP, SetConsoleCP, SetConsoleOutputCP,
+    };
+    const CP_UTF8: u32 = 65001;
+    static SAVED: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
+    unsafe {
+        if on {
+            SAVED[0].store(GetConsoleCP(), Ordering::SeqCst);
+            SAVED[1].store(GetConsoleOutputCP(), Ordering::SeqCst);
+            SetConsoleCP(CP_UTF8);
+            SetConsoleOutputCP(CP_UTF8);
+        } else {
+            let (input, output) = (
+                SAVED[0].load(Ordering::SeqCst),
+                SAVED[1].load(Ordering::SeqCst),
+            );
+            if input != 0 {
+                SetConsoleCP(input);
+            }
+            if output != 0 {
+                SetConsoleOutputCP(output);
+            }
+        }
+    }
     use crossterm_winapi::{ConsoleMode, Handle};
     const ENABLE_VIRTUAL_TERMINAL_INPUT: u32 = 0x0200;
     const ENABLE_VIRTUAL_TERMINAL_PROCESSING: u32 = 0x0004;
@@ -105,7 +140,24 @@ pub fn size() -> (u16, u16) {
 /// Writes to stdout and flushes (attach output must not wait in a buffer).
 pub fn write_out(bytes: &[u8]) {
     let mut out = std::io::stdout().lock();
-    let _ = out.write_all(bytes);
+    let _ = out.flush();
+    // std refuses non-UTF-8 bytes on a Windows console (programs may split
+    // a character across reads, or not print UTF-8 at all): write the raw
+    // bytes to the handle; the console decodes them (UTF-8 code page).
+    #[cfg(windows)]
+    if std::io::stdout().is_terminal() {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle};
+        let handle = out.as_raw_handle();
+        let mut file =
+            std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_handle(handle) });
+        if file.write_all(bytes).is_ok() {
+            return;
+        }
+    }
+    if out.write_all(bytes).is_err() {
+        // Never drop a chunk silently: show what can be shown.
+        let _ = out.write_all(String::from_utf8_lossy(bytes).as_bytes());
+    }
     let _ = out.flush();
 }
 

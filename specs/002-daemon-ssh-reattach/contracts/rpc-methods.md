@@ -24,7 +24,7 @@ Any method before a successful `hello` fails with -32600.
 | `session.list` | `{}` | `[SessionInfo]` ordered by id |
 | `session.create` | `{name?: string, command?: [string], cwd?: string, cols: u16, rows: u16}` | `SessionInfo` |
 | `session.rename` | `{session: string, name: string}` | `SessionInfo` |
-| `session.kill` | `{session: string}` | `{}` — terminates (SIGHUP, SIGKILL after 2 s) and removes |
+| `session.kill` | `{session: string}` | `{}` — terminates (SIGHUP, SIGKILL after 2 s) and removes; every attachment gets `session.exited` (if it was running) then `session.detached` |
 | `session.attach` | `{session, channel: u32, cols, rows, last_seq?: u64, visible?: bool = true}` | `{session: SessionInfo, resume: "replay" \| "snapshot"}` |
 | `session.detach` | `{channel: u32}` (this attachment) or `{session: string}` (every client) | `{}` |
 | `session.resize` | `{channel: u32, cols: u16, rows: u16}` | `{}` |
@@ -34,7 +34,13 @@ Any method before a successful `hello` fails with -32600.
 last_activity_ms, attached, seq}`.
 
 Attach makes the caller the most recently active client: the session takes its size. Typing
-(`Input` frames) or `session.resize` does the same. Sizes are 1–1000.
+(`Input` frames) or `session.resize` does the same. Sizes are 1–1000. Input made only of terminal
+replies (cursor position, device attributes, colour reports, …) is not activity; with several
+clients attached, only the most recently active client's replies reach the program.
+`session.create` limits: command ≤ 16 KiB in total, cwd ≤ 4 KiB, name ≤ 64 bytes (`-32602`
+otherwise). A response that does not fit one frame becomes a `-32603` error.
+Session ids restart at 1 with each daemon: a client that reconnects to a different daemon
+(`hello.pid`/`instance` changed) must not re-attach by id.
 
 ## Notifications (daemon → client)
 

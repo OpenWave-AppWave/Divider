@@ -14,6 +14,8 @@ if let Some(code) = divider_client::askpass_main() { std::process::exit(code); }
 ```
 
 (It returns `None` unless the process was started by `ssh` as the askpass helper.)
+The helper only uses the standard handles `ssh` passes (a socket to the client, the answer on
+stdout), so a GUI-subsystem binary such as `divider-desktop.exe` works as the helper as well.
 Alternatively set `ConnectOptions::askpass_program` to a `divider` binary.
 
 ## Connecting
