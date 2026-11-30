@@ -16,6 +16,14 @@ agents call to start other programs in persistent terminals, steer them, wait wi
 reports back. Divider adopts that pattern on top of its own daemon (spec 002) and status (spec 003).
 Decisions: `docs/decisions.md` round 5; prior art and edge cases: `docs/research-m1.md` §1, §5, §6.
 
+## Clarifications
+
+### Session 2026-11-30
+
+- Q: Where does `divider` (and `dv`) come from on the host outside Divider sessions? → A: Always on PATH inside Divider sessions; outside them, `divider`/`dv` links in `~/.local/bin` only if that directory is already on PATH (no shell rc edits), otherwise a one-time hint.
+- Q: What does a helper report contain? → A: Address, name, state, the agent's own status message, the last ≤ 5 non-empty screen lines (≤ 600 characters), and the `divider read <id>` / `divider send <id>` hints.
+- Q: How do agents learn about Divider? → A: Inside Divider sessions the Claude Code wrapper (spec 003) adds the skill for that session only, without writing to the owner's files; permanent installation is manual with `divider skill install`.
+
 ## User Scenarios & Testing *(mandatory)*
 
 ### User Story 1 - Run, wait, read (Priority: P1)
@@ -113,7 +121,7 @@ darrenburns/dv installed, Divider does not overwrite it.
 
 **Acceptance Scenarios**:
 
-1. **Given** no other `dv` on the host, **When** Divider installs, **Then** `dv` runs Divider; **Given** another `dv` exists, **Then** it is left alone.
+1. **Given** no other `dv` on the host, **When** Divider installs, **Then** `dv` runs Divider inside sessions and, if `~/.local/bin` is on PATH, outside them too; **Given** another `dv` exists, **Then** it is left alone; shell configuration files are never edited.
 2. **Given** any command, **When** stdout is not a terminal, **Then** results are JSON with stable fields.
 
 ---
@@ -141,11 +149,11 @@ darrenburns/dv installed, Divider does not overwrite it.
 - **FR-005**: `divider wait` MUST return when the target stops working or exits (or when given output appears, or when all/any of the caller's helpers finish), with a reason and distinct exit code, and a default timeout meant as a check-in.
 - **FR-006**: `divider read` MUST return the visible screen and optionally the last N history lines as plain text from one consistent moment, flagging when history is incomplete.
 - **FR-007**: Sessions started from inside a session MUST be recorded as its helpers; helpers MUST end with their parent unless started to outlive it; listings MUST show the tree.
-- **FR-008**: Helper state changes (done, blocked, error, exit) MUST produce one framed report typed into the parent agent's input with address, name, state, short summary and how to reply; delivery MUST respect draft protection and the parent's ability to take input; reports MUST be disableable globally and per run.
+- **FR-008**: Helper state changes (done, blocked, error, exit) MUST produce one framed report typed into the parent agent's input containing address, name, state, the helper's own status message, its last ≤ 5 non-empty screen lines (≤ 600 characters) and the read/send hints; delivery MUST respect draft protection and the parent's ability to take input; reports MUST be disableable globally and per run.
 - **FR-009**: Every session MUST expose to its programs its own address and a marker that it runs under Divider.
-- **FR-010**: `divider --skill` MUST print a manual under 8 KB; `divider skill install` MUST install it for Claude Code, Codex and omp (or as an AGENTS.md pointer), idempotently.
+- **FR-010**: `divider --skill` MUST print a manual under 8 KB; inside Divider sessions Claude Code MUST receive it as a session-only skill (through the spec 003 wrapper) without writes to owner files; `divider skill install` MUST install it permanently for Claude Code, Codex and omp (or as an AGENTS.md pointer), idempotently.
 - **FR-011**: Commands MUST output JSON when stdout is not a terminal and readable tables otherwise; errors MUST map to stable, documented exit codes.
-- **FR-012**: The host installation MUST provide a `dv` alias only where no other `dv` exists.
+- **FR-012**: `divider` and the `dv` alias MUST be on PATH inside every session; outside sessions they MUST be linked into `~/.local/bin` only when that directory is on PATH (otherwise a one-time hint); `dv` MUST only be provided where no other `dv` exists; shell configuration files MUST NOT be edited.
 - **FR-013**: All verbs MUST work on the host itself and from another machine with `--host`, through the spec 002 client.
 
 ### Key Entities
