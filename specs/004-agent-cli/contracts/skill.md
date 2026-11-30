@@ -2,7 +2,7 @@
 
 ## Text
 
-The manual is `crates/divider-core/src/skill.md` (the shipped text; this contract does not copy
+The manual is `crates/divider-proto/src/skill.md` (the shipped text; this contract does not copy
 it). Requirements, checked by tests:
 
 - under 8 KB (8192 bytes) — SC-006;

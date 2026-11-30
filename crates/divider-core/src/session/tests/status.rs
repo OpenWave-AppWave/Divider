@@ -329,7 +329,11 @@ fn claude_gets_session_only_hooks_from_path_bash_and_argv() {
     std::fs::create_dir_all(&fake).unwrap();
     let real = script(&fake, "claude", r#"echo "ARGS:$*""#);
     let system_path = std::env::var("PATH").unwrap();
-    let settings_arg = format!("ARGS:--settings {}", files.settings.display());
+    let settings_arg = format!(
+        "ARGS:--settings {} --plugin-dir {}",
+        files.settings.display(),
+        files.plugin.display()
+    );
     let cases: [(&[&str], bool, String); 5] = [
         // Typed in a shell: the wrapper is first on PATH.
         (
@@ -383,12 +387,15 @@ fn claude_gets_session_only_hooks_from_path_bash_and_argv() {
                 rows: ROWS,
                 env,
                 exec,
+                helper: None,
+                ended: None,
             },
             hub,
         )
         .unwrap();
         wait_until("exit", || s.info().state == SessionState::Exited);
-        let mut c = Client::attach(&s, 1, (200, ROWS), None);
+        // Wide enough that the argument line (long temp paths) does not wrap.
+        let mut c = Client::attach(&s, 1, (500, ROWS), None);
         wait_until("snapshot", || {
             c.drain();
             c.next.is_some()

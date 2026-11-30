@@ -44,6 +44,16 @@ pub fn session_socket() -> Option<OsString> {
     }
 }
 
+/// The id of the session this command runs in, when it talks to that
+/// session's daemon (no host given): new sessions become its helpers.
+pub fn own_session(host: Option<&str>) -> Option<u64> {
+    host.is_none()
+        .then(session_socket)
+        .flatten()
+        .filter(|s| !s.is_empty())?;
+    std::env::var("DIVIDER_SESSION").ok()?.parse().ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

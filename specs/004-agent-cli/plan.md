@@ -102,9 +102,8 @@ specs/004-agent-cli/
 ```text
 crates/
 ├── divider-proto/src/rpc.rs          # + methods, Send/Keys/Read/Wait params+results, create options, SessionInfo.parent/outlive, error codes
+├── divider-proto/src/skill.{md,rs}   # the agent manual and SKILL.md/plugin files (proto: the one crate every client and the daemon share)
 ├── divider-core/src/
-│   ├── skill.md                      # the agent manual (shipped text)
-│   ├── skill.rs                      # SKILL.md with frontmatter, plugin files
 │   ├── settings.rs                   # settings.toml: [status] claude_hooks, [helpers] reports
 │   ├── session.rs                    # Spawn.helper/ended, new Cmd variants, owner loop hooks
 │   ├── session/agent.rs              # send queue, draft, readiness, keys, read, waits, reports

@@ -22,8 +22,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use divider_proto::rpc::{
-    AttachParams, AttachResult, DetachParams, ExitedNotice, FocusParams, HelloParams,
-    RemovedNotice, RenameParams, ResizeParams, SessionRef, StatusEntry, StatusSnapshot, method,
+    AttachParams, AttachResult, DetachParams, ExitedNotice, FocusParams, HelloParams, KeysParams,
+    ReadParams, RemovedNotice, RenameParams, ResizeParams, SessionRef, StatusEntry, StatusSnapshot,
+    method,
 };
 use divider_proto::{Frame, PROTOCOL_VERSION, Priority};
 use serde_json::{Value, json};
@@ -32,10 +33,13 @@ use tokio::sync::{mpsc, watch};
 
 pub use askpass::askpass_main;
 pub use bootstrap::ConnectReport;
+pub use divider_proto::RpcError;
 pub use divider_proto::rpc::{
-    AgentState, BlockedKind, CreateOptions, CreateParams, HelloResult, SessionInfo, SessionState,
-    SessionStatus, StatusDetail, StatusRecord, StatusSource,
+    AgentState, BlockedKind, CreateOptions, CreateParams, HelloResult, KeysResult, ReadResult,
+    SendParams, SendResult, SessionInfo, SessionState, SessionStatus, StatusDetail, StatusRecord,
+    StatusSource, WaitParams, WaitReason, WaitResult, WaitUntil, code,
 };
+pub use divider_proto::skill;
 pub use error::Error;
 pub use hosts::{HostAddress, HostEntry, hosts};
 use link::{BoxRead, BoxWrite, Link, Sink};
@@ -328,6 +332,40 @@ impl Client {
             .call::<Value>(method::SESSION_DETACH, p)
             .await
             .map(drop)
+    }
+
+    /// Types text into a session like a human: a paste, then Enter (spec
+    /// 004). The daemon bounds the wait (`timeout_ms`).
+    pub async fn send_text(&self, params: SendParams) -> Result<SendResult, Error> {
+        self.shared.link()?.call(method::SESSION_SEND, params).await
+    }
+
+    /// Presses named keys (`enter`, `ctrl+c`, `interrupt`…).
+    pub async fn press_keys(&self, session: &str, keys: Vec<String>) -> Result<KeysResult, Error> {
+        let p = KeysParams {
+            session: session.into(),
+            keys,
+        };
+        self.shared.link()?.call(method::SESSION_KEYS, p).await
+    }
+
+    /// The visible screen, or the last `lines` lines with history, as text.
+    pub async fn read_session(
+        &self,
+        session: &str,
+        lines: Option<u32>,
+    ) -> Result<ReadResult, Error> {
+        let p = ReadParams {
+            session: session.into(),
+            lines,
+        };
+        self.shared.link()?.call(method::SESSION_READ, p).await
+    }
+
+    /// Until the session stops working, exits or prints the text; the
+    /// daemon answers at the latest after `timeout_ms`.
+    pub async fn wait_session(&self, params: WaitParams) -> Result<WaitResult, Error> {
+        self.shared.link()?.call(method::SESSION_WAIT, params).await
     }
 
     pub async fn attach(&self, session: &str, cols: u16, rows: u16) -> Result<Attachment, Error> {

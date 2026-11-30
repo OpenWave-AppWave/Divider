@@ -12,7 +12,6 @@ use divider_proto::rpc::{
     self, BlockedKind, HelloParams, Message, ReportParams, ReportState, method,
 };
 use divider_proto::{Frame, PROTOCOL_VERSION};
-use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::paths::Paths;
@@ -29,15 +28,19 @@ pub struct HookFiles {
     pub bin_dir: PathBuf,
     pub wrapper: PathBuf,
     pub settings: PathBuf,
+    /// Session-only Claude Code plugin with the Divider skill (spec 004).
+    pub plugin: PathBuf,
 }
 
-/// Writes the wrapper and the settings file under the instance's run dir.
+/// Writes the wrapper, the settings file and the skill plugin under the
+/// instance's run dir.
 pub fn install(paths: &Paths, divider: &Path) -> std::io::Result<HookFiles> {
     let bin_dir = paths.run.join("agent-bin");
     std::fs::create_dir_all(&bin_dir)?;
     let files = HookFiles {
         wrapper: bin_dir.join("claude"),
         settings: paths.run.join("claude-settings.json"),
+        plugin: paths.run.join("claude-plugin"),
         bin_dir,
     };
     let bin = divider.to_string_lossy();
@@ -58,10 +61,25 @@ pub fn install(paths: &Paths, divider: &Path) -> std::io::Result<HookFiles> {
         &serde_json::to_vec_pretty(&settings).expect("json"),
         0o600,
     )?;
+    let manifest = files.plugin.join(".claude-plugin");
+    let skill = files.plugin.join("skills").join("divider");
+    std::fs::create_dir_all(&manifest)?;
+    std::fs::create_dir_all(&skill)?;
+    write_atomic(
+        &manifest.join("plugin.json"),
+        divider_proto::skill::plugin_json().as_bytes(),
+        0o644,
+    )?;
+    write_atomic(
+        &skill.join("SKILL.md"),
+        divider_proto::skill::skill_md().as_bytes(),
+        0o644,
+    )?;
     let wrapper = WRAPPER
         .replace("@DIR@", &sh_quote(&files.bin_dir.to_string_lossy()))
         .replace("@BIN@", &sh_quote(&bin))
         .replace("@SETTINGS@", &sh_quote(&files.settings.to_string_lossy()))
+        .replace("@PLUGIN@", &sh_quote(&files.plugin.to_string_lossy()))
         .replace("@LOG@", &sh_quote(&paths.log.to_string_lossy()));
     write_atomic(&files.wrapper, wrapper.as_bytes(), 0o755)?;
     Ok(files)
@@ -69,7 +87,8 @@ pub fn install(paths: &Paths, divider: &Path) -> std::io::Result<HookFiles> {
 
 const WRAPPER: &str = r#"#!/bin/sh
 # Written by Divider (dividerd) for its sessions: runs the real Claude Code with
-# session-only status hooks (--settings). Your own settings files are never changed.
+# session-only status hooks (--settings) and the Divider skill (--plugin-dir).
+# Your own settings files are never changed.
 dir=@DIR@
 real=
 oldifs=$IFS
@@ -84,7 +103,7 @@ IFS=$oldifs
 set +f
 if [ -z "$real" ]; then echo "claude: command not found" >&2; exit 127; fi
 if [ -t 0 ] && [ -t 1 ] && [ -n "${DIVIDER_SESSION:-}" ]; then
-  if [ -x @BIN@ ]; then exec "$real" --settings @SETTINGS@ "$@"; fi
+  if [ -x @BIN@ ]; then exec "$real" --settings @SETTINGS@ --plugin-dir @PLUGIN@ "$@"; fi
   echo "$(date +%s)000 [wrapper] "@BIN@" is missing; Claude Code runs without Divider status hooks" >> @LOG@
 fi
 exec "$real" "$@"
@@ -102,6 +121,11 @@ pub fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
+/// The daemon's `PATH`, which sessions inherit.
+pub fn daemon_path() -> String {
+    std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".into())
+}
+
 /// Environment and argv changes that give Claude Code the hooks in a
 /// session: (extra variables, replacement argv). Nothing when disabled.
 pub fn session_setup(
@@ -112,7 +136,7 @@ pub fn session_setup(
     let Some(f) = files.filter(|_| enabled) else {
         return (Vec::new(), None);
     };
-    let path = std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".into());
+    let path = daemon_path();
     let env = vec![
         (
             "PATH".to_owned(),
@@ -135,52 +159,14 @@ pub fn session_setup(
                 prog.clone(),
                 "--settings".to_owned(),
                 f.settings.to_string_lossy().into_owned(),
+                "--plugin-dir".to_owned(),
+                f.plugin.to_string_lossy().into_owned(),
             ];
             argv.extend_from_slice(args);
             argv
         })
     });
     (env, exec)
-}
-
-#[derive(Deserialize, Default)]
-struct Settings {
-    #[serde(default)]
-    status: StatusSettings,
-}
-
-#[derive(Deserialize)]
-struct StatusSettings {
-    #[serde(default = "yes")]
-    claude_hooks: bool,
-}
-
-impl Default for StatusSettings {
-    fn default() -> Self {
-        Self { claude_hooks: true }
-    }
-}
-
-fn yes() -> bool {
-    true
-}
-
-/// `[status] claude_hooks` of the owner's `settings.toml` (default on; an
-/// unreadable file is logged and counts as default).
-pub fn enabled_in_config() -> bool {
-    let Some(path) = crate::config_dir().map(|d| d.join("settings.toml")) else {
-        return true;
-    };
-    match std::fs::read_to_string(&path) {
-        Err(_) => true,
-        Ok(text) => match toml::from_str::<Settings>(&text) {
-            Ok(s) => s.status.claude_hooks,
-            Err(e) => {
-                crate::log!("{} ignored: {e}", path.display());
-                true
-            }
-        },
-    }
 }
 
 /// What a Claude Code hook event means for the status, if anything.
@@ -401,6 +387,7 @@ mod tests {
             bin_dir: "/h/.divider/run/i/agent-bin".into(),
             wrapper: "/h/.divider/run/i/agent-bin/claude".into(),
             settings: "/h/.divider/run/i/claude-settings.json".into(),
+            plugin: "/h/.divider/run/i/claude-plugin".into(),
         };
         let cmd = |c: &[&str]| c.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         assert_eq!(
@@ -422,6 +409,8 @@ mod tests {
                 "/opt/claude",
                 "--settings",
                 "/h/.divider/run/i/claude-settings.json",
+                "--plugin-dir",
+                "/h/.divider/run/i/claude-plugin",
                 "-c"
             ])
         );

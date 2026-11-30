@@ -30,6 +30,8 @@ fn spawn_with(id: u64, command: &[&str], env: Vec<(String, String)>, hub: Arc<Hu
             rows: ROWS,
             env,
             exec: None,
+            helper: None,
+            ended: None,
         },
         hub,
     )
@@ -554,4 +556,5 @@ fn sessions_get_the_login_umask() {
     s.send(Cmd::Kill);
 }
 
+mod agent;
 mod status;

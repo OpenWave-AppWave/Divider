@@ -590,6 +590,8 @@ mod tests {
                 changed_ms,
                 ..SessionStatus::default()
             },
+            parent: None,
+            outlive: false,
         }
     }
 

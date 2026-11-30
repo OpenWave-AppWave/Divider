@@ -143,7 +143,7 @@ addresses, `DIVIDER_SOCKET`).
 
 ## R10 — Skill: one manual, three delivery paths
 
-- **Decision**: the manual is `crates/divider-core/src/skill.md` (one source, `include_str!`):
+- **Decision**: the manual is `crates/divider-proto/src/skill.md` (one source, `include_str!`):
   - `divider --skill` prints it;
   - `divider skill install [--claude] [--codex] [--omp] [--agents-md [FILE]]` writes `SKILL.md`
     (frontmatter `name: divider`, a trigger description, then the manual) to

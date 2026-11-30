@@ -6,11 +6,16 @@ quickstart.md. **Tests**: required (constitution V: parsers, queues, concurrency
 Format: `- [ ] T### [P?] [US?] description — file`. `[P]` = no dependency on an unfinished task
 and a different file.
 
+**Status (2026-11-30)**: T001–T023 implemented and tested (unit, session and `tests/local.rs`
+end-to-end suites green). Not done in this run: T024 (ADR-017 and spec 002/003 contract
+pointers), T025 (live SC-001 trials), the desktop xwin clippy and the long ignored resume tests
+of T026, T027 (artifacts). Checkboxes below are left as the plan.
+
 ## Phase 1: Setup
 
-- [ ] T001 Module skeletons registered: `crates/divider-core/src/{skill.rs,settings.rs}` (in
-  `lib.rs`), `crates/divider-core/src/session/agent.rs` (child of `session.rs`),
-  `crates/divider-cli/src/{agent.rs,skill.rs,links.rs}` (in `main.rs`).
+- [ ] T001 Module skeletons registered: `crates/divider-proto/src/skill.rs` (in `lib.rs`),
+  `crates/divider-core/src/settings.rs` (in `lib.rs`), `crates/divider-core/src/session/agent.rs`
+  (child of `session.rs`), `crates/divider-cli/src/{agent.rs,skill.rs,links.rs}` (in `main.rs`).
 
 ## Phase 2: Foundational (blocks every story)
 
@@ -108,7 +113,7 @@ fake parent agent; `--no-report` types nothing.
 **Independent test**: manual < 8 KB and every command in it parses; install idempotent; the
 wrapper adds `--plugin-dir`.
 
-- [ ] T019 [P] [US4] `crates/divider-core/src/skill.rs`: `MANUAL` (`include_str!("skill.md")`),
+- [ ] T019 [P] [US4] `crates/divider-proto/src/skill.rs`: `MANUAL` (`include_str!("skill.md")`),
   `skill_md()` with frontmatter, plugin files; `status/hooks.rs` writes `claude-plugin/` and the
   wrapper/argv injection add `--plugin-dir`; tests (frontmatter, wrapper text, argv).
 - [ ] T020 [US4] CLI `--skill` (top-level flag), `skill install` with targets and the AGENTS.md

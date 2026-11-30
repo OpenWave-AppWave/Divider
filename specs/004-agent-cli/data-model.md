@@ -58,7 +58,8 @@ cleared when the status `turn` exceeds `turn` or after 15 s.
 Resolution order on every status change, output chunk, exit and tick: exit → `exited`;
 `until: output` match → `output`; `until: stop` (blocked → `blocked`, error → `error`, has status
 and not working and no `awaiting_turn` → `done`/`idle`); deadline → `timeout`. A killed session
-answers its pending waits with `exited` (`exit_code: null`) and its pending sends with `EXITED`.
+answers its pending waits with `exited` (exit code as the signal left it) and its pending sends
+with `EXITED`.
 
 `WaitResult = {session, name, reason, state, turn, message?, exit_code?}`.
 

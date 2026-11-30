@@ -2,13 +2,15 @@
 //! queue, and JSON-RPC dispatch to sessions.
 
 use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use divider_proto::rpc::{
     self, AttachParams, CreateOptions, CreateParams, DetachParams, FocusParams, HelloParams,
-    HelloResult, RenameParams, ReportParams, ResizeParams, RpcError, SessionInfo, SessionRef, code,
-    method,
+    HelloResult, KeysParams, ReadParams, RenameParams, ReportParams, ResizeParams, RpcError,
+    SendParams, SessionInfo, SessionRef, WaitParams, WaitUntil, code, method,
 };
 use divider_proto::{Frame, Message, PROTOCOL_VERSION, Priority, SendQueue};
 use serde_json::{Value, json};
@@ -17,7 +19,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::mpsc;
 
 use crate::paths::Paths;
-use crate::session::{Attach, Cmd, Session, Spawn};
+use crate::session::{Attach, Cmd, Helper, Reply, Session, Spawn};
 use crate::status::hooks::{self, HookFiles};
 use crate::status::hub::Hub;
 use crate::{Outbox, log};
@@ -26,6 +28,15 @@ use crate::{Outbox, log};
 const MAX_DIM: u16 = 1000;
 /// Bytes written per socket write when frames are queued back to back.
 const WRITE_BATCH: usize = 256 * 1024;
+/// Spec 004 limits (contracts/rpc.md).
+const MAX_SEND_TEXT: usize = 64 * 1024;
+const SEND_TIMEOUT_MS: u64 = 60_000;
+const MAX_SEND_TIMEOUT_MS: u64 = 600_000;
+const MAX_KEYS: usize = 64;
+const MAX_READ_LINES: u32 = 20_000;
+const MAX_WAIT_OUTPUT: usize = 1024;
+const WAIT_TIMEOUT_MS: u64 = 180_000;
+const MAX_WAIT_TIMEOUT_MS: u64 = 86_400_000;
 
 pub struct Daemon {
     paths: Paths,
@@ -38,14 +49,29 @@ pub struct Daemon {
     status: Arc<Hub>,
     /// Claude Code hook files, when they could be written.
     hooks: Option<HookFiles>,
+    /// `divider`/`dv` for sessions' PATH (spec 004), when it could be made.
+    bin: Option<PathBuf>,
+    /// Sessions whose program ended: their helpers end too.
+    ended: mpsc::UnboundedSender<u64>,
+    ended_rx: Mutex<Option<mpsc::UnboundedReceiver<u64>>>,
 }
 
 impl Daemon {
     pub fn new(paths: Paths, lost_sessions: u32) -> Arc<Daemon> {
-        let hooks = std::env::current_exe()
-            .and_then(|exe| hooks::install(&paths, &exe))
+        let exe = std::env::current_exe();
+        let hooks = exe
+            .as_ref()
+            .map_err(|e| std::io::Error::new(e.kind(), e.to_string()))
+            .and_then(|exe| hooks::install(&paths, exe))
             .inspect_err(|e| log!("Claude Code hooks unavailable: {e}"))
             .ok();
+        let bin = exe
+            .as_ref()
+            .map_err(|e| std::io::Error::new(e.kind(), e.to_string()))
+            .and_then(|exe| install_bin(&paths, exe))
+            .inspect_err(|e| log!("divider is not on sessions' PATH: {e}"))
+            .ok();
+        let (ended, ended_rx) = mpsc::unbounded_channel();
         Arc::new(Daemon {
             paths,
             lost_sessions,
@@ -55,10 +81,21 @@ impl Daemon {
             next_conn: AtomicU64::new(1),
             status: Arc::new(Hub::default()),
             hooks,
+            bin,
+            ended,
+            ended_rx: Mutex::new(Some(ended_rx)),
         })
     }
 
     pub async fn serve(self: Arc<Self>, listener: UnixListener) -> std::io::Result<()> {
+        if let Some(mut rx) = self.ended_rx.lock().expect("ended").take() {
+            let daemon = self.clone();
+            tokio::spawn(async move {
+                while let Some(id) = rx.recv().await {
+                    daemon.end_helpers(id);
+                }
+            });
+        }
         loop {
             let (stream, _) = listener.accept().await?;
             tokio::spawn(self.clone().connection(stream));
@@ -243,11 +280,117 @@ impl Daemon {
                 Err(e) => Err(e),
             },
             method::STATUS_REPORT => rpc::params(params).and_then(|p| self.report(p)),
+            method::SESSION_SEND => {
+                match rpc::params::<SendParams>(params).and_then(|p| self.send_text(conn, id, p)) {
+                    Ok(()) => return None,
+                    Err(e) => Err(e),
+                }
+            }
+            method::SESSION_KEYS => {
+                match rpc::params::<KeysParams>(params).and_then(|p| self.keys(conn, id, p)) {
+                    Ok(()) => return None,
+                    Err(e) => Err(e),
+                }
+            }
+            method::SESSION_READ => {
+                match rpc::params::<ReadParams>(params).and_then(|p| self.read(conn, id, p)) {
+                    Ok(()) => return None,
+                    Err(e) => Err(e),
+                }
+            }
+            method::SESSION_WAIT => {
+                match rpc::params::<WaitParams>(params).and_then(|p| self.wait(conn, id, p)) {
+                    Ok(()) => return None,
+                    Err(e) => Err(e),
+                }
+            }
             _ => Err(RpcError::new(
                 code::METHOD_NOT_FOUND,
                 format!("unknown method {name}"),
             )),
         })
+    }
+
+    fn send_text(&self, conn: &Conn, id: u64, p: SendParams) -> Result<(), RpcError> {
+        if p.text.len() > MAX_SEND_TEXT {
+            return Err(invalid(format!(
+                "text is longer than {MAX_SEND_TEXT} bytes"
+            )));
+        }
+        let timeout = p.timeout_ms.unwrap_or(SEND_TIMEOUT_MS);
+        if timeout > MAX_SEND_TIMEOUT_MS {
+            return Err(invalid(format!(
+                "timeout_ms is above {MAX_SEND_TIMEOUT_MS}"
+            )));
+        }
+        self.to_owner(conn, id, &p.session, |reply| Cmd::Send {
+            reply,
+            text: p.text,
+            force: p.force,
+            timeout: Duration::from_millis(timeout),
+        })
+    }
+
+    fn keys(&self, conn: &Conn, id: u64, p: KeysParams) -> Result<(), RpcError> {
+        if p.keys.is_empty() || p.keys.len() > MAX_KEYS || p.keys.iter().any(|k| k.len() > 32) {
+            return Err(invalid(format!(
+                "give 1-{MAX_KEYS} keys of at most 32 bytes each"
+            )));
+        }
+        self.to_owner(conn, id, &p.session, |reply| Cmd::Keys {
+            reply,
+            keys: p.keys,
+        })
+    }
+
+    fn read(&self, conn: &Conn, id: u64, p: ReadParams) -> Result<(), RpcError> {
+        if p.lines.is_some_and(|n| n > MAX_READ_LINES) {
+            return Err(invalid(format!("lines is above {MAX_READ_LINES}")));
+        }
+        self.to_owner(conn, id, &p.session, |reply| Cmd::Read {
+            reply,
+            lines: p.lines,
+        })
+    }
+
+    fn wait(&self, conn: &Conn, id: u64, p: WaitParams) -> Result<(), RpcError> {
+        let timeout = p.timeout_ms.unwrap_or(WAIT_TIMEOUT_MS);
+        if !(1..=MAX_WAIT_TIMEOUT_MS).contains(&timeout) {
+            return Err(invalid(format!("timeout_ms is 1-{MAX_WAIT_TIMEOUT_MS}")));
+        }
+        match (p.until, &p.output) {
+            (WaitUntil::Output, Some(o)) if (1..=MAX_WAIT_OUTPUT).contains(&o.len()) => {}
+            (WaitUntil::Output, _) => {
+                return Err(invalid(format!(
+                    "until output needs output of 1-{MAX_WAIT_OUTPUT} bytes"
+                )));
+            }
+            (_, Some(_)) => return Err(invalid("output is only for until output")),
+            (_, None) => {}
+        }
+        self.to_owner(conn, id, &p.session, |reply| Cmd::Wait {
+            reply,
+            until: p.until,
+            output: p.output,
+            timeout: Duration::from_millis(timeout),
+        })
+    }
+
+    /// A request the session's owner answers.
+    fn to_owner(
+        &self,
+        conn: &Conn,
+        request_id: u64,
+        session: &str,
+        cmd: impl FnOnce(Reply) -> Cmd,
+    ) -> Result<(), RpcError> {
+        let sessions = self.sessions.lock().expect("sessions");
+        let id = self.find(&sessions, session)?;
+        sessions[&id].send(cmd(Reply {
+            request_id,
+            out: conn.out.clone(),
+        }));
+        Ok(())
     }
 
     fn hello(&self, conn: &mut Conn, params: Value) -> Result<Value, RpcError> {
@@ -302,9 +445,31 @@ impl Daemon {
         if let Some(name) = &p.name {
             check_name(&sessions, name)?;
         }
+        let settings = crate::settings::load();
+        let helper = match opts.parent {
+            None => None,
+            Some(parent) => {
+                let Some(p) = sessions.get(&parent) else {
+                    return Err(invalid(format!("parent session {parent} does not exist")));
+                };
+                Some(Helper {
+                    parent,
+                    outlive: opts.outlive,
+                    reports: (opts.report && settings.helpers.reports).then(|| p.sender()),
+                })
+            }
+        };
         let id = self.next_session.fetch_add(1, Ordering::Relaxed);
-        let hooks_on = opts.hooks && hooks::enabled_in_config();
+        let hooks_on = opts.hooks && settings.status.claude_hooks;
         let (mut env, exec) = hooks::session_setup(self.hooks.as_ref(), hooks_on, &p.command);
+        if let Some(bin) = &self.bin {
+            // `divider` and `dv` first on PATH, hooks or not.
+            let bin = bin.to_string_lossy();
+            match env.iter_mut().find(|(k, _)| k == "PATH") {
+                Some((_, path)) => *path = format!("{bin}:{path}"),
+                None => env.push(("PATH".into(), format!("{bin}:{}", hooks::daemon_path()))),
+            }
+        }
         env.push((
             "DIVIDER_SOCKET".into(),
             self.paths.socket.to_string_lossy().into_owned(),
@@ -320,6 +485,8 @@ impl Daemon {
                 rows: p.rows,
                 env,
                 exec,
+                helper,
+                ended: Some(self.ended.clone()),
             },
             self.status.clone(),
         )
@@ -390,9 +557,32 @@ impl Daemon {
         let session = sessions.remove(&id).expect("found");
         session.send(Cmd::Kill);
         self.status.remove(id);
-        self.save_live(&sessions);
         log!("session {id} killed");
+        self.end_helpers_locked(&mut sessions, id);
+        self.save_live(&sessions);
         Ok(json!({}))
+    }
+
+    /// Session `root` ended: kill and remove its helpers, recursively,
+    /// except those started to outlive their parent (spec 004 R8).
+    fn end_helpers(&self, root: u64) {
+        let mut sessions = self.sessions.lock().expect("sessions");
+        if self.end_helpers_locked(&mut sessions, root) {
+            self.save_live(&sessions);
+        }
+    }
+
+    fn end_helpers_locked(&self, sessions: &mut BTreeMap<u64, Session>, root: u64) -> bool {
+        let infos: Vec<SessionInfo> = sessions.values().map(Session::info).collect();
+        let doomed = subtree(infos.iter().map(|i| (i.id, i.parent, i.outlive)), root);
+        for id in &doomed {
+            if let Some(s) = sessions.remove(id) {
+                s.send(Cmd::Kill);
+                self.status.remove(*id);
+                log!("session {id} ended with its parent");
+            }
+        }
+        !doomed.is_empty()
     }
 
     fn attach(&self, conn: &mut Conn, request_id: u64, p: AttachParams) -> Result<(), RpcError> {
@@ -451,6 +641,46 @@ impl Daemon {
             log!("cannot write {}: {e}", self.paths.live.display());
         }
     }
+}
+
+/// The helpers below `root` that end with it: `(id, parent, outlive)` of
+/// every session; stops at helpers that outlive their parent.
+fn subtree(sessions: impl Iterator<Item = (u64, Option<u64>, bool)>, root: u64) -> Vec<u64> {
+    let all: Vec<_> = sessions.collect();
+    let mut out = Vec::new();
+    let mut parents = vec![root];
+    while let Some(p) = parents.pop() {
+        for &(id, parent, outlive) in &all {
+            if parent == Some(p) && !outlive && !out.contains(&id) {
+                out.push(id);
+                parents.push(id);
+            }
+        }
+    }
+    out
+}
+
+/// `run/<instance>/bin` with `divider` and, when no other `dv` is on PATH,
+/// `dv`: put first on every session's PATH (spec 004 R11).
+fn install_bin(paths: &Paths, exe: &Path) -> std::io::Result<PathBuf> {
+    let bin = paths.run.join("bin");
+    std::fs::create_dir_all(&bin)?;
+    let link = |name: &str| {
+        let at = bin.join(name);
+        let _ = std::fs::remove_file(&at);
+        std::os::unix::fs::symlink(exe, &at)
+    };
+    link("divider")?;
+    if crate::paths::on_path(&std::env::var_os("PATH").unwrap_or_default(), "dv", &[&bin]) {
+        let _ = std::fs::remove_file(bin.join("dv"));
+    } else {
+        link("dv")?;
+    }
+    Ok(bin)
+}
+
+fn invalid(message: impl Into<String>) -> RpcError {
+    RpcError::new(code::INVALID_PARAMS, message)
 }
 
 struct Conn {
@@ -523,4 +753,31 @@ fn check_name(sessions: &BTreeMap<u64, Session>, name: &str) -> Result<(), RpcEr
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn helpers_end_with_their_parent_except_outliving_ones() {
+        // 1 ─ 2 ─ 3
+        //   └ 4 (outlives) ─ 5
+        // 6 (unrelated)
+        let all = [
+            (1, None, false),
+            (2, Some(1), false),
+            (3, Some(2), false),
+            (4, Some(1), true),
+            (5, Some(4), false),
+            (6, None, false),
+        ];
+        let mut doomed = subtree(all.into_iter(), 1);
+        doomed.sort();
+        assert_eq!(doomed, [2, 3]);
+        assert_eq!(subtree(all.into_iter(), 4), [5]);
+        assert!(subtree(all.into_iter(), 6).is_empty());
+        // The root may already be gone (killed): its helpers still end.
+        assert_eq!(subtree(all[1..].iter().copied(), 1).len(), 2);
+    }
 }

@@ -25,7 +25,8 @@ older daemon).
 | `session.wait` | `{session, until?: "stop"\|"exit"\|"output" (default "stop"), output?: string (1–1024 bytes, required for "output"), timeout_ms?: u64 (default 180000, 1–86400000)}` | `{session: u64, name, reason: "done"\|"idle"\|"output"\|"blocked"\|"error"\|"exited"\|"timeout", state, turn: u64, message?, exit_code?: u32}` |
 
 Semantics: research R2 (send), R4 (keys), R5 (wait), R6 (read). A session killed while a request
-is pending answers sends with `EXITED` and waits with `reason: "exited"`, `exit_code` absent.
+is pending answers sends with `EXITED` and waits with `reason: "exited"` (`exit_code` is what the
+signal left, often absent or 1).
 
 ## Error codes (added to `code`)
 

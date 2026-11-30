@@ -581,14 +581,24 @@ fn cli_manages_sessions_and_the_detach_key() {
         &sshd,
         &["new", a, "--name", "three", "-d", "--", "sleep", "600"],
     );
+    // Piped: JSON (spec 004 FR-011).
     let list = cli(&sshd, &["list", a]);
-    for name in ["one", "two", "three", "running", "sleep 600"] {
+    for name in [
+        "\"one\"",
+        "\"two\"",
+        "\"three\"",
+        "running",
+        "[\"sleep\",\"600\"]",
+    ] {
         assert!(list.contains(name), "{list}");
     }
     cli(&sshd, &["kill", a, "one"]);
     cli(&sshd, &["rename", a, "three", "renamed"]);
     let list = cli(&sshd, &["list", a]);
-    assert!(!list.contains("one ") && list.contains("renamed"), "{list}");
+    assert!(
+        !list.contains("\"one\"") && list.contains("renamed"),
+        "{list}"
+    );
 
     // Typing reaches the program unchanged; Ctrl+\ twice sends one Ctrl+\
     // (SIGQUIT for `cat` on a cooked terminal), which ends it.
@@ -952,7 +962,7 @@ async fn status_feed_is_ordered_fast_and_resumes_after_reconnect() {
     assert_eq!(detail["records"][0]["source"], "program");
     let list = cli(&sshd, &["list", &home.alias]);
     assert!(
-        list.contains("STATUS") && list.contains("done") && list.contains("working"),
+        list.contains("\"status\"") && list.contains("\"done\"") && list.contains("\"working\""),
         "{list}"
     );
     // After a drop the feed starts again from a snapshot, then changes.

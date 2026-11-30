@@ -10,7 +10,7 @@ use crate::term::{self, Input, RawMode};
 
 /// Modes a full-screen program may leave on; reset after detaching, as
 /// tmux does, so the local shell is usable again.
-const RESTORE: &[u8] =
+pub(crate) const RESTORE: &[u8] =
     b"\x1b[?1049l\x1b[?25h\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?1l\x1b>\x1b[0m\r\n";
 const TICK: Duration = Duration::from_millis(100);
 

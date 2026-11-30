@@ -1,10 +1,14 @@
 //! `divider`: the command-line client, and on hosts the daemon, the stdio
 //! proxy the bootstrap starts and the WSL keeper.
 
+mod agent;
 mod attach;
 mod detach;
 #[cfg(unix)]
 mod keep;
+#[cfg(unix)]
+mod links;
+mod skill;
 mod status;
 mod target;
 mod term;
@@ -32,7 +36,8 @@ use crate::term::{Band, Input};
     about = "Divider: terminal sessions that survive disconnects, on this computer, in WSL or over plain SSH",
     after_help = "HOST is `local` (this computer), `wsl:<distro>` (Windows), or an SSH host \
                   (`ssh:<name>` forces SSH). Inside a Divider session it may be omitted: \
-                  commands then go to the host the session runs on."
+                  commands then go to the host the session runs on. Agents: `divider --skill`.",
+    arg_required_else_help = true
 )]
 struct Cli {
     /// ssh config file (passed to ssh as -F)
@@ -41,8 +46,11 @@ struct Cli {
     /// Directory with <platform>/divider host binaries to install
     #[arg(long, global = true, value_name = "DIR")]
     host_binaries: Option<PathBuf>,
+    /// Print the manual for agents (run, wait, read, send, helpers) and exit
+    #[arg(long)]
+    skill: bool,
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Subcommand)]
@@ -72,9 +80,29 @@ enum Command {
         /// Do not give Claude Code Divider's session-only status hooks
         #[arg(long)]
         no_hooks: bool,
+        /// Inside a session: keep running when that session ends
+        #[arg(long)]
+        outlive_parent: bool,
         /// Program and arguments (default: your login shell)
         #[arg(last = true)]
         command: Vec<String>,
+    },
+    /// Run a program in a new session (foreground: its output and exit code)
+    Run(agent::RunArgs),
+    /// Type text into a session as one message (paste, then Enter)
+    Send(agent::SendArgs),
+    /// Press keys in a session (enter, esc, up, ctrl+c, …)
+    Keys(agent::KeysArgs),
+    /// Stop what a session's program is doing (Esc for agents, Ctrl+C otherwise)
+    Interrupt(agent::InterruptArgs),
+    /// Wait until a session stops working, exits or prints something
+    Wait(agent::WaitArgs),
+    /// Print a session's screen, or its last lines, as plain text
+    Read(agent::ReadArgs),
+    /// Install the agent manual as a skill or an AGENTS.md section
+    Skill {
+        #[command(subcommand)]
+        action: skill::Action,
     },
     /// Attach to a session (Ctrl+\ detaches; twice sends Ctrl+\)
     Attach {
@@ -141,9 +169,18 @@ fn main() -> ExitCode {
         return ExitCode::from(code as u8);
     }
     let cli = Cli::parse();
+    if cli.skill {
+        print!("{}", divider_client::skill::MANUAL);
+        return ExitCode::SUCCESS;
+    }
+    let Some(command) = &cli.command else {
+        use clap::CommandFactory;
+        let _ = Cli::command().print_help();
+        return ExitCode::from(2);
+    };
     // Host-side commands run before any thread exists (the daemon forks).
     #[cfg(unix)]
-    match &cli.command {
+    match command {
         Command::Daemon { foreground } => {
             return match divider_core::daemon::run(*foreground) {
                 Ok(()) => ExitCode::SUCCESS,
@@ -159,23 +196,23 @@ fn main() -> ExitCode {
         }
         _ => {}
     }
+    if let Command::Skill { action } = command {
+        return skill::run(action);
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .expect("tokio runtime");
     #[cfg(unix)]
-    if let Command::Keep { grace } = &cli.command {
+    if let Command::Keep { grace } = command {
         return runtime.block_on(keep::run(Duration::from_secs(*grace)));
     }
-    let result = runtime.block_on(run(cli));
+    let result = runtime.block_on(run(&cli));
     // The stdin reader thread may still block on a read.
     runtime.shutdown_background();
     match result {
         Ok(code) => code,
-        Err(e) => {
-            term::note(&format!("divider: {e}"));
-            ExitCode::FAILURE
-        }
+        Err(e) => agent::fail(agent::error_code(&e), &agent::error_message(&e)),
     }
 }
 
@@ -231,14 +268,17 @@ impl Connector {
     }
 }
 
-async fn run(cli: Cli) -> Result<ExitCode, Error> {
+async fn run(cli: &Cli) -> Result<ExitCode, Error> {
+    #[cfg(unix)]
+    links::ensure();
     let input = Input::start();
     let hosts = Connector {
         ssh_config: cli.ssh_config.clone(),
         host_binaries: cli.host_binaries.clone(),
         input: input.clone(),
     };
-    match &cli.command {
+    let command = cli.command.as_ref().expect("checked in main");
+    match command {
         Command::Hosts { json } => print_hosts(*json),
         Command::Connect { host } => {
             let client = hosts.connect(host.clone()).await?;
@@ -277,12 +317,15 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
             cwd,
             detached,
             no_hooks,
+            outlive_parent,
             command,
         } => {
             let client = hosts.connect(host.clone()).await?;
             let (cols, rows) = term::size();
             let mut options = CreateOptions::default();
             options.hooks = !no_hooks;
+            options.parent = target::own_session(host.as_deref());
+            options.outlive = *outlive_parent;
             let info = client
                 .create_session_with(
                     CreateParams {
@@ -301,6 +344,33 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
                 return attach(&client, &info.id.to_string(), &input).await;
             }
         }
+        Command::Run(a) => {
+            let client = hosts.connect(a.host.host.clone()).await?;
+            let parent = target::own_session(a.host.host.as_deref());
+            return agent::run(&client, a, parent).await;
+        }
+        Command::Send(a) => {
+            let client = hosts.connect(a.host.host.clone()).await?;
+            return agent::send(&client, a).await;
+        }
+        Command::Keys(a) => {
+            let client = hosts.connect(a.host.host.clone()).await?;
+            return agent::keys(&client, &a.session, a.keys.clone()).await;
+        }
+        Command::Interrupt(a) => {
+            let client = hosts.connect(a.host.host.clone()).await?;
+            return agent::keys(&client, &a.session, vec!["interrupt".into()]).await;
+        }
+        Command::Wait(a) => {
+            let client = hosts.connect(a.host.host.clone()).await?;
+            let own = target::own_session(a.host.host.as_deref());
+            return agent::wait(&client, a, own).await;
+        }
+        Command::Read(a) => {
+            let client = hosts.connect(a.host.host.clone()).await?;
+            return agent::read(&client, a).await;
+        }
+        Command::Skill { .. } => unreachable!("handled in main"),
         Command::Attach { args } => {
             let (client, rest) = hosts.split(args, 1).await?;
             return attach(&client, &rest[0], &input).await;
@@ -376,20 +446,55 @@ async fn attach(client: &Client, session: &str, input: &Input) -> Result<ExitCod
 }
 
 fn report_daemon(info: &divider_client::HelloResult) {
+    // Notes stay off stdout when it carries JSON.
+    let say = |text: String| {
+        if agent::json_out() {
+            term::note(&text);
+        } else {
+            println!("{text}");
+        }
+    };
     if info.lost_sessions > 0 {
-        println!(
+        say(format!(
             "note: the previous daemon ended unexpectedly (host reboot?); {} session(s) were lost",
             info.lost_sessions
-        );
+        ));
     }
     for other in &info.other_daemons {
-        println!(
+        say(format!(
             "note: another Divider daemon ({other}) is still running on this host; it was left alone"
-        );
+        ));
     }
 }
 
+/// Sessions with each helper right under its parent: (depth, session).
+fn tree(sessions: &[SessionInfo]) -> Vec<(usize, &SessionInfo)> {
+    let known = |id: u64| sessions.iter().any(|s| s.id == id);
+    let mut out = Vec::new();
+    let mut stack: Vec<(usize, &SessionInfo)> = sessions
+        .iter()
+        .rev()
+        .filter(|s| !s.parent.is_some_and(known))
+        .map(|s| (0, s))
+        .collect();
+    while let Some((depth, s)) = stack.pop() {
+        out.push((depth, s));
+        stack.extend(
+            sessions
+                .iter()
+                .rev()
+                .filter(|c| c.parent == Some(s.id))
+                .map(|c| (depth + 1, c)),
+        );
+    }
+    out
+}
+
 fn print_sessions(sessions: &[SessionInfo]) {
+    if agent::json_out() {
+        println!("{}", serde_json::to_string(sessions).expect("json"));
+        return;
+    }
     if sessions.is_empty() {
         println!("no sessions");
         return;
@@ -402,7 +507,7 @@ fn print_sessions(sessions: &[SessionInfo]) {
         "{:<4} {:<16} {:<12} {:<24} {:<12} {:<9} {:>4} {:>9}  COMMAND",
         "ID", "NAME", "STATE", "STATUS", "AGENT", "SIZE", "ATT", "ACTIVE"
     );
-    for s in sessions {
+    for (depth, s) in tree(sessions) {
         let (word, band) = match (s.state, s.exit_code) {
             (SessionState::Running, _) => ("running".to_string(), Band::Blue),
             (SessionState::Exited, Some(0)) => ("exited 0".to_string(), Band::Green),
@@ -416,10 +521,14 @@ fn print_sessions(sessions: &[SessionInfo]) {
         } else {
             s.command.join(" ")
         };
+        let name = match depth {
+            0 => s.name.clone(),
+            d => format!("{}└ {}", "  ".repeat(d - 1), s.name),
+        };
         println!(
             "{:<4} {:<16} {state} {} {:<12} {:<9} {:>4} {:>9}  {command}",
             s.id,
-            s.name,
+            name,
             status::cell(&s.status, 24),
             status::agent(&s.status),
             format!("{}x{}", s.cols, s.rows),
@@ -436,5 +545,96 @@ fn ago(ms: u64) -> String {
         60..3600 => format!("{}m ago", s / 60),
         3600..86400 => format!("{}h ago", s / 3600),
         _ => format!("{}d ago", s / 86400),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A shell command line split like `sh` would: quotes, backslashes
+    /// outside single quotes, a `#` comment at a word start.
+    fn words(line: &str) -> Vec<String> {
+        let (mut out, mut word, mut quote, mut started) = (Vec::new(), String::new(), None, false);
+        let mut chars = line.chars();
+        while let Some(c) = chars.next() {
+            match (quote, c) {
+                (None, '#') if !started => break,
+                (None, c) if c.is_whitespace() => {
+                    if started {
+                        out.push(std::mem::take(&mut word));
+                        started = false;
+                    }
+                }
+                (None, '\'' | '"') => (quote, started) = (Some(c), true),
+                (Some(q), c) if c == q => quote = None,
+                (Some('\''), c) => word.push(c),
+                (_, '\\') => {
+                    word.extend(chars.next());
+                    started = true;
+                }
+                (_, c) => {
+                    word.push(c);
+                    started = true;
+                }
+            }
+        }
+        if started {
+            out.push(word);
+        }
+        out
+    }
+
+    #[test]
+    fn every_command_in_the_manual_parses() {
+        let manual = divider_client::skill::MANUAL;
+        assert!(manual.len() < 8192, "{} bytes", manual.len());
+        let (mut in_block, mut checked) = (false, 0);
+        for line in manual.lines() {
+            if line.starts_with("```") {
+                in_block = !in_block;
+                continue;
+            }
+            let line = line.trim();
+            if in_block && line.starts_with("divider ") {
+                let argv = words(line);
+                if let Err(e) = Cli::try_parse_from(&argv) {
+                    panic!("{line}: {e}");
+                }
+                checked += 1;
+            }
+        }
+        assert!(checked >= 20, "only {checked} commands found");
+    }
+
+    #[test]
+    fn words_split_like_sh() {
+        assert_eq!(
+            words(r#"divider send a "x y" 'z w' b\ c  # note"#),
+            ["divider", "send", "a", "x y", "z w", "b c"]
+        );
+    }
+
+    #[test]
+    fn listing_puts_helpers_under_their_parent() {
+        let s = |id: u64, parent: Option<u64>| {
+            let mut v = serde_json::json!({"id": id, "name": id.to_string(), "command": [],
+                "cwd": "/", "cols": 80, "rows": 24, "state": "running", "exit_code": null,
+                "created_ms": 0, "last_activity_ms": 0, "attached": 0, "seq": 0});
+            if let Some(p) = parent {
+                v["parent"] = p.into();
+            }
+            serde_json::from_value::<SessionInfo>(v).unwrap()
+        };
+        // 1 ─ 3 ─ 4; 2; 5's parent is gone.
+        let all = [
+            s(1, None),
+            s(2, None),
+            s(3, Some(1)),
+            s(4, Some(3)),
+            s(5, Some(9)),
+        ];
+        let order: Vec<(usize, u64)> = tree(&all).into_iter().map(|(d, s)| (d, s.id)).collect();
+        assert_eq!(order, [(0, 1), (1, 3), (2, 4), (0, 2), (0, 5)]);
     }
 }

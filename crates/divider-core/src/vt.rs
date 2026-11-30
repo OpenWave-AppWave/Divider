@@ -139,21 +139,62 @@ fn format_screen(term: &Terminal, out: &mut Vec<u8>) -> Result<(), ghostty_vt::E
     Formatter::new(term, opts)?.format_to(out)
 }
 
-/// The live screen (active area, not scrolled history) as plain text, one
-/// line per row: what screen rules read.
-pub fn screen_text(term: &Terminal) -> Result<String, ghostty_vt::Error> {
+/// The active area (the visible screen, not scrolled history).
+fn active_area(term: &Terminal) -> Result<Selection<'_>, ghostty_vt::Error> {
     let start = term.grid_ref(Point::Active(PointCoordinate { x: 0, y: 0 }))?;
     let end = term.grid_ref(Point::Active(PointCoordinate {
         x: term.cols()?.saturating_sub(1),
         y: u32::from(term.rows()?.saturating_sub(1)),
     }))?;
-    let area = Selection::new(start, end, false);
+    Ok(Selection::new(start, end, false))
+}
+
+/// The live screen (active area, not scrolled history) as plain text, one
+/// line per row: what screen rules read.
+pub fn screen_text(term: &Terminal) -> Result<String, ghostty_vt::Error> {
+    let area = active_area(term)?;
     let opts = FormatterOptions::new()
         .with_selection(&area)
         .with_format(Format::Plain);
     let mut out = Vec::new();
     Formatter::new(term, opts)?.format_to(&mut out)?;
     Ok(String::from_utf8_lossy(&out).into_owned())
+}
+
+/// Plain text for `session.read` (spec 004 research R6): the visible screen,
+/// or with `lines` the last that many lines of history and screen, wrapped
+/// rows joined and trailing blank lines dropped. Also whether history was
+/// asked for but could not be included (alternate screen, or more lines than
+/// the pruned history still holds).
+pub fn plain_text(
+    term: &Terminal,
+    lines: Option<u32>,
+) -> Result<(String, bool), ghostty_vt::Error> {
+    let alternate = term.active_screen()? == Screen::Alternate;
+    let area = match lines {
+        Some(_) if !alternate => whole_screen(term)?,
+        _ => active_area(term)?,
+    };
+    let opts = FormatterOptions::new()
+        .with_selection(&area)
+        .with_format(Format::Plain)
+        .with_unwrap(true);
+    let mut out = Vec::new();
+    Formatter::new(term, opts)?.format_to(&mut out)?;
+    let text = String::from_utf8_lossy(&out);
+    let mut rows: Vec<&str> = text.lines().map(str::trim_end).collect();
+    while rows.last() == Some(&"") {
+        rows.pop();
+    }
+    let incomplete = match lines {
+        Some(_) if alternate => true,
+        Some(n) => n as usize > rows.len() && term.scrollback_rows()? >= SCROLLBACK_LINES,
+        None => false,
+    };
+    if let Some(n) = lines {
+        rows.drain(..rows.len().saturating_sub(n as usize));
+    }
+    Ok((rows.join("\n"), incomplete))
 }
 
 #[cfg(test)]

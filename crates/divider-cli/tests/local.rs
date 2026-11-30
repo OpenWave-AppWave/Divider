@@ -95,6 +95,17 @@ mod suite {
                 Box::pin(wsl_through_a_fake_bridge()),
             ),
             (
+                "agent_run_wait_read",
+                false,
+                Box::pin(agent_run_wait_read()),
+            ),
+            (
+                "agent_helpers_and_reports",
+                false,
+                Box::pin(agent_helpers_and_reports()),
+            ),
+            ("agent_skill", false, Box::pin(agent_skill())),
+            (
                 "local_reattach_is_exact_100_cycles",
                 true,
                 Box::pin(reattach_100_cycles()),
@@ -398,9 +409,13 @@ printf '%s\n' "$1"
         let started = Instant::now();
         let list = cli_ok(&["list", "local"]);
         let warm = started.elapsed();
+        // Piped: JSON (spec 004 FR-011).
+        let list: serde_json::Value = serde_json::from_str(&list).unwrap();
         assert!(
-            list.lines()
-                .any(|l| l.contains(" t ") && l.contains("running")),
+            list.as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["name"] == "t" && s["state"] == "running"),
             "{list}"
         );
         println!("    cold start + install: {cold:?}; warm list: {warm:?}");
@@ -723,5 +738,290 @@ printf '%s\n' "$1"
             err.to_string().contains("There is no distribution"),
             "{err}"
         );
+    }
+
+    fn agent_ctx() -> super::agent_suite::Ctx {
+        super::agent_suite::Ctx {
+            home: env().home.clone(),
+            hosts: env().hosts.clone(),
+        }
+    }
+
+    /// Spec 004 US1/US2: run (background, foreground, timeout), wait, read,
+    /// send, keys; JSON shapes and exit codes (contracts/cli.md).
+    async fn agent_run_wait_read() {
+        use super::agent_suite::{cli, code, json};
+        let ctx = agent_ctx();
+        let h = ["--host", "local"];
+        let out = cli(
+            &ctx,
+            &[
+                "run",
+                h[0],
+                h[1],
+                "--bg",
+                "--name",
+                "tests",
+                "sleep 1; echo all tests passed",
+            ],
+            &[],
+        );
+        assert_eq!(code(&out), 0, "{out:?}");
+        assert_eq!(json(&out)["name"], "tests");
+        let out = cli(&ctx, &["wait", h[0], h[1], "tests"], &[]);
+        let r = json(&out);
+        assert_eq!(
+            (code(&out), &r["reason"], &r["exit_code"]),
+            (11, &"exited".into(), &0.into()),
+            "{r}"
+        );
+        let out = cli(&ctx, &["read", h[0], h[1], "tests", "--lines", "40"], &[]);
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            text.contains("all tests passed") && !text.contains('\x1b'),
+            "{text}"
+        );
+        let r = json(&cli(&ctx, &["read", h[0], h[1], "--json", "tests"], &[]));
+        assert_eq!(r["incomplete"], false);
+        // Foreground: the program's text and exit code; past the timeout, 124.
+        let out = cli(&ctx, &["run", h[0], h[1], "echo hi there; exit 3"], &[]);
+        assert_eq!(code(&out), 3);
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "hi there");
+        let out = cli(
+            &ctx,
+            &[
+                "run",
+                h[0],
+                h[1],
+                "--name",
+                "slow",
+                "--timeout",
+                "1",
+                "sleep 30",
+            ],
+            &[],
+        );
+        assert_eq!(code(&out), 124);
+        assert!(String::from_utf8_lossy(&out.stderr).contains("still running as slow"));
+        // Steering a shell: send types a line, keys press Ctrl+C. Through the
+        // daemon socket (as inside a session): a debug-build local connect
+        // takes seconds, and output printed before `wait` starts does not count.
+        let sock = super::agent_suite::socket(&ctx.home);
+        let on = [("DIVIDER_SOCKET", sock.to_str().unwrap())];
+        let out = cli(&ctx, &["run", "--bg", "--name", "sh2", "sh"], &on);
+        assert_eq!(code(&out), 0);
+        let r = json(&cli(
+            &ctx,
+            &["send", "sh2", "sleep 2; echo steered-$((6*7))"],
+            &on,
+        ));
+        assert_eq!(r["delivered"], true);
+        let out = cli(
+            &ctx,
+            &["wait", "--output", "steered-42", "--timeout", "10", "sh2"],
+            &on,
+        );
+        assert_eq!((code(&out), &json(&out)["reason"]), (0, &"output".into()));
+        let r = json(&cli(&ctx, &["keys", "sh2", "ctrl+c", "enter"], &on));
+        assert_eq!(r["keys"], serde_json::json!(["ctrl+c", "enter"]));
+        // Errors: typed codes, JSON on stdout.
+        let out = cli(&ctx, &["send", h[0], h[1], "nosuch", "x"], &[]);
+        assert_eq!(
+            (code(&out), &json(&out)["error"]["code"]),
+            (3, &"not_found".into())
+        );
+        let out = cli(&ctx, &["wait", h[0], h[1]], &[]);
+        assert_eq!(code(&out), 7);
+        let out = cli(
+            &ctx,
+            &["run", h[0], h[1], "--bg", "--name", "tests", "true"],
+            &[],
+        );
+        assert_eq!(code(&out), 4, "name taken");
+        for s in ["tests", "slow", "sh2"] {
+            cli(&ctx, &["kill", "local", s], &[]);
+        }
+    }
+
+    /// Spec 004 US3: helpers started from inside a session form a tree,
+    /// report into the parent agent and end with it (SC-005).
+    async fn agent_helpers_and_reports() {
+        use super::agent_suite::{cli, code, connect, json, socket, until};
+        let ctx = agent_ctx();
+        let client = connect(&ctx).await;
+        let typed = ctx.home.join("parent-typed.txt");
+        // A fake agent: idle, bracketed paste on, records what is typed.
+        let parent = create(
+            &client,
+            "lead",
+            &[
+                "sh",
+                "-c",
+                r#"printf '\033]7501;state=idle:app=fake\007\033[?2004h'; stty raw -echo; exec cat > "$1""#,
+                "sh",
+                typed.to_str().unwrap(),
+            ],
+        )
+        .await;
+        let sock = socket(&ctx.home);
+        let pid = parent.id.to_string();
+        let inside = [
+            ("DIVIDER_SOCKET", sock.to_str().unwrap()),
+            ("DIVIDER_SESSION", pid.as_str()),
+        ];
+        let run = |args: &[&str]| {
+            let mut all = vec!["run", "--bg"];
+            all.extend_from_slice(args);
+            cli(&ctx, &all, &inside)
+        };
+        let kid = json(&run(&["--name", "kid", "sleep 1; echo kid finished"]));
+        assert_eq!(kid["parent"], parent.id);
+        run(&["--name", "long", "sleep 600"]);
+        run(&["--name", "keeper", "--outlive-parent", "sleep 600"]);
+        run(&["--name", "quiet", "--no-report", "sleep 0.5"]);
+        let list = json(&cli(&ctx, &["ls"], &inside));
+        let helpers: Vec<&serde_json::Value> = list
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|s| s["parent"] == parent.id)
+            .collect();
+        assert_eq!(helpers.len(), 4, "{list}");
+        assert!(
+            helpers
+                .iter()
+                .any(|s| s["name"] == "keeper" && s["outlive"] == true)
+        );
+        // `wait --children any`: the first helper to finish.
+        let out = cli(
+            &ctx,
+            &["wait", "--children", "any", "--timeout", "20"],
+            &inside,
+        );
+        assert_eq!(json(&out)["reason"], "exited");
+        // kid's exit is typed into the lead once, framed; quiet's is not.
+        until("report typed", 20, || {
+            std::fs::read_to_string(&typed)
+                .unwrap_or_default()
+                .contains("state=\"exited:0\"")
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let got = std::fs::read_to_string(&typed).unwrap();
+        assert!(
+            got.contains(&format!(
+                "<divider from=\"{} kid\" state=\"exited:0\">",
+                kid["session"]
+            )),
+            "{got}"
+        );
+        assert!(
+            got.contains("| kid finished") && !got.contains(" quiet\""),
+            "{got}"
+        );
+        // Ending the lead ends its helpers, except the outliving one.
+        client.kill_session("lead").await.unwrap();
+        let took = until("helpers ended", 10, || {
+            let list = json(&cli(&ctx, &["list", "local"], &[]));
+            let names: Vec<&str> = list
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|s| s["name"].as_str())
+                .collect();
+            !names.contains(&"long") && names.contains(&"keeper")
+        })
+        .await;
+        assert!(took < Duration::from_secs(3), "SC-005: {took:?}");
+        let out = cli(&ctx, &["kill", "local", "keeper"], &[]);
+        assert_eq!(code(&out), 0);
+    }
+
+    /// Spec 004 US4: the manual and its installation.
+    async fn agent_skill() {
+        use super::agent_suite::{cli, code};
+        let ctx = agent_ctx();
+        let out = cli(&ctx, &["--skill"], &[]);
+        assert_eq!(code(&out), 0);
+        assert!(
+            out.stdout.len() < 8192
+                && String::from_utf8_lossy(&out.stdout).contains("divider wait")
+        );
+        let home = ctx.home.join("skillhome");
+        let h = home.to_str().unwrap();
+        let first = cli(&ctx, &["skill", "install", "--claude"], &[("HOME", h)]);
+        let again = cli(&ctx, &["skill", "install", "--claude"], &[("HOME", h)]);
+        assert_eq!(super::agent_suite::json(&first)[0]["status"], "installed");
+        assert_eq!(super::agent_suite::json(&again)[0]["status"], "up to date");
+        let md = std::fs::read_to_string(home.join(".claude/skills/divider/SKILL.md")).unwrap();
+        assert!(md.starts_with("---\nname: divider\n"));
+    }
+}
+
+/// Spec 004 end to end: the agent verbs through the real binary and daemon.
+#[cfg(unix)]
+mod agent_suite {
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Output, Stdio};
+    use std::time::{Duration, Instant};
+
+    use divider_client::{Client, ConnectOptions};
+    use serde_json::Value;
+
+    use super::sshd::{divider_bin, no_prompts};
+
+    pub struct Ctx {
+        pub home: PathBuf,
+        pub hosts: PathBuf,
+    }
+
+    /// `divider ARGS` (stdout piped: JSON) with extra environment.
+    pub fn cli(ctx: &Ctx, args: &[&str], env: &[(&str, &str)]) -> Output {
+        let mut c = Command::new(divider_bin());
+        c.arg("--host-binaries")
+            .arg(&ctx.hosts)
+            .args(args)
+            .stdin(Stdio::null());
+        for (k, v) in env {
+            c.env(k, v);
+        }
+        c.output().unwrap()
+    }
+
+    pub fn json(out: &Output) -> Value {
+        serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|e| panic!("{e}: {:?} {:?}", out, String::from_utf8_lossy(&out.stderr)))
+    }
+
+    pub fn code(out: &Output) -> i32 {
+        out.status.code().unwrap_or(-1)
+    }
+
+    pub async fn connect(ctx: &Ctx) -> Client {
+        let mut opts = ConnectOptions::new("local");
+        opts.host_binaries = Some(ctx.hosts.clone());
+        Client::connect(opts, no_prompts()).await.unwrap()
+    }
+
+    /// The local daemon's socket.
+    pub fn socket(home: &Path) -> PathBuf {
+        std::fs::read_dir(home.join(".divider/run"))
+            .unwrap()
+            .flatten()
+            .map(|d| d.path().join("d.sock"))
+            .find(|p| p.exists())
+            .expect("a daemon socket")
+    }
+
+    pub async fn until(what: &str, secs: u64, mut cond: impl FnMut() -> bool) -> Duration {
+        let started = Instant::now();
+        while !cond() {
+            assert!(
+                started.elapsed() < Duration::from_secs(secs),
+                "timed out: {what}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        started.elapsed()
     }
 }

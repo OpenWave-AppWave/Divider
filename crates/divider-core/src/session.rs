@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use divider_proto::rpc::{
     self, AttachResult, DetachedNotice, ExitedNotice, ReportParams, ResizedNotice, Resume,
-    SessionInfo, SessionState, StatusDetail, method,
+    SessionInfo, SessionState, StatusDetail, WaitUntil, method,
 };
 use divider_proto::{CHUNK, Frame, Message, Priority};
 use ghostty_vt::{Event, Terminal};
@@ -25,6 +25,9 @@ use crate::status::hub::Hub;
 use crate::status::scan::{self, Scanner};
 use crate::status::{self as agent_status, Tracker};
 use crate::{Outbox, log, now_ms, vt};
+
+mod agent;
+pub use agent::{Helper, Reply};
 
 /// Unacknowledged output allowed in flight per subscriber.
 pub const CREDIT_WINDOW: u64 = 512 * 1024;
@@ -63,6 +66,11 @@ pub struct Spawn {
     /// What to run instead of `command` (hook injection); `command` is
     /// what the session shows.
     pub exec: Option<Vec<String>>,
+    /// Started from inside another session (spec 004).
+    pub helper: Option<Helper>,
+    /// Told this session's id when its program ends (the daemon ends its
+    /// helpers).
+    pub ended: Option<tokio::sync::mpsc::UnboundedSender<u64>>,
 }
 
 pub struct Attach {
@@ -116,6 +124,35 @@ pub enum Cmd {
     },
     /// `status.report` (a hook event), validated by the server.
     Hook(ReportParams),
+    /// `session.send` (spec 004), validated by the server.
+    Send {
+        reply: Reply,
+        text: String,
+        force: bool,
+        timeout: Duration,
+    },
+    /// `session.keys`.
+    Keys {
+        reply: Reply,
+        keys: Vec<String>,
+    },
+    /// `session.read`.
+    Read {
+        reply: Reply,
+        lines: Option<u32>,
+    },
+    /// `session.wait`.
+    Wait {
+        reply: Reply,
+        until: WaitUntil,
+        output: Option<String>,
+        timeout: Duration,
+    },
+    /// A helper's report for this session's agent.
+    Report {
+        from: u64,
+        text: String,
+    },
 }
 
 /// The daemon's handle to a session.
@@ -190,6 +227,8 @@ impl Session {
             attached: 0,
             seq: 0,
             status: Default::default(),
+            parent: spec.helper.as_ref().map(|h| h.parent),
+            outlive: spec.helper.as_ref().is_some_and(|h| h.outlive),
         }));
         let (tx, rx) = mpsc::channel();
         let gate = Arc::new((Mutex::new(0usize), Condvar::new()));
@@ -274,6 +313,8 @@ impl Session {
                     infer_due: None,
                     fg_polled: None,
                     fg_pgid: None,
+                    agent: agent::AgentIo::new(spec.helper),
+                    ended: spec.ended,
                 }
                 .run(rx),
                 Err(e) => log!("session {}: emulator: {e}", spec.id),
@@ -303,6 +344,11 @@ impl Session {
     /// Sends a command to the owner; a finished owner ignores it.
     pub fn send(&self, cmd: Cmd) {
         let _ = self.tx.send(cmd);
+    }
+
+    /// The owner's channel, for a helper's reports.
+    pub fn sender(&self) -> Sender<Cmd> {
+        self.tx.clone()
     }
 }
 
@@ -355,6 +401,9 @@ struct Owner {
     fg_polled: Option<Instant>,
     /// Foreground process group last looked at.
     fg_pgid: Option<i32>,
+    /// Spec 004: sends, draft, waits, reports.
+    agent: agent::AgentIo,
+    ended: Option<tokio::sync::mpsc::UnboundedSender<u64>>,
 }
 
 impl Owner {
@@ -373,6 +422,7 @@ impl Owner {
                 self.publish_due,
                 self.infer_due,
                 fg_due,
+                self.agent_deadline(),
             ]
             .into_iter()
             .flatten()
@@ -387,10 +437,12 @@ impl Owner {
                 Err(RecvTimeoutError::Disconnected) => break,
             }
             self.sync_status();
+            self.pump_agent();
             if self.finalized && self.killing.is_some() {
                 break;
             }
         }
+        self.agent_end();
         if self.killing.is_some() {
             // Killed: the session is gone, so every attachment is detached.
             for s in self.subs.drain(..) {
@@ -451,6 +503,7 @@ impl Owner {
                 } else {
                     self.activate(sub, None);
                     self.meta.lock().expect("meta").last_activity_ms = now_ms();
+                    self.agent.draft.input(&data);
                 }
                 if self.exit.is_none() {
                     let _ = self.input.send(data);
@@ -495,6 +548,21 @@ impl Owner {
             Cmd::Hook(p) => self
                 .tracker
                 .hook(p.state, p.kind, p.message, p.agent, now_ms()),
+            Cmd::Send {
+                reply,
+                text,
+                force,
+                timeout,
+            } => self.send_text(reply, text, force, timeout),
+            Cmd::Keys { reply, keys } => self.press_keys(reply, keys),
+            Cmd::Read { reply, lines } => self.read(reply, lines),
+            Cmd::Wait {
+                reply,
+                until,
+                output,
+                timeout,
+            } => self.wait(reply, until, output, timeout),
+            Cmd::Report { from, text } => self.take_report(from, text),
         }
     }
 
@@ -574,6 +642,7 @@ impl Owner {
         if !data.is_empty() {
             self.ring.push(&data);
             self.term.vt_write(&data);
+            self.agent.output(&data);
             let answer = self.subs.is_empty();
             for ev in self.term.events() {
                 // Without a client terminal, the daemon answers the program's
@@ -873,6 +942,11 @@ impl Owner {
                     exit_code: code,
                 },
             );
+        }
+        // Spec 004: the parent hears about it; the daemon ends our helpers.
+        self.report_exit();
+        if let Some(ended) = &self.ended {
+            let _ = ended.send(self.id());
         }
     }
 

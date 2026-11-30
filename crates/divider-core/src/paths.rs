@@ -88,6 +88,18 @@ pub fn instance_id() -> String {
         .unwrap_or_else(|| format!("{version}-dev"))
 }
 
+/// An executable `name` in a directory of `path` (a `$PATH` value) other
+/// than those in `skip`.
+pub fn on_path(path: &std::ffi::OsStr, name: &str, skip: &[&Path]) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::env::split_paths(path)
+        .filter(|dir| !dir.as_os_str().is_empty() && !skip.iter().any(|s| s == dir))
+        .any(|dir| {
+            std::fs::metadata(dir.join(name))
+                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
