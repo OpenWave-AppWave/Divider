@@ -90,7 +90,7 @@ Name colour = OKLCH lerp(floor, text, w). Floor: dimmest colour on the text→mu
 
 ## Demo workspace (`demo`)
 
-30 `Row`s: This computer (8), vps (10), build-box (7), Ubuntu (WSL) (5); states 2 blocked, 9
+30 `Row`s: This computer (7), vps (12), build-box (7), Ubuntu (WSL) (4); states 2 blocked, 9
 working, 1 done (unseen), 1 error, 1 exited, 16 idle; ages from "now" to "1d". Each row maps to a
 canned screen (`demo::screen(row) → Vec<u8>` ANSI) chosen by state.
 

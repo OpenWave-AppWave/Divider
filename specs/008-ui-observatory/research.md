@@ -59,7 +59,8 @@ stay at 97 %. Window gaps carry no tint (the desktop glows through). Solid fallb
 ## R5 — Dedicated ANSI-16 palette
 
 **Decision**: night: normal colours at OKLCH L 0.76 / C 0.115, bright at L 0.83 / C 0.095, hues red
-20°, yellow 95°, green 150°, cyan 205°, blue 255°, magenta 320°; black `#2f3546`, white `#cdd1df`,
+20°, yellow 95°, green 150°, cyan 205°, blue 255°, magenta 320° (dawn: red 5°, cyan 180°, see
+decision 1); black `#2f3546`, white `#cdd1df`,
 bright black `#848ca2`, bright white = text. Dawn mirrors it: normal L 0.50 / C 0.12, bright L 0.44,
 neutrals dark slate. Terminal default foreground is softer than UI text (night `#c9d1e3`, dawn
 `#1f2740`, as in the mocks); background = content tint.
@@ -173,4 +174,34 @@ text on ink (neutral; no accent hue), Geist / Geist Mono families. Dialogs set t
 
 ## Decisions taken during implementation
 
-(Filled in while implementing; the owner is reachable only through the integrator.)
+The owner is reachable only through the integrator; these were decided conservatively.
+
+1. **Dawn ANSI hues.** Dawn red moved from 20° to 5° and dawn cyan from 205° to 180°: at dawn
+   lightness they sat within ΔE_ok 0.04/0.02 of the darkened red-light and of done, which the
+   separation test (≥ 0.06) rejected. Night hues are unchanged.
+2. **Glass dialog instead of a popover.** The slider lives in a gpui-kit dialog opened from the
+   title-bar gear and from the palette ("Glass opacity…"): one overlay type, keyboard-reachable.
+3. **Status line tinted like the title bar (18 %).** On bare glass its text would sit on a
+   surface the contrast tests do not cover; with the title tint it is covered.
+4. **Closing panes.** With the dock's title bar declined (R10) its tab menu is gone, so the
+   active title-bar tab carries a close button; closing detaches and the session keeps running.
+5. **Errors stay in Idle** with the × mark, as in the approved mock, not in Needs you.
+6. **Only the sidebar animates.** Marks in tabs, the palette, the pane header and the status line
+   are static; the sidebar re-renders at 24 frames/s only while it shows working rows.
+7. **Demo is offline.** The demo palette leaves out the Hosts group (reading `~/.ssh/config` and
+   `wsl.exe -l` is not needed for captures); the F2/F3/F4 bindings exist only with `--demo`; the
+   demo never writes `desktop.json`. Host split: This computer 7, vps 12, build-box 7, Ubuntu (WSL) 4.
+8. **Benchmark.** `--bench` forces reduced motion and starts no watchers, so the spec 001 gates
+   measure the panes plus a static sidebar and header.
+9. **Theme background transparent.** gpui-kit's Root surface and dock groups paint
+   `theme.background`; it is transparent so the glass shows, and every dialog (palette, hosts,
+   glass, SSH prompts) sets its own 97 % fill through `theme::overlay_dialog`.
+10. **Group-header tracking.** The mock's 0.7 px letter-spacing is not available in GPUI; headers
+    rely on uppercase and SemiBold.
+11. **Sidebar width 300 px** as in the approved mock (the contract said 292).
+12. **Done → seen.** Remote panes report focus (focused pane of the active window) to the daemon
+    through `Attachment::set_focused`, so a viewed done agent fades to idle (US1 AS4). A pane's
+    row is matched once its session id is known (after attach); a newly created session's row
+    appears with the next list (≤ 5 s).
+13. **Solid base.** In the solid fallback the window gaps get the opaque ink so no black shows
+    between cards.

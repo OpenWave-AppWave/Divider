@@ -19,7 +19,7 @@ divider-desktop --bench [...]            # unchanged (spec 001)
 | Title bar | full width × 44; mark, tab strip, `+`, hosts, settings; window buttons right | title (18 %) |
 | Sidebar card | x 8, y 48, w 300, to status line − 8; radius 12 | sidebar (30 %) |
 | Content card | right of sidebar + 8 gap, same top/bottom; radius 12; catch-light on top edge | content (t) |
-| Status line | full width × 36 | no tint |
+| Status line | full width × 36 | title (18 %) |
 
 Spacing rhythm 4 px (4 / 8 / 12 / 16 / 24). Edges: outer hairline + inner catch-light on every card.
 
@@ -71,7 +71,7 @@ Dialog 600 wide, raised at 97 %, shadow `0 18 36` black 35 % + `0 2 6` black 25 
 done → idle; two-line rows with mark, host right), Hosts, Commands. Footer hint
 "↑↓ select · ↵ open · Esc close".
 
-## Settings popover (title-bar gear)
+## Glass dialog (title-bar gear, palette "Glass opacity…")
 
 "Glass opacity" slider 70–100 % (terminal layer; chrome follows), live; persisted on release in
 `desktop.json` (data-model). Disabled with the note "Transparency effects are off" when glass is

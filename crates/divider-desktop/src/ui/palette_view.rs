@@ -35,6 +35,14 @@ const COMMANDS: [(&str, PaletteCommand); 5] = [
     ("Glass opacity…", PaletteCommand::Glass),
 ];
 
+/// The palette's groups, in order.
+#[derive(Clone, Copy)]
+enum Section {
+    Agents,
+    Hosts,
+    Commands,
+}
+
 fn agent_item(row: &Row, look: &Look) -> CommandItem {
     let (title, second, host, mark) = (
         row.title(),
@@ -118,36 +126,48 @@ pub fn open(
         );
         let (workspace, keys, addresses) = (workspace.clone(), keys.clone(), addresses.clone());
         let hint = look.muted;
+        // Empty groups are left out, so the confirmed section is looked up, not assumed.
+        let mut sections = Vec::new();
+        let mut command = Command::new(&state)
+            .placeholder("Jump to agent, host, command or file…")
+            .bordered(false)
+            .max_h(px(420.));
+        if !rows.is_empty() {
+            command = command.group(agents);
+            sections.push(Section::Agents);
+        }
+        if !hosts.is_empty() {
+            command = command.group(host_group);
+            sections.push(Section::Hosts);
+        }
+        command = command.group(commands);
+        sections.push(Section::Commands);
         overlay_dialog(dialog, cx)
             .w(px(600.))
             .p_0()
             .close_button(false)
             .child(
-                Command::new(&state)
-                    .placeholder("Jump to agent, host, command or file…")
-                    .bordered(false)
-                    .max_h(px(420.))
-                    .group(agents)
-                    .group(host_group)
-                    .group(commands)
+                command
                     .on_confirm(move |path, window, cx| {
                         window.close_dialog(cx);
-                        let _ = workspace.update(cx, |ws, cx| match path.section {
-                            0 => {
+                        let section = sections.get(path.section).copied();
+                        let _ = workspace.update(cx, |ws, cx| match section {
+                            Some(Section::Agents) => {
                                 if let Some(key) = keys.get(path.row) {
                                     ws.open_row(key, window, cx);
                                 }
                             }
-                            1 => {
+                            Some(Section::Hosts) => {
                                 if let Some(address) = addresses.get(path.row) {
                                     ws.add_remote(address, window, cx);
                                 }
                             }
-                            _ => {
+                            Some(Section::Commands) => {
                                 if let Some((_, command)) = COMMANDS.get(path.row) {
                                     ws.run_command(*command, window, cx);
                                 }
                             }
+                            None => {}
                         });
                     })
                     .on_cancel(|window, cx| window.close_dialog(cx))
