@@ -1,4 +1,7 @@
 /target/
+# local dev state (build output, caches, tools) and release artifacts — see scripts/dev-env.sh
+/.dev/
+/artifacts/
 **/*.rs.bk
 .DS_Store
 Thumbs.db

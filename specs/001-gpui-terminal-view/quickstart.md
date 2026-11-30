@@ -7,7 +7,7 @@ What the owner runs on the Windows PC, and how the VPS builds it. Formats:
 ## 0. Build on the VPS (already done for each delivery)
 
 ```bash
-. /mnt/HC_Volume_106431990/divider-env.sh
+. scripts/dev-env.sh
 cargo test -p divider-desktop --no-default-features            # host logic tests
 scripts/xwin.sh clippy -p divider-desktop -- -D warnings          # Windows lint
 scripts/xwin.sh build --release -p divider-desktop --bin divider-desktop
@@ -15,7 +15,7 @@ cargo run -p divider-desktop --no-default-features --bin divider-workloads -- "$
 cp "$CARGO_TARGET_DIR/x86_64-pc-windows-msvc/release/divider-desktop.exe" "$DIVIDER_ARTIFACTS/001/"
 ```
 
-Delivery folder `divider-artifacts/001/`: `divider-desktop.exe`, `workloads/` (files +
+Delivery folder `artifacts/001/`: `divider-desktop.exe`, `workloads/` (files +
 `manifest.json`; the 100 MB dump is generated on the PC on first benchmark run), `NOTICE`.
 
 ## 1. Copy and start

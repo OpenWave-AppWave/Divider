@@ -5,7 +5,7 @@ Details: [protocol](contracts/protocol.md), [methods](contracts/rpc-methods.md),
 
 ## 1. Artifacts
 
-Built on the VPS into `$DIVIDER_ARTIFACTS/002/` (`/mnt/HC_Volume_106431990/divider-artifacts/002/`):
+Built on the VPS into `$DIVIDER_ARTIFACTS/002/` (`artifacts/002/` in the repo):
 
 ```text
 divider.exe                                  # Windows 11 client (x86_64)
@@ -20,7 +20,7 @@ Copy `divider.exe` **and** the `divider-hosts/` directory into the same folder o
 machine (the client looks for `divider-hosts\<platform>\divider` next to itself, or pass
 `--host-binaries <dir>`).
 
-Rebuild (VPS, after `. /mnt/HC_Volume_106431990/divider-env.sh`):
+Rebuild (VPS, after `. scripts/dev-env.sh`):
 
 ```sh
 cargo zigbuild --release -p divider-cli --target aarch64-unknown-linux-musl

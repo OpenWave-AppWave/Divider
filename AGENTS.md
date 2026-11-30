@@ -55,11 +55,11 @@ crates/            Rust workspace members (`Cargo.toml` at root globs `crates/*`
 ## Toolchain (dev VPS, Linux aarch64)
 
 - Rust stable (≥ 1.96, required by `ghostty-vt`) + targets: `x86_64-pc-windows-msvc`, `{aarch64,x86_64}-unknown-linux-musl`, `{aarch64,x86_64}-apple-darwin`.
-- Zig 0.17.1 at `~/.local/bin/zig` (required by `ghostty-vt-sys` source builds).
-- Before any cargo command: `. /mnt/HC_Volume_106431990/divider-env.sh` (the root disk is nearly full; target dir, cargo home, caches and TMPDIR live on the volume).
+- Zig 0.17.1 in `.dev/tools/zig` (required by `ghostty-vt-sys` source builds); `cargo-xwin`, `cargo-zigbuild` in `.dev/cargo-home/bin`.
+- Before any cargo command: `. scripts/dev-env.sh` — everything stays inside the repo: build output, cargo home, caches, tools and TMPDIR under `.dev/`, release artifacts under `artifacts/` (both gitignored). The VPS root disk is nearly full; never write to `/tmp`.
 - The target dir is shared by all checkouts/worktrees, and path crates get the same artifact names in each: never build two checkouts at the same time.
 - Windows: `scripts/xwin.sh build --release -p divider-desktop` (prebuilt libghostty + `zig rc`); static Linux: `cargo zigbuild --target <musl>`.
-- The VPS cannot run Windows binaries or build GPUI for Linux; the owner tests on Windows 11. Artifacts: `/mnt/HC_Volume_106431990/divider-artifacts/`.
+- The VPS cannot run Windows binaries or build GPUI for Linux; the owner tests on Windows 11. Artifacts: `artifacts/` (`$DIVIDER_ARTIFACTS`).
 
 <!-- SPECKIT START -->
 For additional context about technologies to be used, project structure,
