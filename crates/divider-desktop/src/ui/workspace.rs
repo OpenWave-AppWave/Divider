@@ -35,6 +35,17 @@ impl Workspace {
             cx.observe_window_appearance(window, |this, window, cx| this.refresh_look(window, cx)),
             cx.observe_window_activation(window, |this, window, cx| this.refresh_look(window, cx)),
         ];
+        let (prompter, requests) = prompt::channel();
+        let prompts = cx.spawn_in(window, async move |_, cx| {
+            while let Ok(request) = requests.recv().await {
+                if cx
+                    .update(|window, cx| prompt::show(request, window, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
         Self {
             dock,
             _skin: skin,

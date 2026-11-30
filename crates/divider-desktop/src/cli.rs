@@ -128,6 +128,25 @@ mod tests {
     }
 
     #[test]
+    fn remote_opens_one_host_and_combines_with_bench() {
+        let Ok(Command::Run(options)) = run(&["--remote", "vps"]) else {
+            panic!("expected a run");
+        };
+        assert_eq!(options.remote.as_deref(), Some("vps"));
+        let Ok(Command::Run(options)) = run(&["--bench", "--remote", "me@vps"]) else {
+            panic!("expected a run");
+        };
+        assert_eq!(options.remote.as_deref(), Some("me@vps"));
+        assert!(options.bench.is_some());
+        assert!(run(&["--remote"]).unwrap_err().contains("needs a value"));
+        assert!(
+            run(&["--remote", "a", "--remote", "b"])
+                .unwrap_err()
+                .contains("once")
+        );
+    }
+
+    #[test]
     fn replays_repeat_and_opaque_applies() {
         let Ok(Command::Run(options)) =
             run(&["--replay", "a.vt", "--opaque", "--replay", "b.cast"])
