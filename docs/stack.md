@@ -33,7 +33,7 @@ Globalnie (użytkownik): `impeccable`, `frontend-design`, `ui-ux-pro-max` (prac�
 | Obszar | Wybór | Wersja | Alternatywa / uwagi |
 |---|---|---|---|
 | Desktop UI | `gpui-kit` | 0.11.0 | zawiera GPUI (`gpui-pre`), komponenty, dock, edytor kodu; `gpui-shell` dla pluginów JS (M0 API, experimental) |
-| Emulacja terminala | `libghostty-vt` (uzaaft/libghostty-rs) | 0.2.2 | `ghostty-vt` 0.9.0+ghostty-vt.1.0.1 (z oficjalnego release'u libghostty 1.0); fallback `alacritty_terminal` 0.26 (Zed). **Do rozstrzygnięcia w M0**: build na Windows (Zig?) i czy API wystawia OSC 7501 |
+| Emulacja terminala | `ghostty-vt` (prabirshrestha/gpui-cn) | 0.9.0+ghostty-vt.1.0.1 | wybrany w rundzie 4: jedyny z udokumentowaną kompilacją Linux→Windows MSVC (prebuilt + lld); `continuation()` do reattach. Linux musl budowany z Ziga. Alternatywa `libghostty-vt` 0.2.2 (Zig + nagłówki MSVC, OSC 7501 niewydane) |
 | PTY | `portable-pty` | 0.9.0 | z WezTerm; ConPTY na Windows, Unix PTY gdzie indziej |
 | Async | `tokio` | 1.54.1 | — |
 | Lokalny IPC | `interprocess` | 2.4.10 | unix socket + Windows named pipes jednym API |
@@ -50,5 +50,6 @@ Globalnie (użytkownik): `impeccable`, `frontend-design`, `ui-ux-pro-max` (prac�
 | Błędy / logi | `anyhow`, `thiserror`, `tracing` | 1.0.105 / 2.0.21 / 0.1.44 | — |
 | Testy | `insta`, `cargo-nextest` | 1.49.0 | snapshoty TUI i protokołu |
 | Release | `cargo-dist` | 0.34.0 | instalatory + binarki musl/Windows/macOS |
+| Kompilacja krzyżowa | `cargo-xwin`, `cargo-zigbuild` + Zig ≥ 0.15.2 | — | Windows MSVC z VPS; statyczne binarki musl x86_64/aarch64. macOS z Linuksa — do sprawdzenia w specu 002 |
 | Licencje | `cargo-deny` | — | wymuszenie zgodności z Apache-2.0 |
 | OSC 7501 | własny parser | — | `osc7501` 0.1.0 to WIP z 12 pobraniami; najpierw sprawdzić, czy libghostty-vt już to parsuje |

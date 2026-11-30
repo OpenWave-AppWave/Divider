@@ -49,6 +49,22 @@ Stan: 2026-11-30. Kontekst i źródła: `docs/research.md`.
 | B4 | Skille | Dodane `rust-async-patterns`, `rust-testing` |
 | B5 | Ponytail | `full` |
 
+## Odpowiedzi właściciela (runda 4 — przed spec'ami M0)
+
+| # | Temat | Decyzja |
+|---|---|---|
+| 1 | Lokalne powłoki Windows | Też w 001, jako drugorzędny smoke test (poza bramką wydajności) |
+| 2 | Specyfikacja PC | Nie podana — progi zakładają 120 Hz, do uzupełnienia |
+| 3 | Shadery GPUI | Kompilacja przy starcie (`D3DCompile`, `d3dcompiler_47.dll`); cały build z VPS |
+| 4 | Silnik terminala | `ghostty-vt` 0.9 (gpui-cn) w GUI i w daemonie; vendoring, jeśli upstream stanie |
+| 5 | Bramka 001 | Stałe progi + nie gorzej niż 1.5× Windows Terminal (`cat` 100 MB) |
+| 6 | Emulator w daemonie | Od razu: snapshot ekranu przy ponownym podpięciu |
+| 7 | `KillUserProcesses=yes` | Bootstrap wykrywa i pyta o `loginctl enable-linger` |
+| 8 | Wersje daemona | Klient przynosi dokładnie swoją wersję (`~/.divider/bin/<wersja>-<sha>`) |
+| 9 | Hasło / 2FA | Klucze + ssh-agent; hasło tylko w pamięci, dopóki aplikacja działa |
+| 10 | Historia po podpięciu | Ekran + 10 000 linii |
+| 11 | Systemy serwerów w M0 | Linux (x86_64, aarch64) i macOS |
+
 ---
 
 ## ADR-001 — Serwer jest właścicielem workspace'u
@@ -56,13 +72,15 @@ Na każdym hoście działa `dividerd`: PTY, procesy agentów, pliki, git, worktr
 
 ## ADR-002 — Transport: systemowy OpenSSH, zero otwartych portów
 - Klient woła systemowe `ssh` (pełne `~/.ssh/config`, ssh-agent, ProxyJump, 2FA). **Jeden długo żyjący proces `ssh` na host** niesie cały zmultipleksowany protokół (terminale, pliki, port forwarding). Nie polegamy na `ControlMaster` — Win32-OpenSSH go nie obsługuje (PowerShell/Win32-OpenSSH#1328; ten sam błąd wywraca Hermes i XPipe na Windows), a jedno połączenie oznacza też jedno pytanie o hasło/2FA (por. opencode#51182: 4 prompty).
-- Bootstrap: `uname -m` → wgranie statycznej binarki (musl, x86_64/aarch64) do `~/.divider/bin/<wersja>/` → `divider proxy --stdio`. Proxy łączy stdio kanału SSH z unix socketem trwałego daemona (daemon odpięty przez `setsid`; opcjonalnie unit `systemd --user` + `loginctl enable-linger` dla startu po reboocie).
+- Bootstrap na tym samym połączeniu (bez scp, bo bez ControlMaster): `ssh -T host sh -s` ze skryptem na stdin → skrypt zgłasza `uname -sm` i zainstalowaną wersję/sha → klient w razie potrzeby wysyła binarkę strumieniem → `sha256` + `mv` atomowo do `~/.divider/bin/<wersja>-<sha>/` → `exec divider proxy --stdio`. Proxy łączy stdio z unix socketem daemona.
+- Daemon: double fork + `setsid`, ignoruje SIGHUP, `flock` na `~/.divider/run/daemon.lock`, socket `~/.divider/run/d.sock` (nie w `$XDG_RUNTIME_DIR` — logind czyści go przy wylogowaniu). `systemd-run --user` tylko gdy linger jest włączony (bez lingera user manager ginie ~10 s po ostatniej sesji). Gdy `KillUserProcesses=yes` i brak lingera — pytamy o `loginctl enable-linger`.
+- Windows: `ssh.exe` z rurami stdio; hasło/2FA/klucz hosta przez `SSH_ASKPASS` + `SSH_ASKPASS_REQUIRE=force` wskazujące na Dividera (wzorzec Zed). Keepalive: `ServerAliveInterval=15` + ping aplikacyjny.
 - Sesja SSH umiera → umiera tylko proxy, daemon i agenci żyją dalej.
 - Port forwarding idzie przez nasz protokół (daemon łączy się z `localhost:<port>` na serwerze, klient nasłuchuje lokalnie), a nie przez `ssh -L`, więc nie wymaga nowych połączeń SSH.
 
 ## ADR-003 — Protokół
-- JSON-RPC 2.0 w ramkach z prefiksem długości; schemat w crate `divider-proto` (Rust jako źródło prawdy, generowane `.d.ts` dla pluginów).
-- Dane PTY jako osobne binarne strumienie z numerami sekwencji → resume po zerwaniu bez dziur i duplikatów.
+- Ramki binarne z prefiksem długości: `u32 len | u8 kind | u32 channel | payload`; rodzaje: kontrola (JSON-RPC 2.0), wyjście PTY (`u64 seq` + bajty), wejście, ack/kredyt, ping. Schemat w crate `divider-proto` (Rust jako źródło prawdy, generowane `.d.ts` dla pluginów).
+- Wyjście PTY numerowane (`seq` = licznik bajtów) + bufor pierścieniowy; po zerwaniu klient podaje ostatni `seq` i dostaje brakujące bajty albo — gdy wypadły z bufora — snapshot ekranu z emulatora, oznaczony `seq`. Czytnik PTY nigdy nie czeka na klienta (okno kredytu na subskrybenta).
 - Skalowanie na wiele agentów: klient subskrybuje pełny output tylko widocznych terminali; reszta wysyła wyłącznie status (OSC 7501) i metadane. Stan ekranu po reattach odtwarza serwerowy `libghostty-vt`, nie replay całego logu.
 - Wersjonowanie: klient przynosi pasującą wersję daemona; daemon z nowszą wersją przejmuje PTY starego (przekazanie fd przez `SCM_RIGHTS`), więc aktualizacja nie zabija agentów. Do zrobienia w późniejszym milestone, ale protokół musi to od początku przewidywać.
 
