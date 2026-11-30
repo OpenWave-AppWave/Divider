@@ -16,7 +16,7 @@
 //!   [`LocalPty`] is the byte source for a local shell (ConPTY on Windows).
 //!
 //! Divider changes against gpui-cn: GPUI-free channels (`smol`), the gpui-cn theme replaced
-//! by the Pryzmat look (`crate::ui::theme`), PuTTY-style mouse clipboard
+//! by the Obserwatorium look (`crate::ui::theme`), PuTTY-style mouse clipboard
 //! ([`clipboard::MouseRoute`]), a fixed-grid option for the benchmark, and a screen digest
 //! for deterministic replay checks.
 
