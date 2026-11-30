@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use divider_proto::rpc::{Message, Resume, SessionState};
@@ -14,14 +15,24 @@ const COLS: u16 = 80;
 const ROWS: u16 = 24;
 
 fn spawn(id: u64, command: &[&str]) -> Session {
-    Session::spawn(Spawn {
-        id,
-        name: id.to_string(),
-        command: command.iter().map(|s| s.to_string()).collect(),
-        cwd: None,
-        cols: COLS,
-        rows: ROWS,
-    })
+    spawn_with(id, command, Vec::new(), Arc::new(Hub::default()))
+}
+
+fn spawn_with(id: u64, command: &[&str], env: Vec<(String, String)>, hub: Arc<Hub>) -> Session {
+    hub.add(id);
+    Session::spawn(
+        Spawn {
+            id,
+            name: id.to_string(),
+            command: command.iter().map(|s| s.to_string()).collect(),
+            cwd: None,
+            cols: COLS,
+            rows: ROWS,
+            env,
+            exec: None,
+        },
+        hub,
+    )
     .expect("spawn")
 }
 
@@ -542,3 +553,5 @@ fn sessions_get_the_login_umask() {
     assert!(c.text().contains(&want), "{}", c.text());
     s.send(Cmd::Kill);
 }
+
+mod status;

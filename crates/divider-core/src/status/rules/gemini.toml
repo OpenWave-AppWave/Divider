@@ -1,0 +1,24 @@
+# Gemini CLI: inferred status (it sends no OSC 7501 yet, gemini-cli#29710).
+# Strings adapted from herdr's Apache-2.0 manifest (src/detect/manifests/gemini.toml,
+# version 2026.06.10.1); matching is case-insensitive. Override by copying this file to
+# ~/.config/divider/agent-detection/gemini.toml.
+agent = "gemini"
+processes = ["gemini", "gemini-cli"]
+
+[[rule]]
+state = "blocked"
+kind = "permission"
+any = [
+  { contains = ["│ apply this change"] },
+  { contains = ["│ allow execution"] },
+  { contains = ["yes"], any = [
+    { contains = ["waiting for user confirmation"] },
+    { contains = ["│ do you want to proceed"] },
+    { contains = ["do you want to proceed?"] },
+  ] },
+  { contains = ["● 1. yes, allow"] },
+]
+
+[[rule]]
+state = "working"
+contains = ["esc to cancel"]

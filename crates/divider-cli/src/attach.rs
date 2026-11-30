@@ -23,6 +23,8 @@ pub enum Ended {
 pub async fn run(client: &Client, session: &str, input: &Input) -> Result<Ended, Error> {
     let (cols, rows) = term::size();
     let mut attachment = client.attach(session, cols, rows).await?;
+    // The owner is looking at it: a finished agent counts as seen.
+    attachment.set_focused(true);
     let ended = {
         let _raw = RawMode::enable();
         let mut filter = DetachFilter::default();
