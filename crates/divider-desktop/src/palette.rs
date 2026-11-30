@@ -636,9 +636,10 @@ mod themes {
             }
         }
         // The Windows Terminal file is valid JSON with both schemes.
-        let wt: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(root.join("windows-terminal.json")).unwrap())
-                .unwrap();
+        let wt: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(root.join("windows-terminal.json")).unwrap(),
+        )
+        .unwrap();
         assert_eq!(wt.as_array().map(Vec::len), Some(2));
         assert_eq!(wt[0]["background"], "#0F1526");
     }

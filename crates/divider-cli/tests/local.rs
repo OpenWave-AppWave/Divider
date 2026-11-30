@@ -10,6 +10,9 @@
 mod common;
 #[cfg(unix)]
 mod sshd;
+#[cfg(unix)]
+#[path = "local/tui.rs"]
+mod tui_suite;
 
 #[cfg(not(unix))]
 fn main() {}
@@ -105,6 +108,17 @@ mod suite {
                 Box::pin(agent_helpers_and_reports()),
             ),
             ("agent_skill", false, Box::pin(agent_skill())),
+            (
+                "tui_workspace_survives_quit",
+                false,
+                Box::pin(tui(TuiTest::Workspace)),
+            ),
+            ("tui_typing_latency", true, Box::pin(tui(TuiTest::Latency))),
+            (
+                "tui_cpu_20_sessions_6_panes",
+                true,
+                Box::pin(tui(TuiTest::Cpu)),
+            ),
             (
                 "local_reattach_is_exact_100_cycles",
                 true,
@@ -738,6 +752,27 @@ printf '%s\n' "$1"
             err.to_string().contains("There is no distribution"),
             "{err}"
         );
+    }
+
+    enum TuiTest {
+        Workspace,
+        Latency,
+        Cpu,
+    }
+
+    /// Spec 005: `divider tui` against a fresh local daemon.
+    async fn tui(test: TuiTest) {
+        use super::tui_suite as t;
+        reset_home();
+        let ctx = || t::Ctx {
+            hosts: env().hosts.clone(),
+        };
+        match test {
+            TuiTest::Workspace => t::workspace_survives_quit(ctx()).await,
+            TuiTest::Latency => t::typing_latency(ctx()).await,
+            TuiTest::Cpu => t::cpu_20_sessions_6_panes(ctx()).await,
+        }
+        reset_home();
     }
 
     fn agent_ctx() -> super::agent_suite::Ctx {

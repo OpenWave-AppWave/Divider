@@ -710,6 +710,42 @@ mod tests {
     }
 
     #[test]
+    fn every_host_command_takes_host_flag_or_positional() {
+        let lines = [
+            "divider list --host vps",
+            "divider list vps",
+            "divider connect --host wsl:Ubuntu",
+            "divider new --host vps -d --name x -- sleep 9",
+            "divider attach --host vps api",
+            "divider attach vps api",
+            "divider detach --host vps api",
+            "divider rename --host vps api web",
+            "divider kill --host vps api",
+            "divider status --host vps",
+            "divider status --host vps 3 --json",
+            "divider tui",
+            "divider tui --host vps --prefix ctrl+a",
+            "divider -F cfg tui --host local",
+        ];
+        for line in lines {
+            if let Err(e) = Cli::try_parse_from(words(line)) {
+                panic!("{line}: {e}");
+            }
+        }
+        let Some(Command::Attach { args, host_flag }) =
+            Cli::try_parse_from(words("divider attach --host vps api"))
+                .unwrap()
+                .command
+        else {
+            panic!()
+        };
+        assert_eq!(
+            (args, host_flag.host),
+            (vec!["api".to_string()], Some("vps".into()))
+        );
+    }
+
+    #[test]
     fn words_split_like_sh() {
         assert_eq!(
             words(r#"divider send a "x y" 'z w' b\ c  # note"#),

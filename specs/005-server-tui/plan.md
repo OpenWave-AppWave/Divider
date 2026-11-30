@@ -129,7 +129,7 @@ crates/
 │   ├── src/tui/theme.rs              # tokens, marks, truecolor / 256 fallback
 │   ├── src/tui/config.rs             # tui.toml
 │   ├── src/tui/snapshots/            # insta snapshots
-│   └── tests/tui.rs                  # end to end in a pty; SC-001/SC-002 measurements (ignored)
+│   └── tests/local/tui.rs            # end to end in a pty; SC-001/SC-002 measurements (ignored)
 └── divider-desktop/src/palette.rs    # + test: assets/themes match the palette (no UI change)
 assets/themes/                        # Windows Terminal, Ghostty, WezTerm schemes (night, dawn) + README
 ```

@@ -208,3 +208,39 @@ spec 002 (client, attach, resume), 003 (status feed, focus/seen), 004 (CLI conve
 ## Decisions taken during implementation
 
 (Owner reachable only through the integrator; conservative choices, listed for review.)
+
+1. **Opening a session** switches to the session's own space and shows it in that space's focused
+   pane (a new tab when the space has none); a session already visible is jumped to, so each
+   session appears in at most one pane (contracts/tui.md).
+2. **Default host** of `divider tui` outside a session is `local` (the server's own daemon, US1);
+   inside a session it is that session's daemon.
+3. **Session names**: sessions the TUI creates are unnamed; the TUI shows the program (`shell`
+   for the login shell, the command line for `sh -c`) instead of the numeric id.
+4. **New command tab** runs `sh -c <line>` on the host (pipes and quotes work; Unix hosts only, as
+   are all hosts today).
+5. **Releases are not forwarded**: the TUI asks the host terminal only for kitty "disambiguate";
+   panes still get kitty/modifyOtherKeys/legacy encodings as they request, but no key releases.
+6. **Shift+Enter** sends `\n` to programs without kitty keyboard flags, as the desktop does.
+7. **Width mismatches** (libghostty vs `unicode-width`) draw `?`/space stand-ins so borders never
+   shift.
+8. **Session list** is refreshed every 2 s (status is live): the status feed has no create/rename
+   events and adding one was not worth a protocol change.
+9. **Frame pacing**: output-driven frames at most every 16 ms, 4 ms for 100 ms after a key press;
+   every frame is wrapped in synchronized output (mode 2026) against tearing.
+10. **Theme**: `theme = auto` picks dawn only when `COLORFGBG` says the background is light; the
+    TUI cannot read the host terminal's background otherwise.
+11. **Tests**: end-to-end TUI tests live in `tests/local.rs` (`tui_*`, sharing its private-HOME
+    harness, file `tests/local/tui.rs`) and `tests/e2e.rs` (`tui_over_ssh`); App-level tests
+    against an in-process daemon live in `src/tui/app.rs` (`live`), snapshots in
+    `src/tui/view/snapshots`.
+12. **Layout key** `tui`; last writer wins when two TUIs share a host.
+
+## Measurements (VPS, aarch64, release build, 2026-11-30)
+
+- SC-001 on the host (`--host local`): typing echo median 6.0 ms, p95 6.5 ms (50 keys, `cat` in a
+  pane, measured from the key written to the TUI's pty until the echo is on its screen).
+- SC-001 over SSH (`--host` through the throwaway sshd on localhost): median 5.6 ms, p95 6.8 ms;
+  link round trip (`session.list`) 0.7 ms — so the TUI adds well under 10 ms to the round trip.
+- SC-002: 20 sessions, 6 visible panes printing 50 lines/s each, 200×50 terminal: 13.2 % of one
+  core over 10 s (debug build: 44 %).
+- SC-004: sidebar shows `blocked` < 200 ms after another subscriber got the event (App test).

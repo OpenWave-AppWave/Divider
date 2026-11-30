@@ -1110,3 +1110,53 @@ async fn hooks_report_and_leave_owner_files_alone() {
     let entries = std::fs::read_dir(home.dir.join(".claude")).unwrap().count();
     assert_eq!(entries, 1, "nothing was added next to the owner's settings");
 }
+
+/// Spec 005 FR-001 over SSH: `divider tui --host <alias>` installs, shows a
+/// live pane, quits leaving it running; prints the SC-001 numbers against
+/// the link's round trip.
+#[tokio::test(flavor = "multi_thread")]
+async fn tui_over_ssh() {
+    use std::ffi::OsStr;
+    let mut sshd = Sshd::start();
+    let home = sshd.home("tui", &[], "", true);
+    let client = connect(&sshd, &home).await;
+    let hosts = sshd.dir.join("hosts");
+    let args: [&OsStr; 7] = [
+        "-F".as_ref(),
+        sshd.ssh_config.as_os_str(),
+        "--host-binaries".as_ref(),
+        hosts.as_os_str(),
+        "tui".as_ref(),
+        "--host".as_ref(),
+        home.alias.as_ref(),
+    ];
+    let mut t = common::TuiPty::spawn(&args, 120, 30);
+    t.wait_text("No sessions yet");
+    t.send(b"\x02C");
+    t.wait_text("Run command");
+    t.send(b"cat\r");
+    t.wait_for("cat running", |s| {
+        s.lines().nth(1).is_some_and(|l| l.contains("cat"))
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    let base = t.screen().matches('z').count();
+    let samples: Vec<f64> = (1..=40).map(|i| t.echo_ms(b'z', base + i)).collect();
+    let (median, p95) = common::median_p95(samples[10..].to_vec());
+    let mut rtts = Vec::new();
+    for _ in 0..20 {
+        let started = Instant::now();
+        client.list_sessions().await.unwrap();
+        rtts.push(started.elapsed().as_secs_f64() * 1000.0);
+    }
+    let (rtt, _) = common::median_p95(rtts);
+    println!(
+        "SC-001 over ssh: typing echo median {median:.1} ms, p95 {p95:.1} ms; \
+         link round trip (session.list) {rtt:.1} ms"
+    );
+    t.send(b"\x02q");
+    assert!(t.wait_exit(), "quit exits 0");
+    let list = client.list_sessions().await.unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].state, SessionState::Running);
+    assert!(p95 < 100.0, "p95 {p95:.1} ms");
+}

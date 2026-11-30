@@ -1,5 +1,7 @@
 # Tasks: Divider TUI (server and over SSH)
 
+**Status (2026-11-30)**: T001–T030 implemented; verification and artifacts per the final report. Checkboxes are left as the plan.
+
 **Input**: `specs/005-server-tui/` — plan.md, spec.md, research.md, data-model.md, contracts/,
 quickstart.md. **Tests**: required (constitution V: persistence, parsers, input encoding, UI by
 `insta` snapshots).

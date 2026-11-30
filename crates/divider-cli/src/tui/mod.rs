@@ -133,9 +133,19 @@ pub async fn run(opts: Options) -> Result<ExitCode, Error> {
             break Ok(());
         }
         if app.needs_draw && last_frame.elapsed() >= gap {
+            // One frame is one update on terminals that support mode 2026
+            // (no tearing); others ignore the sequences.
+            let _ = crossterm::queue!(
+                terminal.backend_mut(),
+                crossterm::terminal::BeginSynchronizedUpdate
+            );
             if let Err(e) = terminal.draw(|f| app.draw(f)) {
                 break Err(Error::Io(e));
             }
+            let _ = crossterm::execute!(
+                terminal.backend_mut(),
+                crossterm::terminal::EndSynchronizedUpdate
+            );
             if !app.out.is_empty() {
                 let out = terminal.backend_mut();
                 let _ = out.write_all(&std::mem::take(&mut app.out));
