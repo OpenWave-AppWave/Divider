@@ -84,12 +84,18 @@ impl Scanner {
         let len = data.len();
         while i < len {
             match self.state {
-                State::Ground => match memchr::memchr(ESC, &data[i..]) {
-                    None => i = len,
-                    Some(at) => {
-                        i += at + 1;
+                State::Ground => match skip_ground(data, i) {
+                    (at, csi_open) if at == len => {
+                        i = len;
+                        if csi_open {
+                            self.state = State::Csi;
+                        }
+                    }
+                    (at, csi_open) => {
+                        i = at + 1;
                         self.state = State::Esc;
-                        self.start = Some(i - 1);
+                        // An ESC that aborts a CSI did not start in ground.
+                        self.start = (!csi_open).then_some(at);
                     }
                 },
                 State::Esc => {
@@ -265,6 +271,53 @@ impl Scanner {
     }
 }
 
+/// Ground state's fast path over text and CSI sequences (the bulk of
+/// terminal output). Returns the next `ESC` the state machine must see (one
+/// not followed by `[`), or `data.len()`, and whether a CSI begun before it
+/// is still open there. The CSI's bytes are only looked at in that case:
+/// inside a CSI only `ESC`, CAN, SUB and a final byte matter, and an `ESC`
+/// starts a new escape whatever the CSI did, so this gives the same result
+/// as stepping through every byte.
+fn skip_ground(data: &[u8], from: usize) -> (usize, bool) {
+    let at = next_non_csi_esc(data, from);
+    // Every `ESC` before `at` starts a CSI; only the last one may be open.
+    let open =
+        memchr::memrchr(ESC, &data[from..at]).is_some_and(|q| csi_open(&data[from + q + 2..at]));
+    (at, open)
+}
+
+/// The first `ESC` from `i` on that is not followed by `[`, or `data.len()`.
+/// Colourful output has an `ESC` every ~10 bytes, too dense for a `memchr`
+/// call or a branch each, so eight bytes are tested at a time (SWAR), the
+/// byte after each against `[` in the same step.
+fn next_non_csi_esc(data: &[u8], mut i: usize) -> usize {
+    const LOW7: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+    // Bit 7 of each byte set where that byte of `t` is zero (exact).
+    let zero = |t: u64| !(((t & LOW7).wrapping_add(LOW7)) | t) & !LOW7;
+    let word = |at: usize| u64::from_le_bytes(data[at..at + 8].try_into().expect("8 bytes"));
+    while i + 9 <= data.len() {
+        let hit =
+            zero(word(i) ^ 0x1b1b_1b1b_1b1b_1b1b) & !zero(word(i + 1) ^ 0x5b5b_5b5b_5b5b_5b5b);
+        if hit != 0 {
+            return i + (hit.trailing_zeros() / 8) as usize;
+        }
+        i += 8;
+    }
+    while i < data.len() {
+        if data[i] == ESC && data.get(i + 1) != Some(&b'[') {
+            return i;
+        }
+        i += 1;
+    }
+    data.len()
+}
+
+/// A CSI whose bytes after `ESC [` are `rest` has not ended (no final byte,
+/// CAN or SUB; C0 controls execute inside it).
+fn csi_open(rest: &[u8]) -> bool {
+    !rest.iter().any(|&b| matches!(b, 0x40..=0x7e | CAN | SUB))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -404,5 +457,62 @@ mod tests {
         }
         assert!(s.osc.capacity() <= 2 * MAX_SEQUENCE, "{}", s.osc.capacity());
         assert!(ev.is_empty());
+    }
+
+    /// The fast path over text and CSIs gives what stepping through every
+    /// byte gives: random streams of sequence fragments (complete, cut off,
+    /// aborted by ESC, CAN, probes after them), fed whole, one byte at a
+    /// time (the state machine alone) and in random cuts.
+    #[test]
+    fn fast_path_matches_byte_by_byte() {
+        const PIECES: [&[u8]; 24] = [
+            b"text ",
+            b"\xe2\x94\x80wide\xe4\xb8\xad",
+            b"\x1b[38;5;196m",
+            b"\x1b[0m",
+            b"\x1b[",
+            b"\x1b[1;2",
+            b"\x1b[?2004h",
+            b"\x1b[1\x07x",
+            b"\x1b[3\x18",
+            b"\x1b[5\x1a",
+            b"\x1b]7501;?\x07",
+            b"\x1b]7501;?\x1b\\",
+            b"\x1b]7501;state=working\x07",
+            b"\x1b]133;A\x07",
+            b"\x1b]0;title\x1b\\",
+            b"\x1bP1$r\x1b\\",
+            b"\x1b_G\x1b[1m\x1b\\",
+            b"\x1bc",
+            b"\x1b(B",
+            b"\x1b\x1b",
+            b"\x1b",
+            b"[",
+            b"\x07\r\n",
+            b"\x1b[c",
+        ];
+        let mut rng = crate::testkit::Rng::new(7501);
+        for _ in 0..300 {
+            let mut stream = Vec::new();
+            for _ in 0..rng.below(80) {
+                stream.extend_from_slice(PIECES[rng.below(PIECES.len() as u64) as usize]);
+            }
+            let whole = run(&[&stream]);
+            let bytes: Vec<&[u8]> = stream.chunks(1).collect();
+            assert_eq!(
+                run(&bytes),
+                whole,
+                "byte by byte: {:?}",
+                stream.escape_ascii()
+            );
+            let mut cuts = Vec::new();
+            let mut at = 0;
+            while at < stream.len() {
+                let n = (rng.below(24) as usize + 1).min(stream.len() - at);
+                cuts.push(&stream[at..at + n]);
+                at += n;
+            }
+            assert_eq!(run(&cuts), whole, "cuts: {:?}", stream.escape_ascii());
+        }
     }
 }

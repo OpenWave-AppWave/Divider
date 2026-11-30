@@ -535,7 +535,8 @@ fn status_get_returns_summary_and_records() {
 /// SC-006: the scanner next to the emulator on the same bytes. A
 /// measurement: run in release mode (`cargo test --release -p divider-core
 /// scanner_is_cheap -- --ignored --nocapture`); debug builds leave only the
-/// scanner unoptimised.
+/// scanner unoptimised. Chunks are copied before timing (the PTY reader
+/// allocates each one in the daemon too); best of five runs each.
 #[test]
 #[ignore = "measurement: run with --release"]
 fn scanner_is_cheap_next_to_the_emulator() {
@@ -546,21 +547,26 @@ fn scanner_is_cheap_next_to_the_emulator() {
             1,
         ));
     }
-    let t = Instant::now();
-    let mut scanner = crate::status::scan::Scanner::default();
-    let mut events = Vec::new();
-    for chunk in data.chunks(64 * 1024) {
-        let mut c = chunk.to_vec();
-        scanner.feed(&mut c, true, &mut events);
-        events.clear();
-    }
-    let scan = t.elapsed();
-    let mut term = new_terminal(COLS, ROWS).unwrap();
-    let t = Instant::now();
-    for chunk in data.chunks(64 * 1024) {
-        term.vt_write(chunk);
-    }
-    let emulate = t.elapsed();
+    let best = |run: &mut dyn FnMut() -> Duration| (0..5).map(|_| run()).min().unwrap();
+    let scan = best(&mut || {
+        let mut chunks: Vec<Vec<u8>> = data.chunks(64 * 1024).map(<[u8]>::to_vec).collect();
+        let mut scanner = crate::status::scan::Scanner::default();
+        let mut events = Vec::new();
+        let t = Instant::now();
+        for c in &mut chunks {
+            scanner.feed(c, true, &mut events);
+            events.clear();
+        }
+        t.elapsed()
+    });
+    let emulate = best(&mut || {
+        let mut term = new_terminal(COLS, ROWS).unwrap();
+        let t = Instant::now();
+        for chunk in data.chunks(64 * 1024) {
+            term.vt_write(chunk);
+        }
+        t.elapsed()
+    });
     let mb = data.len() as f64 / 1e6;
     println!(
         "{mb:.1} MB: scanner {:.0} MB/s, emulator {:.0} MB/s, scanner/emulator {:.1} %",
@@ -568,8 +574,9 @@ fn scanner_is_cheap_next_to_the_emulator() {
         mb / emulate.as_secs_f64(),
         100.0 * scan.as_secs_f64() / emulate.as_secs_f64()
     );
+    // SC-006: under 5 % of the emulator's time.
     assert!(
-        scan < emulate / 2,
+        scan * 20 < emulate,
         "scanner {scan:?} vs emulator {emulate:?}"
     );
 }

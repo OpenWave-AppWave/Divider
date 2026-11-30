@@ -107,6 +107,28 @@ Inputs: `docs/research-m1.md` (OSC 7501 rev 0.4, probe/DA1, hooks, herdr manifes
   `scanner_is_cheap_next_to_the_emulator`, release-mode numbers in "Measurements"); status
   publishing coalesced to ≥ 50 ms per session; screen rules debounced to 250 ms after output.
 
+### Measurements (SC-006)
+
+`cargo test --release -p divider-core --lib scanner_is_cheap -- --ignored --nocapture`, this VPS
+(Neoverse-N1, 2.0 GHz), the three test workloads with probes (11.2 MB, ~1.03 M `ESC`, one every
+~11 bytes: almost all CSIs):
+
+| Code | Scanner | Emulator | Scanner / emulator |
+|---|---|---|---|
+| Before, as first measured (chunk copy timed, one run) | 581 MB/s | 84 MB/s | 14.5 % |
+| Before, current benchmark (chunk copy outside the timer, best of 5) | 611 MB/s | 87 MB/s | 14.3 % |
+| After, current benchmark (two runs) | 2,500–2,650 MB/s | 85–87 MB/s | 3.3–3.4 % |
+
+At 100 MB/s of session output the scanner now takes ~4 % of one core (100 / 2,500), and 3.4 % of
+what the emulator spends on the same bytes. The fast path (`skip_ground` in `status/scan.rs`)
+tests eight bytes at a time (SWAR) for an `ESC` not followed by `[`, skipping text and CSIs
+without looking at them; a CSI's bytes are checked only when the next non-CSI `ESC` (or the end of
+the buffer) needs to know whether it is still open. Behaviour is unchanged: the existing scanner
+tests pass, and `fast_path_matches_byte_by_byte` compares whole-buffer, byte-at-a-time (state
+machine only) and random-cut feeding on 300 random streams of complete, cut-off and aborted
+sequences. The benchmark copies chunks before timing because the PTY reader allocates each chunk
+in the daemon anyway.
+
 ## R9 — Claude Code hooks (FR-007, US3)
 
 - **Decision**: per daemon instance, write `claude-settings.json` (hooks only) and a POSIX `claude`
