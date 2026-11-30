@@ -1,0 +1,470 @@
+//! Remote byte source (FR-007a): a session on a host's `dividerd`, reached through spec 002's
+//! `divider-client` over the system `ssh` (contracts/client-api.md).
+//!
+//! `RemoteSource::start` attaches on the shared client runtime: it connects (one `Client` per
+//! host, shared by every pane on it — ADR-002), creates a session at the pane's grid, attaches,
+//! and pumps attachment events into the engine. A `Snapshot` starts with RIS + erase
+//! scrollback (spec 002 `vt.rs`), so feeding it resets the terminal; `Output` is fed as is.
+//! Input and resizes go back through the attachment. Closing the pane detaches: the session
+//! keeps running on the host (constitution I).
+
+use std::collections::HashMap;
+use std::io;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
+
+use divider_client::{
+    AttachEvent, Client, ConnectOptions, ConnectionState, CreateParams, Prompter,
+};
+use tokio::sync::mpsc;
+
+use crate::terminal::{ByteHandle, ByteSink, ByteSource, ExitStatus, Viewport};
+
+/// The client runtime: one background thread driving a current-thread tokio runtime, so the
+/// GPUI main thread never blocks on network I/O.
+static RUNTIME: LazyLock<tokio::runtime::Handle> = LazyLock::new(|| {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let handle = runtime.handle().clone();
+    std::thread::Builder::new()
+        .name("divider-client".into())
+        .spawn(move || runtime.block_on(std::future::pending::<()>()))
+        .expect("client runtime thread");
+    handle
+});
+
+/// The shared client runtime.
+pub fn runtime() -> &'static tokio::runtime::Handle {
+    &RUNTIME
+}
+
+/// What the pane shows about its connection (DESIGN.md: amber = needs attention, red = error).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RemoteStatus {
+    Connecting,
+    Connected,
+    Reconnecting { attempt: u32, error: String },
+    Disconnected { error: String },
+    Detached,
+}
+
+/// Tone of a status label.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tone {
+    Muted,
+    Amber,
+    Red,
+}
+
+impl RemoteStatus {
+    /// The pill text and tone; `None` when there is nothing to say (connected).
+    #[must_use]
+    pub fn label(&self) -> Option<(String, Tone)> {
+        match self {
+            Self::Connecting => Some(("Connecting…".into(), Tone::Muted)),
+            Self::Connected => None,
+            Self::Reconnecting { attempt, error } => {
+                Some((format!("Reconnecting ({attempt})… {error}"), Tone::Amber))
+            }
+            Self::Disconnected { error } => Some((format!("Disconnected: {error}"), Tone::Red)),
+            Self::Detached => Some(("Detached".into(), Tone::Muted)),
+        }
+    }
+
+    fn from_connection(state: &ConnectionState) -> Self {
+        match state {
+            ConnectionState::Connecting => Self::Connecting,
+            ConnectionState::Connected => Self::Connected,
+            ConnectionState::Reconnecting { attempt, error } => Self::Reconnecting {
+                attempt: *attempt,
+                error: error.clone(),
+            },
+            ConnectionState::Disconnected { error } => Self::Disconnected {
+                error: error.clone(),
+            },
+        }
+    }
+}
+
+/// Keystroke echo probes for SC-003: a token registered before it is typed, and the time its
+/// echo first appears in the output stream (before rendering).
+#[derive(Default)]
+pub struct EchoProbes {
+    pending: Vec<(Vec<u8>, Instant)>,
+    /// Measured latencies.
+    pub done: Vec<Duration>,
+    /// Bytes kept from the previous chunk so a token split across chunks is found.
+    tail: Vec<u8>,
+}
+
+impl EchoProbes {
+    /// Registers `token`, typed now.
+    pub fn expect(&mut self, token: &[u8]) {
+        self.pending.push((token.to_vec(), Instant::now()));
+    }
+
+    /// Scans output for pending tokens.
+    pub fn observe(&mut self, bytes: &[u8]) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let mut window = std::mem::take(&mut self.tail);
+        window.extend_from_slice(bytes);
+        let now = Instant::now();
+        self.pending.retain(|(token, sent)| {
+            let found = window.windows(token.len()).any(|w| w == token.as_slice());
+            if found {
+                self.done.push(now.duration_since(*sent));
+            }
+            !found
+        });
+        let keep = self.pending.iter().map(|(t, _)| t.len()).max().unwrap_or(0);
+        self.tail = window[window.len().saturating_sub(keep)..].to_vec();
+    }
+
+    /// Tokens still waiting for their echo.
+    #[must_use]
+    pub fn outstanding(&self) -> usize {
+        self.pending.len()
+    }
+}
+
+/// Clients by host, shared by panes (one `ssh` per host).
+static CLIENTS: LazyLock<Mutex<HashMap<String, Client>>> = LazyLock::new(Mutex::default);
+
+fn clients() -> &'static Mutex<HashMap<String, Client>> {
+    &CLIENTS
+}
+
+async fn client_for(host: &str, prompter: Prompter) -> Result<Client, divider_client::Error> {
+    let existing = clients().lock().ok().and_then(|map| map.get(host).cloned());
+    if let Some(client) = existing
+        && !matches!(
+            *client.state().borrow(),
+            ConnectionState::Disconnected { .. }
+        )
+    {
+        return Ok(client);
+    }
+    let client = Client::connect(ConnectOptions::new(host), prompter).await?;
+    if let Ok(mut map) = clients().lock() {
+        map.insert(host.to_owned(), client.clone());
+    }
+    Ok(client)
+}
+
+enum Command {
+    Input(Vec<u8>),
+    Resize(u16, u16),
+    Close,
+}
+
+/// A [`ByteSource`] for a new session on `host`.
+pub struct RemoteSource {
+    host: String,
+    command: Vec<String>,
+    prompter: Prompter,
+    status: smol::channel::Sender<RemoteStatus>,
+    probes: Option<Arc<Mutex<EchoProbes>>>,
+    kill_on_close: bool,
+}
+
+impl RemoteSource {
+    /// A source for a login shell on `host`; status changes go to `status`.
+    #[must_use]
+    pub fn new(
+        host: impl Into<String>,
+        prompter: Prompter,
+        status: smol::channel::Sender<RemoteStatus>,
+    ) -> Self {
+        Self {
+            host: host.into(),
+            command: Vec::new(),
+            prompter,
+            status,
+            probes: None,
+            kill_on_close: false,
+        }
+    }
+
+    /// Runs `command` instead of the login shell.
+    #[must_use]
+    pub fn with_command(mut self, command: Vec<String>) -> Self {
+        self.command = command;
+        self
+    }
+
+    /// Watches the output for echo probes (benchmark SC-003).
+    #[must_use]
+    pub fn with_probes(mut self, probes: Arc<Mutex<EchoProbes>>) -> Self {
+        self.probes = Some(probes);
+        self
+    }
+
+    /// Kills the session when the pane closes instead of detaching (benchmark sessions only;
+    /// a user's session always survives its pane).
+    #[must_use]
+    pub fn kill_on_close(mut self) -> Self {
+        self.kill_on_close = true;
+        self
+    }
+}
+
+struct Shared {
+    exit: Mutex<Option<ExitStatus>>,
+}
+
+struct RemoteHandle {
+    commands: mpsc::UnboundedSender<Command>,
+    shared: Arc<Shared>,
+}
+
+impl ByteSource for RemoteSource {
+    fn start(
+        self: Box<Self>,
+        sink: ByteSink,
+        viewport: Viewport,
+    ) -> io::Result<Box<dyn ByteHandle>> {
+        let (commands, receiver) = mpsc::unbounded_channel();
+        let shared = Arc::new(Shared {
+            exit: Mutex::new(None),
+        });
+        runtime().spawn(pump(*self, sink, viewport, receiver, shared.clone()));
+        Ok(Box::new(RemoteHandle { commands, shared }))
+    }
+}
+
+async fn pump(
+    source: RemoteSource,
+    sink: ByteSink,
+    viewport: Viewport,
+    mut commands: mpsc::UnboundedReceiver<Command>,
+    shared: Arc<Shared>,
+) {
+    let status = source.status.clone();
+    let finish = |exit: ExitStatus, last: RemoteStatus| {
+        if let Ok(mut slot) = shared.exit.lock() {
+            slot.get_or_insert(exit);
+        }
+        let _ = status.try_send(last);
+        sink.finished();
+    };
+    let _ = status.try_send(RemoteStatus::Connecting);
+    let client = match client_for(&source.host, source.prompter.clone()).await {
+        Ok(client) => client,
+        Err(error) => {
+            let error = error.to_string();
+            finish(
+                ExitStatus::new(None, Some("connection failed")),
+                RemoteStatus::Disconnected { error },
+            );
+            return;
+        }
+    };
+    let (cols, rows) = (viewport.columns(), viewport.rows());
+    let attached = async {
+        let session = client
+            .create_session(CreateParams {
+                name: None,
+                command: source.command.clone(),
+                cwd: None,
+                cols,
+                rows,
+            })
+            .await?;
+        client.attach(&session.id.to_string(), cols, rows).await
+    }
+    .await;
+    let mut attachment = match attached {
+        Ok(attachment) => attachment,
+        Err(error) => {
+            finish(
+                ExitStatus::new(None, Some("attach failed")),
+                RemoteStatus::Disconnected {
+                    error: error.to_string(),
+                },
+            );
+            return;
+        }
+    };
+    let mut state = client.state();
+    let _ = status.try_send(RemoteStatus::from_connection(&state.borrow_and_update()));
+    loop {
+        tokio::select! {
+            event = attachment.next() => {
+                let Some(event) = event else {
+                    finish(ExitStatus::new(None, Some("client closed")), RemoteStatus::Detached);
+                    return;
+                };
+                match event {
+                    AttachEvent::Snapshot { bytes, .. } | AttachEvent::Output { bytes, .. } => {
+                        if let Some(probes) = &source.probes
+                            && let Ok(mut probes) = probes.lock()
+                        {
+                            probes.observe(&bytes);
+                        }
+                        // Backpressure: wait (off the runtime thread) while the parser is
+                        // a megabyte behind; not calling `next()` meanwhile stops the daemon's
+                        // credit for this attachment only.
+                        let room = sink.clone();
+                        if !tokio::task::spawn_blocking(move || room.wait_for_room()).await.unwrap_or(false)
+                            || !sink.write(&bytes)
+                        {
+                            return;
+                        }
+                    }
+                    AttachEvent::Resized { .. } => {}
+                    AttachEvent::Exited { exit_code } => {
+                        let code = exit_code.and_then(|c| i32::try_from(c).ok());
+                        finish(ExitStatus::new(code, None::<String>), RemoteStatus::Connected);
+                        // Keep the attachment (and the screen) until the pane closes.
+                        while let Some(command) = commands.recv().await {
+                            if matches!(command, Command::Close) {
+                                break;
+                            }
+                        }
+                        let _ = attachment.detach().await;
+                        return;
+                    }
+                    AttachEvent::Detached => {
+                        finish(ExitStatus::new(None, Some("detached")), RemoteStatus::Detached);
+                        return;
+                    }
+                }
+            }
+            command = commands.recv() => match command {
+                Some(Command::Input(bytes)) => attachment.send_input(&bytes),
+                Some(Command::Resize(cols, rows)) => attachment.resize(cols, rows),
+                Some(Command::Close) | None => {
+                    let session = attachment.session().id.to_string();
+                    let _ = attachment.detach().await;
+                    if source.kill_on_close {
+                        let _ = client.kill_session(&session).await;
+                    }
+                    return;
+                }
+            },
+            changed = state.changed() => {
+                if changed.is_err() {
+                    continue;
+                }
+                let _ = status.try_send(RemoteStatus::from_connection(&state.borrow_and_update()));
+            }
+        }
+    }
+}
+
+impl ByteHandle for RemoteHandle {
+    fn write(&self, bytes: &[u8]) -> io::Result<usize> {
+        // The client drops input while reconnecting (contract); the engine never waits.
+        let _ = self.commands.send(Command::Input(bytes.to_vec()));
+        Ok(bytes.len())
+    }
+
+    fn resize(&self, viewport: Viewport) -> io::Result<()> {
+        let _ = self
+            .commands
+            .send(Command::Resize(viewport.columns(), viewport.rows()));
+        Ok(())
+    }
+
+    fn try_wait(&self) -> io::Result<Option<ExitStatus>> {
+        Ok(self.shared.exit.lock().ok().and_then(|slot| slot.clone()))
+    }
+
+    fn close(&self) {
+        let _ = self.commands.send(Command::Close);
+    }
+}
+
+/// `Host` names from an OpenSSH config, without patterns (`*`, `?`, `!`), in file order,
+/// for the remote-pane host picker.
+#[must_use]
+pub fn ssh_config_hosts(config: &str) -> Vec<String> {
+    let mut hosts = Vec::new();
+    for line in config.lines() {
+        let line = line.trim();
+        let mut words = line.split_whitespace();
+        let Some(keyword) = words.next() else {
+            continue;
+        };
+        if !keyword.eq_ignore_ascii_case("host") {
+            continue;
+        }
+        for name in words {
+            if name.starts_with('#') {
+                break;
+            }
+            if !name.contains(['*', '?', '!']) && !hosts.iter().any(|h| h == name) {
+                hosts.push(name.to_owned());
+            }
+        }
+    }
+    hosts
+}
+
+/// The user's `~/.ssh/config` hosts (empty when there is no config).
+#[must_use]
+pub fn user_ssh_hosts() -> Vec<String> {
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
+    home.map(|h| std::path::PathBuf::from(h).join(".ssh").join("config"))
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .map(|text| ssh_config_hosts(&text))
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hosts_from_ssh_config_skip_patterns_and_duplicates() {
+        let config = "\
+# comment
+Host vps prod-*
+  HostName 1.2.3.4
+host   dev vps   # trailing comment
+Host *
+Match all
+Host !bad ok?
+";
+        assert_eq!(ssh_config_hosts(config), vec!["vps", "dev"]);
+    }
+
+    #[test]
+    fn status_labels_follow_the_design_tones() {
+        assert_eq!(RemoteStatus::Connected.label(), None);
+        let (text, tone) = RemoteStatus::Reconnecting {
+            attempt: 3,
+            error: "timeout".into(),
+        }
+        .label()
+        .unwrap();
+        assert!(text.contains("(3)"));
+        assert_eq!(tone, Tone::Amber);
+        assert_eq!(
+            RemoteStatus::Disconnected { error: "x".into() }
+                .label()
+                .unwrap()
+                .1,
+            Tone::Red
+        );
+    }
+
+    #[test]
+    fn echo_probes_find_tokens_across_chunks() {
+        let mut probes = EchoProbes::default();
+        probes.expect(b"zq1x");
+        probes.expect(b"zq2x");
+        probes.observe(b"noise 123 zq");
+        assert_eq!(probes.outstanding(), 2);
+        probes.observe(b"1x more");
+        assert_eq!(probes.outstanding(), 1);
+        assert_eq!(probes.done.len(), 1);
+        probes.observe(b"zq2x");
+        assert_eq!(probes.outstanding(), 0);
+        assert_eq!(probes.done.len(), 2);
+    }
+}

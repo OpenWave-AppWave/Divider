@@ -8,7 +8,12 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dock::{DockArea, DockLayout, DockPlacement, DockSkin, panel_handle};
 use gpui_kit::*;
 
+use divider_client::Prompter;
+use gpui_kit::component::input::{Input, InputState};
+
+use crate::remote::RemoteSource;
 use crate::ui::pane::TerminalPane;
+use crate::ui::prompt;
 use crate::ui::theme::{self, Pryzmat, UI_FAMILY};
 
 pub struct Workspace {
@@ -16,6 +21,9 @@ pub struct Workspace {
     _skin: Rc<DockSkin>,
     panes: Vec<Entity<TerminalPane>>,
     force_opaque: bool,
+    /// Answers SSH prompts of every remote pane through dialogs in this window.
+    prompter: Prompter,
+    _prompts: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -27,13 +35,105 @@ impl Workspace {
             cx.observe_window_appearance(window, |this, window, cx| this.refresh_look(window, cx)),
             cx.observe_window_activation(window, |this, window, cx| this.refresh_look(window, cx)),
         ];
+        let (prompter, requests) = prompt::channel();
+        let prompts = cx.spawn_in(window, async move |_, cx| {
+            while let Ok(request) = requests.recv().await {
+                if cx
+                    .update(|window, cx| prompt::show(request, window, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
         Self {
             dock,
             _skin: skin,
             panes: Vec::new(),
             force_opaque,
+            prompter,
+            _prompts: prompts,
             _subscriptions: subscriptions,
         }
+    }
+
+    /// The prompter remote sources of this window use.
+    pub fn prompter(&self) -> Prompter {
+        self.prompter.clone()
+    }
+
+    /// Adds a pane with a new session on `host` (FR-007a).
+    pub fn add_remote(&mut self, host: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let host = host.trim().to_owned();
+        if host.is_empty() {
+            return;
+        }
+        let (status, statuses) = smol::channel::unbounded();
+        let source = RemoteSource::new(host.clone(), self.prompter(), status);
+        let pane = cx.new(|cx| TerminalPane::remote(&host, source, statuses, window, cx));
+        self.add_pane(pane, window, cx);
+    }
+
+    /// Asks for a host: the `Host` entries of `~/.ssh/config` as buttons, or any
+    /// `user@host` typed in.
+    fn open_remote_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use gpui_kit::component::WindowExt as _;
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("ssh host or user@host"));
+        let hosts = crate::remote::user_ssh_hosts();
+        let this = cx.entity().downgrade();
+        let first = std::cell::Cell::new(true);
+        window.open_dialog(cx, move |dialog, window, cx| {
+            if first.replace(false) {
+                input.focus_handle(cx).focus(window, cx);
+            }
+            let open = {
+                let this = this.clone();
+                move |host: String, window: &mut Window, cx: &mut App| {
+                    let _ = this.update(cx, |ws, cx| ws.add_remote(&host, window, cx));
+                }
+            };
+            let buttons: Vec<Button> = hosts
+                .iter()
+                .enumerate()
+                .map(|(i, host)| {
+                    let (open, host) = (open.clone(), host.clone());
+                    Button::new(("ssh-host", i))
+                        .ghost()
+                        .label(host.clone())
+                        .on_click(move |_, window, cx| {
+                            window.close_dialog(cx);
+                            open(host.clone(), window, cx);
+                        })
+                })
+                .collect();
+            let (enter_input, enter_open) = (input.clone(), open.clone());
+            let (ok_input, ok_open) = (input.clone(), open);
+            dialog
+                .title("Open remote terminal")
+                .child(
+                    v_flex()
+                        .gap_2()
+                        .child(Input::new(&input))
+                        .child(h_flex().flex_wrap().gap_1().children(buttons)),
+                )
+                .on_ok(move |_, window, cx| {
+                    let host = enter_input.read(cx).value().to_string();
+                    enter_open(host, window, cx);
+                    true
+                })
+                .footer(
+                    h_flex().justify_end().child(
+                        Button::new("remote-open")
+                            .primary()
+                            .label("Connect")
+                            .on_click(move |_, window, cx| {
+                                let host = ok_input.read(cx).value().to_string();
+                                window.close_dialog(cx);
+                                ok_open(host, window, cx);
+                            }),
+                    ),
+                )
+        });
     }
 
     /// Re-reads dark/light and glass availability; applies a change to the window, the
@@ -190,6 +290,14 @@ impl Workspace {
                         .ghost()
                         .label("Open replay…")
                         .on_click(cx.listener(|this, _, window, cx| this.open_replay(window, cx))),
+                )
+                .child(
+                    Button::new("open-remote")
+                        .ghost()
+                        .label("Remote…")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_remote_dialog(window, cx);
+                        })),
                 ),
         )
     }

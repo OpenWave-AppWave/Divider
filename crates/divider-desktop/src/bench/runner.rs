@@ -12,8 +12,13 @@ use crate::bench::report::{
     Budget, Build, DigestCheck, MB, Machine, Report, ScenarioResult, file_stamp, rfc3339,
 };
 use crate::bench::stats::{FRAME_BUDGET, cpu_percent, frame_stats};
-use crate::bench::{Layout, SCENARIO_TIMEOUT, Scenario, budget_ms, evaluate, manual_items, select};
+use std::sync::{Arc, Mutex};
+
+use crate::bench::{
+    ECHO_SCENARIO, Layout, SCENARIO_TIMEOUT, Scenario, budget_ms, evaluate, manual_items, select,
+};
 use crate::cli::BenchOptions;
+use crate::remote::{EchoProbes, RemoteSource, RemoteStatus};
 use crate::replay::{Recording, ReplaySource};
 use crate::terminal::TerminalStatus;
 use crate::terminal::headless::screen_digest;
@@ -31,6 +36,7 @@ const TICK: Duration = Duration::from_millis(100);
 pub fn start(
     workspace: Entity<Workspace>,
     options: BenchOptions,
+    remote: Option<String>,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -48,7 +54,15 @@ pub fn start(
         .unwrap_or_else(|| exe_dir.join("bench-results"));
     window
         .spawn(cx, async move |cx| {
-            let code = run(&workspace, &options, &workloads, &out, cx).await;
+            let code = run(
+                &workspace,
+                &options,
+                remote.as_deref(),
+                &workloads,
+                &out,
+                cx,
+            )
+            .await;
             std::process::exit(code);
         })
         .detach();
@@ -57,6 +71,7 @@ pub fn start(
 async fn run(
     workspace: &Entity<Workspace>,
     options: &BenchOptions,
+    remote: Option<&str>,
     workloads: &Path,
     out: &Path,
     cx: &mut AsyncWindowContext,
@@ -89,10 +104,15 @@ async fn run(
         result.gates = evaluate(scenario, &result, options.wt_dump_secs);
         results.push(result);
     }
+    if let Some(host) = remote {
+        let mut result = run_echo(host, workspace, cx).await;
+        result.gates = evaluate(&ECHO_SCENARIO, &result, options.wt_dump_secs);
+        results.push(result);
+    }
     let glass = cx.update(|_, cx| Pryzmat::get(cx).glass).unwrap_or(false);
     let scale = cx.update(|window, _| f64::from(window.scale_factor())).ok();
     let (frame, p95) = budget_ms();
-    let manual = manual_items(options.wt_dump_secs);
+    let manual = manual_items(options.wt_dump_secs, remote.is_some());
     let report = Report {
         schema: 1,
         started: rfc3339(started),
@@ -173,6 +193,107 @@ fn idle_source(index: usize) -> ReplaySource {
     ReplaySource::new(Recording::Timed(vec![(Duration::ZERO, text)].into()))
 }
 
+/// SC-003: a remote session that prints continuously and echoes typed keys (`cat`); tokens
+/// are typed one by one and timed until their echo arrives (research.md decision 17).
+async fn run_echo(
+    host: &str,
+    workspace: &Entity<Workspace>,
+    cx: &mut AsyncWindowContext,
+) -> ScenarioResult {
+    let mut result = ScenarioResult {
+        id: ECHO_SCENARIO.id.into(),
+        ..ScenarioResult::default()
+    };
+    let Layout::Echo { probes: count } = ECHO_SCENARIO.layout else {
+        unreachable!("the echo scenario has the echo layout");
+    };
+    let probes = Arc::new(Mutex::new(EchoProbes::default()));
+    let load = vec![
+        "sh".to_owned(),
+        "-c".to_owned(),
+        "while :; do seq 1 200; sleep 0.02; done & exec cat".to_owned(),
+    ];
+    let built = cx.update(|window, cx| {
+        let prompter = workspace.read(cx).prompter();
+        let (status, statuses) = smol::channel::unbounded();
+        let source = RemoteSource::new(host, prompter, status)
+            .with_command(load)
+            .with_probes(probes.clone())
+            .kill_on_close();
+        let pane = cx.new(|cx| TerminalPane::remote(host, source, statuses, window, cx));
+        workspace.update(cx, |ws, cx| ws.set_grid(vec![pane.clone()], 1, window, cx));
+        pane
+    });
+    let Ok(pane) = built else {
+        result.error = Some("the window closed".into());
+        return result;
+    };
+    // Connecting may wait for the user to answer an SSH prompt.
+    let start = Instant::now();
+    loop {
+        cx.background_executor().timer(TICK).await;
+        let status = cx
+            .update(|_, cx| pane.read(cx).remote_status().cloned())
+            .ok()
+            .flatten();
+        match status {
+            Some(RemoteStatus::Connected) => break,
+            Some(RemoteStatus::Disconnected { error }) => {
+                result.error = Some(format!("cannot connect to {host}: {error}"));
+                return result;
+            }
+            _ if start.elapsed() > Duration::from_secs(120) => {
+                result.error = Some(format!("no connection to {host} within 120 s"));
+                return result;
+            }
+            _ => {}
+        }
+    }
+    // Let the output load start.
+    cx.background_executor().timer(Duration::from_secs(1)).await;
+    let cpu_start = platform::process_cpu_time();
+    let measuring = Instant::now();
+    for i in 0..count {
+        let token = format!("zq{i}x");
+        if let Ok(mut probes) = probes.lock() {
+            probes.expect(token.as_bytes());
+        }
+        let _ = cx.update(|_, cx| {
+            let terminal = pane.read(cx).terminal().clone();
+            terminal.update(cx, |t, cx| t.send_text(token, cx));
+        });
+        cx.background_executor().timer(TICK).await;
+    }
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && probes.lock().map(|p| p.outstanding() > 0).unwrap_or(false) {
+        cx.background_executor().timer(TICK).await;
+    }
+    let wall = measuring.elapsed();
+    let times = probes.lock().map(|p| p.done.clone()).unwrap_or_default();
+    result.echo_samples = times.len();
+    if let Some(stats) = frame_stats(&times, Duration::from_secs(1)) {
+        result.echo_mean_ms = Some(stats.mean_ms);
+        result.echo_p95_ms = Some(stats.p95_ms);
+    }
+    if times.len() < count / 2 {
+        result.error = Some(format!("only {} of {count} echoes arrived", times.len()));
+    }
+    if let (Some(a), Some(b)) = (cpu_start, platform::process_cpu_time())
+        && let Some((machine, core)) = cpu_percent(b.saturating_sub(a), wall, logical_cpus())
+    {
+        result.cpu_pct = Some(machine);
+        result.cpu_core_pct = Some(core);
+    }
+    result.wall_s = Some(wall.as_secs_f64());
+    // Kill the benchmark session on the host (kill_on_close), then give the request time to go.
+    let _ = cx.update(|_, cx| {
+        let terminal = pane.read(cx).terminal().clone();
+        terminal.update(cx, |t, cx| t.close(cx));
+    });
+    cx.background_executor().timer(Duration::from_secs(1)).await;
+    result
+}
+
 async fn run_scenario(
     scenario: &Scenario,
     workspace: &Entity<Workspace>,
@@ -237,6 +358,7 @@ async fn run_scenario(
                 }
             }
             Layout::Idle { seconds } => duration = Some(Duration::from_secs(seconds)),
+            Layout::Echo { .. } => return Err("the echo scenario needs --remote".into()),
         }
         Ok(())
     })();

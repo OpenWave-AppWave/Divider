@@ -9,6 +9,9 @@ pub struct Options {
     pub opaque: bool,
     /// Replay panes to open instead of the local shell.
     pub replays: Vec<PathBuf>,
+    /// SSH host (config name or `user@host`) of a remote pane opened at start; in `--bench`
+    /// it enables the SC-003 echo-latency scenario.
+    pub remote: Option<String>,
     /// Benchmark mode, when set.
     pub bench: Option<BenchOptions>,
 }
@@ -34,9 +37,9 @@ pub enum Command {
 
 pub const USAGE: &str = "\
 Usage:
-  divider-desktop [--opaque] [--replay <file>]...
+  divider-desktop [--opaque] [--remote <ssh-host>] [--replay <file>]...
   divider-desktop --bench [--workloads <dir>] [--out <dir>] [--only <id>[,<id>...]]
-                  [--wt-dump-secs <seconds>] [--opaque]
+                  [--wt-dump-secs <seconds>] [--remote <ssh-host>] [--opaque]
   divider-desktop --help | --version";
 
 /// Parses the arguments after the program name.
@@ -57,6 +60,12 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
             "--version" | "-V" => return Ok(Command::Version),
             "--opaque" => options.opaque = true,
             "--replay" => options.replays.push(PathBuf::from(value("--replay")?)),
+            "--remote" => {
+                if options.remote.is_some() {
+                    return Err("--remote can be given once".into());
+                }
+                options.remote = Some(value("--remote")?);
+            }
             "--bench" => bench = true,
             "--workloads" => {
                 flags.workloads = Some(PathBuf::from(value("--workloads")?));
@@ -116,6 +125,25 @@ mod tests {
     #[test]
     fn no_arguments_is_a_normal_run() {
         assert_eq!(run(&[]), Ok(Command::Run(Options::default())));
+    }
+
+    #[test]
+    fn remote_opens_one_host_and_combines_with_bench() {
+        let Ok(Command::Run(options)) = run(&["--remote", "vps"]) else {
+            panic!("expected a run");
+        };
+        assert_eq!(options.remote.as_deref(), Some("vps"));
+        let Ok(Command::Run(options)) = run(&["--bench", "--remote", "me@vps"]) else {
+            panic!("expected a run");
+        };
+        assert_eq!(options.remote.as_deref(), Some("me@vps"));
+        assert!(options.bench.is_some());
+        assert!(run(&["--remote"]).unwrap_err().contains("needs a value"));
+        assert!(
+            run(&["--remote", "a", "--remote", "b"])
+                .unwrap_err()
+                .contains("once")
+        );
     }
 
     #[test]

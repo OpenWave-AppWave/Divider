@@ -30,6 +30,10 @@ ghostty-vt = { version = "=0.9.0", features = ["png"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 smol = "2"
+# Remote panes (FR-007a): spec 002's client runtime, and the tokio it runs on (already in the
+# graph through divider-client; `rt` + `sync` + `macros` for the source's pump task).
+divider-client = { path = "../divider-client" }
+tokio = { version = "1", features = ["rt", "sync", "macros", "time"] }
 
 # `profiler` exposes GPUI's per-frame draw/present timings to the benchmark mode.
 gpui-kit = { version = "=0.11.0", features = ["profiler"], optional = true }

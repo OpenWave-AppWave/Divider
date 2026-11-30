@@ -14,6 +14,7 @@ divider-desktop --help | --version
 | (none) | One workspace with one local shell pane (pwsh if on PATH, else Windows PowerShell). |
 | `--replay <file>` | Open a pane replaying a workload file (`.vt` raw or `.cast` asciicast v2) instead of the local shell; repeatable (one pane each, split in the dock). |
 | `--opaque` | Force the opaque fallback (no Acrylic), e.g. to compare glass cost. |
+| `--remote <ssh-host>` | Open one remote pane on that host at start (a new session through spec 002's client; `divider-hosts\` must sit next to the exe). With `--bench`, also run the SC-003 `echo_latency` scenario on it. Given once. |
 | `--bench` | Run the benchmark suite unattended, write the report, exit. |
 | `--workloads <dir>` | Workload directory holding `manifest.json`. Default: `workloads` next to the exe. |
 | `--out <dir>` | Report directory. Default: `bench-results` next to the exe (created). |

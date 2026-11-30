@@ -4,6 +4,10 @@
 use divider_desktop::cli::{self, Command};
 
 fn main() {
+    // The exe doubles as ssh's SSH_ASKPASS helper for remote panes (client-api.md).
+    if let Some(code) = divider_client::askpass_main() {
+        std::process::exit(code);
+    }
     match cli::parse(std::env::args().skip(1)) {
         Ok(Command::Run(options)) => divider_desktop::ui::run(options),
         Ok(Command::Help) => message(cli::USAGE, false),
