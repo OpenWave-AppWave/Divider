@@ -16,6 +16,15 @@ the owner's primary machine (Windows 11), while being built entirely on the Linu
 The outcome of this spike is a recorded go / no-go for ADR-004. It is a spike: no persistence, no
 daemon, no agent features (those belong to spec 002 and later milestones).
 
+## Clarifications
+
+### Session 2026-11-30
+
+- Q: Where do remote-terminal bytes come from before spec 002's proxy exists? → A: 001 starts on replay files and the local shell; the remote pane and the echo-latency test (SC-003) connect through spec 002's proxy once it is ready — no throwaway relay.
+- Q: Automatic pane grid only, or interactive layout? → A: Full dock layout from the start (tabs, splits, resizing, dragging panes).
+- Q: How do copy and paste work, given Ctrl+C interrupts programs? → A: PuTTY style — selecting copies immediately, right-click pastes; Ctrl+Shift+C/V also work; Ctrl+C always goes to the program.
+- Q: Native Windows title bar or Divider's own glass title bar? → A: Own glass title bar holding the dock tabs and window buttons, with Snap Layouts, dragging and double-click maximize.
+
 ## User Scenarios & Testing *(mandatory)*
 
 ### User Story 1 - Live remote terminal in the desktop window (Priority: P1)
@@ -35,7 +44,7 @@ CLI for 10 minutes; nothing renders wrong, input never lags noticeably, resizing
 1. **Given** the app is started on Windows 11 and the VPS is reachable over SSH, **When** the owner opens a remote terminal, **Then** an interactive VPS shell appears within 3 seconds of authentication.
 2. **Given** a full-screen program is running, **When** the owner resizes the window or moves it to a monitor with different scaling, **Then** the program redraws to the new size with no leftover artifacts.
 3. **Given** output with colours, bold/italic/underline, wide characters (CJK, emoji) and Polish diacritics, **When** it is displayed, **Then** every cell matches the same output shown in Windows Terminal.
-4. **Given** text on screen or in scrollback, **When** the owner selects it with the mouse and copies, **Then** the clipboard holds exactly that text; pasting into the terminal delivers it as one bracketed paste when the program asked for it.
+4. **Given** text on screen or in scrollback, **When** the owner selects it with the mouse, **Then** the clipboard immediately holds exactly that text; **When** the owner right-clicks or presses Ctrl+Shift+V, **Then** the clipboard is pasted, as one bracketed paste when the program asked for it; Ctrl+C always reaches the program.
 5. **Given** a program that requests extended keyboard reporting or mouse reporting, **When** the owner presses modified keys or clicks/scrolls, **Then** the program receives the corresponding events.
 
 ---
@@ -79,6 +88,7 @@ opaque window if needed.
 2. **Given** transparency effects are off, or the session is a Remote Desktop session, **When** the window is shown, **Then** it renders opaque with the same layout and colours, without errors.
 3. **Given** the window is open, **When** the owner switches Windows between dark and light, **Then** the app switches palette within one second, without restart.
 4. **Given** several panes, **When** focus moves, **Then** only the focused pane shows the spectral edge.
+5. **Given** the window on Windows 11, **When** it is shown, **Then** the glass reaches the top edge: Divider's own title bar holds the dock tabs and window buttons; dragging moves the window, double-click maximizes, and hovering the maximize button offers Snap Layouts.
 
 ---
 
@@ -112,6 +122,8 @@ of the performance gate.
 - Theme change while streaming.
 - Acrylic unavailable (Windows 10, Remote Desktop, battery saver, transparency effects off).
 - Clean Windows 11 machine without developer tools or extra runtimes.
+- A program has mouse reporting on: plain clicks and right-clicks go to the program; Shift+drag selects (and copies) and Shift+right-click pastes.
+- Dragging a pane onto another dock area while it streams output: no lost output, pane keeps its scrollback.
 
 ## Requirements *(mandatory)*
 
@@ -121,12 +133,12 @@ of the performance gate.
 - **FR-002**: The view MUST keep at least 10,000 lines of scrollback per pane, scrollable with mouse wheel and keyboard.
 - **FR-003**: The view MUST deliver keyboard input with modifiers, extended keyboard reporting when the program requests it, bracketed paste, focus events and mouse reporting.
 - **FR-004**: Resizing a pane MUST propagate the new size to the program behind it.
-- **FR-005**: Users MUST be able to select text with the mouse and copy it to the clipboard, and paste from the clipboard.
-- **FR-006**: The window MUST support at least 20 panes at once in a split layout, with keyboard and mouse focus switching.
-- **FR-007**: A pane MUST be able to take its bytes from: (a) a remote shell on the VPS reached through the system SSH client without a pseudo-console in between, (b) a recorded workload file replayed deterministically, (c) a local Windows shell.
+- **FR-005**: Selecting text with the mouse MUST copy it to the clipboard immediately; right-click and Ctrl+Shift+V MUST paste; Ctrl+Shift+C MUST copy the current selection; Ctrl+C MUST always be delivered to the program.
+- **FR-006**: The window MUST provide a dock layout with tabs, horizontal and vertical splits, resizable dividers and drag-to-rearrange panes, holding at least 20 panes at once, with keyboard and mouse focus switching.
+- **FR-007**: A pane MUST be able to take its bytes from: (a) a remote shell reached through spec 002's proxy over the system SSH client, without a pseudo-console in between (available once that proxy exists), (b) a recorded workload file replayed deterministically, (c) a local Windows shell.
 - **FR-008**: The app MUST provide a benchmark mode that runs the workload suite unattended and records frame time (mean, P95, dropped frames), CPU usage, memory, throughput wall time and keystroke echo latency, writing a summary and a machine-readable result file.
 - **FR-009**: The workload suite MUST include: dense cells, scrolling, unicode, synchronized output, a 100 MB text dump, a recorded agent TUI session, a 20-pane layout with 4 panes streaming, and idle.
-- **FR-010**: On Windows 11 the window MUST use a translucent blurred backdrop that persists after the first frame, and MUST fall back to an opaque rendering when blur is unavailable.
+- **FR-010**: On Windows 11 the window MUST use a translucent blurred backdrop that persists after the first frame, reaching the top edge through Divider's own title bar (dock tabs, window buttons, drag, double-click maximize, Snap Layouts), and MUST fall back to an opaque rendering when blur is unavailable.
 - **FR-011**: Colours, glass levels, focused-pane edge and fonts MUST follow `DESIGN.md`; the terminal's 16-colour palette MUST be derived from the Pryzmat palette for both dark and light modes.
 - **FR-012**: The app MUST follow the operating system's dark/light setting and switch live.
 - **FR-013**: The Windows executable MUST be produced on the Linux build host and MUST run on a clean Windows 11 machine without installing additional runtimes or developer tools.
@@ -147,7 +159,7 @@ Measured on the owner's PC, release build. The frame budget targets a 144 Hz dis
 
 - **SC-001**: Single 200×50 pane under output flood: mean frame time ≤ 6.9 ms and P95 ≤ 13.9 ms.
 - **SC-002**: Dumping 100 MB of text completes in no more than 1.5× the time Windows Terminal needs on the same machine.
-- **SC-003**: Keystroke echo latency under load ≤ 50 ms.
+- **SC-003**: Keystroke echo latency under load ≤ 50 ms, measured on a remote pane through spec 002's proxy.
 - **SC-004**: Recorded agent TUI session: fewer than 5% dropped frames.
 - **SC-005**: 20 panes (about 100×30 each) with 4 streaming: P95 frame time ≤ 13.9 ms.
 - **SC-006**: Idle window with 20 panes: CPU usage below 1%.
@@ -161,7 +173,7 @@ Measured on the owner's PC, release build. The frame budget targets a 144 Hz dis
 - Technology under test is fixed by ADR-004 and the constitution: native GPU UI via `gpui-kit` 0.11, terminal engine `ghostty-vt` 0.9 (chosen for its documented Linux→Windows cross-build). The engine is vendored if upstream stalls.
 - The published Windows UI backend cannot be cross-compiled from Linux as-is; it is vendored and patched locally to compile its shaders at application start (runtime compiler present on Windows 10/11) and to use the official Windows 11 Acrylic backdrop. No upstream PR (owner's decision).
 - The terminal view is adapted from the Apache-2.0 terminal module of gpui-cn (itself derived from herdr and Muxy) rather than written from scratch, with attribution.
-- The remote source in this spike is a minimal relay on the VPS reached over plain SSH pipes; if spec 002's proxy is ready first, it replaces the relay. No persistence, reconnect or daemon in this spec.
+- The remote source uses spec 002's proxy over plain SSH pipes; until it exists, development and most of the gate run on replay files and the local shell. No persistence, reconnect or daemon logic in this spec.
 - Local Windows shells go through the system pseudo-console, which alters the stream (drops inline images, answers some terminal queries itself); they are excluded from the performance gate.
 - Program status reporting (OSC 7501) and its probe handling are out of scope (M1).
 - Fonts: Instrument Sans (UI) and Monaspace Neon static faces (terminal), bundled; ligatures off in terminals. Polish coverage of Monaspace is verified during the spike.
