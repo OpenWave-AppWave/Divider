@@ -109,27 +109,39 @@ as Idle rows labelled "not persistent" / "replay".
 
 **Rationale**: spec 003 feed, spec 006 host model; no surprise prompts.
 
-## R10 — Title-bar tabs and the dock
+## R10 — The dock: a split tree of pane cards (revised after integrator review)
 
-**Decision**: the title-bar strip lists open panes (status mark + agent/project label); the centre
-card shows the selected pane as a single-panel dock group, whose own title bar is declined
-(`Panel::title_bar → false`) so the pane draws the mock's header. "Show all panes" (palette) lays
-every open pane out in a grid through the existing `set_grid` path (without closing terminals);
-choosing a tab or row returns to the single view. The benchmark keeps calling `set_grid`.
+**Decision**: the centre is the gpui-kit dock (spec 001 FR-006): horizontal/vertical splits,
+draggable dividers, ≥ 20 panes, mouse and keyboard focus. Every pane is its own tab group, so
+the dock never draws a tab strip inside a card; each card (`Panel::title_bar → false`) draws the
+mock's header and terminal, pads itself by 4 px (8 px between cards) and wears the hairline
+edges; the focused card carries the catch-light. A new pane splits off the focused card
+(alternating right / below when opened from the sidebar, palette or `+`; explicitly with Split
+right / Split down). Dragging a card's header (a dock `DragPanel` source) onto another card's
+edge splits there. Close removes the card (the session keeps running). Focus moves to the
+nearest card in a direction (by laid-out card centres). The benchmark's 20-pane layout goes
+through the same dock (`set_center` with a split tree).
 
-**Rationale**: the approved mock has one tab strip in the title bar and a single pane card; dock
-tabs inside the card would duplicate it.
+**Title-bar strip**: lists every pane of the current layout, in opening order; the active tab
+is the focused card; clicking a tab focuses its card; × closes it. Simplest coherent model:
+one tab per card, no second strip.
 
-**Alternatives**: keep every pane as a dock tab (duplicate strips); title-bar tabs as projects
-(spaces don't exist yet).
+**Keys** (`keys.rs`, tested): Split right Alt+Shift+= (Cmd+D), Split down Alt+Shift+-
+(Cmd+Shift+D), Close Ctrl+Shift+W (Cmd+W), focus Alt+arrows (Cmd+Alt+arrows) — Windows
+Terminal's defaults; all also in the palette (Split right, Split down, Close pane).
+
+**Superseded**: the first build showed the selected pane alone plus a "Show all panes" grid;
+the integrator rejected it as a regression of FR-006.
 
 ## R11 — Command palette
 
-**Decision**: Ctrl K (Cmd K on macOS) opens gpui-kit `Command` inside a dialog at 97 % raised
-glass with a two-layer shadow; groups: Agents (needs-you first, then working, done, idle), Hosts
-(connect / new terminal), Commands (new terminal on this computer, hosts…, open replay…, show all
-panes, glass opacity…). The binding is global, so it wins over the terminal (readline's Ctrl K
-kill-line is lost inside Divider; same trade VS Code makes).
+**Decision**: Ctrl+Shift+K (Cmd+K on macOS) opens gpui-kit `Command` inside a dialog at 97 %
+raised glass with a two-layer shadow; groups: Agents (needs-you first, then working, done,
+idle), Hosts (new terminal), Commands (new terminal on this computer, split right, split down,
+close pane, hosts…, open replay…, glass opacity…). Plain Ctrl+K is never bound by Divider, so it
+always reaches the focused terminal (readline kill-line, agents' own bindings). The terminal's
+"clear" moved from Ctrl+Shift+K / Cmd+K to Ctrl+Shift+L / Cmd+Shift+K, because a terminal-context
+binding would shadow the palette.
 
 ## R12 — Taskbar badge
 
@@ -153,7 +165,7 @@ Symbol (box drawing is drawn by the renderer). UI 13 px (names, body), 12 px (se
 vps, build-box and Ubuntu (WSL) — 2 needs you, 9 working, 1 done, 1 error, 1 exited, 16 idle —
 ages relative to start, and opens panes fed by canned ANSI screens (a permission prompt, test
 output, a diff, a shell). No network. One action each (F-keys, demo only): F2 night/dawn, F3
-glass/solid, F4 empty state, Ctrl K palette.
+glass/solid, F4 empty state, Ctrl+Shift+K palette.
 
 ## R15 — Settings persistence
 
@@ -205,3 +217,8 @@ The owner is reachable only through the integrator; these were decided conservat
     appears with the next list (≤ 5 s).
 13. **Solid base.** In the solid fallback the window gaps get the opaque ink so no black shows
     between cards.
+14. **Dock restored (integrator review).** See R10: split tree of cards, header drag-to-split,
+    resizable dividers, split/close/focus actions; new panes alternate right/below off the
+    focused card. Decision 4 (close button on the active tab) stays and now removes the card.
+15. **Palette off Ctrl K (integrator review).** See R11; terminal clear moved to
+    Ctrl+Shift+L / Cmd+Shift+K.

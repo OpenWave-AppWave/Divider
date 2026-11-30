@@ -141,17 +141,26 @@ pub fn default_key_bindings() -> Vec<gpui_kit::KeyBinding> {
     };
     use gpui_kit::KeyBinding;
     let context = Some(KEY_CONTEXT);
+    // Clear sits on Cmd+Shift+K / Ctrl+Shift+L: Cmd+K and Ctrl+Shift+K open the command
+    // palette (spec 008), and a terminal-context binding would shadow them.
     let [copy, paste, select_all, clear, larger, plus, smaller, reset] =
         if cfg!(target_os = "macos") {
             [
-                "cmd-c", "cmd-v", "cmd-a", "cmd-k", "cmd-=", "cmd-+", "cmd--", "cmd-0",
+                "cmd-c",
+                "cmd-v",
+                "cmd-a",
+                crate::keys::TERMINAL_CLEAR,
+                "cmd-=",
+                "cmd-+",
+                "cmd--",
+                "cmd-0",
             ]
         } else {
             [
                 "ctrl-shift-c",
                 "ctrl-shift-v",
                 "ctrl-shift-a",
-                "ctrl-shift-k",
+                crate::keys::TERMINAL_CLEAR,
                 "ctrl-=",
                 "ctrl-+",
                 "ctrl--",

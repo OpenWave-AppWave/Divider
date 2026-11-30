@@ -125,8 +125,9 @@ the empty-state heading. Terminal: Geist Mono 13.5 px, ligatures off; glyphs Gei
   then hosts and glass buttons before the window controls.
 - Sidebar card 300 px wide, 8 px from the window edge; content card fills the rest, 8 px gap.
 - Status line 36 px: hosts · sessions · connection on the left; drawn-mark counts on the right.
-- Panes: the selected pane fills the content card; "Show all panes" lays every pane out in a grid,
-  each its own card with 8 px between.
+- Panes: the content area is the dock's split tree of cards (splits, draggable dividers, drag a
+  card's header onto another card's edge to split there), 8 px between cards, no tab strip inside
+  a card; the title-bar strip has one tab per card and marks the focused one.
 
 ## Status marks
 
@@ -157,12 +158,13 @@ legibility. Needs-you and done rows never dim; exited rows sit on the floor.
   (muted) · age (right, muted). Line 2: host · question / task / "exited" (muted; needs-you rows
   in text). Hover: text 4 %; selected: text 7 %, plus a 2 × 22 px red-light tick when it needs you.
   Ellipsis truncation, full text in a tooltip, never a fade mask.
-- **Jump field**: an input-shaped button ("Jump to agent or host…", "Ctrl K") opening the palette.
+- **Jump field**: an input-shaped button ("Jump to agent or host…", "Ctrl Shift K" / "⌘ K")
+  opening the palette. Plain Ctrl K always goes to the focused terminal.
 - **Tab**: 28 px, mark + label, max 200 px; active = raised chip with hairline and catch-light and
   a close button (the session keeps running).
 - **Pane header**: 42 px — mark · agent · project · host · cwd · status phrase ("Waiting for you · 2m"
   in red-light, "Working · 4m", "Done · 1m", connection states; disconnected in error colour).
-- **Command palette** (Ctrl K): gpui-kit `Command`, 600 px, overlay glass; Agents (needs you →
+- **Command palette** (Ctrl Shift K, ⌘ K on macOS): gpui-kit `Command`, 600 px, overlay glass; Agents (needs you →
   working → done → idle, two-line rows with mark and host), Hosts, Commands; footer key hint.
 - **Glass dialog**: gpui-kit `Slider` 70–100 % for the terminal layer; disabled with an
   explanation when glass is unavailable; persisted in `desktop.json`.

@@ -1,13 +1,16 @@
 //! The window's root view (contract "Window layout"): glass title bar with the tab strip, the
-//! sidebar card, the selected pane (or all panes in a grid) through the dock, the status line,
-//! the command palette, the glass dialog, the empty state and the demo toggles.
+//! sidebar card, the dock's split tree of pane cards, the status line, the command palette, the
+//! glass dialog, the empty state and the demo toggles.
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
+use gpui_kit::base::Placement;
 use gpui_kit::base::{h_flex, v_flex};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::dock::{DockArea, DockLayout, DockSkin, panel_handle};
+use gpui_kit::component::dock::{
+    DockArea, DockLayout, DockPlacement, DockSkin, InsertTarget, NodeId, PanelId, panel_handle,
+};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::{IconName, Sizable as _, TitleBar, WindowExt as _};
@@ -21,6 +24,7 @@ use crate::palette::Mode;
 use crate::remote::{HostEvent, RemoteSource, host_label};
 use crate::roster::{Mark, Roster, Row, RowKey};
 use crate::settings::Settings;
+use crate::terminal::TerminalEvent;
 use crate::ui::marks::status_mark;
 use crate::ui::palette_view::{self, PaletteCommand};
 use crate::ui::pane::{SourceKind, TerminalPane};
@@ -41,18 +45,37 @@ gpui_kit::actions!(
         ToggleSolid,
         /// Demo: workspace ↔ empty state.
         ToggleEmpty,
+        /// Split the focused card: a new pane to its right.
+        SplitRight,
+        /// Split the focused card: a new pane below it.
+        SplitDown,
+        /// Close the focused pane (its session keeps running).
+        ClosePane,
+        /// Move focus to the card on the left.
+        FocusLeft,
+        /// Move focus to the card on the right.
+        FocusRight,
+        /// Move focus to the card above.
+        FocusUp,
+        /// Move focus to the card below.
+        FocusDown,
     ]
 );
 
-/// The workspace key bindings (contract "Keys"); the F-keys only in `--demo`.
+/// The workspace key bindings (contract "Keys", [`crate::keys`]); the F-keys only in `--demo`.
 #[must_use]
 pub fn key_bindings(demo: bool) -> Vec<KeyBinding> {
-    let palette = if cfg!(target_os = "macos") {
-        "cmd-k"
-    } else {
-        "ctrl-k"
-    };
-    let mut bindings = vec![KeyBinding::new(palette, OpenPalette, None)];
+    use crate::keys;
+    let mut bindings = vec![
+        KeyBinding::new(keys::PALETTE, OpenPalette, None),
+        KeyBinding::new(keys::SPLIT_RIGHT, SplitRight, None),
+        KeyBinding::new(keys::SPLIT_DOWN, SplitDown, None),
+        KeyBinding::new(keys::CLOSE_PANE, ClosePane, None),
+        KeyBinding::new(keys::FOCUS_LEFT, FocusLeft, None),
+        KeyBinding::new(keys::FOCUS_RIGHT, FocusRight, None),
+        KeyBinding::new(keys::FOCUS_UP, FocusUp, None),
+        KeyBinding::new(keys::FOCUS_DOWN, FocusDown, None),
+    ];
     if demo {
         bindings.push(KeyBinding::new("f2", ToggleMode, None));
         bindings.push(KeyBinding::new("f3", ToggleSolid, None));
@@ -80,8 +103,8 @@ pub struct Workspace {
     /// When each local/replay pane opened (its roster row's age).
     opened: HashMap<EntityId, u64>,
     selected: Option<EntityId>,
-    /// All panes in a grid instead of the selected one.
-    grid: bool,
+    /// Focus-tracking subscriptions of the panes.
+    _pane_subscriptions: Vec<Subscription>,
     roster: Entity<RosterState>,
     sidebar: Entity<Sidebar>,
     force_opaque: bool,
@@ -198,7 +221,7 @@ impl Workspace {
             panes: Vec::new(),
             opened: HashMap::new(),
             selected: None,
-            grid: false,
+            _pane_subscriptions: Vec::new(),
             roster,
             sidebar,
             force_opaque,
@@ -357,7 +380,7 @@ impl Workspace {
             .find(|p| Self::key_of(p, cx) == *key)
             .cloned()
         {
-            self.show(&pane, window, cx);
+            self.focus_pane(&pane, window, cx);
         } else if self.kind == Kind::Demo {
             let row = self.roster.read(cx).roster.get(key).cloned();
             if let Some(row) = row {
@@ -376,18 +399,25 @@ impl Workspace {
         }
     }
 
-    /// Shows `pane` alone in the content area and focuses its terminal.
-    fn show(&mut self, pane: &Entity<TerminalPane>, window: &mut Window, cx: &mut Context<Self>) {
+    /// Focuses `pane`'s terminal (the card gets the catch-light, the tab turns active).
+    fn focus_pane(
+        &mut self,
+        pane: &Entity<TerminalPane>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.selected = Some(pane.entity_id());
-        self.grid = false;
-        for p in &self.panes {
-            p.update(cx, |p, cx| p.set_inset(false, cx));
-        }
-        let layout = DockLayout::tabs().panel_view(panel_handle(pane.clone()), cx);
-        self.dock
-            .update(cx, |dock, cx| dock.set_center(layout, window, cx));
         pane.read(cx).focus_handle(cx).focus(window, cx);
         self.sync(cx);
+    }
+
+    /// The focused card's tab-group node in the dock.
+    fn focused_node(&self, cx: &App) -> Option<NodeId> {
+        let id = self.selected?;
+        self.dock
+            .read(cx)
+            .layout(DockPlacement::Center)?
+            .find_panel_node(PanelId::from(id))
     }
 
     /// Adds a pane with a new session on `host` (FR-007a).
@@ -463,23 +493,82 @@ impl Workspace {
         })
         .detach();
     }
-
-    /// Adds `pane` and selects it (or adds it to the grid when the grid is shown).
+    /// Adds `pane` beside the focused card (alternating right and below, so repeated opens
+    /// bisect the space) and focuses it.
     pub fn add_pane(
         &mut self,
         pane: Entity<TerminalPane>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.opened.insert(pane.entity_id(), now_ms());
-        self.panes.push(pane.clone());
-        self.refresh_pane_rows(cx);
-        if self.grid {
-            self.selected = Some(pane.entity_id());
-            self.layout_grid(window, cx);
+        let placement = if self.panes.len() % 2 == 1 {
+            Placement::Right
         } else {
-            self.show(&pane, window, cx);
-        }
+            Placement::Bottom
+        };
+        self.insert_pane(pane, placement, window, cx);
+    }
+
+    /// Adds `pane` as a new card split off the focused one (`placement` side). Every card is
+    /// its own tab group, so no tab strip appears inside cards.
+    fn insert_pane(
+        &mut self,
+        pane: Entity<TerminalPane>,
+        placement: Placement,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let anchor = self.focused_node(cx);
+        self.track(&pane, window, cx);
+        self.panes.push(pane.clone());
+        let panel = panel_handle(pane.clone());
+        let id = PanelId::from(pane.entity_id());
+        let first = self.panes.len() == 1;
+        self.dock.update(cx, |dock, cx| {
+            if first {
+                let layout = DockLayout::tabs().panel_view(panel, cx);
+                dock.set_center(layout, window, cx);
+                return;
+            }
+            dock.add_panel_view(panel, DockPlacement::Center, None, window, cx);
+            let node = anchor.or_else(|| {
+                dock.layout(DockPlacement::Center)
+                    .map(|tree| tree.root().id())
+            });
+            if let Some(node) = node {
+                dock.move_panel(
+                    id,
+                    InsertTarget::Split {
+                        node,
+                        placement,
+                        size: None,
+                    },
+                    window,
+                    cx,
+                );
+            }
+        });
+        self.refresh_pane_rows(cx);
+        self.focus_pane(&pane, window, cx);
+    }
+
+    /// Bookkeeping for a new pane: dock handle for header drags, open time, focus tracking.
+    fn track(&mut self, pane: &Entity<TerminalPane>, window: &mut Window, cx: &mut Context<Self>) {
+        let dock = self.dock.downgrade();
+        pane.update(cx, |p, _| p.set_dock(dock));
+        self.opened.insert(pane.entity_id(), now_ms());
+        let id = pane.entity_id();
+        let terminal = pane.read(cx).terminal().clone();
+        self._pane_subscriptions.push(cx.subscribe_in(
+            &terminal,
+            window,
+            move |this, _, event: &TerminalEvent, _, cx| {
+                if matches!(event, TerminalEvent::Focused) && this.selected != Some(id) {
+                    this.selected = Some(id);
+                    this.sync(cx);
+                }
+            },
+        ));
     }
 
     /// Closes the pane `id`: its session keeps running on the host (constitution I).
@@ -489,6 +578,8 @@ impl Workspace {
         };
         let pane = self.panes.remove(index);
         self.opened.remove(&id);
+        self.dock
+            .update(cx, |dock, cx| dock.remove_panel(pane.clone(), window, cx));
         pane.update(cx, |pane, cx| {
             pane.terminal().update(cx, |t, cx| t.close(cx))
         });
@@ -498,34 +589,83 @@ impl Workspace {
             .get(index.min(self.panes.len().saturating_sub(1)))
             .cloned();
         match next {
-            Some(next) if !self.grid => self.show(&next, window, cx),
-            Some(_) => self.layout_grid(window, cx),
+            Some(next) => self.focus_pane(&next, window, cx),
             None => {
                 self.selected = None;
-                self.grid = false;
-                self.dock.update(cx, |dock, cx| {
-                    dock.set_center(DockLayout::tabs(), window, cx)
-                });
                 self.sync(cx);
             }
         }
     }
 
-    /// Lays every pane out in a grid, ⌈√n⌉ columns.
-    fn layout_grid(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let n = self.panes.len().max(1);
-        let columns = (1..=n).find(|c| c * c >= n).unwrap_or(1);
-        self.grid = true;
-        for p in &self.panes {
-            p.update(cx, |p, cx| p.set_inset(true, cx));
-        }
-        let layout = grid_layout(&self.panes, columns, cx);
-        self.dock
-            .update(cx, |dock, cx| dock.set_center(layout, window, cx));
-        self.sync(cx);
+    /// Splits the focused card with a new pane on the same host (demo: the next unopened row).
+    fn split(&mut self, placement: Placement, window: &mut Window, cx: &mut Context<Self>) {
+        let focused = self
+            .selected
+            .and_then(|id| self.panes.iter().find(|p| p.entity_id() == id))
+            .map(|p| p.read(cx).kind().clone());
+        let pane = match focused {
+            _ if self.kind == Kind::Demo => {
+                let open: Vec<RowKey> = self.panes.iter().map(|p| Self::key_of(p, cx)).collect();
+                let row = self
+                    .roster
+                    .read(cx)
+                    .roster
+                    .palette_order()
+                    .into_iter()
+                    .find(|r| !open.contains(&r.key))
+                    .cloned();
+                let Some(row) = row else { return };
+                cx.new(|cx| TerminalPane::demo(&row, window, cx))
+            }
+            Some(SourceKind::Remote(host)) => {
+                let (status, statuses) = smol::channel::unbounded();
+                let source = RemoteSource::new(host.clone(), self.prompter(), status);
+                cx.new(|cx| TerminalPane::remote(&host, source, statuses, window, cx))
+            }
+            _ if cfg!(windows) => cx.new(|cx| TerminalPane::local(window, cx)),
+            _ => {
+                let (status, statuses) = smol::channel::unbounded();
+                let source = RemoteSource::new("local", self.prompter(), status);
+                self.watch("local", cx);
+                cx.new(|cx| TerminalPane::remote("local", source, statuses, window, cx))
+            }
+        };
+        self.insert_pane(pane, placement, window, cx);
     }
 
-    /// Replaces every pane with `panes` laid out `columns` wide (the benchmark).
+    /// Moves focus to the nearest card whose centre lies in `direction` (dx, dy) from the
+    /// focused card's centre.
+    fn move_focus(&mut self, dx: f32, dy: f32, window: &mut Window, cx: &mut Context<Self>) {
+        let center = |b: Bounds<Pixels>| {
+            let c = b.center();
+            (f32::from(c.x), f32::from(c.y))
+        };
+        let Some(current) = self
+            .selected
+            .and_then(|id| self.panes.iter().find(|p| p.entity_id() == id))
+        else {
+            return;
+        };
+        let (x0, y0) = center(current.read(cx).bounds());
+        let target = self
+            .panes
+            .iter()
+            .filter(|p| p.entity_id() != current.entity_id())
+            .filter_map(|p| {
+                let (x, y) = center(p.read(cx).bounds());
+                let along = (x - x0) * dx + (y - y0) * dy;
+                let across = ((x - x0) * dy - (y - y0) * dx).abs();
+                (along > 1.).then_some((along + 2. * across, p.clone()))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, p)| p);
+        if let Some(pane) = target {
+            self.focus_pane(&pane, window, cx);
+        }
+    }
+
+    /// Replaces every pane with `panes` laid out `columns` wide (the benchmark): the same dock
+    /// split tree, built in one step.
     pub fn set_grid(
         &mut self,
         panes: Vec<Entity<TerminalPane>>,
@@ -539,14 +679,12 @@ impl Workspace {
             });
         }
         self.opened.clear();
-        let now = now_ms();
+        self._pane_subscriptions.clear();
         for pane in &panes {
-            self.opened.insert(pane.entity_id(), now);
-            pane.update(cx, |p, cx| p.set_inset(columns > 1 || panes.len() > 1, cx));
+            self.track(pane, window, cx);
         }
         self.panes = panes;
         self.selected = self.panes.first().map(Entity::entity_id);
-        self.grid = self.panes.len() > 1;
         let layout = grid_layout(&self.panes, columns.max(1), cx);
         self.dock
             .update(cx, |dock, cx| dock.set_center(layout, window, cx));
@@ -619,7 +757,13 @@ impl Workspace {
             PaletteCommand::NewLocal => self.new_shell(window, cx),
             PaletteCommand::Hosts => self.open_hosts_dialog(window, cx),
             PaletteCommand::OpenReplay => self.open_replay(window, cx),
-            PaletteCommand::ShowAll => self.layout_grid(window, cx),
+            PaletteCommand::SplitRight => self.split(Placement::Right, window, cx),
+            PaletteCommand::SplitDown => self.split(Placement::Bottom, window, cx),
+            PaletteCommand::ClosePane => {
+                if let Some(id) = self.selected {
+                    self.close_pane(id, window, cx);
+                }
+            }
             PaletteCommand::Glass => self.open_glass_dialog(window, cx),
         }
     }
@@ -873,7 +1017,7 @@ impl Workspace {
         let tabs: Vec<AnyElement> = specs
             .into_iter()
             .map(|(id, label, mark)| {
-                let active = self.selected == Some(id) && !self.grid;
+                let active = self.selected == Some(id);
                 tab(id, label, mark, active, look, cx)
             })
             .collect();
@@ -1074,7 +1218,7 @@ fn tab(
         .child(div().min_w_0().truncate().child(label))
         .on_click(cx.listener(move |this, _, window, cx| {
             if let Some(pane) = this.panes.iter().find(|p| p.entity_id() == id).cloned() {
-                this.show(&pane, window, cx);
+                this.focus_pane(&pane, window, cx);
             }
         }));
     if active {
@@ -1151,10 +1295,13 @@ impl Render for Workspace {
         let center = if empty {
             self.empty_state(&look, cx).into_any_element()
         } else {
+            // Cards pad themselves by half the gap; pull the dock out by the same amount so
+            // the outer cards line up with the sidebar.
             div()
                 .flex_1()
                 .min_w_0()
                 .h_full()
+                .m(px(-GAP / 2.))
                 .child(self.dock.clone())
                 .into_any_element()
         };
@@ -1170,6 +1317,29 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::toggle_mode))
             .on_action(cx.listener(Self::toggle_solid))
             .on_action(cx.listener(Self::toggle_empty))
+            .on_action(cx.listener(|this, _: &SplitRight, window, cx| {
+                this.split(Placement::Right, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SplitDown, window, cx| {
+                this.split(Placement::Bottom, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ClosePane, window, cx| {
+                if let Some(id) = this.selected {
+                    this.close_pane(id, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &FocusLeft, window, cx| {
+                this.move_focus(-1., 0., window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &FocusRight, window, cx| {
+                this.move_focus(1., 0., window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &FocusUp, window, cx| {
+                this.move_focus(0., -1., window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &FocusDown, window, cx| {
+                this.move_focus(0., 1., window, cx);
+            }))
             .font_family(UI_FAMILY)
             .text_color(look.text)
             .child(self.title_bar(&look, cx))

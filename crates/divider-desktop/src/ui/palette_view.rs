@@ -23,15 +23,19 @@ pub enum PaletteCommand {
     NewLocal,
     Hosts,
     OpenReplay,
-    ShowAll,
+    SplitRight,
+    SplitDown,
+    ClosePane,
     Glass,
 }
 
-const COMMANDS: [(&str, PaletteCommand); 5] = [
+const COMMANDS: [(&str, PaletteCommand); 7] = [
     ("New terminal on this computer", PaletteCommand::NewLocal),
+    ("Split right", PaletteCommand::SplitRight),
+    ("Split down", PaletteCommand::SplitDown),
+    ("Close pane", PaletteCommand::ClosePane),
     ("Hosts…", PaletteCommand::Hosts),
     ("Open replay…", PaletteCommand::OpenReplay),
-    ("Show all panes", PaletteCommand::ShowAll),
     ("Glass opacity…", PaletteCommand::Glass),
 ];
 

@@ -84,11 +84,7 @@ impl Sidebar {
     }
 
     fn jump_field(&self, look: &Look, cx: &mut Context<Self>) -> impl IntoElement {
-        let hint = if cfg!(target_os = "macos") {
-            "⌘ K"
-        } else {
-            "Ctrl K"
-        };
+        let hint = crate::keys::PALETTE_HINT;
         h_flex()
             .id("jump")
             .mx(px(12.))

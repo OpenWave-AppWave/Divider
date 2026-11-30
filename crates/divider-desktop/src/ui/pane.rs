@@ -1,10 +1,14 @@
 //! A terminal pane: one terminal on a glass card with the mock's header (agent, project · host ·
 //! cwd, status phrase), drawn by the pane itself so the dock's own title bar is declined.
 
+use std::cell::Cell;
 use std::path::Path;
+use std::rc::Rc;
 
 use gpui_kit::base::{h_flex, v_flex};
-use gpui_kit::component::dock::{BasePanel, Panel, PanelEvent};
+use gpui_kit::component::dock::{
+    BasePanel, DockArea, DockPlacement, DragPanel, Panel, PanelEvent, PanelId,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -39,8 +43,10 @@ pub struct TerminalPane {
     link: Option<SessionLink>,
     /// The roster row this pane shows, pushed by the workspace.
     row: Option<Row>,
-    /// Inset by half a gap (grid view), so neighbouring cards stand apart.
-    inset: bool,
+    /// The dock holding this pane: the header drags the pane to another card's edge.
+    dock: Option<WeakEntity<DockArea>>,
+    /// Where the card was last laid out (directional focus moves).
+    bounds: Rc<Cell<Bounds<Pixels>>>,
     _status_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -174,7 +180,8 @@ impl TerminalPane {
             remote_status: None,
             link: None,
             row: None,
-            inset: false,
+            dock: None,
+            bounds: Rc::default(),
             _status_task: None,
             _subscriptions: subscriptions,
         }
@@ -216,11 +223,13 @@ impl TerminalPane {
         }
     }
 
-    pub fn set_inset(&mut self, inset: bool, cx: &mut Context<Self>) {
-        if self.inset != inset {
-            self.inset = inset;
-            cx.notify();
-        }
+    pub fn set_dock(&mut self, dock: WeakEntity<DockArea>) {
+        self.dock = Some(dock);
+    }
+
+    /// The card's last laid-out bounds.
+    pub fn bounds(&self) -> Bounds<Pixels> {
+        self.bounds.get()
     }
 
     /// Tab and dock label: the agent and project when the roster knows them.
@@ -352,8 +361,31 @@ impl Render for TerminalPane {
         let phrase = self.phrase(&look);
         let mark = self.row.as_ref().map(Row::mark);
         let radius = px(RADIUS_MD);
+        let label = self.label(cx);
+        let panel = PanelId::from(cx.entity_id());
+        let node = self.dock.as_ref().and_then(|dock| {
+            dock.upgrade()?
+                .read(cx)
+                .layout(DockPlacement::Center)?
+                .find_panel_node(panel)
+        });
+        let focus = self.terminal.read(cx).focus_handle().clone();
         let header = h_flex()
+            .id("pane-header")
             .relative()
+            .cursor_grab()
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                focus.focus(window, cx)
+            })
+            .when_some(node, |s, node| {
+                s.on_drag(DragPanel::new(panel, node), move |drag, offset, _, cx| {
+                    cx.stop_propagation();
+                    drag.set_drag_offset(offset);
+                    drag.set_preview_size(size(px(180.), px(30.)));
+                    let label = label.clone();
+                    cx.new(|_| DragPreview { label })
+                })
+            })
             .flex_none()
             .h(px(42.))
             .px(px(20.))
@@ -404,9 +436,38 @@ impl Render for TerminalPane {
                         .rounded_b(radius),
                 ),
             );
+        let bounds = self.bounds.clone();
+        // Half the 8 px gap on every side, so neighbouring cards stand 8 px apart.
         div()
             .size_full()
-            .when(self.inset, |s| s.p(px(GAP / 2.)))
+            .relative()
+            .p(px(GAP / 2.))
+            .child(
+                canvas(move |b, _, _| bounds.set(b), |_, _, _, _| {})
+                    .absolute()
+                    .size_full(),
+            )
             .child(card)
+    }
+}
+
+/// What follows the pointer while a card is dragged by its header.
+struct DragPreview {
+    label: SharedString,
+}
+
+impl Render for DragPreview {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let look = Look::get(cx);
+        div()
+            .px(px(12.))
+            .py(px(6.))
+            .rounded(px(crate::ui::theme::RADIUS_SM))
+            .bg(look.fill(Surface::Overlay))
+            .border_1()
+            .border_color(look.edge_outer)
+            .text_size(px(TEXT_SMALL))
+            .text_color(look.text)
+            .child(self.label.clone())
     }
 }

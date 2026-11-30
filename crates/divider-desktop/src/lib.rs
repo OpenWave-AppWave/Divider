@@ -9,6 +9,7 @@ pub mod bench;
 pub mod cli;
 pub mod demo;
 pub mod glass;
+pub mod keys;
 pub mod palette;
 pub mod remote;
 pub mod replay;

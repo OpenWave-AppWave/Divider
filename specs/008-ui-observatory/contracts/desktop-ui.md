@@ -25,7 +25,7 @@ Spacing rhythm 4 px (4 / 8 / 12 / 16 / 24). Edges: outer hairline + inner catch-
 
 ## Sidebar
 
-- Jump field (button look of an input): "Jump to agent or host…" + "Ctrl K" hint → opens the palette.
+- Jump field (button look of an input): "Jump to agent or host…" + "Ctrl Shift K" (⌘ K) hint → opens the palette.
 - Groups in order Needs you / Working / Done / Idle, header uppercase 11 px semibold + count right;
   the Needs-you header is red-light, others muted; empty groups are hidden.
 - Row (two lines, 50 px): mark (13 px box) · line 1 agent (semibold) + project (muted) · line 2
@@ -56,7 +56,11 @@ Right: `◆ N need you` (red-light), `◔ N working`, `✓ N done` — marks dra
 
 | Key | Action | Scope |
 |---|---|---|
-| Ctrl K (Cmd K) | open / close the command palette | global |
+| Ctrl Shift K (Cmd K) | open / close the command palette (plain Ctrl K always goes to the terminal) | global |
+| Alt+Shift+= / Alt+Shift+- (Cmd D / Cmd Shift D) | split the focused card right / down | global |
+| Ctrl+Shift+W (Cmd W) | close the focused card (session keeps running) | global |
+| Alt+arrows (Cmd+Alt+arrows) | move focus to the neighbouring card | global |
+| Ctrl+Shift+L (Cmd Shift K) | clear the terminal (was Ctrl+Shift+K) | terminal |
 | ↑ ↓ ↵ Esc | navigate / open / close in the palette | palette |
 | F2 | night ↔ dawn | `--demo` only |
 | F3 | glass ↔ solid | `--demo` only |
