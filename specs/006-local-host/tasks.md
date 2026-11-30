@@ -97,7 +97,7 @@ survive the client, terminal and app; reattach and status exact.
 **Independent test**: xwin clippy + host clippy; quickstart §3.9 and §4.9 by the owner.
 
 - [ ] T019 [US3] `RemoteSource::attach_to(session)`; `detached_sessions(host)` helper; host labels;
-  use `divider_client::ssh_config_hosts` — `crates/divider-desktop/src/remote.rs`.
+  the host list from `divider_client::hosts()` — `crates/divider-desktop/src/remote.rs`.
 - [ ] T020 [US3] Host dialog (This computer, WSL, SSH, free text; New terminal / Reopen), "+ Shell"
   and start behaviour per contracts/desktop.md, notifications on errors —
   `crates/divider-desktop/src/ui/workspace.rs`, `crates/divider-desktop/src/ui/mod.rs`.
@@ -106,8 +106,9 @@ survive the client, terminal and app; reattach and status exact.
 
 ## Phase 7: Polish
 
-- [ ] T022 Docs: ADR-015 in `docs/decisions.md`; `AGENTS.md` plan pointer; CLI help text; research
-  decisions taken during implementation.
+- [ ] T022 Docs: ADR-015 in `docs/decisions.md`; CLI help text; research decisions taken during
+  implementation (the `AGENTS.md` plan pointer is left to the integrator: agent-context update
+  skipped).
 - [ ] T023 Verification: fmt; clippy -D warnings (proto/core/client/cli; desktop host + xwin);
   `cargo test` for those crates; `tests/local.rs -- --ignored` and the spec 002 long suite once.
 - [ ] T024 Artifacts: `artifacts/002` (all platforms, `divider-hosts`, `SHA256SUMS`), copy

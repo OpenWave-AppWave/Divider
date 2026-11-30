@@ -2,6 +2,7 @@
 //! reconnect, reattach exactness, flow control, prompts and the CLI.
 #![cfg(unix)]
 
+mod common;
 mod sshd;
 
 use std::io::{Read, Write};
@@ -9,17 +10,14 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use common::{COLS, ROWS, Screen, create, next_status, reconnected};
 use divider_client::{
-    AgentState, AttachEvent, Attachment, BlockedKind, Client, ConnectionState, CreateOptions,
-    CreateParams, Error, PromptKind, SessionState, StatusEvent, StatusFeed, StatusSource,
+    AgentState, AttachEvent, Attachment, BlockedKind, Client, CreateOptions, CreateParams, Error,
+    PromptKind, SessionState, StatusEvent, StatusSource,
 };
 use divider_core::testkit::{Rng, Workload, assert_same, state, visible, with_probes, workload};
 use divider_core::vt::new_terminal;
-use ghostty_vt::Terminal;
 use sshd::{Home, Sshd, answering, daemon_pids, divider_bin, kill_tree, no_prompts, rss_kib};
-
-const COLS: u16 = 80;
-const ROWS: u16 = 24;
 
 async fn connect(sshd: &Sshd, home: &Home) -> Client {
     Client::connect(sshd.options(home), no_prompts())
@@ -35,82 +33,6 @@ fn installed(home: &Home) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
-}
-
-async fn create(client: &Client, name: &str, command: &[&str]) -> divider_client::SessionInfo {
-    client
-        .create_session(CreateParams {
-            name: Some(name.into()),
-            command: command.iter().map(|s| s.to_string()).collect(),
-            cwd: None,
-            cols: COLS,
-            rows: ROWS,
-        })
-        .await
-        .expect("create session")
-}
-
-/// Waits for the client to report `Connected` after a drop.
-async fn reconnected(client: &Client) {
-    let mut state = client.state();
-    let deadline = Duration::from_secs(30);
-    tokio::time::timeout(deadline, async {
-        state
-            .wait_for(|s| matches!(s, ConnectionState::Reconnecting { .. }))
-            .await
-            .unwrap();
-        state
-            .wait_for(|s| *s == ConnectionState::Connected)
-            .await
-            .unwrap();
-    })
-    .await
-    .expect("reconnected within 30 s");
-}
-
-/// A client-side emulator following an attachment, checking contiguity.
-struct Screen {
-    term: Terminal,
-    next: Option<u64>,
-    snapshots: usize,
-}
-
-impl Screen {
-    fn new() -> Screen {
-        Screen {
-            term: new_terminal(COLS, ROWS).unwrap(),
-            next: None,
-            snapshots: 0,
-        }
-    }
-
-    fn apply(&mut self, event: &AttachEvent) {
-        match event {
-            AttachEvent::Snapshot { seq, bytes } => {
-                self.term = new_terminal(COLS, ROWS).unwrap();
-                self.term.vt_write(bytes);
-                self.next = Some(*seq);
-                self.snapshots += 1;
-            }
-            AttachEvent::Output { seq, bytes } => {
-                assert_eq!(Some(*seq), self.next, "gap or duplicate in output");
-                self.term.vt_write(bytes);
-                self.next = Some(seq + bytes.len() as u64);
-            }
-            _ => {}
-        }
-    }
-
-    /// Applies events until the stream reaches `end`.
-    async fn follow_to(&mut self, att: &mut Attachment, end: u64) {
-        while self.next.is_none_or(|n| n < end) {
-            let event = tokio::time::timeout(Duration::from_secs(30), att.next())
-                .await
-                .expect("output within 30 s")
-                .expect("attachment open");
-            self.apply(&event);
-        }
-    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -948,14 +870,6 @@ async fn oversized_create_is_refused_and_the_daemon_lives() {
     assert!(matches!(&err, Error::Rpc(e) if e.code == -32602), "{err}");
     create(&client, "ok", &["echo", &"y".repeat(10_000)]).await;
     assert_eq!(client.list_sessions().await.unwrap().len(), 1);
-}
-
-/// The next status event within 30 s.
-async fn next_status(feed: &mut StatusFeed) -> StatusEvent {
-    tokio::time::timeout(Duration::from_secs(30), feed.next())
-        .await
-        .expect("a status event within 30 s")
-        .expect("feed open")
 }
 
 /// Spec 003 US2: a subscriber sees every session's transitions in order,

@@ -1,0 +1,727 @@
+//! End to end on this computer (spec 006): the local transport and daemon,
+//! and the WSL transport against a fake `wsl.exe`.
+//!
+//! Own harness (`harness = false`): the local transport and daemon read
+//! `HOME`, so `main` points it at a private directory before any thread
+//! exists, then runs the tests in order. Long tests run only with
+//! `--ignored`; a name argument filters.
+
+#[cfg(unix)]
+mod common;
+#[cfg(unix)]
+mod sshd;
+
+#[cfg(not(unix))]
+fn main() {}
+
+#[cfg(unix)]
+fn main() {
+    suite::main();
+}
+
+#[cfg(unix)]
+mod suite {
+    use std::io::Write;
+    use std::panic::AssertUnwindSafe;
+    use std::path::{Path, PathBuf};
+    use std::pin::Pin;
+    use std::process::{Command, Output, Stdio};
+    use std::sync::OnceLock;
+    use std::time::{Duration, Instant};
+
+    use divider_client::{AgentState, Client, ConnectOptions, SessionState, StatusEvent};
+    use divider_core::testkit::{
+        Rng, Workload, assert_same, state, visible, with_probes, workload,
+    };
+    use divider_core::vt::new_terminal;
+
+    use super::common::{COLS, ROWS, Screen, create, next_status, reconnected};
+    use super::sshd::{daemon_pids, divider_bin, kill_tree, no_prompts};
+
+    struct Env {
+        base: PathBuf,
+        /// `HOME` of this process: the local host's home.
+        home: PathBuf,
+        /// `--host-binaries` for in-process clients.
+        hosts: PathBuf,
+        /// Root of the fake WSL: one directory (= HOME) per distro.
+        wsl: PathBuf,
+    }
+
+    static ENV: OnceLock<Env> = OnceLock::new();
+
+    fn env() -> &'static Env {
+        ENV.get().expect("set up in main")
+    }
+
+    type Test = Pin<Box<dyn Future<Output = ()>>>;
+
+    pub fn main() {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        let tests: Vec<(&str, bool, Test)> = vec![
+            (
+                "local_daemon_outlives_the_cli",
+                false,
+                Box::pin(local_daemon_outlives_the_cli()),
+            ),
+            (
+                "concurrent_local_connects",
+                false,
+                Box::pin(concurrent_local_connects()),
+            ),
+            (
+                "local_reattach_is_exact",
+                false,
+                Box::pin(reattach_locally(6, 1)),
+            ),
+            (
+                "local_lost_sessions",
+                false,
+                Box::pin(local_lost_sessions()),
+            ),
+            (
+                "local_status_and_hooks",
+                false,
+                Box::pin(local_status_and_hooks()),
+            ),
+            (
+                "default_host_inside_a_session",
+                false,
+                Box::pin(default_host_inside_a_session()),
+            ),
+            (
+                "wsl_through_a_fake_bridge",
+                false,
+                Box::pin(wsl_through_a_fake_bridge()),
+            ),
+            (
+                "local_reattach_is_exact_100_cycles",
+                true,
+                Box::pin(reattach_100_cycles()),
+            ),
+        ];
+        if args.iter().any(|a| a == "--list") {
+            for (name, _, _) in &tests {
+                println!("{name}: test");
+            }
+            return;
+        }
+        let ignored = args.iter().any(|a| a == "--ignored");
+        let all = args.iter().any(|a| a == "--include-ignored");
+        let filters: Vec<&String> = args.iter().filter(|a| !a.starts_with('-')).collect();
+        let chosen: Vec<_> = tests
+            .into_iter()
+            .filter(|(name, long, _)| {
+                (all || *long == ignored)
+                    && (filters.is_empty() || filters.iter().any(|f| name.contains(f.as_str())))
+            })
+            .collect();
+        if chosen.is_empty() {
+            println!("running 0 tests");
+            return;
+        }
+        setup();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut failed = Vec::new();
+        println!("running {} tests", chosen.len());
+        for (name, _, test) in chosen {
+            let started = Instant::now();
+            let ok = std::panic::catch_unwind(AssertUnwindSafe(|| runtime.block_on(test))).is_ok();
+            println!(
+                "test {name} ... {} ({:.1?})",
+                if ok { "ok" } else { "FAILED" },
+                started.elapsed()
+            );
+            if !ok {
+                failed.push(name);
+            }
+        }
+        drop(runtime);
+        cleanup();
+        if failed.is_empty() {
+            println!("test result: ok");
+        } else {
+            println!("test result: FAILED: {failed:?}");
+            std::process::exit(101);
+        }
+    }
+
+    /// Fake `wsl.exe`: `--list --quiet` prints `list.bin` (UTF-16LE); a
+    /// distro is a directory under the root and runs `--exec …` as its HOME.
+    const FAKE_WSL: &str = r#"#!/bin/sh
+root="$FAKE_WSL_ROOT"
+if [ "$1" = --list ]; then cat "$root/list.bin"; exit 0; fi
+[ "$1" = --distribution ] || exit 2
+d=$2; shift 2
+if [ ! -d "$root/$d" ]; then
+  echo "There is no distribution with the supplied name." >&2
+  exit 1
+fi
+if [ "$1" = --cd ]; then shift 2; fi
+[ "$1" = --exec ] || exit 2
+shift
+cd "$root/$d" || exit 1
+HOME="$root/$d" PATH="$root/bin:$PATH" exec "$@"
+"#;
+
+    /// Fake `wslpath`: logs its use, fails while `wslpath.fail` exists.
+    const FAKE_WSLPATH: &str = r#"#!/bin/sh
+echo "$*" >> "$FAKE_WSL_ROOT/wslpath.log"
+[ -e "$FAKE_WSL_ROOT/wslpath.fail" ] && exit 1
+[ "$1" = -u ] && shift
+printf '%s\n' "$1"
+"#;
+
+    const DISTRO: &str = "Ubuntu";
+    /// A non-ASCII distro name (short: the socket path must fit 108 bytes).
+    const DISTRO2: &str = "Gęś";
+
+    fn setup() {
+        let tmp = std::env::var_os("TMPDIR").map_or_else(|| PathBuf::from("/tmp"), PathBuf::from);
+        let base = tmp.join(format!("dl{}", std::process::id()));
+        let home = base.join("h");
+        let wsl = base.join("w");
+        let platform = divider_client::bootstrap::platform(
+            if cfg!(target_os = "macos") {
+                "Darwin"
+            } else {
+                "Linux"
+            },
+            std::env::consts::ARCH,
+        )
+        .expect("a host platform");
+        let hosts = base.join("hosts");
+        for dir in [
+            home.clone(),
+            hosts.join(platform),
+            wsl.join("bin"),
+            wsl.join(DISTRO),
+            wsl.join(DISTRO2),
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::os::unix::fs::symlink(divider_bin(), hosts.join(platform).join("divider")).unwrap();
+        let script = |path: PathBuf, text: &str| {
+            std::fs::write(&path, text).unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        let fake = script(base.join("wsl.exe"), FAKE_WSL);
+        script(wsl.join("bin/wslpath"), FAKE_WSLPATH);
+        let list = format!("{DISTRO}\r\n{DISTRO2}\r\ndocker-desktop\r\ndocker-desktop-data\r\n");
+        let mut utf16 = vec![0xFF, 0xFE];
+        utf16.extend(list.encode_utf16().flat_map(u16::to_le_bytes));
+        std::fs::write(wsl.join("list.bin"), utf16).unwrap();
+        // SAFETY: no other thread exists yet.
+        unsafe {
+            std::env::set_var("HOME", &home);
+            std::env::set_var("DIVIDER_WSL", &fake);
+            std::env::set_var("FAKE_WSL_ROOT", &wsl);
+            std::env::remove_var("DIVIDER_SOCKET");
+            std::env::remove_var("DIVIDER_SESSION");
+        }
+        let _ = ENV.set(Env {
+            base,
+            home,
+            hosts,
+            wsl,
+        });
+    }
+
+    fn homes() -> Vec<PathBuf> {
+        let e = env();
+        vec![e.home.clone(), e.wsl.join(DISTRO), e.wsl.join(DISTRO2)]
+    }
+
+    fn cleanup() {
+        for home in homes() {
+            for pid in daemon_pids(&home) {
+                kill_tree(pid);
+            }
+        }
+        pkill(&format!("{}/", env().base.display()));
+        let _ = std::fs::remove_dir_all(&env().base);
+    }
+
+    fn pkill(pattern: &str) {
+        let _ = Command::new("pkill")
+            .args(["-KILL", "-f", pattern])
+            .status();
+    }
+
+    fn pgrep(pattern: &str) -> bool {
+        Command::new("pgrep")
+            .args(["-f", pattern])
+            .stdout(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    /// Kills the local daemon and forgets the installation.
+    fn reset_home() {
+        let home = &env().home;
+        for pid in daemon_pids(home) {
+            kill_tree(pid);
+        }
+        let _ = std::fs::remove_dir_all(home.join(".divider"));
+    }
+
+    fn installed(home: &Path) -> Vec<String> {
+        std::fs::read_dir(home.join(".divider/bin"))
+            .map(|d| {
+                d.flatten()
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .filter(|n| !n.starts_with('.'))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Kills the local transport (the proxy the bootstrap execs), as when
+    /// the client's child dies.
+    fn kill_transport(home: &Path) {
+        pkill(&format!(
+            "{}/.divider/bin/[^ ]*/divider proxy --stdio",
+            home.display()
+        ));
+    }
+
+    async fn try_connect(host: &str) -> Result<Client, divider_client::Error> {
+        let mut opts = ConnectOptions::new(host);
+        opts.host_binaries = Some(env().hosts.clone());
+        Client::connect(opts, no_prompts()).await
+    }
+
+    async fn connect(host: &str) -> Client {
+        try_connect(host)
+            .await
+            .unwrap_or_else(|e| panic!("connect {host}: {e}"))
+    }
+
+    fn cli(args: &[&str]) -> Output {
+        Command::new(divider_bin())
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    }
+
+    fn cli_ok(args: &[&str]) -> String {
+        let out = cli(args);
+        assert!(
+            out.status.success(),
+            "divider {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    fn proc_field(pid: i32, file: &str) -> String {
+        std::fs::read_to_string(format!("/proc/{pid}/{file}")).unwrap_or_default()
+    }
+
+    /// Session id of a process (`/proc/<pid>/stat` field 6).
+    fn session_of(pid: i32) -> i32 {
+        let stat = proc_field(pid, "stat");
+        let after = &stat[stat.rfind(')').unwrap() + 2..];
+        after.split(' ').nth(3).unwrap().parse().unwrap()
+    }
+
+    /// US1 / FR-001 / FR-002 / SC-002: a CLI command starts the local daemon
+    /// without SSH; the daemon is detached from the CLI's session, in its own
+    /// systemd scope where a user manager runs, without the starting
+    /// terminal's variables, and keeps the session after the CLI exited.
+    async fn local_daemon_outlives_the_cli() {
+        reset_home();
+        let started = Instant::now();
+        let out = Command::new(divider_bin())
+            .args([
+                "new",
+                "local",
+                "--name",
+                "t",
+                "-d",
+                "--",
+                "sh",
+                "-c",
+                "sleep 600",
+            ])
+            .env("TMUX", "/tmp/tmux-0/default,1,0")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let cold = started.elapsed();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(String::from_utf8_lossy(&out.stdout).contains("t (id 1)"));
+        let home = &env().home;
+        assert_eq!(
+            installed(home).len(),
+            1,
+            "installed once under ~/.divider/bin"
+        );
+        let pids = daemon_pids(home);
+        assert_eq!(pids.len(), 1);
+        let pid = pids[0];
+        assert!(
+            Path::new(&format!("/proc/{pid}")).exists(),
+            "the daemon outlived the CLI"
+        );
+        assert_ne!(
+            session_of(pid),
+            session_of(std::process::id() as i32),
+            "own session"
+        );
+        let environ = std::fs::read(format!("/proc/{pid}/environ")).unwrap();
+        for var in environ.split(|&b| b == 0).map(String::from_utf8_lossy) {
+            assert!(
+                !var.starts_with("TMUX=") && !var.starts_with("DIVIDER_LOCAL_HOST="),
+                "{var}"
+            );
+        }
+        let user_manager = std::env::var_os("XDG_RUNTIME_DIR")
+            .is_some_and(|d| Path::new(&d).join("systemd/private").exists());
+        if user_manager {
+            let cgroup = proc_field(pid, "cgroup");
+            assert!(
+                cgroup.contains("/run-") && cgroup.contains(".scope"),
+                "own scope: {cgroup}"
+            );
+        }
+        let started = Instant::now();
+        let list = cli_ok(&["list", "local"]);
+        let warm = started.elapsed();
+        assert!(
+            list.lines()
+                .any(|l| l.contains(" t ") && l.contains("running")),
+            "{list}"
+        );
+        println!("    cold start + install: {cold:?}; warm list: {warm:?}");
+        // SC-002 in release builds (debug builds hash the unoptimised binary slowly).
+        if !cfg!(debug_assertions) {
+            assert!(cold < Duration::from_secs(2), "cold {cold:?}");
+            assert!(warm < Duration::from_millis(500), "warm {warm:?}");
+        }
+        cli_ok(&["kill", "local", "t"]);
+    }
+
+    /// Spec 002 locking on the local host: concurrent first connects make
+    /// one installation and one daemon.
+    async fn concurrent_local_connects() {
+        reset_home();
+        let (a, b, c) = tokio::join!(connect("local"), connect("local"), connect("local"));
+        assert_eq!(installed(&env().home).len(), 1, "one installation");
+        let pid = a.info().pid;
+        assert!(b.info().pid == pid && c.info().pid == pid, "one daemon");
+        assert_eq!(daemon_pids(&env().home), vec![pid as i32]);
+    }
+
+    /// FR-008 / SC-001: exact reattach on the local host while the transport
+    /// is killed at random points (spec 002's ssh suite, locally).
+    async fn reattach_locally(cycles: usize, seed: u64) {
+        let home = &env().home;
+        let client = connect("local").await;
+        let mut rng = Rng::new(seed);
+        let kind = Workload::ALL[seed as usize % 3];
+        let data = with_probes(
+            &workload(kind, seed, 300 + 40 * cycles as u64, COLS, ROWS),
+            seed,
+        );
+        let shown = visible(&data);
+        let mut reference = new_terminal(COLS, ROWS).unwrap();
+        reference.vt_write(&shown);
+        let fifo = home.join(format!("w{seed}.fifo"));
+        let _ = std::fs::remove_file(&fifo);
+        assert!(
+            Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let name = format!("w{seed}-{cycles}");
+        let cmd = format!("stty raw -echo; exec cat {}", fifo.display());
+        create(&client, &name, &["sh", "-c", &cmd]).await;
+        let mut att = client.attach(&name, COLS, ROWS).await.unwrap();
+        let mut screen = Screen::new();
+        let chunks = cycles * 8 + 8;
+        let chunk = data.len().div_ceil(chunks);
+        let writer_data = data.clone();
+        let writer = std::thread::spawn(move || {
+            let mut f = std::fs::OpenOptions::new().write(true).open(&fifo).unwrap();
+            for c in writer_data.chunks(chunk) {
+                f.write_all(c).unwrap();
+                std::thread::sleep(Duration::from_millis(60));
+            }
+        });
+        for cycle in 0..cycles {
+            let until = tokio::time::Instant::now() + Duration::from_millis(50 + rng.below(250));
+            while let Ok(Some(ev)) = tokio::time::timeout_at(until, att.next()).await {
+                screen.apply(&ev);
+            }
+            if cycle % 4 == 3 {
+                drop(att);
+                att = client.attach(&name, COLS, ROWS).await.unwrap();
+            } else {
+                kill_transport(home);
+                reconnected(&client).await;
+            }
+        }
+        writer.join().unwrap();
+        screen.follow_to(&mut att, shown.len() as u64).await;
+        assert_same(
+            &state(&screen.term),
+            &state(&reference),
+            "reattached client vs reference",
+        );
+        client.kill_session(&name).await.unwrap();
+    }
+
+    async fn reattach_100_cycles() {
+        for seed in 0..3 {
+            reattach_locally(34, 10 + seed).await;
+        }
+    }
+
+    /// A killed local daemon (as at logout or reboot) is reported on the
+    /// next connect.
+    async fn local_lost_sessions() {
+        let client = connect("local").await;
+        create(&client, "lost-a", &["sleep", "600"]).await;
+        create(&client, "lost-b", &["sleep", "600"]).await;
+        let pid = client.info().pid as i32;
+        client.close().await;
+        kill_tree(pid);
+        let client = connect("local").await;
+        assert_ne!(client.info().pid as i32, pid);
+        assert_eq!(client.info().lost_sessions, 2);
+        assert!(client.list_sessions().await.unwrap().is_empty());
+    }
+
+    /// FR-008: spec 003 status on the local host — ordered changes, a new
+    /// snapshot after the transport dies, and hook reports.
+    async fn local_status_and_hooks() {
+        let home = &env().home;
+        let client = connect("local").await;
+        let install = client.connect_report().unwrap().install_id;
+        let mut feed = client.subscribe_status().await.unwrap();
+        assert!(matches!(
+            next_status(&mut feed).await,
+            StatusEvent::Snapshot(_)
+        ));
+        let info = create(&client, "agent", &["sh", "-c", "stty raw -echo; exec cat"]).await;
+        let att = client.attach("agent", COLS, ROWS).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        att.send_input(b"\x1b]7501;state=working:app=t\x07");
+        loop {
+            if let StatusEvent::Changed { session, status } = next_status(&mut feed).await
+                && session == info.id
+                && status.state == AgentState::Working
+            {
+                break;
+            }
+        }
+        kill_transport(home);
+        reconnected(&client).await;
+        let snapshot = loop {
+            if let StatusEvent::Snapshot(all) = next_status(&mut feed).await {
+                break all;
+            }
+        };
+        assert!(
+            snapshot
+                .iter()
+                .any(|(id, s)| *id == info.id && s.state == AgentState::Working),
+            "{snapshot:?}"
+        );
+        // The hook command, as Claude Code runs it inside the session.
+        let socket = home.join(format!(".divider/run/{install}/d.sock"));
+        let mut hook = Command::new(home.join(format!(".divider/bin/{install}/divider")))
+            .args(["hook", "claude"])
+            .env("DIVIDER_SESSION", info.id.to_string())
+            .env("DIVIDER_SOCKET", &socket)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        hook.stdin
+            .take()
+            .unwrap()
+            .write_all(br#"{"hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{"command":"ls"}}"#)
+            .unwrap();
+        assert!(hook.wait().unwrap().success());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let sessions = client.list_sessions().await.unwrap();
+            let s = &sessions.iter().find(|s| s.id == info.id).unwrap().status;
+            if s.state == AgentState::Blocked {
+                break;
+            }
+            assert!(Instant::now() < deadline, "hook report not seen: {s:?}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        client.kill_session("agent").await.unwrap();
+    }
+
+    /// FR-006 / US4: inside a session a command without a host goes to that
+    /// session's daemon; outside, `list` lists the hosts and other commands
+    /// ask for one.
+    async fn default_host_inside_a_session() {
+        let home = &env().home;
+        let client = connect("local").await;
+        let out = home.join("inside.txt");
+        let script = "\"$0\" list > \"$1\" 2>&1; exec sleep 600";
+        let bin = divider_bin();
+        create(
+            &client,
+            "inside",
+            &[
+                "sh",
+                "-c",
+                script,
+                bin.to_str().unwrap(),
+                out.to_str().unwrap(),
+            ],
+        )
+        .await;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let text = loop {
+            let text = std::fs::read_to_string(&out).unwrap_or_default();
+            if text.contains("inside") || Instant::now() > deadline {
+                break text;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        assert!(
+            text.contains("inside") && text.contains("running"),
+            "{text}"
+        );
+        client.kill_session("inside").await.unwrap();
+        let attach = cli(&["attach", "inside"]);
+        assert!(!attach.status.success());
+        assert!(
+            String::from_utf8_lossy(&attach.stderr).contains("no host given"),
+            "{attach:?}"
+        );
+        let hosts: serde_json::Value = serde_json::from_str(&cli_ok(&["list"])).unwrap();
+        assert_eq!(hosts[0]["host"], "local");
+    }
+
+    /// US2 against a fake `wsl.exe`: the UTF-16 distro list, an install
+    /// through the `/mnt` copy, the stdin fallback, a session, the keeper,
+    /// and a clear error for an unknown distro.
+    async fn wsl_through_a_fake_bridge() {
+        let e = env();
+        // FR-003: names decoded from UTF-16LE, helper distros hidden.
+        let hosts: serde_json::Value = serde_json::from_str(&cli_ok(&["hosts", "--json"])).unwrap();
+        let names: Vec<&str> = hosts
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h["host"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["local", "wsl:Ubuntu", "wsl:Gęś"], "{hosts}");
+        assert_eq!(hosts[1]["kind"], "wsl");
+
+        // FR-004: first install copies the binary through wslpath + cp.
+        let ubuntu = e.wsl.join(DISTRO);
+        let client = connect(&format!("wsl:{DISTRO}")).await;
+        let report = client.connect_report().unwrap();
+        assert!(report.transferred);
+        assert_eq!(installed(&ubuntu), vec![report.install_id.clone()]);
+        let log = std::fs::read_to_string(e.wsl.join("wslpath.log")).unwrap();
+        assert!(
+            log.contains(e.hosts.to_str().unwrap()),
+            "copied from the client's file: {log}"
+        );
+        let again = connect(&format!("wsl:{DISTRO}")).await;
+        assert!(
+            !again.connect_report().unwrap().transferred,
+            "no second install"
+        );
+        drop(again);
+
+        // FR-005: a session starts the keeper inside the distro.
+        create(&client, "w", &["sleep", "600"]).await;
+        let keeper = format!("{}/.divider/bin/[^ ]*/divider keep", ubuntu.display());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !pgrep(&keeper) {
+            assert!(Instant::now() < deadline, "keeper started");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        // The keeper's lifecycle, with a short grace: alone per distro, alive
+        // while a session runs, gone after the last one.
+        pkill(&keeper);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let keep = || {
+            Command::new(ubuntu.join(format!(".divider/bin/{}/divider", report.install_id)))
+                .args(["keep", "--grace", "1"])
+                .env("HOME", &ubuntu)
+                .stdin(Stdio::null())
+                .spawn()
+                .unwrap()
+        };
+        let mut first = keep();
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(
+            first.try_wait().unwrap().is_none(),
+            "kept while a session runs"
+        );
+        let mut second = keep();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let status = loop {
+            if let Some(s) = second.try_wait().unwrap() {
+                break s;
+            }
+            assert!(Instant::now() < deadline, "a second keeper exits at once");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        assert!(status.success());
+        client.kill_session("w").await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(s) = first.try_wait().unwrap() {
+                assert!(s.success());
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "keeper exits after the last session"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(
+            client
+                .list_sessions()
+                .await
+                .unwrap()
+                .iter()
+                .filter(|s| s.state == SessionState::Running)
+                .count(),
+            0
+        );
+
+        // Copy fails (no wslpath result): the binary is streamed instead.
+        std::fs::write(e.wsl.join("wslpath.fail"), b"").unwrap();
+        let other = connect(&format!("wsl:{DISTRO2}")).await;
+        assert!(other.connect_report().unwrap().transferred);
+        assert_eq!(installed(&e.wsl.join(DISTRO2)).len(), 1);
+        let log = std::fs::read_to_string(e.wsl.join("wslpath.log")).unwrap();
+        assert_eq!(log.lines().count(), 2, "the copy was tried first: {log}");
+
+        // An unknown distro: wsl.exe's own message.
+        let err = try_connect("wsl:Nope").await.err().expect("no such distro");
+        assert!(
+            err.to_string().contains("There is no distribution"),
+            "{err}"
+        );
+    }
+}

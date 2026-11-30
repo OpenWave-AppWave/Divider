@@ -1,12 +1,13 @@
 //! Remote byte source (FR-007a): a session on a host's `dividerd`, reached through spec 002's
-//! `divider-client` over the system `ssh` (contracts/client-api.md).
+//! `divider-client` — over the system `ssh`, on this computer (`local`) or in a WSL distro
+//! (`wsl:<name>`, spec 006) — (contracts/client-api.md).
 //!
 //! `RemoteSource::start` attaches on the shared client runtime: it connects (one `Client` per
-//! host, shared by every pane on it — ADR-002), creates a session at the pane's grid, attaches,
-//! and pumps attachment events into the engine. A `Snapshot` starts with RIS + erase
-//! scrollback (spec 002 `vt.rs`), so feeding it resets the terminal; `Output` is fed as is.
-//! Input and resizes go back through the attachment. Closing the pane detaches: the session
-//! keeps running on the host (constitution I).
+//! host, shared by every pane on it — ADR-002), creates a session at the pane's grid (or attaches
+//! to an existing one), and pumps attachment events into the engine. A `Snapshot` starts with
+//! RIS + erase scrollback (spec 002 `vt.rs`), so feeding it resets the terminal; `Output` is fed
+//! as is. Input and resizes go back through the attachment. Closing the pane detaches: the
+//! session keeps running on the host (constitution I).
 
 use std::collections::HashMap;
 use std::io;
@@ -14,7 +15,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use divider_client::{
-    AttachEvent, Client, ConnectOptions, ConnectionState, CreateParams, Prompter,
+    AttachEvent, Client, ConnectOptions, ConnectionState, CreateParams, HostAddress, Prompter,
 };
 use tokio::sync::mpsc;
 
@@ -71,6 +72,16 @@ impl RemoteStatus {
             Self::Disconnected { error } => Some((format!("Disconnected: {error}"), Tone::Red)),
             Self::Detached => Some(("Detached".into(), Tone::Muted)),
         }
+    }
+
+    /// [`label`](Self::label) for a pane on `host`: a WSL distro may first have to boot.
+    #[must_use]
+    pub fn label_on(&self, host: &str) -> Option<(String, Tone)> {
+        if *self == Self::Connecting && matches!(HostAddress::parse(host), Ok(HostAddress::Wsl(_)))
+        {
+            return Some(("Starting WSL distro…".into(), Tone::Muted));
+        }
+        self.label()
     }
 
     fn from_connection(state: &ConnectionState) -> Self {
@@ -155,16 +166,38 @@ async fn client_for(host: &str, prompter: Prompter) -> Result<Client, divider_cl
     Ok(client)
 }
 
+/// Ids of `host`'s sessions that no client is attached to (the desktop's "Reopen").
+pub async fn detached_sessions(
+    host: &str,
+    prompter: Prompter,
+) -> Result<Vec<String>, divider_client::Error> {
+    let client = client_for(host, prompter).await?;
+    let sessions = client.list_sessions().await?;
+    Ok(sessions
+        .into_iter()
+        .filter(|s| s.attached == 0)
+        .map(|s| s.id.to_string())
+        .collect())
+}
+
+/// What a person calls `host`: "This computer", "Ubuntu (WSL)", the SSH name.
+#[must_use]
+pub fn host_label(host: &str) -> String {
+    HostAddress::parse(host).map_or_else(|_| host.to_owned(), |a| a.label())
+}
+
 enum Command {
     Input(Vec<u8>),
     Resize(u16, u16),
     Close,
 }
 
-/// A [`ByteSource`] for a new session on `host`.
+/// A [`ByteSource`] for a new (or existing) session on `host`.
 pub struct RemoteSource {
     host: String,
     command: Vec<String>,
+    /// Attach to this session instead of creating one.
+    session: Option<String>,
     prompter: Prompter,
     status: smol::channel::Sender<RemoteStatus>,
     probes: Option<Arc<Mutex<EchoProbes>>>,
@@ -182,11 +215,19 @@ impl RemoteSource {
         Self {
             host: host.into(),
             command: Vec::new(),
+            session: None,
             prompter,
             status,
             probes: None,
             kill_on_close: false,
         }
+    }
+
+    /// Attaches to the existing `session` (id or name) instead of creating one.
+    #[must_use]
+    pub fn attach_to(mut self, session: impl Into<String>) -> Self {
+        self.session = Some(session.into());
+        self
     }
 
     /// Runs `command` instead of the login shell.
@@ -265,16 +306,21 @@ async fn pump(
     };
     let (cols, rows) = (viewport.columns(), viewport.rows());
     let attached = async {
-        let session = client
-            .create_session(CreateParams {
-                name: None,
-                command: source.command.clone(),
-                cwd: None,
-                cols,
-                rows,
-            })
-            .await?;
-        client.attach(&session.id.to_string(), cols, rows).await
+        let session = match &source.session {
+            Some(session) => session.clone(),
+            None => client
+                .create_session(CreateParams {
+                    name: None,
+                    command: source.command.clone(),
+                    cwd: None,
+                    cols,
+                    rows,
+                })
+                .await?
+                .id
+                .to_string(),
+        };
+        client.attach(&session, cols, rows).await
     }
     .await;
     let mut attachment = match attached {
@@ -379,59 +425,9 @@ impl ByteHandle for RemoteHandle {
     }
 }
 
-/// `Host` names from an OpenSSH config, without patterns (`*`, `?`, `!`), in file order,
-/// for the remote-pane host picker.
-#[must_use]
-pub fn ssh_config_hosts(config: &str) -> Vec<String> {
-    let mut hosts = Vec::new();
-    for line in config.lines() {
-        let line = line.trim();
-        let mut words = line.split_whitespace();
-        let Some(keyword) = words.next() else {
-            continue;
-        };
-        if !keyword.eq_ignore_ascii_case("host") {
-            continue;
-        }
-        for name in words {
-            if name.starts_with('#') {
-                break;
-            }
-            if !name.contains(['*', '?', '!']) && !hosts.iter().any(|h| h == name) {
-                hosts.push(name.to_owned());
-            }
-        }
-    }
-    hosts
-}
-
-/// The user's `~/.ssh/config` hosts (empty when there is no config).
-#[must_use]
-pub fn user_ssh_hosts() -> Vec<String> {
-    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
-    home.map(|h| std::path::PathBuf::from(h).join(".ssh").join("config"))
-        .and_then(|path| std::fs::read_to_string(path).ok())
-        .map(|text| ssh_config_hosts(&text))
-        .unwrap_or_default()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn hosts_from_ssh_config_skip_patterns_and_duplicates() {
-        let config = "\
-# comment
-Host vps prod-*
-  HostName 1.2.3.4
-host   dev vps   # trailing comment
-Host *
-Match all
-Host !bad ok?
-";
-        assert_eq!(ssh_config_hosts(config), vec!["vps", "dev"]);
-    }
 
     #[test]
     fn status_labels_follow_the_design_tones() {
@@ -451,6 +447,24 @@ Host !bad ok?
                 .1,
             Tone::Red
         );
+    }
+
+    #[test]
+    fn wsl_panes_say_the_distro_is_starting() {
+        let connecting = RemoteStatus::Connecting;
+        assert_eq!(
+            connecting.label_on("wsl:Ubuntu").unwrap().0,
+            "Starting WSL distro…"
+        );
+        assert_eq!(connecting.label_on("vps").unwrap().0, "Connecting…");
+        assert_eq!(RemoteStatus::Connected.label_on("wsl:Ubuntu"), None);
+    }
+
+    #[test]
+    fn host_labels() {
+        assert_eq!(host_label("local"), "This computer");
+        assert_eq!(host_label("wsl:Debian"), "Debian (WSL)");
+        assert_eq!(host_label("vps"), "vps");
     }
 
     #[test]

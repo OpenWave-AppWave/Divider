@@ -57,8 +57,14 @@ pub fn run(options: Options) {
                     let mut workspace = Workspace::new(opaque, window, cx);
                     if bench.is_none() {
                         if replays.is_empty() && remote.is_none() {
-                            let pane = cx.new(|cx| TerminalPane::local(window, cx));
-                            workspace.add_pane(pane, window, cx);
+                            // This computer: its daemon's sessions outlive the app (spec 006);
+                            // on Windows the PowerShell pane until spec 007.
+                            if cfg!(windows) {
+                                let pane = cx.new(|cx| TerminalPane::local(window, cx));
+                                workspace.add_pane(pane, window, cx);
+                            } else {
+                                workspace.reopen("local", true, window, cx);
+                            }
                         }
                         if let Some(host) = &remote {
                             workspace.add_remote(host, window, cx);

@@ -19,9 +19,6 @@ pub struct HostEntry { pub address: HostAddress, pub label: String }
 pub fn hosts() -> Vec<HostEntry>;
 /// Visible WSL distros (empty off Windows unless `DIVIDER_WSL` is set).
 pub fn wsl_distros() -> Result<Vec<String>, Error>;
-/// `Host` aliases of an OpenSSH config, without patterns, in order (moved from the desktop).
-pub fn ssh_config_hosts(config: &str) -> Vec<String>;
-pub fn user_ssh_hosts() -> Vec<String>;
 ```
 
 `Client::connect(opts, prompter)` parses `opts.host` as a `HostAddress`:

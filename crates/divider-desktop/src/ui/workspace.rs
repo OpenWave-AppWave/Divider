@@ -8,10 +8,10 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dock::{DockArea, DockLayout, DockPlacement, DockSkin, panel_handle};
 use gpui_kit::*;
 
-use divider_client::Prompter;
+use divider_client::{HostAddress, Prompter};
 use gpui_kit::component::input::{Input, InputState};
 
-use crate::remote::RemoteSource;
+use crate::remote::{RemoteSource, host_label};
 use crate::ui::pane::TerminalPane;
 use crate::ui::prompt;
 use crate::ui::theme::{self, Pryzmat, UI_FAMILY};
@@ -73,49 +73,125 @@ impl Workspace {
         let pane = cx.new(|cx| TerminalPane::remote(&host, source, statuses, window, cx));
         self.add_pane(pane, window, cx);
     }
+    /// Adds a pane attached to the existing `session` on `host`.
+    pub fn add_attached(
+        &mut self,
+        host: &str,
+        session: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (status, statuses) = smol::channel::unbounded();
+        let source = RemoteSource::new(host, self.prompter(), status).attach_to(session);
+        let pane = cx.new(|cx| TerminalPane::remote(host, source, statuses, window, cx));
+        self.add_pane(pane, window, cx);
+    }
 
-    /// Asks for a host: the `Host` entries of `~/.ssh/config` as buttons, or any
-    /// `user@host` typed in.
-    fn open_remote_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Opens a pane for every session on `host` that no client is attached to (spec 006 US3:
+    /// sessions outlive the app). At start (`at_start`) a host without one gets a new session,
+    /// and a failing host leaves a non-persistent local shell instead of an empty window.
+    pub fn reopen(
+        &mut self,
+        host: &str,
+        at_start: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let host = host.to_owned();
+        let (tx, rx) = smol::channel::bounded(1);
+        let (query, prompter) = (host.clone(), self.prompter());
+        crate::remote::runtime().spawn(async move {
+            let _ = tx
+                .send(crate::remote::detached_sessions(&query, prompter).await)
+                .await;
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(result) = rx.recv().await else {
+                return;
+            };
+            let _ = this.update_in(cx, |ws, window, cx| {
+                use gpui_kit::component::WindowExt as _;
+                match result {
+                    Ok(ids) if !ids.is_empty() => {
+                        for id in ids {
+                            ws.add_attached(&host, &id, window, cx);
+                        }
+                    }
+                    Ok(_) if at_start => ws.add_remote(&host, window, cx),
+                    Ok(_) => window.push_notification(
+                        format!("{}: no detached sessions to reopen", host_label(&host)),
+                        cx,
+                    ),
+                    Err(error) => {
+                        window.push_notification(format!("{}: {error}", host_label(&host)), cx);
+                        if at_start {
+                            let pane = cx.new(|cx| TerminalPane::local(window, cx));
+                            ws.add_pane(pane, window, cx);
+                        }
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// The host list (contracts/desktop.md): This computer, the WSL distros, the
+    /// `~/.ssh/config` hosts, each with "New terminal" and "Reopen", then any address typed in.
+    fn open_hosts_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         use gpui_kit::component::WindowExt as _;
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("ssh host or user@host"));
-        let hosts = crate::remote::user_ssh_hosts();
+        let input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("ssh host, user@host, wsl:<distro> or local")
+        });
+        let hosts = divider_client::hosts();
         let this = cx.entity().downgrade();
         let first = std::cell::Cell::new(true);
         window.open_dialog(cx, move |dialog, window, cx| {
             if first.replace(false) {
                 input.focus_handle(cx).focus(window, cx);
             }
+            let rows: Vec<Div> = hosts
+                .iter()
+                .enumerate()
+                .map(|(i, entry)| {
+                    let row = h_flex()
+                        .gap_1()
+                        .items_center()
+                        .child(div().flex_1().child(entry.label.clone()));
+                    // Until spec 007, this computer on Windows is the non-persistent shell.
+                    if cfg!(windows) && entry.address == HostAddress::Local {
+                        return row.child(host_button(
+                            ("host-shell", i),
+                            "PowerShell (not persistent)",
+                            this.clone(),
+                            |ws, window, cx| ws.new_shell(window, cx),
+                        ));
+                    }
+                    let (new, again) = (entry.address.to_string(), entry.address.to_string());
+                    row.child(host_button(
+                        ("host-new", i),
+                        "New terminal",
+                        this.clone(),
+                        move |ws, window, cx| ws.add_remote(&new, window, cx),
+                    ))
+                    .child(host_button(
+                        ("host-reopen", i),
+                        "Reopen",
+                        this.clone(),
+                        move |ws, window, cx| ws.reopen(&again, false, window, cx),
+                    ))
+                })
+                .collect();
             let open = {
                 let this = this.clone();
                 move |host: String, window: &mut Window, cx: &mut App| {
                     let _ = this.update(cx, |ws, cx| ws.add_remote(&host, window, cx));
                 }
             };
-            let buttons: Vec<Button> = hosts
-                .iter()
-                .enumerate()
-                .map(|(i, host)| {
-                    let (open, host) = (open.clone(), host.clone());
-                    Button::new(("ssh-host", i))
-                        .ghost()
-                        .label(host.clone())
-                        .on_click(move |_, window, cx| {
-                            window.close_dialog(cx);
-                            open(host.clone(), window, cx);
-                        })
-                })
-                .collect();
             let (enter_input, enter_open) = (input.clone(), open.clone());
             let (ok_input, ok_open) = (input.clone(), open);
             dialog
-                .title("Open remote terminal")
-                .child(
-                    v_flex()
-                        .gap_2()
-                        .child(Input::new(&input))
-                        .child(h_flex().flex_wrap().gap_1().children(buttons)),
-                )
+                .title("Hosts")
+                .child(v_flex().gap_2().children(rows).child(Input::new(&input)))
                 .on_ok(move |_, window, cx| {
                     let host = enter_input.read(cx).value().to_string();
                     enter_open(host, window, cx);
@@ -209,9 +285,15 @@ impl Workspace {
         cx.notify();
     }
 
+    /// "+ Shell": a session on this computer's daemon (macOS/Linux); on Windows, until spec 007,
+    /// the non-persistent PowerShell pane.
     fn new_shell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let pane = cx.new(|cx| TerminalPane::local(window, cx));
-        self.add_pane(pane, window, cx);
+        if cfg!(windows) {
+            let pane = cx.new(|cx| TerminalPane::local(window, cx));
+            self.add_pane(pane, window, cx);
+        } else {
+            self.add_remote("local", window, cx);
+        }
     }
 
     fn open_replay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -294,13 +376,30 @@ impl Workspace {
                 .child(
                     Button::new("open-remote")
                         .ghost()
-                        .label("Remote…")
+                        .label("Hosts…")
                         .on_click(cx.listener(|this, _, window, cx| {
-                            this.open_remote_dialog(window, cx);
+                            this.open_hosts_dialog(window, cx);
                         })),
                 ),
         )
     }
+}
+
+/// A dialog button that closes the dialog and runs `action` on the workspace.
+fn host_button(
+    id: impl Into<ElementId>,
+    label: &'static str,
+    workspace: WeakEntity<Workspace>,
+    action: impl Fn(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static,
+) -> Button {
+    use gpui_kit::component::WindowExt as _;
+    Button::new(id)
+        .ghost()
+        .label(label)
+        .on_click(move |_, window, cx| {
+            window.close_dialog(cx);
+            let _ = workspace.update(cx, |ws, cx| action(ws, window, cx));
+        })
 }
 
 impl Render for Workspace {
