@@ -13,8 +13,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use divider_proto::rpc::{
-    AttachResult, DetachedNotice, ExitedNotice, ResizedNotice, Resume, SessionInfo, SessionState,
-    method,
+    self, AttachResult, DetachedNotice, ExitedNotice, ResizedNotice, Resume, SessionInfo,
+    SessionState, method,
 };
 use divider_proto::{CHUNK, Frame, Message, Priority};
 use ghostty_vt::{Event, Terminal};
@@ -31,6 +31,10 @@ const READ_GATE_BYTES: usize = 1024 * 1024;
 const EXIT_GRACE: Duration = Duration::from_millis(500);
 /// SIGHUP first; SIGKILL if the program is still there after this.
 const KILL_GRACE: Duration = Duration::from_secs(2);
+
+/// The umask the daemon found at start (before tightening its own), given
+/// to every session's program. Unset (tests, `--foreground`): inherited.
+pub static SESSION_UMASK: std::sync::OnceLock<libc::mode_t> = std::sync::OnceLock::new();
 
 /// What to start.
 #[derive(Debug, Clone)]
@@ -117,6 +121,8 @@ impl Session {
         }
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
+        // The daemon runs with umask 077; programs get the login's umask.
+        cmd.umask(SESSION_UMASK.get().copied());
         let mut child = pty
             .slave
             .spawn_command(cmd)
@@ -213,6 +219,8 @@ impl Session {
                     exited_at: None,
                     finalized: false,
                     killing: None,
+                    active: None,
+                    resized_at: 0,
                 }
                 .run(rx),
                 Err(e) => log!("session {}: emulator: {e}", spec.id),
@@ -272,6 +280,11 @@ struct Owner {
     finalized: bool,
     /// Set by `Kill`: when SIGKILL follows.
     killing: Option<Instant>,
+    /// The most recently active subscriber (typed, resized or attached).
+    active: Option<u64>,
+    /// Output position of the last resize: bytes before it were produced
+    /// for another size, so a replay from before it is not exact.
+    resized_at: u64,
 }
 
 impl Owner {
@@ -297,6 +310,16 @@ impl Owner {
             }
             if self.finalized && self.killing.is_some() {
                 break;
+            }
+        }
+        if self.killing.is_some() {
+            // Killed: the session is gone, so every attachment is detached.
+            for s in self.subs.drain(..) {
+                notify(
+                    &s,
+                    method::SESSION_DETACHED,
+                    DetachedNotice { channel: s.channel },
+                );
             }
         }
         log!("session {} ended", self.id());
@@ -334,11 +357,21 @@ impl Owner {
                 self.update_attached();
             }
             Cmd::Input { sub, data } => {
-                self.activate(sub, None);
+                if is_terminal_reply(&data) {
+                    // Every attached terminal answers the program's queries;
+                    // only the most recently active one's answer is passed
+                    // on, and answering is not activity (no size change).
+                    let active_gone = !self.subs.iter().any(|s| Some(s.id) == self.active);
+                    if self.subs.len() > 1 && Some(sub) != self.active && !active_gone {
+                        return;
+                    }
+                } else {
+                    self.activate(sub, None);
+                    self.meta.lock().expect("meta").last_activity_ms = now_ms();
+                }
                 if self.exit.is_none() {
                     let _ = self.input.send(data);
                 }
-                self.meta.lock().expect("meta").last_activity_ms = now_ms();
             }
             Cmd::Resize { sub, cols, rows } => self.activate(sub, Some((cols, rows))),
             Cmd::Ack { sub, seq } => {
@@ -440,7 +473,7 @@ impl Owner {
                 seq,
                 data,
             };
-            let _ = s.out.send((s.priority, frame.to_bytes()));
+            let _ = s.out.send((s.priority, frame.to_bytes().expect("chunked")));
         }
     }
 
@@ -476,9 +509,20 @@ impl Owner {
         } else {
             Priority::Background
         };
-        let retained = a
-            .last_seq
-            .filter(|&s| s >= self.ring.start() && s <= self.ring.end());
+        let current = {
+            let m = self.meta.lock().expect("meta");
+            (m.cols, m.rows)
+        };
+        // Replay only bytes produced at the size the client gets now: a
+        // resize after `last_seq`, or one this attach causes, reflows the
+        // screen differently than the client's own emulator would. A resize
+        // exactly at `last_seq` may not have reached the client: snapshot.
+        let retained = a.last_seq.filter(|&s| {
+            s >= self.ring.start()
+                && s <= self.ring.end()
+                && s > self.resized_at
+                && (a.cols, a.rows) == current
+        });
         let resume = if retained.is_some() {
             Resume::Replay
         } else {
@@ -495,6 +539,7 @@ impl Owner {
             size: (a.cols, a.rows),
         });
         // The attaching client is the most recently active one.
+        self.active = Some(a.sub);
         self.resize(Some(a.sub), a.cols, a.rows);
         self.update_attached();
         let i = self.subs.len() - 1;
@@ -507,10 +552,9 @@ impl Owner {
             result: Ok(serde_json::to_value(result).expect("serialize")),
         };
         let s = &self.subs[i];
-        let _ = s.out.send((
-            Priority::Control,
-            Frame::Control(response.encode()).to_bytes(),
-        ));
+        if let Ok(frame) = rpc::control_frame(&response) {
+            let _ = s.out.send((Priority::Control, frame));
+        }
         if resume == Resume::Snapshot {
             self.send_snapshot(i);
         }
@@ -534,6 +578,7 @@ impl Owner {
         let Some(s) = self.subs.iter_mut().find(|s| s.id == sub) else {
             return;
         };
+        self.active = Some(sub);
         if let Some(size) = size {
             s.size = size;
         }
@@ -558,6 +603,7 @@ impl Owner {
             pixel_width: 0,
             pixel_height: 0,
         });
+        self.resized_at = self.ring.end();
         if let Err(e) = self.term.resize(cols, rows, 8, 16) {
             log!("session {}: resize: {e}", self.id());
         }
@@ -622,15 +668,72 @@ fn snapshot_frame(channel: u32, seq: u64, last: bool, data: &[u8]) -> Vec<u8> {
         data: data.to_vec(),
     }
     .to_bytes()
+    .expect("chunked")
 }
 
 /// Channel-scoped notifications share the attachment's priority, so they
 /// stay in order with its output.
 fn notify(s: &Sub, name: &str, params: impl serde::Serialize) {
     let msg = Message::notification(name, params);
-    let _ = s
-        .out
-        .send((s.priority, Frame::Control(msg.encode()).to_bytes()));
+    if let Ok(frame) = rpc::control_frame(&msg) {
+        let _ = s.out.send((s.priority, frame));
+    }
+}
+
+/// Input made only of replies a terminal sends to a program's queries:
+/// cursor position (`CSI r;c R`), device attributes (`CSI ? … c`,
+/// `CSI > … c`), mode reports (`CSI … $ y`), keyboard flags (`CSI ? … u`),
+/// status and size reports (`CSI … n`, `CSI … t`), OSC colour replies and
+/// DCS replies (XTVERSION, DECRQSS). Typed keys never look like this except
+/// a modified F3 in xterm (`CSI 1;2 R`), which is treated as a reply.
+pub(crate) fn is_terminal_reply(data: &[u8]) -> bool {
+    let mut rest = data;
+    while !rest.is_empty() {
+        let Some(after) = rest.strip_prefix(b"\x1b") else {
+            return false;
+        };
+        let len = match after.first() {
+            Some(b'[') => {
+                let body = &after[1..];
+                let Some(end) = body.iter().position(|b| (0x40..=0x7e).contains(b)) else {
+                    return false;
+                };
+                let (params, final_byte) = (&body[..end], body[end]);
+                let private = params.first().copied();
+                let ok = match final_byte {
+                    b'R' | b'n' | b't' => private.is_none_or(|p| p.is_ascii_digit() || p == b'?'),
+                    b'c' => matches!(private, Some(b'?' | b'>')),
+                    b'u' => private == Some(b'?'),
+                    b'y' => params.ends_with(b"$"),
+                    _ => false,
+                };
+                if !ok
+                    || !params
+                        .iter()
+                        .all(|b| b.is_ascii_digit() || b";?>$".contains(b))
+                {
+                    return false;
+                }
+                2 + end
+            }
+            Some(b']' | b'P') => {
+                // OSC/DCS: ends with BEL or ST (ESC \).
+                let body = &after[1..];
+                let bel = body.iter().position(|&b| b == 0x07).map(|i| i + 1);
+                let st = body.windows(2).position(|w| w == b"\x1b\\").map(|i| i + 2);
+                let Some(end) = [bel, st].into_iter().flatten().min() else {
+                    return false;
+                };
+                if after[0] == b']' && !body.first().is_some_and(u8::is_ascii_digit) {
+                    return false;
+                }
+                1 + end
+            }
+            _ => return false,
+        };
+        rest = &after[len..];
+    }
+    !data.is_empty()
 }
 
 #[cfg(test)]

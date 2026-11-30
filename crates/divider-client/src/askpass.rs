@@ -11,14 +11,17 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
-use tokio::task::JoinHandle;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::task::{JoinHandle, JoinSet};
 
 use crate::{Prompt, PromptKind, Prompter};
 
 pub(crate) const ADDR_ENV: &str = "DIVIDER_ASKPASS";
 pub(crate) const TOKEN_ENV: &str = "DIVIDER_ASKPASS_TOKEN";
 const MAX_REQUEST: u64 = 64 * 1024;
+/// The helper sends its request at once; a connection silent for longer is
+/// dropped.
+const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Passwords and passphrases by prompt text, for the client's lifetime.
 pub(crate) type Cache = Arc<Mutex<HashMap<String, String>>>;
@@ -46,30 +49,48 @@ impl Askpass {
         let expected = token.clone();
         let task = tokio::spawn(async move {
             // Prompts this attempt has already answered from the cache.
-            let mut used = HashSet::new();
-            while let Ok((mut stream, _)) = listener.accept().await {
-                let mut request = Vec::new();
-                if (&mut stream)
-                    .take(MAX_REQUEST)
-                    .read_to_end(&mut request)
-                    .await
-                    .is_err()
-                {
-                    continue;
-                }
-                let reply = match parse_request(&request, &expected) {
-                    Some((hint, text)) => answer(&prompter, &cache, &mut used, &hint, text).await,
-                    None => None,
-                };
-                let body = match reply {
-                    Some(a) => format!("OK\n{a}"),
-                    None => "CANCEL\n".to_owned(),
-                };
-                let _ = stream.write_all(body.as_bytes()).await;
+            let used = Arc::new(Mutex::new(HashSet::new()));
+            // Each connection on its own: a local process that connects and
+            // stalls cannot hold up ssh's prompt. Aborting this task (drop)
+            // aborts them all with the set.
+            let mut connections = JoinSet::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                let (prompter, cache, used, expected) = (
+                    prompter.clone(),
+                    cache.clone(),
+                    used.clone(),
+                    expected.clone(),
+                );
+                connections.spawn(serve(stream, prompter, cache, used, expected));
+                while connections.try_join_next().is_some() {}
             }
         });
         Ok(Askpass { addr, token, task })
     }
+}
+
+async fn serve(
+    mut stream: TcpStream,
+    prompter: Prompter,
+    cache: Cache,
+    used: Arc<Mutex<HashSet<String>>>,
+    expected: String,
+) {
+    let mut request = Vec::new();
+    let mut limited = (&mut stream).take(MAX_REQUEST);
+    let read = tokio::time::timeout(READ_TIMEOUT, limited.read_to_end(&mut request)).await;
+    if !matches!(read, Ok(Ok(_))) {
+        return;
+    }
+    let reply = match parse_request(&request, &expected) {
+        Some((hint, text)) => answer(&prompter, &cache, &used, &hint, text).await,
+        None => None,
+    };
+    let body = match reply {
+        Some(a) => format!("OK\n{a}"),
+        None => "CANCEL\n".to_owned(),
+    };
+    let _ = stream.write_all(body.as_bytes()).await;
 }
 
 /// `<token>\n<SSH_ASKPASS_PROMPT>\n<prompt>` → (hint, prompt), if the token matches.
@@ -108,7 +129,7 @@ pub(crate) fn classify(hint: &str, text: &str) -> PromptKind {
 async fn answer(
     prompter: &Prompter,
     cache: &Cache,
-    used: &mut HashSet<String>,
+    used: &Mutex<HashSet<String>>,
     hint: &str,
     text: String,
 ) -> Option<String> {
@@ -117,7 +138,7 @@ async fn answer(
         let cached = cache.lock().expect("cache").get(&text).cloned();
         match cached {
             // First time this attempt: reuse the remembered answer.
-            Some(a) if used.insert(text.clone()) => return Some(a),
+            Some(a) if used.lock().expect("used").insert(text.clone()) => return Some(a),
             // Asked again in the same attempt: ssh rejected it.
             Some(_) => {
                 cache.lock().expect("cache").remove(&text);
@@ -131,7 +152,7 @@ async fn answer(
     })
     .await?;
     if kind == PromptKind::Password {
-        used.insert(text.clone());
+        used.lock().expect("used").insert(text.clone());
         cache.lock().expect("cache").insert(text, reply.clone());
     }
     Some(reply)
@@ -146,10 +167,9 @@ pub fn askpass_main() -> Option<i32> {
     let hint = std::env::var("SSH_ASKPASS_PROMPT").unwrap_or_default();
     let prompt = std::env::args().skip(1).collect::<Vec<_>>().join(" ");
     Some(match helper(&addr, &token, &hint, &prompt) {
-        Ok(Some(answer)) => {
-            println!("{answer}");
-            0
-        }
+        // The inherited std handle (ssh's pipe), no console needed, so a
+        // GUI-subsystem binary works as the helper too.
+        Ok(Some(answer)) if writeln!(std::io::stdout(), "{answer}").is_ok() => 0,
         _ => 1,
     })
 }
@@ -242,6 +262,20 @@ mod tests {
         ask(&second, "Verification code: ").await;
         ask(&second, "Verification code: ").await;
         assert_eq!(asked.load(Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stalled_local_connection_does_not_block_prompts() {
+        let asked = Arc::new(AtomicUsize::new(0));
+        let a = Askpass::start(counting_prompter("pw", asked.clone()), Cache::default())
+            .await
+            .unwrap();
+        // Connects and never sends anything (or never closes its side).
+        let _stuck = tokio::net::TcpStream::connect(a.addr).await.unwrap();
+        let answer = tokio::time::timeout(std::time::Duration::from_secs(3), ask(&a, "Password:"))
+            .await
+            .expect("answered while another connection is stuck");
+        assert_eq!(answer.as_deref(), Some("pw"));
     }
 
     #[tokio::test]

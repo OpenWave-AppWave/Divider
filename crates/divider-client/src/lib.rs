@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use divider_proto::rpc::{
     AttachParams, AttachResult, DetachParams, ExitedNotice, HelloParams, RenameParams,
-    ResizeParams, SessionRef, code, method,
+    ResizeParams, SessionRef, method,
 };
 use divider_proto::{Frame, PROTOCOL_VERSION, Priority};
 use serde_json::{Value, json};
@@ -346,13 +346,15 @@ impl Attachment {
     /// Sends keyboard input unchanged; dropped while reconnecting.
     pub fn send_input(&self, bytes: &[u8]) {
         if let Some(link) = self.client.shared.current_link() {
-            link.send(
-                Priority::Input,
-                Frame::Input {
-                    channel: self.channel,
-                    data: bytes.to_vec(),
-                },
-            );
+            for chunk in bytes.chunks(divider_proto::CHUNK) {
+                link.send(
+                    Priority::Input,
+                    Frame::Input {
+                        channel: self.channel,
+                        data: chunk.to_vec(),
+                    },
+                );
+            }
         }
     }
 
@@ -575,7 +577,14 @@ impl Shared {
             link.kill("closed");
             return Err(Error::Closed);
         }
-        *self.info.lock().expect("info") = Some(info);
+        let previous = self.info.lock().expect("info").replace(info.clone());
+        if previous.is_some_and(|p| p.pid != info.pid || p.instance != info.instance) {
+            // Another daemon (restarted, rebooted host): its session ids
+            // name different sessions, so nothing is re-attached by id.
+            for (_, slot) in self.attachments.lock().expect("attachments").drain() {
+                let _ = slot.tx.send(AttachEvent::Detached);
+            }
+        }
         *self.report.lock().expect("report") = report;
         *self.link.lock().expect("link") = Some(link.clone());
         self.state.send_replace(ConnectionState::Connected);
@@ -605,7 +614,11 @@ impl Shared {
             let channel = p.channel;
             match link.call::<AttachResult>(method::SESSION_ATTACH, p).await {
                 Ok(_) => {}
-                Err(Error::Rpc(e)) if e.code == code::NO_SUCH_SESSION => {
+                // The new link died too; the supervisor retries everything.
+                Err(Error::Disconnected | Error::Closed) => return,
+                // This attachment cannot resume (session gone, bad size…):
+                // end it alone and go on with the others.
+                Err(_) => {
                     if let Some(slot) = self
                         .attachments
                         .lock()
@@ -615,7 +628,6 @@ impl Shared {
                         let _ = slot.tx.send(AttachEvent::Detached);
                     }
                 }
-                Err(_) => return, // the new link died too; the supervisor retries
             }
         }
     }

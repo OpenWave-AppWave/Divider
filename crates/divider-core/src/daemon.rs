@@ -71,7 +71,8 @@ fn detach(paths: &Paths) -> io::Result<bool> {
             0 => {}
             _ => libc::_exit(0),
         }
-        libc::umask(0o077);
+        let login_umask = libc::umask(0o077);
+        let _ = crate::session::SESSION_UMASK.set(login_umask);
         libc::signal(libc::SIGHUP, libc::SIG_IGN);
     }
     if let Some(home) = std::env::var_os("HOME") {
@@ -114,7 +115,11 @@ pub fn try_lock(path: &Path) -> io::Result<Option<File>> {
     }
 }
 
-/// Instances of other versions whose daemon is running (lock held).
+/// Instances of other versions whose daemon is running. Probed through the
+/// pid file, never the lock: taking another instance's lock, even briefly,
+/// could make that instance's starting daemon lose it and exit.
+/// shortcut: a stale pid file whose pid was reused reads as running; the
+/// report is informational only.
 pub fn other_daemons(paths: &Paths) -> Vec<String> {
     let Ok(dirs) = std::fs::read_dir(paths.root.join("run")) else {
         return Vec::new();
@@ -124,12 +129,20 @@ pub fn other_daemons(paths: &Paths) -> Vec<String> {
         .filter_map(|d| d.file_name().into_string().ok())
         .filter(|name| *name != paths.instance)
         .filter(|name| {
-            let lock = paths.root.join("run").join(name).join("daemon.lock");
-            lock.exists() && matches!(try_lock(&lock), Ok(None))
+            let pid = std::fs::read_to_string(paths.root.join("run").join(name).join("daemon.pid"));
+            pid.ok()
+                .and_then(|p| p.trim().parse::<libc::pid_t>().ok())
+                .is_some_and(alive)
         })
         .collect();
     found.sort();
     found
+}
+
+fn alive(pid: libc::pid_t) -> bool {
+    pid > 0
+        && (unsafe { libc::kill(pid, 0) } == 0
+            || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM))
 }
 
 #[cfg(test)]
@@ -156,9 +169,18 @@ mod tests {
         for p in [&me, &old, &stale] {
             p.create().unwrap();
         }
-        let _held = try_lock(&old.lock).unwrap().unwrap();
-        drop(try_lock(&stale.lock).unwrap());
+        std::fs::write(&old.pid, std::process::id().to_string()).unwrap();
+        let mut gone = std::process::Command::new("true").spawn().unwrap();
+        let gone_pid = gone.id();
+        gone.wait().unwrap();
+        std::fs::write(&stale.pid, gone_pid.to_string()).unwrap();
+        // The probe must not take (or block on) the instances' locks.
+        let held = try_lock(&old.lock).unwrap().unwrap();
         assert_eq!(other_daemons(&me), vec!["0.0.1-aaaa".to_string()]);
+        let free = try_lock(&stale.lock)
+            .unwrap()
+            .expect("probe left the lock free");
+        drop((held, free));
     }
 
     pub(crate) fn test_dir(name: &str) -> std::path::PathBuf {

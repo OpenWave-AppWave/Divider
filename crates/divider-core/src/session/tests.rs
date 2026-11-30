@@ -7,7 +7,7 @@ use serde_json::Value;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
 use super::*;
-use crate::testkit::{Rng, Workload, state, workload};
+use crate::testkit::{Rng, Workload, assert_same, state, workload};
 use crate::vt::new_terminal;
 
 const COLS: u16 = 80;
@@ -37,6 +37,8 @@ struct Client {
     snapshot: Vec<u8>,
     controls: Vec<Message>,
     output_bytes: u64,
+    /// Every output byte received, in order.
+    raw: Vec<u8>,
     resume: Option<Resume>,
 }
 
@@ -62,6 +64,7 @@ impl Client {
             snapshot: Vec::new(),
             controls: Vec::new(),
             output_bytes: 0,
+            raw: Vec::new(),
             resume: None,
         }
     }
@@ -79,6 +82,7 @@ impl Client {
                     assert_eq!(Some(seq), self.next, "gap or duplicate");
                     self.next = Some(seq + data.len() as u64);
                     self.output_bytes += data.len() as u64;
+                    self.raw.extend_from_slice(&data);
                     self.term.vt_write(&data);
                 }
                 Frame::Snapshot {
@@ -319,7 +323,7 @@ fn reattach_is_exact_long() {
 }
 
 #[test]
-fn kill_ends_the_program() {
+fn kill_ends_the_program_and_detaches_every_client() {
     let s = spawn(5, &["sh", "-c", "trap '' HUP; sleep 600"]);
     std::thread::sleep(Duration::from_millis(200));
     let mut c = Client::attach(&s, 1, (COLS, ROWS), None);
@@ -327,8 +331,214 @@ fn kill_ends_the_program() {
     wait_until("exit after SIGKILL", || {
         s.info().state == SessionState::Exited
     });
-    wait_until("exited notice", || {
+    wait_until("detached notice", || {
         c.drain();
-        !c.notices(method::SESSION_EXITED).is_empty()
+        !c.notices(method::SESSION_DETACHED).is_empty()
     });
+    assert_eq!(
+        c.notices(method::SESSION_EXITED).len(),
+        1,
+        "exited, then detached"
+    );
+}
+
+#[test]
+fn killing_an_exited_session_detaches_its_clients() {
+    let s = spawn(6, &["true"]);
+    wait_until("exit", || s.info().state == SessionState::Exited);
+    let mut c = Client::attach(&s, 1, (COLS, ROWS), None);
+    s.send(Cmd::Kill);
+    wait_until("detached notice", || {
+        c.drain();
+        !c.notices(method::SESSION_DETACHED).is_empty()
+    });
+}
+
+/// A client that resumes after the session was resized (by another client
+/// while it was away) gets a snapshot, not a replay of bytes produced for
+/// a size its emulator never had.
+#[test]
+fn resume_after_a_resize_is_a_snapshot() {
+    let s = spawn(7, &["sh", "-c", "stty raw -echo; exec cat"]);
+    std::thread::sleep(Duration::from_millis(300));
+    let mut a = Client::attach(&s, 1, (80, 24), None);
+    s.send(Cmd::Input {
+        sub: 99,
+        data: b"before\r\n".to_vec(),
+    });
+    wait_until("a's output", || {
+        a.drain();
+        a.next == Some(s.info().seq) && s.info().seq > 0
+    });
+    let last = a.next;
+    s.send(Cmd::Detach { sub: 1 });
+    // Another client makes it wider and draws at a column only it has.
+    let mut b = Client::attach(&s, 2, (100, 30), None);
+    s.send(Cmd::Input {
+        sub: 99,
+        data: b"\x1b[5;90HX\x1b[30;1Hwide".to_vec(),
+    });
+    wait_until("b's output", || {
+        b.drain();
+        b.next == Some(s.info().seq)
+    });
+    s.send(Cmd::Detach { sub: 2 });
+    // Same size as now, but resized after `last`: snapshot.
+    let mut a2 = Client::attach(&s, 3, (100, 30), last);
+    wait_until("a2 caught up", || {
+        a2.drain();
+        a2.next == Some(s.info().seq)
+    });
+    assert_eq!(a2.resume, Some(Resume::Snapshot));
+    assert_same(
+        &state(&a2.term),
+        &state(&b.term),
+        "resumed client vs one that saw the resize",
+    );
+    // Asking for another size than the current one: snapshot too.
+    let seq = s.info().seq;
+    s.send(Cmd::Detach { sub: 3 });
+    let mut a3 = Client::attach(&s, 4, (80, 24), Some(seq));
+    wait_until("a3 attached", || {
+        a3.drain();
+        a3.resume.is_some()
+    });
+    assert_eq!(a3.resume, Some(Resume::Snapshot));
+    // Unchanged size and output since the last resize: replay.
+    s.send(Cmd::Input {
+        sub: 99,
+        data: b"after".to_vec(),
+    });
+    wait_until("a3's output", || {
+        a3.drain();
+        a3.next == Some(s.info().seq) && a3.raw.ends_with(b"after")
+    });
+    let seq = s.info().seq;
+    s.send(Cmd::Detach { sub: 4 });
+    let mut a4 = Client::attach(&s, 5, (80, 24), Some(seq));
+    wait_until("a4 attached", || {
+        a4.drain();
+        a4.resume.is_some()
+    });
+    assert_eq!(a4.resume, Some(Resume::Replay));
+    s.send(Cmd::Kill);
+}
+
+/// With two clients attached, both terminals answer a program's query;
+/// only the most recently active one's answer reaches the program, and
+/// answering never moves the session's size.
+#[test]
+fn query_replies_only_from_the_active_client() {
+    let s = spawn(8, &["sh", "-c", "stty raw -echo; exec cat"]);
+    std::thread::sleep(Duration::from_millis(300));
+    let mut a = Client::attach(&s, 1, (80, 24), None);
+    let mut b = Client::attach(&s, 2, (100, 30), None); // b is now active
+    wait_until("b's size", || (s.info().cols, s.info().rows) == (100, 30));
+    s.send(Cmd::Input {
+        sub: 1,
+        data: b"\x1b[11;11R".to_vec(),
+    });
+    s.send(Cmd::Input {
+        sub: 2,
+        data: b"\x1b[22;22R".to_vec(),
+    });
+    s.send(Cmd::Input {
+        sub: 2,
+        data: b"|".to_vec(),
+    });
+    wait_until("echo", || {
+        b.drain();
+        b.raw.ends_with(b"|")
+    });
+    assert_eq!(
+        b.raw, b"\x1b[22;22R|",
+        "only the active client's reply passed"
+    );
+    assert_eq!(
+        (s.info().cols, s.info().rows),
+        (100, 30),
+        "a reply is not activity"
+    );
+    // Typing makes a active; then its replies pass.
+    s.send(Cmd::Input {
+        sub: 1,
+        data: b"-".to_vec(),
+    });
+    wait_until("a's size", || (s.info().cols, s.info().rows) == (80, 24));
+    s.send(Cmd::Input {
+        sub: 1,
+        data: b"\x1b[33;33R".to_vec(),
+    });
+    s.send(Cmd::Input {
+        sub: 2,
+        data: b"\x1b[44;44R".to_vec(),
+    });
+    s.send(Cmd::Input {
+        sub: 1,
+        data: b"|".to_vec(),
+    });
+    wait_until("echo", || {
+        a.drain();
+        a.raw.ends_with(b"-\x1b[33;33R|")
+    });
+    assert_eq!((s.info().cols, s.info().rows), (80, 24));
+    s.send(Cmd::Kill);
+}
+
+#[test]
+fn recognises_terminal_replies() {
+    for reply in [
+        &b"\x1b[12;40R"[..],
+        b"\x1b[?62;22c",
+        b"\x1b[>1;10;0c",
+        b"\x1b[?2004;1$y",
+        b"\x1b[?5u",
+        b"\x1b[0n",
+        b"\x1b[8;24;80t",
+        b"\x1b]11;rgb:1010/1010/1414\x1b\\",
+        b"\x1b]10;rgb:d8d8/d8d8/d8d8\x07",
+        b"\x1bP>|ghostty 1.0\x1b\\",
+        b"\x1b[1;1R\x1b[?62c",
+    ] {
+        assert!(
+            is_terminal_reply(reply),
+            "{}",
+            String::from_utf8_lossy(reply).escape_debug()
+        );
+    }
+    for keys in [
+        &b""[..],
+        b"a",
+        b"\x1b[A",
+        b"\x1b[1;5C",
+        b"\x1b[3~",
+        b"\x1bOP",
+        b"\x1b",
+        b"\x1b[12;40",
+        b"\x1b[1;1Rx",
+        b"\x1b]X;foo\x07",
+        b"\x1b[200~paste\x1b[201~",
+    ] {
+        assert!(
+            !is_terminal_reply(keys),
+            "{}",
+            String::from_utf8_lossy(keys).escape_debug()
+        );
+    }
+}
+
+#[test]
+fn sessions_get_the_login_umask() {
+    // The daemon records the umask it found before tightening its own.
+    let _ = SESSION_UMASK.set(0o027);
+    let s = spawn(9, &["sh", "-c", "umask"]);
+    wait_until("exit", || s.info().state == SessionState::Exited);
+    let mut c = Client::attach(&s, 1, (COLS, ROWS), None);
+    wait_until("snapshot", || {
+        c.drain();
+        c.next.is_some()
+    });
+    let want = format!("{:04o}", SESSION_UMASK.get().unwrap());
+    assert!(c.text().contains(&want), "{}", c.text());
+    s.send(Cmd::Kill);
 }

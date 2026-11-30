@@ -144,9 +144,10 @@ impl Daemon {
                 true
             }
             Frame::Ping(token) => {
-                let _ = conn
-                    .out
-                    .send((Priority::Control, Frame::Pong(token).to_bytes()));
+                let _ = conn.out.send((
+                    Priority::Control,
+                    Frame::Pong(token).to_bytes().expect("small"),
+                ));
                 true
             }
             Frame::Pong(_) => true,
@@ -255,6 +256,7 @@ impl Daemon {
 
     fn create(&self, p: CreateParams) -> Result<Value, RpcError> {
         check_size(p.cols, p.rows)?;
+        check_create_limits(&p)?;
         let mut sessions = self.sessions.lock().expect("sessions");
         if let Some(name) = &p.name {
             check_name(&sessions, name)?;
@@ -362,9 +364,12 @@ struct Conn {
 
 impl Conn {
     fn send(&self, priority: Priority, msg: Message) {
-        let _ = self
-            .out
-            .send((priority, Frame::Control(msg.encode()).to_bytes()));
+        match rpc::control_frame(&msg) {
+            Ok(frame) => {
+                let _ = self.out.send((priority, frame));
+            }
+            Err(e) => log!("dropped an oversized control message: {e}"),
+        }
     }
 }
 
@@ -377,6 +382,28 @@ fn check_size(cols: u16, rows: u16) -> Result<(), RpcError> {
             format!("bad size {cols}x{rows}"),
         ))
     }
+}
+
+/// Bounds what a session stores and every `session.list` repeats, so
+/// listing sessions fits in a frame.
+const MAX_COMMAND_BYTES: usize = 16 * 1024;
+const MAX_CWD_BYTES: usize = 4096;
+
+fn check_create_limits(p: &CreateParams) -> Result<(), RpcError> {
+    let command: usize = p.command.iter().map(|a| a.len() + 1).sum();
+    if command > MAX_COMMAND_BYTES {
+        return Err(RpcError::new(
+            code::INVALID_PARAMS,
+            format!("command is {command} bytes, the limit is {MAX_COMMAND_BYTES}"),
+        ));
+    }
+    if p.cwd.as_ref().is_some_and(|c| c.len() > MAX_CWD_BYTES) {
+        return Err(RpcError::new(
+            code::INVALID_PARAMS,
+            format!("cwd is longer than {MAX_CWD_BYTES} bytes"),
+        ));
+    }
+    Ok(())
 }
 
 fn check_name(sessions: &BTreeMap<u64, Session>, name: &str) -> Result<(), RpcError> {

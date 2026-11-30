@@ -71,7 +71,8 @@ A client's view of a session; daemon side "subscriber", client side `Attachment`
 | `acked` | u64 | Position the client consumed; `sent - acked ≤ 512 KiB`. |
 | `last_seq` (client) | u64? | End of received output; sent on reattach. |
 
-Resume rule: `last_seq ∈ [ring.start, ring.end]` → replay from `last_seq`; otherwise a snapshot
+Resume rule: `last_seq ∈ [ring.start, ring.end]`, no resize since `last_seq` and the requested
+size equals the current one → replay from `last_seq`; otherwise a snapshot
 tagged `seq = ring.end`, then output from there. A subscriber whose `sent` falls behind
 `ring.start` gets a snapshot once it has credit again.
 
