@@ -54,7 +54,7 @@ Stan: 2026-11-30. Kontekst i źródła: `docs/research.md`.
 | # | Temat | Decyzja |
 |---|---|---|
 | 1 | Lokalne powłoki Windows | Też w 001, jako drugorzędny smoke test (poza bramką wydajności) |
-| 2 | Specyfikacja PC | Nie podana — progi zakładają 120 Hz, do uzupełnienia |
+| 2 | Specyfikacja PC | Nie podana — budżet klatki na sztywno pod 144 Hz (6,9 ms / P95 13,9 ms) |
 | 3 | Shadery GPUI | Kompilacja przy starcie (`D3DCompile`, `d3dcompiler_47.dll`); cały build z VPS |
 | 4 | Silnik terminala | `ghostty-vt` 0.9 (gpui-cn) w GUI i w daemonie; vendoring, jeśli upstream stanie |
 | 5 | Bramka 001 | Stałe progi + nie gorzej niż 1.5× Windows Terminal (`cat` 100 MB) |
@@ -63,7 +63,7 @@ Stan: 2026-11-30. Kontekst i źródła: `docs/research.md`.
 | 8 | Wersje daemona | Klient przynosi dokładnie swoją wersję (`~/.divider/bin/<wersja>-<sha>`) |
 | 9 | Hasło / 2FA | Klucze + ssh-agent; hasło tylko w pamięci, dopóki aplikacja działa |
 | 10 | Historia po podpięciu | Ekran + 10 000 linii |
-| 11 | Systemy serwerów w M0 | Linux (x86_64, aarch64) i macOS |
+| 11 | Systemy serwerów w M0 | Linux (x86_64, aarch64) i macOS — test na Macu (laptop) właściciela |
 
 ---
 
