@@ -8,6 +8,8 @@ pub mod proxy;
 pub mod ring;
 pub mod server;
 pub mod session;
+pub mod settings;
+pub mod status;
 pub mod vt;
 
 #[cfg(any(test, feature = "testkit"))]
@@ -22,6 +24,20 @@ pub fn now_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+/// The owner's Divider config directory: `$XDG_CONFIG_HOME/divider`, else
+/// `~/.config/divider` (ADR-007). Read only, never written.
+pub fn config_dir() -> Option<std::path::PathBuf> {
+    let xdg = std::env::var_os("XDG_CONFIG_HOME")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute());
+    let base = xdg.or_else(|| {
+        std::env::var_os("HOME")
+            .filter(|h| !h.is_empty())
+            .map(|h| std::path::PathBuf::from(h).join(".config"))
+    })?;
+    Some(base.join("divider"))
 }
 
 /// A timestamped line on stderr, which the detached daemon points at its

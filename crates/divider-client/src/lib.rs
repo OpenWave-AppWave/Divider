@@ -1,25 +1,30 @@
-//! Divider client runtime: connect to a host over the system `ssh`
-//! (bootstrapping the daemon), manage sessions, and attach with automatic
-//! reconnect and exact resume. API contract:
-//! `specs/002-daemon-ssh-reattach/contracts/client-api.md`.
+//! Divider client runtime: connect to a host — over the system `ssh`, on
+//! this computer, or in a WSL distro — bootstrapping the daemon, manage
+//! sessions, and attach with automatic reconnect and exact resume. API
+//! contracts: `specs/002-daemon-ssh-reattach/contracts/client-api.md`,
+//! `specs/006-local-host/contracts/client-api.md`.
 
 mod askpass;
 pub mod bootstrap;
 mod error;
+mod hosts;
 mod link;
+mod local;
 mod ssh;
+mod wsl;
 
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use divider_proto::rpc::{
-    AttachParams, AttachResult, DetachParams, ExitedNotice, HelloParams, RenameParams,
-    ResizeParams, SessionRef, method,
+    AttachParams, AttachResult, DetachParams, ExitedNotice, FocusParams, HelloParams, KeysParams,
+    ReadParams, RemovedNotice, RenameParams, ResizeParams, SessionRef, StatusEntry, StatusSnapshot,
+    method,
 };
 use divider_proto::{Frame, PROTOCOL_VERSION, Priority};
 use serde_json::{Value, json};
@@ -28,9 +33,17 @@ use tokio::sync::{mpsc, watch};
 
 pub use askpass::askpass_main;
 pub use bootstrap::ConnectReport;
-pub use divider_proto::rpc::{CreateParams, HelloResult, SessionInfo, SessionState};
+pub use divider_proto::RpcError;
+pub use divider_proto::rpc::{
+    AgentState, BlockedKind, CreateOptions, CreateParams, HelloResult, KeysResult, ReadResult,
+    SendParams, SendResult, SessionInfo, SessionState, SessionStatus, StatusDetail, StatusRecord,
+    StatusSource, WaitParams, WaitReason, WaitResult, WaitUntil, code,
+};
+pub use divider_proto::skill;
 pub use error::Error;
+pub use hosts::{HostAddress, HostEntry, hosts};
 use link::{BoxRead, BoxWrite, Link, Sink};
+pub use wsl::wsl_distros;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// Answers a prompt; `None` cancels.
@@ -43,7 +56,8 @@ const BACKOFF_MAX: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone)]
 pub struct ConnectOptions {
-    /// SSH config name or `user@host`.
+    /// Host address: `local`, `wsl:<name>`, an SSH config name or
+    /// `user@host` (`ssh:<name>` forces SSH); see [`HostAddress`].
     pub host: String,
     pub ssh_program: PathBuf,
     /// Extra `ssh` arguments placed before the host, e.g. `["-F", "cfg"]`.
@@ -115,6 +129,21 @@ pub enum AttachEvent {
     Detached,
 }
 
+/// A change in the status of a host's sessions (spec 003).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StatusEvent {
+    /// Every session's current status (first event, and after each
+    /// reconnect); replaces what you had.
+    Snapshot(Vec<(u64, SessionStatus)>),
+    Changed {
+        session: u64,
+        status: SessionStatus,
+    },
+    Removed {
+        session: u64,
+    },
+}
+
 /// A connection to one host's daemon. Cheap to clone; the connection ends
 /// when the last clone (and every `Attachment`) is dropped or on `close`.
 #[derive(Clone)]
@@ -132,9 +161,23 @@ impl Drop for CloseOnDrop {
 }
 
 impl Client {
-    /// Connects over `ssh`, installing the daemon if needed.
-    pub async fn connect(opts: ConnectOptions, prompter: Prompter) -> Result<Client, Error> {
-        Self::start(Dialer::Ssh {
+    /// Connects to the host `opts.host` names ([`HostAddress`]): over `ssh`,
+    /// on this computer, or in a WSL distro, installing the daemon if needed.
+    /// The prompter is only asked for SSH hosts.
+    pub async fn connect(mut opts: ConnectOptions, prompter: Prompter) -> Result<Client, Error> {
+        let transport = match HostAddress::parse(&opts.host)? {
+            HostAddress::Local => Transport::Local,
+            HostAddress::Wsl(distro) => Transport::Wsl {
+                program: wsl::program().ok_or_else(wsl::unavailable)?,
+                distro,
+            },
+            HostAddress::Ssh(host) => {
+                opts.host = host;
+                Transport::Ssh
+            }
+        };
+        Self::start(Dialer::Host {
+            transport,
             opts,
             prompter,
             cache: Default::default(),
@@ -159,6 +202,8 @@ impl Client {
             next_channel: AtomicU32::new(1),
             info: Mutex::new(None),
             report: Mutex::new(None),
+            feeds: Mutex::new(Vec::new()),
+            next_feed: AtomicU64::new(1),
         });
         let link = shared.establish().await?;
         tokio::spawn(supervise(shared.clone(), link));
@@ -200,10 +245,61 @@ impl Client {
     }
 
     pub async fn create_session(&self, params: CreateParams) -> Result<SessionInfo, Error> {
-        self.shared
+        let info = self
+            .shared
             .link()?
             .call(method::SESSION_CREATE, params)
+            .await?;
+        self.shared.session_created();
+        Ok(info)
+    }
+
+    /// `create_session` with options (e.g. no Claude Code hook injection).
+    pub async fn create_session_with(
+        &self,
+        params: CreateParams,
+        options: CreateOptions,
+    ) -> Result<SessionInfo, Error> {
+        let mut p = serde_json::to_value(params).expect("params serialize");
+        if let (Some(p), Value::Object(o)) = (
+            p.as_object_mut(),
+            serde_json::to_value(options).expect("options serialize"),
+        ) {
+            p.extend(o);
+        }
+        let info = self.shared.link()?.call(method::SESSION_CREATE, p).await?;
+        self.shared.session_created();
+        Ok(info)
+    }
+
+    /// Summary and records of one session's status.
+    pub async fn session_status(&self, session: &str) -> Result<StatusDetail, Error> {
+        let p = SessionRef {
+            session: session.into(),
+        };
+        self.shared.link()?.call(method::STATUS_GET, p).await
+    }
+
+    /// Live status of every session: a [`StatusEvent::Snapshot`] first,
+    /// then each change in order; a new snapshot after every reconnect.
+    pub async fn subscribe_status(&self) -> Result<StatusFeed, Error> {
+        let link = self.shared.link()?;
+        let id = self.shared.next_feed.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.shared.feeds.lock().expect("feeds").push(Feed {
+            id,
+            tx,
+            ready: false,
+        });
+        let feed = StatusFeed {
+            client: self.clone(),
+            id,
+            rx,
+        };
+        // The daemon queues the snapshot before this response.
+        link.call::<Value>(method::STATUS_SUBSCRIBE, json!({}))
             .await
+            .map(|_| feed)
     }
 
     pub async fn rename_session(&self, session: &str, name: &str) -> Result<SessionInfo, Error> {
@@ -238,6 +334,40 @@ impl Client {
             .map(drop)
     }
 
+    /// Types text into a session like a human: a paste, then Enter (spec
+    /// 004). The daemon bounds the wait (`timeout_ms`).
+    pub async fn send_text(&self, params: SendParams) -> Result<SendResult, Error> {
+        self.shared.link()?.call(method::SESSION_SEND, params).await
+    }
+
+    /// Presses named keys (`enter`, `ctrl+c`, `interrupt`…).
+    pub async fn press_keys(&self, session: &str, keys: Vec<String>) -> Result<KeysResult, Error> {
+        let p = KeysParams {
+            session: session.into(),
+            keys,
+        };
+        self.shared.link()?.call(method::SESSION_KEYS, p).await
+    }
+
+    /// The visible screen, or the last `lines` lines with history, as text.
+    pub async fn read_session(
+        &self,
+        session: &str,
+        lines: Option<u32>,
+    ) -> Result<ReadResult, Error> {
+        let p = ReadParams {
+            session: session.into(),
+            lines,
+        };
+        self.shared.link()?.call(method::SESSION_READ, p).await
+    }
+
+    /// Until the session stops working, exits or prints the text; the
+    /// daemon answers at the latest after `timeout_ms`.
+    pub async fn wait_session(&self, params: WaitParams) -> Result<WaitResult, Error> {
+        self.shared.link()?.call(method::SESSION_WAIT, params).await
+    }
+
     pub async fn attach(&self, session: &str, cols: u16, rows: u16) -> Result<Attachment, Error> {
         let link = self.shared.link()?;
         let channel = self.shared.next_channel.fetch_add(1, Ordering::Relaxed);
@@ -251,6 +381,7 @@ impl Client {
                 tx,
                 received: None,
                 snapshot: Vec::new(),
+                focused: false,
             },
         );
         let params = AttachParams {
@@ -358,6 +489,29 @@ impl Attachment {
         }
     }
 
+    /// The owner is (not) looking at this session (focused pane of a
+    /// visible window, or a CLI attach): a `done` agent counts as seen.
+    /// Kept across reconnects.
+    pub fn set_focused(&self, focused: bool) {
+        if let Some(slot) = self
+            .client
+            .shared
+            .attachments
+            .lock()
+            .expect("attachments")
+            .get_mut(&self.channel)
+        {
+            slot.focused = focused;
+        }
+        if let Some(link) = self.client.shared.current_link() {
+            let p = FocusParams {
+                channel: self.channel,
+                focused,
+            };
+            link.send_request(Priority::Control, method::SESSION_FOCUS, p);
+        }
+    }
+
     pub fn resize(&self, cols: u16, rows: u16) {
         if let Some(slot) = self
             .client
@@ -430,10 +584,46 @@ struct Slot {
     /// End of the output received so far: where a reattach resumes.
     received: Option<u64>,
     snapshot: Vec<u8>,
+    focused: bool,
+}
+
+/// Live status of a host's sessions; see [`Client::subscribe_status`].
+pub struct StatusFeed {
+    client: Client,
+    id: u64,
+    rx: mpsc::UnboundedReceiver<StatusEvent>,
+}
+
+impl StatusFeed {
+    /// The next event; `None` once the client is closed.
+    pub async fn next(&mut self) -> Option<StatusEvent> {
+        self.rx.recv().await
+    }
+}
+
+impl Drop for StatusFeed {
+    fn drop(&mut self) {
+        let shared = &self.client.shared;
+        let mut feeds = shared.feeds.lock().expect("feeds");
+        feeds.retain(|f| f.id != self.id);
+        if feeds.is_empty()
+            && let Some(link) = shared.current_link()
+        {
+            link.send_request(Priority::Control, method::STATUS_UNSUBSCRIBE, json!({}));
+        }
+    }
+}
+
+struct Feed {
+    id: u64,
+    tx: mpsc::UnboundedSender<StatusEvent>,
+    /// Has had its first snapshot (changes before it are not for it).
+    ready: bool,
 }
 
 enum Dialer {
-    Ssh {
+    Host {
+        transport: Transport,
         opts: ConnectOptions,
         prompter: Prompter,
         cache: askpass::Cache,
@@ -441,6 +631,58 @@ enum Dialer {
     },
     #[cfg(unix)]
     Unix(PathBuf),
+}
+
+/// How the bootstrap's `sh -s` is reached (specs/006 contracts/transports.md).
+enum Transport {
+    Ssh,
+    Local,
+    Wsl { program: PathBuf, distro: String },
+}
+
+impl Transport {
+    /// No first bootstrap line within this time fails the connect (SSH has
+    /// its own `ConnectTimeout` and may wait for the owner's prompts).
+    fn hello_timeout(&self) -> Option<Duration> {
+        match self {
+            Transport::Ssh => None,
+            Transport::Local => Some(Duration::from_secs(30)),
+            Transport::Wsl { .. } => Some(Duration::from_secs(60)),
+        }
+    }
+
+    fn timed_out(&self) -> Error {
+        let limit = self.hello_timeout().map_or(0, |d| d.as_secs());
+        let msg = match self {
+            Transport::Wsl { distro, .. } => {
+                format!("wsl: distro {distro:?} did not start within {limit} s")
+            }
+            _ => format!("local: the shell did not answer within {limit} s"),
+        };
+        Error::Io(std::io::Error::new(std::io::ErrorKind::TimedOut, msg))
+    }
+
+    /// The error for a transport that ended during the bootstrap, from its
+    /// last stderr lines.
+    fn ended(&self, why: String) -> Error {
+        match self {
+            Transport::Ssh => Error::Ssh(if why.is_empty() {
+                "connection closed during bootstrap".into()
+            } else {
+                why
+            }),
+            Transport::Local => Error::Io(std::io::Error::other(if why.is_empty() {
+                "local: the shell ended during bootstrap".to_owned()
+            } else {
+                format!("local: {why}")
+            })),
+            Transport::Wsl { .. } => Error::Io(std::io::Error::other(if why.is_empty() {
+                "wsl: wsl.exe ended during bootstrap".to_owned()
+            } else {
+                format!("wsl: {why}")
+            })),
+        }
+    }
 }
 
 type Dialed = (
@@ -459,19 +701,34 @@ impl Dialer {
                 let (rd, wr) = stream.into_split();
                 Ok((Box::new(rd), Box::new(wr), None, None))
             }
-            Dialer::Ssh {
+            Dialer::Host {
+                transport,
                 opts,
                 prompter,
                 cache,
                 linger_declined,
             } => {
-                let askpass = askpass::Askpass::start(prompter.clone(), cache.clone()).await?;
-                let (mut child, stderr) = ssh::spawn(opts, &askpass)?;
+                // Lives until the bootstrap is done (ssh asks before it).
+                let mut _askpass = None;
+                let (mut child, stderr) = match transport {
+                    Transport::Ssh => {
+                        let askpass =
+                            askpass::Askpass::start(prompter.clone(), cache.clone()).await?;
+                        let spawned = ssh::spawn(opts, &askpass)?;
+                        _askpass = Some(askpass);
+                        spawned
+                    }
+                    Transport::Local => local::spawn()?,
+                    Transport::Wsl { program, distro } => wsl::spawn(program, distro)?,
+                };
                 let mut wr = child.stdin.take().expect("piped stdin");
                 let mut rd = BufReader::new(child.stdout.take().expect("piped stdout"));
                 let ask_linger = || -> BoxFuture<'_, bool> {
                     Box::pin(async move {
-                        if linger_declined.load(Ordering::Relaxed) {
+                        // Local and WSL sessions end with the login or the distro by design.
+                        if !matches!(transport, Transport::Ssh)
+                            || linger_declined.load(Ordering::Relaxed)
+                        {
                             return false;
                         }
                         let text = "This host stops your programs when you log out. Keep Divider sessions \
@@ -491,21 +748,34 @@ impl Dialer {
                 let find = |platform: &str| {
                     bootstrap::find_host_binary(opts.host_binaries.as_deref(), platform)
                 };
-                match bootstrap::converse(&mut rd, &mut wr, find, ask_linger).await {
-                    Ok(report) => Ok((Box::new(rd), Box::new(wr), Some(child), Some(report))),
+                let copy = matches!(transport, Transport::Wsl { .. });
+                let talk = bootstrap::converse(
+                    &mut rd,
+                    &mut wr,
+                    find,
+                    ask_linger,
+                    copy,
+                    transport.hello_timeout(),
+                );
+                match talk.await {
+                    Ok(report) => {
+                        if let Transport::Wsl { program, distro } = transport {
+                            wsl::start_keeper(program, distro, &report.install_id);
+                        }
+                        Ok((Box::new(rd), Box::new(wr), Some(child), Some(report)))
+                    }
+                    Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::TimedOut => {
+                        let _ = child.start_kill();
+                        Err(transport.timed_out())
+                    }
                     Err(e) => {
                         let _ = child.start_kill();
                         if matches!(e, Error::Disconnected | Error::Io(_)) {
-                            // Let ssh finish writing why it stopped.
+                            // Let the transport finish writing why it stopped.
                             let _ =
                                 tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
                             tokio::time::sleep(Duration::from_millis(50)).await;
-                            let why = stderr.text();
-                            return Err(Error::Ssh(if why.is_empty() {
-                                "connection closed during bootstrap".into()
-                            } else {
-                                why
-                            }));
+                            return Err(transport.ended(stderr.text()));
                         }
                         Err(e)
                     }
@@ -524,6 +794,8 @@ struct Shared {
     next_channel: AtomicU32,
     info: Mutex<Option<HelloResult>>,
     report: Mutex<Option<ConnectReport>>,
+    feeds: Mutex<Vec<Feed>>,
+    next_feed: AtomicU64,
 }
 
 impl Shared {
@@ -550,6 +822,18 @@ impl Shared {
         self.state.send_replace(ConnectionState::Disconnected {
             error: "closed".into(),
         });
+    }
+
+    /// A session was created: a WSL distro's keeper must be running.
+    fn session_created(&self) {
+        if let Dialer::Host {
+            transport: Transport::Wsl { program, distro },
+            ..
+        } = &self.dialer
+            && let Some(report) = self.report.lock().expect("report").as_ref()
+        {
+            wsl::start_keeper(program, distro, &report.install_id);
+        }
     }
 
     async fn establish(self: &Arc<Self>) -> Result<Arc<Link>, Error> {
@@ -593,27 +877,33 @@ impl Shared {
 
     /// Re-attaches every open attachment from where its stream stopped.
     async fn reattach_all(&self, link: &Link) {
-        let wanted: Vec<AttachParams> = {
+        let wanted: Vec<(AttachParams, bool)> = {
             let mut slots = self.attachments.lock().expect("attachments");
             slots
                 .iter_mut()
                 .map(|(&channel, s)| {
                     s.snapshot.clear();
-                    AttachParams {
+                    let p = AttachParams {
                         session: s.session.clone(),
                         channel,
                         cols: s.cols,
                         rows: s.rows,
                         last_seq: s.received,
                         visible: true,
-                    }
+                    };
+                    (p, s.focused)
                 })
                 .collect()
         };
-        for p in wanted {
+        for (p, focused) in wanted {
             let channel = p.channel;
             match link.call::<AttachResult>(method::SESSION_ATTACH, p).await {
-                Ok(_) => {}
+                Ok(_) => {
+                    if focused {
+                        let p = FocusParams { channel, focused };
+                        link.send_request(Priority::Control, method::SESSION_FOCUS, p);
+                    }
+                }
                 // The new link died too; the supervisor retries everything.
                 Err(Error::Disconnected | Error::Closed) => return,
                 // This attachment cannot resume (session gone, bad size…):
@@ -630,6 +920,57 @@ impl Shared {
                 }
             }
         }
+    }
+
+    /// Re-subscribes the status feeds on a new link (a snapshot follows).
+    fn resubscribe(&self, link: &Link) {
+        if !self.feeds.lock().expect("feeds").is_empty() {
+            link.send_request(Priority::Control, method::STATUS_SUBSCRIBE, json!({}));
+        }
+    }
+
+    /// Delivers a status notification to the feeds; `false` if it is not one.
+    fn status_notification(&self, name: &str, params: &Value) -> bool {
+        let event = match name {
+            method::STATUS_SNAPSHOT => {
+                let Ok(s) = serde_json::from_value::<StatusSnapshot>(params.clone()) else {
+                    return true;
+                };
+                let event = StatusEvent::Snapshot(
+                    s.sessions
+                        .into_iter()
+                        .map(|e| (e.session, e.status))
+                        .collect(),
+                );
+                let mut feeds = self.feeds.lock().expect("feeds");
+                feeds.retain_mut(|f| {
+                    f.ready = true;
+                    f.tx.send(event.clone()).is_ok()
+                });
+                return true;
+            }
+            method::STATUS_CHANGED => {
+                let Ok(e) = serde_json::from_value::<StatusEntry>(params.clone()) else {
+                    return true;
+                };
+                StatusEvent::Changed {
+                    session: e.session,
+                    status: e.status,
+                }
+            }
+            method::STATUS_REMOVED => {
+                let Ok(r) = serde_json::from_value::<RemovedNotice>(params.clone()) else {
+                    return true;
+                };
+                StatusEvent::Removed { session: r.session }
+            }
+            _ => return false,
+        };
+        self.feeds
+            .lock()
+            .expect("feeds")
+            .retain(|f| !f.ready || f.tx.send(event.clone()).is_ok());
+        true
     }
 }
 
@@ -677,6 +1018,9 @@ impl Sink for Shared {
     }
 
     fn notification(&self, name: &str, params: Value) {
+        if self.status_notification(name, &params) {
+            return;
+        }
         let channel = params["channel"].as_u64().unwrap_or(0) as u32;
         let mut slots = self.attachments.lock().expect("attachments");
         let event = match name {
@@ -742,5 +1086,6 @@ async fn supervise(shared: Arc<Shared>, mut link: Arc<Link>) {
             }
         };
         shared.reattach_all(&link).await;
+        shared.resubscribe(&link);
     }
 }

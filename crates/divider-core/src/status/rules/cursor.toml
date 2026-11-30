@@ -1,0 +1,40 @@
+# Cursor Agent CLI: inferred status (it sends no OSC 7501).
+# Strings adapted from herdr's Apache-2.0 manifest (src/detect/manifests/cursor.toml,
+# version 2026.08.03.1); regex rules replaced by substrings; matching is case-insensitive.
+# Override by copying this file to ~/.config/divider/agent-detection/cursor.toml.
+agent = "cursor"
+processes = ["cursor-agent", "cursor"]
+
+[[rule]]
+state = "blocked"
+kind = "permission"
+lines = 8
+contains = ["write to this file?", "proceed (y)"]
+any = [
+  { contains = ["reject & propose changes"] },
+  { contains = ["esc or n or p"] },
+  { contains = ["add write("] },
+]
+
+[[rule]]
+state = "blocked"
+kind = "permission"
+any = [
+  { contains = ["waiting for approval", "run this command?"], any = [
+    { contains = ["run (once) (y)"] },
+    { contains = ["skip (esc or n)"] },
+  ] },
+  { contains = ["(y) (enter)"] },
+  { contains = ["keep (n)"] },
+  { contains = ["skip (esc or n)"] },
+]
+
+[[rule]]
+state = "working"
+lines = 6
+contains = ["ctrl+c to stop"]
+
+[[rule]]
+state = "working"
+lines = 5
+any = [{ contains = ["background task"] }]

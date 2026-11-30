@@ -81,6 +81,46 @@ Stan: 2026-11-30. Kontekst i źródła: `docs/research.md`.
 
 Research M1 (hc/herdr-core, OSC 7501 rev 0.4, hooki, TUI herdr, skille, nazwa): `docs/research-m1.md`.
 
+## Odpowiedzi właściciela (runda 6 — lokalny host)
+
+Wymaganie: Divider działa nie tylko na serwerach, ale też na samym komputerze właściciela.
+
+| # | Temat | Decyzja |
+|---|---|---|
+| 1 | „Lokalnie” na Windows | Natywny Windows **i** dystrybucje WSL jako lokalne hosty (przez `wsl.exe`, bez sshd) |
+| 2 | Trwałość lokalnych sesji | Tak: lokalny daemon w tle, zamknięcie okna nie zatrzymuje agentów (bez autostartu przy logowaniu) |
+| 3 | Kolejność | Spec 006 „lokalny host” zaraz po 003, przed 004 i 005 |
+| 4 | Lokalny macOS/Linux | W tym samym spec'u (daemon lokalnie, klient bez SSH) |
+| 5 | Desktop | „Ten komputer” jako host na górze listy; lokalne panele = trwałe sesje daemona; jednorazowe panele ConPTY usuwamy |
+
+Konstytucja 1.1.0: zasada VII „Every Machine Is a Host”.
+
+## Odpowiedzi właściciela (runda 7 — szczegóły lokalnego hosta)
+
+| # | Temat | Decyzja |
+|---|---|---|
+| 1 | Gdzie dziś działają agenci | Nie na PC (VS Code → VPS → herdr) → kolejność wg ryzyka: lokalny Unix → WSL → natywny Windows |
+| 2 | WSL po zamknięciu okna | Ukryty proces „keeper” `wsl.exe` uruchamiany przez daemona, bez zmian w `.wslconfig` |
+| 3 | ConPTY na natywnym Windows | Dołączona para `conpty.dll` + `OpenConsole.exe` 1.25 (Microsoft.Windows.Console.ConPTY) |
+| 4 | Windows jako host po SSH + sesje admina | W zakresie (spec 007); sesje z podwyższonymi uprawnieniami oddzielone od zwykłych |
+
+Podział: **006** — „Ten komputer”: lokalny macOS/Linux + dystrybucje WSL + desktop (host lokalny na górze listy, koniec jednorazowych paneli ConPTY). **007** — natywny daemon Windows (lokalnie i jako host SSH). Kolejność realizacji: 003 → 006 → 004 → 005 → 007 (natywny Windows na końcu, bo właściciel nie uruchamia dziś agentów na PC, a 004/005 są najbliżej jego obecnej pracy z herdr). Research: `docs/research-local-host.md`.
+
+Uwaga z testów: wygląd desktopu (spec 001) do przeróbki w osobnym przebiegu designu — patrz runda 8.
+
+## Odpowiedzi właściciela (runda 8 — kierunek wizualny)
+
+Metoda: skill `impeccable` (PRODUCT.md, 7 kierunków ze świata użytkownika, losowanie `concept-seed`, wyzwania z katalogu), research `docs/research-ui.md`, wzorce właściciela: Stencil Tern i herdr app.
+
+| # | Temat | Decyzja |
+|---|---|---|
+| 1 | Pierwszy widok | Sidebar z hostami i agentami („czeka na Ciebie” na górze) + terminal ostatniego agenta |
+| 2 | Ilość szkła | Po zobaczeniu szkiców: **więcej szkła i przezroczystości** niż „subtelnie”, przy zachowaniu ostrego tekstu |
+| 3 | Nie chcemy | Neonów, tęczy przy wielu agentach, grubej chrome, mętnego szkła |
+| 4 | Kierunek | **„Obserwatorium nocą”**: nocny granat jako cienki tint szkła, tekst jak światło gwiazd, jedyny ciepły kolor (czerwone światło) = czeka na Ciebie; stan po kształcie; jasność nazw = świeżość. Kontrakt kierunku: `.impeccable/surfaces/crates-divider-desktop-src-ui-mod-rs.md` |
+
+`DESIGN.md` v0 (Pryzmat) jest zastąpiony; nowy `DESIGN.md` powstanie z gotowego wyglądu (spec 008). Kolejność realizacji: 003 ✓ → 006 → **008 redesign UI** → 004 → 005 → 007 (TUI w 005 dostaje już nową paletę).
+
 ---
 
 ## ADR-001 — Serwer jest właścicielem workspace'u
@@ -171,6 +211,18 @@ System wizualny: `DESIGN.md` (paleta Pryzmat, Acrylic na Windows 11, ciemny/jasn
 - **Brak backdrop blur per element** (GPUI renderuje w jednym przebiegu; jest tylko eksperymentalny fork BumpyClock/gpui). Wniosek: jedna tafla szkła (blur okna), a panele to półprzezroczyste, tonowane warstwy nad nią + krawędzie, poświata, cień. Zero renderowania offscreen, więc też lekko (zasada VI).
 - **Czytelność:** panele terminala i edytora mają wyższe krycie (konfigurowalne), bo tekst na szkle traci kontrast; minimum WCAG AA dla tekstu.
 - **TUI/CLI:** terminal nie potrafi sam rozmywać. Szkło w TUI = przezroczyste tło (nie malujemy tła, więc działa blur/akryl terminala: Windows Terminal, Ghostty, WezTerm) + truecolor z paletą Divider + zaokrąglone ramki; dostarczamy gotowe motywy dla tych terminali. Fallback 256 kolorów.
+
+## ADR-014 — Status agentów należy do daemona (spec 003)
+`dividerd` sam skanuje wyjście każdej sesji: odpowiada na sondę OSC 7501 (przed DA1, niezależnie od liczby klientów) i usuwa ją ze strumienia widzianego przez klientów (`seq` liczy strumień bez sond), trzyma rekordy OSC 7501 (rev 0.4), łączy je z hookami Claude Code (`--settings` tylko dla sesji: wrapper `claude` na `PATH`, eksportowana funkcja basha, wstrzyknięcie argv) i z regułami ekranu TOML (oznaczone „domniemany”). Wygrywa najświeższe źródło. Klienci dostają status w `session.list` i przez `status.subscribe` (snapshot, potem zmiany). Zmiana protokołu addytywna, wersja zostaje 1. Szczegóły: `specs/003-agent-status/`.
+
+## ADR-015 — Ten komputer jako host: jeden transport komendy (spec 006)
+Każdy host osiąga się tak samo: klient uruchamia proces potomny, którego stdio to `sh -s`, wysyła `bootstrap.sh`, a po `DIVIDER1 PROXY` mówi protokołem ramek. Trzy komendy: `ssh … host sh -s` (bez zmian), `sh -s` lokalnie (macOS/Linux) i `wsl.exe --distribution <D> --cd ~ --exec sh -s` (WSL). Lokalny host dostaje więc instalację dokładnej wersji, instancję per wersja, blokadę i raport utraconych sesji ze spec 002 bez nowego kodu po stronie hosta. Adresy: `local`, `wsl:<nazwa>`, nazwy SSH (`ssh:<nazwa>` wymusza SSH); `Client::connect` rozpoznaje je sam. Lokalnie uruchomiony daemon dostaje własny `systemd-run --user --scope`, gdy menedżer użytkownika jest osiągalny, i nie dziedziczy zmiennych terminala, który go uruchomił. WSL: binarka kopiowana przez `/mnt` (`wslpath -u`, sprawdzana sha256), inaczej strumień; dystrybucję trzyma przy życiu ukryty `wsl.exe … divider keep` (flagi breakaway nadaje klient Windows, o czasie życia decyduje proces w dystrybucji: działa, dopóki są uruchomione sesje + 30 s), bez zmian w `.wslconfig`. CLI: host opcjonalny, w sesji domyślnie jej daemon (`DIVIDER_SOCKET`). Desktop: „Ten komputer” na górze listy; na macOS/Linux lokalne panele to sesje daemona, na Windows panel PowerShell zostaje (oznaczony jako nietrwały) do spec 007. Szczegóły: `specs/006-local-host/`.
+
+## ADR-016 — Wygląd „Obserwatorium” zastępuje paletę Pryzmat (spec 008)
+Kierunek z rundy 8 zbudowany w desktopie: nocny granat jako cienki tint na Acrylicu (pasek tytułu 18 %, sidebar 30 %, terminal 85 % z suwakiem 70–100 %, nakładki 97 %), tekst jak światło gwiazd, jedyny ciepły kolor (czerwone światło) = „czeka na Ciebie”, stan po kształcie (romb, łuk śledzący, ✓, ×, pierścień, pierścień przerywany), jasność nazw = świeżość. Tokeny z zatwierdzonych makiet, opisane w OKLCH; kontrast każdego tekstu na każdej powierzchni testowany na hoście w najgorszym przypadku (materiał systemowy na białej i czarnej tapecie). Osobna paleta ANSI-16 dla terminali (nie dzieli kolorów ze statusem) + minimalny kontrast komórek 3:1. Fonty: Geist i Geist Mono (OFL), wbudowane. Sidebar grupuje sesje obserwowanych hostów (spec 003 `status.subscribe`) bez automatycznego łączenia z każdym hostem z `~/.ssh/config`. Odznaka na pasku zadań = tytuł okna z liczbą. Weryfikacja: tryb `--demo` i zrzuty właściciela (serwer nie renderuje GPUI). ADR-013 nadal obowiązuje w części technicznej (jedna tafla szkła, łatka Acrylic, przezroczyste tło TUI); jego paleta jest zastąpiona. Szczegóły: `DESIGN.md`, `specs/008-ui-observatory/`.
+
+## ADR-017 — CLI dla agentów (spec 004)
+`divider` (alias `dv`, tylko gdy nazwa wolna; oba pierwsze w PATH każdej sesji, dowiązania w `~/.local/bin` tylko gdy ten katalog już jest w PATH) to powierzchnia, której używają i właściciel, i agenci: `run` (pierwszy plan z kodem wyjścia, 124 po `--timeout`; `--bg` zwraca adres; `--task` doręcza pierwsze zadanie dokładnie raz, gdy agent jest gotowy), `send` (jedno wklejenie + Enter, odmowa przy `blocked` bez `--force` — kod 9, czeka do 60 s na szkic właściciela), `keys`/`interrupt`, `wait` (wraca przy zatrzymaniu, wyjściu lub zadanym tekście; kody 0/9/10/11/124), `read` (czysty tekst, flaga niepełnej historii). Sesja uruchomiona z wnętrza innej jest jej pomocnikiem i kończy się z rodzicem (chyba że `--outlive-parent`); raport `<divider from="…">…</divider>` trafia do wejścia rodzica tylko, gdy jest bezczynnym agentem (nigdy do powłoki), wyłączalny `--no-report`/ustawieniem. `DIVIDER_SESSION` to adres sesji i znacznik „działa pod Dividerem”. `divider --skill` (< 8 KB, każda komenda sprawdzana testem; tekst w `divider-proto`); w sesjach Claude Code dostaje skill tylko dla sesji (`--plugin-dir`), trwale przez `divider skill install`. Wyjście JSON, gdy stdout nie jest terminalem (poza `read` i `run` na pierwszym planie, które zostają tekstem dla czytelności agentów). Przy okazji: skaner statusów (spec 003) przyspieszony do ~3,4 % kosztu emulatora (cel < 5 %).
 
 ---
 

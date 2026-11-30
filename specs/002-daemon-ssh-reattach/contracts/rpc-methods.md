@@ -31,7 +31,9 @@ Any method before a successful `hello` fails with -32600.
 
 `session` is an id (decimal string) or a name. `SessionInfo` =
 `{id, name, command, cwd, cols, rows, state: "running"|"exited", exit_code?, created_ms,
-last_activity_ms, attached, seq}`.
+last_activity_ms, attached, seq, status}` — `status` and the status methods are added by spec 003
+(`specs/003-agent-status/contracts/status-rpc.md`); since spec 003, `seq` counts the session's
+output stream with OSC 7501 probes removed (`specs/003-agent-status/contracts/pty-stream.md`).
 
 Attach makes the caller the most recently active client: the session takes its size. Typing
 (`Input` frames) or `session.resize` does the same. Sizes are 1–1000. Input made only of terminal

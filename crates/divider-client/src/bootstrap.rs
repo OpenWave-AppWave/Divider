@@ -1,6 +1,7 @@
 //! The client side of the bootstrap conversation (contracts/bootstrap.md).
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -54,10 +55,12 @@ pub(crate) struct HostBinary {
     pub id: String,
     pub sha256: String,
     pub bytes: Vec<u8>,
+    /// Where it was read from (the WSL copy step sends this path).
+    pub path: PathBuf,
 }
 
 impl HostBinary {
-    fn new(bytes: Vec<u8>) -> HostBinary {
+    fn new(bytes: Vec<u8>, path: PathBuf) -> HostBinary {
         let sha256: String = Sha256::digest(&bytes)
             .iter()
             .map(|b| format!("{b:02x}"))
@@ -66,13 +69,15 @@ impl HostBinary {
             id: format!("{}-{}", env!("CARGO_PKG_VERSION"), &sha256[..16]),
             sha256,
             bytes,
+            path,
         }
     }
 }
 
 /// Finds the host binary for `platform`: `<dir>/<platform>/divider`, then
-/// `divider-hosts/<platform>/divider` next to this executable, then this
-/// executable itself when it is a `divider` built for that platform.
+/// `divider-hosts/<platform>/divider` next to this executable; for this
+/// machine's own platform also a `divider` next to this executable, or this
+/// executable itself when it is `divider`.
 pub(crate) fn find_host_binary(dir: Option<&Path>, platform: &str) -> Result<HostBinary, Error> {
     let exe = std::env::current_exe().ok();
     let mut candidates: Vec<PathBuf> = Vec::new();
@@ -83,13 +88,16 @@ pub(crate) fn find_host_binary(dir: Option<&Path>, platform: &str) -> Result<Hos
     }
     if let Some(exe) = &exe
         && local_platform() == Some(platform)
-        && exe.file_stem().is_some_and(|s| s == "divider")
     {
-        candidates.push(exe.clone());
+        if exe.file_stem().is_some_and(|s| s == "divider") {
+            candidates.push(exe.clone());
+        } else if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("divider"));
+        }
     }
     for path in &candidates {
         if let Ok(bytes) = std::fs::read(path) {
-            return Ok(HostBinary::new(bytes));
+            return Ok(HostBinary::new(bytes, path.clone()));
         }
     }
     Err(Error::NoHostBinary {
@@ -104,12 +112,17 @@ pub(crate) fn find_host_binary(dir: Option<&Path>, platform: &str) -> Result<Hos
 
 /// Runs the conversation up to the `DIVIDER1 PROXY` marker; afterwards the
 /// streams carry the binary protocol. `Error::Disconnected` means the
-/// stream ended (the caller explains with ssh's stderr).
+/// stream ended (the caller explains with the transport's stderr). With
+/// `copy`, the host may install by copying the binary's path through
+/// `wslpath` (WSL). No `HELLO` within `hello_timeout` gives an
+/// `ErrorKind::TimedOut` I/O error.
 pub(crate) async fn converse<'a, R, W>(
     rd: &mut R,
     wr: &mut W,
     find: impl FnOnce(&str) -> Result<HostBinary, Error>,
     ask_linger: impl FnOnce() -> BoxFuture<'a, bool>,
+    copy: bool,
+    hello_timeout: Option<Duration>,
 ) -> Result<ConnectReport, Error>
 where
     R: AsyncBufRead + Unpin,
@@ -117,7 +130,13 @@ where
 {
     wr.write_all(SCRIPT.as_bytes()).await?;
     wr.flush().await?;
-    let hello = expect(rd, &["HELLO"]).await?.1;
+    let hello = match hello_timeout {
+        Some(limit) => tokio::time::timeout(limit, expect(rd, &["HELLO"]))
+            .await
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))??,
+        None => expect(rd, &["HELLO"]).await?,
+    }
+    .1;
     let fields: Vec<&str> = hello.split_whitespace().collect();
     let [os, arch, kup, linger] = fields[..] else {
         return Err(Error::Protocol(format!("bad HELLO: {hello}")));
@@ -134,14 +153,35 @@ where
         kills_at_logout: kup == "yes" && linger == "no",
         linger_enabled: false,
     };
-    let request = format!("{} {} {}\n", bin.id, bin.bytes.len(), bin.sha256);
+    let path = bin.path.to_string_lossy();
+    let copy = copy && !path.contains(['\n', '\r']);
+    let request = if copy {
+        format!(
+            "{} {} {} copy\n{path}\n",
+            bin.id,
+            bin.bytes.len(),
+            bin.sha256
+        )
+    } else {
+        format!("{} {} {}\n", bin.id, bin.bytes.len(), bin.sha256)
+    };
     wr.write_all(request.as_bytes()).await?;
     wr.flush().await?;
-    if expect(rd, &["PRESENT", "SEND"]).await?.0 == "SEND" {
-        wr.write_all(&bin.bytes).await?;
-        wr.flush().await?;
-        expect(rd, &["INSTALLED"]).await?;
-        report.transferred = true;
+    let answers: &[&str] = if copy {
+        &["PRESENT", "SEND", "INSTALLED"]
+    } else {
+        &["PRESENT", "SEND"]
+    };
+    match expect(rd, answers).await?.0.as_str() {
+        "SEND" => {
+            wr.write_all(&bin.bytes).await?;
+            wr.flush().await?;
+            expect(rd, &["INSTALLED"]).await?;
+            report.transferred = true;
+        }
+        // Copied through the shared filesystem.
+        "INSTALLED" => report.transferred = true,
+        _ => {}
     }
     let mut ask_linger = Some(ask_linger);
     loop {
@@ -209,7 +249,7 @@ mod tests {
 
     #[test]
     fn install_id_is_version_and_short_sha() {
-        let b = HostBinary::new(b"abc".to_vec());
+        let b = HostBinary::new(b"abc".to_vec(), PathBuf::new());
         assert_eq!(
             b.sha256,
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
@@ -220,10 +260,24 @@ mod tests {
         );
     }
 
-    /// Plays the host side of the conversation from a script of replies.
+    const BIN_PATH: &str = "C:\\Users\\Jan Kowalski\\divider-hosts\\linux-x86_64\\divider";
+
+    fn bin() -> HostBinary {
+        HostBinary::new(b"BIN".to_vec(), PathBuf::from(BIN_PATH))
+    }
+
     async fn run_against(
         host_lines: &'static str,
         linger_answer: bool,
+    ) -> (Result<ConnectReport, Error>, Vec<u8>) {
+        run_against_with(host_lines, linger_answer, false).await
+    }
+
+    /// Plays the host side of the conversation from a script of replies.
+    async fn run_against_with(
+        host_lines: &'static str,
+        linger_answer: bool,
+        copy: bool,
     ) -> (Result<ConnectReport, Error>, Vec<u8>) {
         let (client_end, mut host_end) = duplex(1 << 20);
         let (host_rd, mut host_wr) = tokio::io::split(client_end);
@@ -239,8 +293,10 @@ mod tests {
         let result = converse(
             &mut rd,
             &mut host_wr,
-            |_| Ok(HostBinary::new(b"BIN".to_vec())),
+            |_| Ok(bin()),
             move || Box::pin(async move { linger_answer }),
+            copy,
+            None,
         )
         .await;
         drop(host_wr);
@@ -262,7 +318,7 @@ mod tests {
         let sent = String::from_utf8_lossy(&sent);
         assert!(sent.starts_with(SCRIPT));
         let tail = &sent[SCRIPT.len()..];
-        let sha = HostBinary::new(b"BIN".to_vec()).sha256;
+        let sha = bin().sha256;
         assert_eq!(tail, format!("{} 3 {sha}\nBINyes\n", r.install_id));
     }
 
@@ -295,5 +351,63 @@ mod tests {
         assert!(matches!(r, Err(Error::Disconnected)), "{r:?}");
         let (r, _) = run_against("DIVIDER1 HELLO Linux\n", false).await;
         assert!(matches!(r, Err(Error::Protocol(_))), "{r:?}");
+    }
+
+    #[tokio::test]
+    async fn copy_step_installs_without_streaming() {
+        let (r, sent) = run_against_with(
+            "DIVIDER1 HELLO Linux x86_64 no no\nDIVIDER1 INSTALLED\nDIVIDER1 PROXY\n",
+            false,
+            true,
+        )
+        .await;
+        let r = r.unwrap();
+        assert!(r.transferred);
+        let sent = String::from_utf8_lossy(&sent);
+        let tail = &sent[SCRIPT.len()..];
+        let sha = bin().sha256;
+        assert_eq!(tail, format!("{} 3 {sha} copy\n{BIN_PATH}\n", r.install_id));
+    }
+
+    #[tokio::test]
+    async fn copy_step_falls_back_to_the_stream() {
+        let (r, sent) = run_against_with(
+            "DIVIDER1 HELLO Linux x86_64 no no\nDIVIDER1 SEND\nDIVIDER1 INSTALLED\nDIVIDER1 PROXY\n",
+            false,
+            true,
+        )
+        .await;
+        assert!(r.unwrap().transferred);
+        assert!(String::from_utf8_lossy(&sent).ends_with(&format!("copy\n{BIN_PATH}\nBIN")));
+    }
+
+    #[tokio::test]
+    async fn installed_without_a_copy_request_is_refused() {
+        let (r, _) = run_against(
+            "DIVIDER1 HELLO Linux x86_64 no no\nDIVIDER1 INSTALLED\nDIVIDER1 PROXY\n",
+            false,
+        )
+        .await;
+        assert!(matches!(r, Err(Error::Protocol(_))), "{r:?}");
+    }
+
+    #[tokio::test]
+    async fn no_hello_within_the_timeout() {
+        let (client_end, _host_end) = duplex(1 << 20);
+        let (host_rd, mut host_wr) = tokio::io::split(client_end);
+        let mut rd = BufReader::new(host_rd);
+        let r = converse(
+            &mut rd,
+            &mut host_wr,
+            |_| Ok(bin()),
+            || Box::pin(async { false }),
+            false,
+            Some(Duration::from_millis(50)),
+        )
+        .await;
+        assert!(
+            matches!(&r, Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::TimedOut),
+            "{r:?}"
+        );
     }
 }

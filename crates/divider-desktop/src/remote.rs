@@ -1,23 +1,26 @@
 //! Remote byte source (FR-007a): a session on a host's `dividerd`, reached through spec 002's
-//! `divider-client` over the system `ssh` (contracts/client-api.md).
+//! `divider-client` — over the system `ssh`, on this computer (`local`) or in a WSL distro
+//! (`wsl:<name>`, spec 006) — (contracts/client-api.md).
 //!
 //! `RemoteSource::start` attaches on the shared client runtime: it connects (one `Client` per
-//! host, shared by every pane on it — ADR-002), creates a session at the pane's grid, attaches,
-//! and pumps attachment events into the engine. A `Snapshot` starts with RIS + erase
-//! scrollback (spec 002 `vt.rs`), so feeding it resets the terminal; `Output` is fed as is.
-//! Input and resizes go back through the attachment. Closing the pane detaches: the session
-//! keeps running on the host (constitution I).
+//! host, shared by every pane on it — ADR-002), creates a session at the pane's grid (or attaches
+//! to an existing one), and pumps attachment events into the engine. A `Snapshot` starts with
+//! RIS + erase scrollback (spec 002 `vt.rs`), so feeding it resets the terminal; `Output` is fed
+//! as is. Input and resizes go back through the attachment. Closing the pane detaches: the
+//! session keeps running on the host (constitution I).
 
 use std::collections::HashMap;
 use std::io;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use divider_client::{
-    AttachEvent, Client, ConnectOptions, ConnectionState, CreateParams, Prompter,
+    AttachEvent, Client, ConnectOptions, ConnectionState, CreateParams, HostAddress, Prompter,
+    SessionInfo, StatusEvent,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
+use crate::roster::HostLink;
 use crate::terminal::{ByteHandle, ByteSink, ByteSource, ExitStatus, Viewport};
 
 /// The client runtime: one background thread driving a current-thread tokio runtime, so the
@@ -71,6 +74,16 @@ impl RemoteStatus {
             Self::Disconnected { error } => Some((format!("Disconnected: {error}"), Tone::Red)),
             Self::Detached => Some(("Detached".into(), Tone::Muted)),
         }
+    }
+
+    /// [`label`](Self::label) for a pane on `host`: a WSL distro may first have to boot.
+    #[must_use]
+    pub fn label_on(&self, host: &str) -> Option<(String, Tone)> {
+        if *self == Self::Connecting && matches!(HostAddress::parse(host), Ok(HostAddress::Wsl(_)))
+        {
+            return Some(("Starting WSL distro…".into(), Tone::Muted));
+        }
+        self.label()
     }
 
     fn from_connection(state: &ConnectionState) -> Self {
@@ -155,20 +168,171 @@ async fn client_for(host: &str, prompter: Prompter) -> Result<Client, divider_cl
     Ok(client)
 }
 
+/// What a host watcher reports to the window (research R9).
+#[derive(Debug)]
+pub enum HostEvent {
+    Link {
+        host: String,
+        link: HostLink,
+    },
+    Sessions {
+        host: String,
+        sessions: Vec<SessionInfo>,
+    },
+    Status {
+        host: String,
+        event: StatusEvent,
+    },
+}
+
+/// How often the watcher re-lists sessions (names, cwd, exits, new sessions).
+const LIST_EVERY: Duration = Duration::from_secs(5);
+/// Wait before connecting again after a failed connect.
+const RETRY_AFTER: Duration = Duration::from_secs(30);
+
+/// The connection state as the sidebar shows it.
+#[must_use]
+pub fn host_link(state: &ConnectionState) -> HostLink {
+    match state {
+        ConnectionState::Connecting => HostLink::Connecting,
+        ConnectionState::Connected => HostLink::Connected,
+        ConnectionState::Reconnecting { .. } => HostLink::Reconnecting,
+        ConnectionState::Disconnected { error } => HostLink::Disconnected(error.clone()),
+    }
+}
+
+/// Watches `host` on the client runtime: its sessions every few seconds, their status live
+/// (spec 003 `status.subscribe`), and the connection state; ends when `events` closes. Shares the
+/// host's client with its panes, so it opens no connection of its own when one exists.
+pub async fn watch_host(
+    host: String,
+    prompter: Prompter,
+    events: smol::channel::Sender<HostEvent>,
+) {
+    let send = |event: HostEvent| events.try_send(event).is_ok();
+    while !events.is_closed() {
+        let client = match client_for(&host, prompter.clone()).await {
+            Ok(client) => client,
+            Err(error) => {
+                let link = HostLink::Disconnected(error.to_string());
+                if !send(HostEvent::Link {
+                    host: host.clone(),
+                    link,
+                }) {
+                    return;
+                }
+                tokio::time::sleep(RETRY_AFTER).await;
+                continue;
+            }
+        };
+        let mut state = client.state();
+        let link = host_link(&state.borrow_and_update());
+        if !send(HostEvent::Link {
+            host: host.clone(),
+            link,
+        }) {
+            return;
+        }
+        let Ok(mut feed) = client.subscribe_status().await else {
+            tokio::time::sleep(RETRY_AFTER).await;
+            continue;
+        };
+        let mut every = tokio::time::interval(LIST_EVERY);
+        loop {
+            tokio::select! {
+                _ = every.tick() => {
+                    if let Ok(sessions) = client.list_sessions().await
+                        && !send(HostEvent::Sessions { host: host.clone(), sessions })
+                    {
+                        return;
+                    }
+                }
+                event = feed.next() => {
+                    let Some(event) = event else { break };
+                    if !send(HostEvent::Status { host: host.clone(), event }) {
+                        return;
+                    }
+                }
+                changed = state.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                    let link = host_link(&state.borrow_and_update());
+                    if !send(HostEvent::Link { host: host.clone(), link }) {
+                        return;
+                    }
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+/// Ids of `host`'s sessions that no client is attached to (the desktop's "Reopen").
+pub async fn detached_sessions(
+    host: &str,
+    prompter: Prompter,
+) -> Result<Vec<String>, divider_client::Error> {
+    let client = client_for(host, prompter).await?;
+    let sessions = client.list_sessions().await?;
+    Ok(sessions
+        .into_iter()
+        .filter(|s| s.attached == 0)
+        .map(|s| s.id.to_string())
+        .collect())
+}
+
+/// What a person calls `host`: "This computer", "Ubuntu (WSL)", the SSH name.
+#[must_use]
+pub fn host_label(host: &str) -> String {
+    HostAddress::parse(host).map_or_else(|_| host.to_owned(), |a| a.label())
+}
+
 enum Command {
     Input(Vec<u8>),
     Resize(u16, u16),
     Close,
 }
 
-/// A [`ByteSource`] for a new session on `host`.
+/// A [`ByteSource`] for a new (or existing) session on `host`.
 pub struct RemoteSource {
     host: String,
     command: Vec<String>,
+    /// Attach to this session instead of creating one.
+    session: Option<String>,
     prompter: Prompter,
     status: smol::channel::Sender<RemoteStatus>,
     probes: Option<Arc<Mutex<EchoProbes>>>,
     kill_on_close: bool,
+    /// The session id once attached (the roster row this pane shows).
+    session_id: Arc<OnceLock<u64>>,
+    /// Whether the owner is looking at this pane (a done agent becomes seen, spec 003).
+    focus: watch::Receiver<bool>,
+    focus_tx: Arc<watch::Sender<bool>>,
+}
+
+/// What a pane keeps of its remote source: the session id once known, and where to report focus.
+#[derive(Clone, Debug)]
+pub struct SessionLink {
+    id: Arc<OnceLock<u64>>,
+    focus: Arc<watch::Sender<bool>>,
+}
+
+impl SessionLink {
+    /// The attached session's id, once the attach succeeded.
+    #[must_use]
+    pub fn id(&self) -> Option<u64> {
+        self.id.get().copied()
+    }
+
+    /// Reports whether the owner looks at the pane; sends only changes.
+    pub fn set_focused(&self, focused: bool) {
+        self.focus.send_if_modified(|current| {
+            let changed = *current != focused;
+            *current = focused;
+            changed
+        });
+    }
 }
 
 impl RemoteSource {
@@ -179,14 +343,35 @@ impl RemoteSource {
         prompter: Prompter,
         status: smol::channel::Sender<RemoteStatus>,
     ) -> Self {
+        let (focus_tx, focus) = watch::channel(false);
         Self {
             host: host.into(),
             command: Vec::new(),
+            session: None,
             prompter,
             status,
             probes: None,
             kill_on_close: false,
+            session_id: Arc::default(),
+            focus,
+            focus_tx: Arc::new(focus_tx),
         }
+    }
+
+    /// The pane's handle on the session id and focus reporting.
+    #[must_use]
+    pub fn link(&self) -> SessionLink {
+        SessionLink {
+            id: self.session_id.clone(),
+            focus: self.focus_tx.clone(),
+        }
+    }
+
+    /// Attaches to the existing `session` (id or name) instead of creating one.
+    #[must_use]
+    pub fn attach_to(mut self, session: impl Into<String>) -> Self {
+        self.session = Some(session.into());
+        self
     }
 
     /// Runs `command` instead of the login shell.
@@ -265,16 +450,21 @@ async fn pump(
     };
     let (cols, rows) = (viewport.columns(), viewport.rows());
     let attached = async {
-        let session = client
-            .create_session(CreateParams {
-                name: None,
-                command: source.command.clone(),
-                cwd: None,
-                cols,
-                rows,
-            })
-            .await?;
-        client.attach(&session.id.to_string(), cols, rows).await
+        let session = match &source.session {
+            Some(session) => session.clone(),
+            None => client
+                .create_session(CreateParams {
+                    name: None,
+                    command: source.command.clone(),
+                    cwd: None,
+                    cols,
+                    rows,
+                })
+                .await?
+                .id
+                .to_string(),
+        };
+        client.attach(&session, cols, rows).await
     }
     .await;
     let mut attachment = match attached {
@@ -289,6 +479,12 @@ async fn pump(
             return;
         }
     };
+    let _ = source.session_id.set(attachment.session().id);
+    let mut focus = source.focus.clone();
+    let mut focus_open = true;
+    if *focus.borrow_and_update() {
+        attachment.set_focused(true);
+    }
     let mut state = client.state();
     let _ = status.try_send(RemoteStatus::from_connection(&state.borrow_and_update()));
     loop {
@@ -346,6 +542,13 @@ async fn pump(
                     return;
                 }
             },
+            changed = focus.changed(), if focus_open => {
+                if changed.is_err() {
+                    focus_open = false;
+                    continue;
+                }
+                attachment.set_focused(*focus.borrow_and_update());
+            }
             changed = state.changed() => {
                 if changed.is_err() {
                     continue;
@@ -379,59 +582,9 @@ impl ByteHandle for RemoteHandle {
     }
 }
 
-/// `Host` names from an OpenSSH config, without patterns (`*`, `?`, `!`), in file order,
-/// for the remote-pane host picker.
-#[must_use]
-pub fn ssh_config_hosts(config: &str) -> Vec<String> {
-    let mut hosts = Vec::new();
-    for line in config.lines() {
-        let line = line.trim();
-        let mut words = line.split_whitespace();
-        let Some(keyword) = words.next() else {
-            continue;
-        };
-        if !keyword.eq_ignore_ascii_case("host") {
-            continue;
-        }
-        for name in words {
-            if name.starts_with('#') {
-                break;
-            }
-            if !name.contains(['*', '?', '!']) && !hosts.iter().any(|h| h == name) {
-                hosts.push(name.to_owned());
-            }
-        }
-    }
-    hosts
-}
-
-/// The user's `~/.ssh/config` hosts (empty when there is no config).
-#[must_use]
-pub fn user_ssh_hosts() -> Vec<String> {
-    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
-    home.map(|h| std::path::PathBuf::from(h).join(".ssh").join("config"))
-        .and_then(|path| std::fs::read_to_string(path).ok())
-        .map(|text| ssh_config_hosts(&text))
-        .unwrap_or_default()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn hosts_from_ssh_config_skip_patterns_and_duplicates() {
-        let config = "\
-# comment
-Host vps prod-*
-  HostName 1.2.3.4
-host   dev vps   # trailing comment
-Host *
-Match all
-Host !bad ok?
-";
-        assert_eq!(ssh_config_hosts(config), vec!["vps", "dev"]);
-    }
 
     #[test]
     fn status_labels_follow_the_design_tones() {
@@ -451,6 +604,59 @@ Host !bad ok?
                 .1,
             Tone::Red
         );
+    }
+
+    #[test]
+    fn wsl_panes_say_the_distro_is_starting() {
+        let connecting = RemoteStatus::Connecting;
+        assert_eq!(
+            connecting.label_on("wsl:Ubuntu").unwrap().0,
+            "Starting WSL distro…"
+        );
+        assert_eq!(connecting.label_on("vps").unwrap().0, "Connecting…");
+        assert_eq!(RemoteStatus::Connected.label_on("wsl:Ubuntu"), None);
+    }
+
+    #[test]
+    fn host_labels() {
+        assert_eq!(host_label("local"), "This computer");
+        assert_eq!(host_label("wsl:Debian"), "Debian (WSL)");
+        assert_eq!(host_label("vps"), "vps");
+    }
+
+    #[test]
+    fn connection_states_map_to_sidebar_links() {
+        assert_eq!(host_link(&ConnectionState::Connected), HostLink::Connected);
+        assert_eq!(
+            host_link(&ConnectionState::Connecting),
+            HostLink::Connecting
+        );
+        let reconnecting = ConnectionState::Reconnecting {
+            attempt: 2,
+            error: "eof".into(),
+        };
+        assert_eq!(host_link(&reconnecting), HostLink::Reconnecting);
+        let gone = ConnectionState::Disconnected {
+            error: "refused".into(),
+        };
+        assert_eq!(host_link(&gone), HostLink::Disconnected("refused".into()));
+    }
+
+    #[test]
+    fn the_session_link_reports_only_focus_changes() {
+        let (status, _) = smol::channel::unbounded();
+        let prompter: Prompter = Arc::new(|_| Box::pin(async { None }));
+        let source = RemoteSource::new("vps", prompter, status);
+        let link = source.link();
+        assert_eq!(link.id(), None);
+        let mut focus = source.focus.clone();
+        link.set_focused(false);
+        assert!(!focus.has_changed().unwrap());
+        link.set_focused(true);
+        assert!(focus.has_changed().unwrap());
+        assert!(*focus.borrow_and_update());
+        source.session_id.set(7).unwrap();
+        assert_eq!(link.id(), Some(7));
     }
 
     #[test]

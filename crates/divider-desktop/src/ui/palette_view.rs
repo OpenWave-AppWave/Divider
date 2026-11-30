@@ -1,0 +1,188 @@
+//! The command palette (Ctrl K, research R11): gpui-kit `Command` in a 97 % overlay, agents first
+//! (needs you → working → done → idle), then hosts, then commands.
+
+use std::cell::Cell;
+use std::rc::Rc;
+
+use gpui_kit::base::{h_flex, v_flex};
+use gpui_kit::component::WindowExt as _;
+use gpui_kit::component::command::{Command, CommandGroup, CommandItem, CommandState};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+
+use divider_client::HostEntry;
+
+use crate::roster::{Row, RowKey};
+use crate::ui::marks::status_mark;
+use crate::ui::theme::{Look, TEXT_BODY, TEXT_SMALL, overlay_dialog};
+use crate::ui::workspace::Workspace;
+
+/// Workspace commands the palette offers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaletteCommand {
+    NewLocal,
+    Hosts,
+    OpenReplay,
+    SplitRight,
+    SplitDown,
+    ClosePane,
+    Glass,
+}
+
+const COMMANDS: [(&str, PaletteCommand); 7] = [
+    ("New terminal on this computer", PaletteCommand::NewLocal),
+    ("Split right", PaletteCommand::SplitRight),
+    ("Split down", PaletteCommand::SplitDown),
+    ("Close pane", PaletteCommand::ClosePane),
+    ("Hosts…", PaletteCommand::Hosts),
+    ("Open replay…", PaletteCommand::OpenReplay),
+    ("Glass opacity…", PaletteCommand::Glass),
+];
+
+/// The palette's groups, in order.
+#[derive(Clone, Copy)]
+enum Section {
+    Agents,
+    Hosts,
+    Commands,
+}
+
+fn agent_item(row: &Row, look: &Look) -> CommandItem {
+    let (title, second, host, mark) = (
+        row.title(),
+        row.detail().unwrap_or_default(),
+        row.host_label.clone(),
+        row.mark(),
+    );
+    let look = look.clone();
+    CommandItem::new()
+        .label(title.clone())
+        .keywords([host.clone(), second.clone()])
+        .child(move |_, _| {
+            h_flex()
+                .w_full()
+                .py(px(4.))
+                .gap(px(12.))
+                .items_center()
+                .child(status_mark(mark, &look, 0.))
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(TEXT_BODY))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(look.text)
+                                .child(title.clone()),
+                        )
+                        .when(!second.is_empty(), |s| {
+                            s.child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(TEXT_SMALL))
+                                    .text_color(look.muted)
+                                    .child(second.clone()),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(px(TEXT_SMALL))
+                        .text_color(look.muted)
+                        .child(host.clone()),
+                )
+        })
+}
+
+/// Opens the palette over `workspace` with these agents and hosts.
+pub fn open(
+    workspace: WeakEntity<Workspace>,
+    rows: Vec<Row>,
+    hosts: Vec<HostEntry>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let state = cx.new(|cx| CommandState::new(window, cx));
+    let keys: Rc<Vec<RowKey>> = Rc::new(rows.iter().map(|r| r.key.clone()).collect());
+    let addresses: Rc<Vec<String>> = Rc::new(hosts.iter().map(|h| h.address.to_string()).collect());
+    let first = Cell::new(true);
+    window.open_dialog(cx, move |dialog, window, cx| {
+        if first.replace(false) {
+            state.update(cx, |state, cx| state.focus(window, cx));
+        }
+        let look = Look::get(cx).clone();
+        let agents = CommandGroup::new()
+            .label("Agents")
+            .items(rows.iter().map(|row| agent_item(row, &look)));
+        let host_group = CommandGroup::new().label("Hosts").items(
+            hosts
+                .iter()
+                .map(|h| CommandItem::new().label(format!("New terminal on {}", h.label))),
+        );
+        let commands = CommandGroup::new().label("Commands").items(
+            COMMANDS
+                .iter()
+                .map(|(label, _)| CommandItem::new().label(*label)),
+        );
+        let (workspace, keys, addresses) = (workspace.clone(), keys.clone(), addresses.clone());
+        let hint = look.muted;
+        // Empty groups are left out, so the confirmed section is looked up, not assumed.
+        let mut sections = Vec::new();
+        let mut command = Command::new(&state)
+            .placeholder("Jump to agent, host, command or file…")
+            .bordered(false)
+            .max_h(px(420.));
+        if !rows.is_empty() {
+            command = command.group(agents);
+            sections.push(Section::Agents);
+        }
+        if !hosts.is_empty() {
+            command = command.group(host_group);
+            sections.push(Section::Hosts);
+        }
+        command = command.group(commands);
+        sections.push(Section::Commands);
+        overlay_dialog(dialog, cx)
+            .w(px(600.))
+            .p_0()
+            .close_button(false)
+            .child(
+                command
+                    .on_confirm(move |path, window, cx| {
+                        window.close_dialog(cx);
+                        let section = sections.get(path.section).copied();
+                        let _ = workspace.update(cx, |ws, cx| match section {
+                            Some(Section::Agents) => {
+                                if let Some(key) = keys.get(path.row) {
+                                    ws.open_row(key, window, cx);
+                                }
+                            }
+                            Some(Section::Hosts) => {
+                                if let Some(address) = addresses.get(path.row) {
+                                    ws.add_remote(address, window, cx);
+                                }
+                            }
+                            Some(Section::Commands) => {
+                                if let Some((_, command)) = COMMANDS.get(path.row) {
+                                    ws.run_command(*command, window, cx);
+                                }
+                            }
+                            None => {}
+                        });
+                    })
+                    .on_cancel(|window, cx| window.close_dialog(cx))
+                    .footer(move |_, _, _| {
+                        div()
+                            .px(px(16.))
+                            .py(px(10.))
+                            .text_size(px(TEXT_SMALL))
+                            .text_color(hint)
+                            .child("↑↓ select · ↵ open · Esc close")
+                    }),
+            )
+    });
+}
