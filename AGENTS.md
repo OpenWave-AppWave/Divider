@@ -49,8 +49,15 @@ Pinned versions: `skills-lock.json` (restore with `npx skills experimental_insta
 .omp/commands/     Spec Kit commands for omp
 docs/              research, decisions (ADR), stack
 specs/NNN-*/       Feature specs, plans, tasks (created by /speckit-specify)
-crates/            Rust workspace (created by the first feature, see ADR-010)
+crates/            Rust workspace members (`Cargo.toml` at root globs `crates/*`; see ADR-010)
 ```
+
+## Toolchain (dev VPS, Linux aarch64)
+
+- Rust stable + targets: `x86_64-pc-windows-msvc`, `{aarch64,x86_64}-unknown-linux-musl`, `{aarch64,x86_64}-apple-darwin`.
+- Zig 0.17.1 at `~/.local/bin/zig` (required by `ghostty-vt-sys` source builds).
+- `cargo xwin build --target x86_64-pc-windows-msvc` → Windows `.exe`; `cargo zigbuild --target <musl>` → static Linux binaries.
+- The VPS cannot run Windows binaries; the owner tests them on Windows 11.
 
 <!-- SPECKIT START -->
 <!-- SPECKIT END -->
