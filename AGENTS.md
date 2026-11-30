@@ -8,6 +8,7 @@ over SSH. Read before working here:
 - `docs/decisions.md` — ADRs and the roadmap.
 - `docs/research.md` — landscape and prior art (herdr, OMP, T3 Code, Zed, OSC 7501, ACP).
 - `docs/stack.md` — chosen packages and installed skills.
+- `DESIGN.md` — the visual system ("Pryzmat" glass). Any UI, TUI or CLI output follows it.
 
 ## Workflow (mandatory)
 
@@ -34,7 +35,9 @@ The owner writes in Polish; reply in Polish. Code, identifiers, commits and spec
 | `speckit-*` | Spec-driven flow, git feature branches, agent-context refresh |
 | `ponytail`, `ponytail-review`, `ponytail-audit`, `ponytail-debt` | Minimal changes, reviews, repo audits |
 | `gpui-kit`, `gpui-kit-design-guides` | Any desktop UI work (read the Coding/Design Guides first) |
-| `rust-best-practices` | Rust idioms, error handling, ownership |
+| `rust-best-practices`, `rust-async-patterns`, `rust-testing` | Rust idioms, tokio, tests |
+
+User-level skills used for UI: `impeccable`, `frontend-design` (read `DESIGN.md` first).
 
 Pinned versions: `skills-lock.json` (restore with `npx skills experimental_install`).
 

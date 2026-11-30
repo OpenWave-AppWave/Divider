@@ -31,6 +31,23 @@ Stan: 2026-11-30. Kontekst i źródła: `docs/research.md`.
 | 2 | Licencja | Apache-2.0 (ADR-010) |
 | 3 | Główny system lokalny | Windows → spike M0 i desktop najpierw na Windows |
 | 4 | Start M0 | Tak, poprzedzony inicjalizacją repo i workflow (ADR-011) |
+| 5 | Repo | Na razie tylko lokalnie na tym VPS, bez zdalnego repo na GitHubie |
+| 6 | Design | Glass design + unikatowa kolorystyka w GUI, TUI i CLI → ADR-013 |
+
+## Odpowiedzi właściciela (runda 3)
+
+| # | Temat | Decyzja |
+|---|---|---|
+| A1 | Paleta | **Pryzmat** — statusy agentów to pasma widma (`DESIGN.md`) |
+| A2 | Materiał Windows 11 | **Acrylic**; łatamy GPUI lokalnie (zed#67282), **bez PR do Zeda** |
+| A3 | Tryby | Ciemny i jasny, automatycznie według systemu |
+| A4 | Tło TUI/CLI | Przezroczyste + motywy dla Windows Terminal, Ghostty, WezTerm |
+| A5 | Czcionki | Do mnie — propozycja: Instrument Sans + Monaspace Neon (do potwierdzenia) |
+| B1 | Build Windows | `.exe` z VPS przez `cargo-xwin`, właściciel pobiera |
+| B2 | M0 | Dwa spec'e równolegle: 001 terminal GPUI, 002 daemon + SSH |
+| B3 | Host testowy | Ten VPS (aarch64) |
+| B4 | Skille | Dodane `rust-async-patterns`, `rust-testing` |
+| B5 | Ponytail | `full` |
 
 ---
 
@@ -111,6 +128,15 @@ Dwa artefakty: `divider` (headless, na serwery, również CLI/TUI) i `Divider` (
 
 ## ADR-012 — Skille i paczki
 Inwentarz i uzasadnienia: `docs/stack.md`. Skille są przypięte w `skills-lock.json` i commitowane w `.claude/skills`, żeby forki dostały to samo środowisko.
+
+## ADR-013 — Glass design „Pryzmat”
+System wizualny: `DESIGN.md` (paleta Pryzmat, Acrylic na Windows 11, ciemny/jasny według systemu, przezroczyste tło TUI). Ustalenia techniczne z researchu (2026-11-30):
+- **GPUI ma tylko szkło na poziomie okna** (`WindowBackgroundAppearance`): macOS — `NSVisualEffectView`; Windows 11 — `MicaBackdrop`/`MicaAltBackdrop` działają przez oficjalne `DWMWA_SYSTEMBACKDROP_TYPE`, ale `Blurred` (Acrylic, prawdziwie przezroczyste) **znika po pierwszej klatce** — GPUI używa starego `SetWindowCompositionAttribute` (zed#67282, otwarte; poprawka ~10 linii: `DWMSBT_TRANSIENTWINDOW = 3`).
+- **Łatka Acrylic:** trzymamy ją lokalnie (`[patch.crates-io]` na zvendorowaną kopię crate'a GPUI z backendem Windows), bez PR do Zeda. Dokładny crate i sposób vendoringu ustala spec 001.
+- **Linux:** Wayland blur szedł przez protokół KDE, usunięty w Plasma 6.7; nowy `ext-background-effect-v1` czeka w PR-ach Zed (#59842, #53746). X11 — zależnie od kompozytora. Potrzebny fallback bez blur.
+- **Brak backdrop blur per element** (GPUI renderuje w jednym przebiegu; jest tylko eksperymentalny fork BumpyClock/gpui). Wniosek: jedna tafla szkła (blur okna), a panele to półprzezroczyste, tonowane warstwy nad nią + krawędzie, poświata, cień. Zero renderowania offscreen, więc też lekko (zasada VI).
+- **Czytelność:** panele terminala i edytora mają wyższe krycie (konfigurowalne), bo tekst na szkle traci kontrast; minimum WCAG AA dla tekstu.
+- **TUI/CLI:** terminal nie potrafi sam rozmywać. Szkło w TUI = przezroczyste tło (nie malujemy tła, więc działa blur/akryl terminala: Windows Terminal, Ghostty, WezTerm) + truecolor z paletą Divider + zaokrąglone ramki; dostarczamy gotowe motywy dla tych terminali. Fallback 256 kolorów.
 
 ---
 

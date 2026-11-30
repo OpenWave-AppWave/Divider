@@ -21,17 +21,12 @@ Zainstalowane w projekcie (`.claude/skills`, czytane przez Claude Code i omp):
 | `ponytail` + `-review/-audit/-debt/-gain/-help` | DietrichGebert/ponytail (~200k★) | — | minimalizm, review, audyt |
 | `gpui-kit`, `gpui-kit-design-guides` | longbridge/gpui-kit (oficjalne) | 2K / 1.8K | normatywne Coding i Design Guides GPUI Kit |
 | `rust-best-practices` | apollographql/skills | 24.8K | idiomy Rust |
+| `rust-async-patterns` | wshobson/agents | 22.8K | tokio/async w daemonie |
+| `rust-testing` | affaan-m/ecc | 15.2K | wzorce testów Rust |
 
-Kandydaci (niezainstalowane, czekają na decyzję):
+Odrzucone: `blacktop/dotfiles@ratatui-tui` (1K, z czyichś dotfiles — lepiej docs ratatui), skille tokio `geoffjay/...` (< 150 instalacji).
 
-| Skill | Instalacje | Uwagi |
-|---|---|---|
-| `wshobson/agents@rust-async-patterns` | 22.8K | tokio/async — przyda się w daemonie |
-| `affaan-m/ecc@rust-testing` | 15.2K | wzorce testów Rust |
-| `blacktop/dotfiles@ratatui-tui` | 1K | z czyichś dotfiles — niska wiarygodność; lepiej docs ratatui |
-| skille tokio (`geoffjay/...`) | < 150 | za mało instalacji — pomijamy |
-
-Globalnie (użytkownik) są już m.in. `security-review`, `differential-review`, `semgrep`.
+Globalnie (użytkownik): `impeccable`, `frontend-design`, `ui-ux-pro-max` (pracę nad UI zaczynamy od nich + `DESIGN.md`), `security-review`, `differential-review`, `semgrep`.
 
 ## Paczki (Rust)
 
