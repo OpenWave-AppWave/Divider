@@ -1,0 +1,8 @@
+# Pi (>= 1.1.0, PI_PROGRAM_STATUS=1) status stream, synthesized from its documented
+# OSC 7501 use (docs/research-m1.md §2). Format as in codex.txt.
+# expect: idle working blocked working done
+\e]7501;state=idle:app=pi\a> \r\n
+\e]7501;state=working:app=pi\x1b\\thinking…\r\n
+\e]7501;state=blocked:kind=permission:app=pi:msg=RWRpdCBzcmMvbGliLnJzPw==\x1b\\Edit src/lib.rs? (y/n)\r\n
+\e]7501;state=working:app=pi:progress=50\x1b\\applying edit\r\n
+\e]7501;state=done:app=pi:msg=SW1wbGVtZW50ZWQgdGhlIHBhcnNlcg==\x1b\\done\r\n> 

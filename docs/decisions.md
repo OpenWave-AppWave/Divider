@@ -199,6 +199,9 @@ System wizualny: `DESIGN.md` (paleta Pryzmat, Acrylic na Windows 11, ciemny/jasn
 - **Czytelność:** panele terminala i edytora mają wyższe krycie (konfigurowalne), bo tekst na szkle traci kontrast; minimum WCAG AA dla tekstu.
 - **TUI/CLI:** terminal nie potrafi sam rozmywać. Szkło w TUI = przezroczyste tło (nie malujemy tła, więc działa blur/akryl terminala: Windows Terminal, Ghostty, WezTerm) + truecolor z paletą Divider + zaokrąglone ramki; dostarczamy gotowe motywy dla tych terminali. Fallback 256 kolorów.
 
+## ADR-014 — Status agentów należy do daemona (spec 003)
+`dividerd` sam skanuje wyjście każdej sesji: odpowiada na sondę OSC 7501 (przed DA1, niezależnie od liczby klientów) i usuwa ją ze strumienia widzianego przez klientów (`seq` liczy strumień bez sond), trzyma rekordy OSC 7501 (rev 0.4), łączy je z hookami Claude Code (`--settings` tylko dla sesji: wrapper `claude` na `PATH`, eksportowana funkcja basha, wstrzyknięcie argv) i z regułami ekranu TOML (oznaczone „domniemany”). Wygrywa najświeższe źródło. Klienci dostają status w `session.list` i przez `status.subscribe` (snapshot, potem zmiany). Zmiana protokołu addytywna, wersja zostaje 1. Szczegóły: `specs/003-agent-status/`.
+
 ---
 
 ## Plan

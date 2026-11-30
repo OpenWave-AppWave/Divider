@@ -25,6 +25,21 @@ pub mod method {
     pub const SESSION_EXITED: &str = "session.exited";
     /// Daemon → client: this attachment was detached by someone else.
     pub const SESSION_DETACHED: &str = "session.detached";
+    /// The owner is (not) looking at an attachment (spec 003).
+    pub const SESSION_FOCUS: &str = "session.focus";
+    /// Subscribe this connection to every session's status.
+    pub const STATUS_SUBSCRIBE: &str = "status.subscribe";
+    pub const STATUS_UNSUBSCRIBE: &str = "status.unsubscribe";
+    /// Summary and records of one session.
+    pub const STATUS_GET: &str = "status.get";
+    /// A hook event about a session's agent (source `hook`).
+    pub const STATUS_REPORT: &str = "status.report";
+    /// Daemon → client: every session's status, first after `status.subscribe`.
+    pub const STATUS_SNAPSHOT: &str = "status.snapshot";
+    /// Daemon → client: a session's status changed.
+    pub const STATUS_CHANGED: &str = "status.changed";
+    /// Daemon → client: a session was removed.
+    pub const STATUS_REMOVED: &str = "status.removed";
 }
 
 /// Error codes: JSON-RPC's own, then Divider's (positive).
@@ -245,8 +260,12 @@ pub struct SessionInfo {
     pub last_activity_ms: u64,
     /// Number of attached clients.
     pub attached: u32,
-    /// Output position: total bytes the program has produced.
+    /// Output position: bytes of the session's output stream (the program's
+    /// output without OSC 7501 capability probes, spec 003).
     pub seq: u64,
+    /// What the session's agent is doing (spec 003); default from an older daemon.
+    #[serde(default)]
+    pub status: SessionStatus,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -259,6 +278,22 @@ pub struct CreateParams {
     pub cwd: Option<String>,
     pub cols: u16,
     pub rows: u16,
+}
+
+/// Options of `session.create` that are not in [`CreateParams`] (sent in the
+/// same params object). Build from `CreateOptions::default()`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct CreateOptions {
+    /// Inject Claude Code's session-only status hooks (default true).
+    #[serde(default = "yes")]
+    pub hooks: bool,
+}
+
+impl Default for CreateOptions {
+    fn default() -> Self {
+        Self { hooks: true }
+    }
 }
 
 /// A session by id (decimal) or name.
@@ -335,6 +370,169 @@ pub struct ExitedNotice {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DetachedNotice {
     pub channel: u32,
+}
+
+/// An agent's state as Divider shows it (spec 003, OSC 7501 states).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentState {
+    /// Nothing known.
+    #[default]
+    Unknown,
+    Idle,
+    Working,
+    Blocked,
+    Done,
+    Error,
+}
+
+impl AgentState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::Idle => "idle",
+            Self::Working => "working",
+            Self::Blocked => "blocked",
+            Self::Done => "done",
+            Self::Error => "error",
+        }
+    }
+}
+
+/// What a blocked agent needs from the user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BlockedKind {
+    Permission,
+    Question,
+    Auth,
+}
+
+impl BlockedKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Permission => "permission",
+            Self::Question => "question",
+            Self::Auth => "auth",
+        }
+    }
+}
+
+/// Where a status came from, most authoritative first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StatusSource {
+    /// The program's own OSC 7501 reports.
+    Program,
+    /// Session-only agent hooks (Claude Code).
+    Hook,
+    /// Inferred from the screen by per-agent rules.
+    Screen,
+}
+
+/// A session's status summary.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionStatus {
+    pub state: AgentState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<BlockedKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<StatusSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    /// Goes up each time the agent starts working on a new task.
+    #[serde(default)]
+    pub turn: u64,
+    /// `done` was viewed: `state` shows `idle`.
+    #[serde(default)]
+    pub seen: bool,
+    /// Epoch ms of the last change.
+    #[serde(default)]
+    pub changed_ms: u64,
+}
+
+/// One status record (an OSC 7501 record, or the hook / inferred state).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatusRecord {
+    /// `""` is the root record.
+    pub id: String,
+    pub state: AgentState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<BlockedKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    pub source: StatusSource,
+    pub updated_ms: u64,
+}
+
+/// Result of `status.get`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatusDetail {
+    pub session: u64,
+    pub status: SessionStatus,
+    pub records: Vec<StatusRecord>,
+}
+
+/// One session's status; also the body of `status.changed`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatusEntry {
+    pub session: u64,
+    pub status: SessionStatus,
+}
+
+/// Body of `status.snapshot`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatusSnapshot {
+    pub sessions: Vec<StatusEntry>,
+}
+
+/// Body of `status.removed`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemovedNotice {
+    pub session: u64,
+}
+
+/// What a `status.report` says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReportState {
+    Idle,
+    Working,
+    Blocked,
+    Done,
+    Error,
+    /// Forget the hook state.
+    Clear,
+}
+
+/// Params of `status.report`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReportParams {
+    pub session: String,
+    pub state: ReportState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<BlockedKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+}
+
+/// Params of `session.focus`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FocusParams {
+    pub channel: u32,
+    pub focused: bool,
 }
 
 #[cfg(test)]
@@ -435,5 +633,43 @@ mod tests {
             serde_json::to_value(Resume::Snapshot).unwrap(),
             json!("snapshot")
         );
+    }
+
+    #[test]
+    fn status_fields_are_optional_on_the_wire() {
+        // A SessionInfo from a daemon without spec 003 has no status.
+        let old = json!({"id": 1, "name": "a", "command": [], "cwd": "/", "cols": 80,
+            "rows": 24, "state": "running", "exit_code": null, "created_ms": 1,
+            "last_activity_ms": 1, "attached": 0, "seq": 0});
+        let info: SessionInfo = serde_json::from_value(old).unwrap();
+        assert_eq!(info.status, SessionStatus::default());
+        assert_eq!(info.status.state, AgentState::Unknown);
+        let status = SessionStatus {
+            state: AgentState::Blocked,
+            kind: Some(BlockedKind::Permission),
+            message: Some("Allow?".into()),
+            source: Some(StatusSource::Program),
+            turn: 2,
+            ..SessionStatus::default()
+        };
+        let v = serde_json::to_value(&status).unwrap();
+        assert_eq!(v["state"], "blocked");
+        assert_eq!(v["kind"], "permission");
+        assert_eq!(v["source"], "program");
+        assert!(v.get("progress").is_none(), "absent fields are omitted");
+        assert_eq!(serde_json::from_value::<SessionStatus>(v).unwrap(), status);
+    }
+
+    #[test]
+    fn create_options_ride_along_create_params() {
+        let v = json!({"cols": 80, "rows": 24, "hooks": false});
+        let p: CreateParams = params(v.clone()).unwrap();
+        assert_eq!((p.cols, p.rows), (80, 24));
+        assert!(!params::<CreateOptions>(v).unwrap().hooks);
+        assert!(params::<CreateOptions>(json!({"cols": 1})).unwrap().hooks);
+        let r: ReportParams =
+            params(json!({"session": "3", "state": "clear", "agent": "claude"})).unwrap();
+        assert_eq!(r.state, ReportState::Clear);
+        assert!(params::<ReportParams>(json!({"session": "3", "state": "busy"})).is_err());
     }
 }

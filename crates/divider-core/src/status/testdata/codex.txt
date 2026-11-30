@@ -1,0 +1,10 @@
+# Codex (>= 0.164) status stream, synthesized from its documented OSC 7501 use
+# (docs/research-m1.md §2: working, blocked/permission, done, failed → error).
+# One chunk per line; \e = ESC, \a = BEL, \\ = backslash, \xNN = byte. Interleaved
+# UI text stands in for the screen. Expected roll-up after each status change:
+# expect: working blocked working done
+\e[?2004h› Run the tests and fix failures\r\n
+\e]7501;state=working:app=codex\a• Working (0s • esc to interrupt)\r\n
+\e]7501;state=blocked:kind=permission:app=codex:msg=QWxsb3cgY29tbWFuZDogbnBtIHRlc3Q=\aAllow command? npm test [y/N]\r\n
+y\r\n\e]7501;state=working:app=codex\a• Running npm test\r\n
+\e]7501;state=done:app=codex:msg=Rml4ZWQgMiB0ZXN0cw==\a— Fixed 2 tests\r\n› 

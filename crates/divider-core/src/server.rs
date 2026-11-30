@@ -6,8 +6,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use divider_proto::rpc::{
-    self, AttachParams, CreateParams, DetachParams, HelloParams, HelloResult, RenameParams,
-    ResizeParams, RpcError, SessionInfo, SessionRef, code, method,
+    self, AttachParams, CreateOptions, CreateParams, DetachParams, FocusParams, HelloParams,
+    HelloResult, RenameParams, ReportParams, ResizeParams, RpcError, SessionInfo, SessionRef, code,
+    method,
 };
 use divider_proto::{Frame, Message, PROTOCOL_VERSION, Priority, SendQueue};
 use serde_json::{Value, json};
@@ -17,6 +18,8 @@ use tokio::sync::mpsc;
 
 use crate::paths::Paths;
 use crate::session::{Attach, Cmd, Session, Spawn};
+use crate::status::hooks::{self, HookFiles};
+use crate::status::hub::Hub;
 use crate::{Outbox, log};
 
 /// Largest terminal accepted from a client.
@@ -30,16 +33,28 @@ pub struct Daemon {
     sessions: Mutex<BTreeMap<u64, Session>>,
     next_session: AtomicU64,
     next_sub: AtomicU64,
+    next_conn: AtomicU64,
+    /// Status subscriptions (spec 003).
+    status: Arc<Hub>,
+    /// Claude Code hook files, when they could be written.
+    hooks: Option<HookFiles>,
 }
 
 impl Daemon {
     pub fn new(paths: Paths, lost_sessions: u32) -> Arc<Daemon> {
+        let hooks = std::env::current_exe()
+            .and_then(|exe| hooks::install(&paths, &exe))
+            .inspect_err(|e| log!("Claude Code hooks unavailable: {e}"))
+            .ok();
         Arc::new(Daemon {
             paths,
             lost_sessions,
             sessions: Mutex::new(BTreeMap::new()),
             next_session: AtomicU64::new(1),
             next_sub: AtomicU64::new(1),
+            next_conn: AtomicU64::new(1),
+            status: Arc::new(Hub::default()),
+            hooks,
         })
     }
 
@@ -79,6 +94,7 @@ impl Daemon {
         });
 
         let mut conn = Conn {
+            id: self.next_conn.fetch_add(1, Ordering::Relaxed),
             out,
             hello: false,
             channels: HashMap::new(),
@@ -109,6 +125,7 @@ impl Daemon {
             }
             buf.drain(..used);
         }
+        self.status.unsubscribe(conn.id);
         for (session, sub) in conn.channels.into_values() {
             if let Some(s) = self.sessions.lock().expect("sessions").get(&session) {
                 s.send(Cmd::Detach { sub });
@@ -183,7 +200,9 @@ impl Daemon {
         Some(match name {
             method::HELLO => self.hello(conn, params),
             method::SESSION_LIST => Ok(json!(self.list())),
-            method::SESSION_CREATE => rpc::params(params).and_then(|p| self.create(p)),
+            method::SESSION_CREATE => {
+                rpc::params(params.clone()).and_then(|p| self.create(p, rpc::params(params)?))
+            }
             method::SESSION_RENAME => rpc::params(params).and_then(|p| self.rename(p)),
             method::SESSION_KILL => rpc::params(params).and_then(|p| self.kill(p)),
             method::SESSION_ATTACH => {
@@ -202,6 +221,28 @@ impl Daemon {
                 });
                 Ok(json!({}))
             }),
+            method::SESSION_FOCUS => rpc::params::<FocusParams>(params).map(|p| {
+                self.route(conn, p.channel, |sub| Cmd::Focus {
+                    sub,
+                    focused: p.focused,
+                });
+                json!({})
+            }),
+            method::STATUS_SUBSCRIBE => {
+                self.status.subscribe(conn.id, &conn.out);
+                Ok(json!({}))
+            }
+            method::STATUS_UNSUBSCRIBE => {
+                self.status.unsubscribe(conn.id);
+                Ok(json!({}))
+            }
+            method::STATUS_GET => match rpc::params::<SessionRef>(params)
+                .and_then(|p| self.status_get(conn, id, &p.session))
+            {
+                Ok(()) => return None,
+                Err(e) => Err(e),
+            },
+            method::STATUS_REPORT => rpc::params(params).and_then(|p| self.report(p)),
             _ => Err(RpcError::new(
                 code::METHOD_NOT_FOUND,
                 format!("unknown method {name}"),
@@ -254,7 +295,7 @@ impl Daemon {
             .ok_or_else(|| RpcError::new(code::NO_SUCH_SESSION, format!("no session {r:?}")))
     }
 
-    fn create(&self, p: CreateParams) -> Result<Value, RpcError> {
+    fn create(&self, p: CreateParams, opts: CreateOptions) -> Result<Value, RpcError> {
         check_size(p.cols, p.rows)?;
         check_create_limits(&p)?;
         let mut sessions = self.sessions.lock().expect("sessions");
@@ -262,19 +303,75 @@ impl Daemon {
             check_name(&sessions, name)?;
         }
         let id = self.next_session.fetch_add(1, Ordering::Relaxed);
-        let session = Session::spawn(Spawn {
-            id,
-            name: p.name.unwrap_or_else(|| id.to_string()),
-            command: p.command,
-            cwd: p.cwd,
-            cols: p.cols,
-            rows: p.rows,
-        })
-        .map_err(|e| RpcError::new(code::SPAWN_FAILED, format!("cannot start the program: {e}")))?;
+        let hooks_on = opts.hooks && hooks::enabled_in_config();
+        let (mut env, exec) = hooks::session_setup(self.hooks.as_ref(), hooks_on, &p.command);
+        env.push((
+            "DIVIDER_SOCKET".into(),
+            self.paths.socket.to_string_lossy().into_owned(),
+        ));
+        self.status.add(id);
+        let session = Session::spawn(
+            Spawn {
+                id,
+                name: p.name.unwrap_or_else(|| id.to_string()),
+                command: p.command,
+                cwd: p.cwd,
+                cols: p.cols,
+                rows: p.rows,
+                env,
+                exec,
+            },
+            self.status.clone(),
+        )
+        .map_err(|e| {
+            self.status.remove(id);
+            RpcError::new(code::SPAWN_FAILED, format!("cannot start the program: {e}"))
+        })?;
         let info = session.info();
         sessions.insert(id, session);
         self.save_live(&sessions);
         Ok(json!(info))
+    }
+
+    /// `status.get`: the session's owner answers (it holds the records).
+    fn status_get(&self, conn: &Conn, request_id: u64, r: &str) -> Result<(), RpcError> {
+        let sessions = self.sessions.lock().expect("sessions");
+        let id = self.find(&sessions, r)?;
+        sessions[&id].send(Cmd::StatusGet {
+            request_id,
+            out: conn.out.clone(),
+        });
+        Ok(())
+    }
+
+    /// `status.report`: a hook event, checked at the trust boundary.
+    fn report(&self, mut p: ReportParams) -> Result<Value, RpcError> {
+        if let Some(m) = &p.message {
+            let m: String = m.chars().filter(|c| !c.is_control()).collect();
+            if m.len() > hooks::MAX_MESSAGE {
+                return Err(RpcError::new(
+                    code::INVALID_PARAMS,
+                    format!("message is longer than {} bytes", hooks::MAX_MESSAGE),
+                ));
+            }
+            p.message = Some(m).filter(|m| !m.is_empty());
+        }
+        if let Some(a) = &p.agent
+            && (a.is_empty()
+                || a.len() > 32
+                || !a
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_.+-".contains(&b)))
+        {
+            return Err(RpcError::new(
+                code::INVALID_PARAMS,
+                "agent has 1-32 characters of [A-Za-z0-9_.+-]",
+            ));
+        }
+        let sessions = self.sessions.lock().expect("sessions");
+        let id = self.find(&sessions, &p.session)?;
+        sessions[&id].send(Cmd::Hook(p));
+        Ok(json!({}))
     }
 
     fn rename(&self, p: RenameParams) -> Result<Value, RpcError> {
@@ -292,6 +389,7 @@ impl Daemon {
         let id = self.find(&sessions, &p.session)?;
         let session = sessions.remove(&id).expect("found");
         session.send(Cmd::Kill);
+        self.status.remove(id);
         self.save_live(&sessions);
         log!("session {id} killed");
         Ok(json!({}))
@@ -356,6 +454,7 @@ impl Daemon {
 }
 
 struct Conn {
+    id: u64,
     out: Outbox,
     hello: bool,
     /// channel → (session id, subscriber id)
