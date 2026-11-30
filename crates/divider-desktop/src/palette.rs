@@ -529,3 +529,117 @@ mod tests {
         assert_eq!(lerp_oklab(a, b, 1.0), b);
     }
 }
+
+/// The terminal colour schemes Divider ships (spec 005 FR-009, contracts/themes.md):
+/// `(path under assets/themes, file text)`, generated from the tokens and `ansi16`.
+#[cfg(test)]
+fn shipped_terminal_themes() -> Vec<(String, String)> {
+    let hex = |c: Rgb| format!("#{:02X}{:02X}{:02X}", c.0, c.1, c.2);
+    let wt_names = [
+        "black",
+        "red",
+        "green",
+        "yellow",
+        "blue",
+        "purple",
+        "cyan",
+        "white",
+        "brightBlack",
+        "brightRed",
+        "brightGreen",
+        "brightYellow",
+        "brightBlue",
+        "brightPurple",
+        "brightCyan",
+        "brightWhite",
+    ];
+    let mut out = Vec::new();
+    let mut wt = Vec::new();
+    for (mode, name, slug) in [
+        (Mode::Dark, "Obserwatorium Night", "night"),
+        (Mode::Light, "Obserwatorium Dawn", "dawn"),
+    ] {
+        let t = mode.tokens();
+        let ansi = ansi16(mode);
+        let selection = lerp_oklab(t.content, t.text, 0.22);
+        let mut o = format!(
+            "  {{\n    \"name\": \"{name}\",\n    \"background\": \"{}\",\n    \"foreground\": \"{}\",\n    \"cursorColor\": \"{}\",\n    \"selectionBackground\": \"{}\"",
+            hex(t.content),
+            hex(t.terminal_fg),
+            hex(t.text),
+            hex(selection)
+        );
+        for (n, c) in wt_names.iter().zip(ansi) {
+            o.push_str(&format!(",\n    \"{n}\": \"{}\"", hex(c)));
+        }
+        o.push_str("\n  }");
+        wt.push(o);
+        let mut g = format!("# {name} — Divider (DESIGN.md); generated from palette.rs\n");
+        for (i, c) in ansi.iter().enumerate() {
+            g.push_str(&format!("palette = {i}={}\n", hex(*c)));
+        }
+        g.push_str(&format!(
+            "background = {}\nforeground = {}\ncursor-color = {}\nselection-background = {}\nselection-foreground = {}\n",
+            hex(t.content),
+            hex(t.terminal_fg),
+            hex(t.text),
+            hex(selection),
+            hex(t.text)
+        ));
+        out.push((format!("ghostty/obserwatorium-{slug}"), g));
+        let list = |cs: &[Rgb]| {
+            cs.iter()
+                .map(|c| format!("\"{}\"", hex(*c)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let w = format!(
+            "# {name} — Divider (DESIGN.md); generated from palette.rs\n[colors]\nforeground = \"{}\"\nbackground = \"{}\"\ncursor_bg = \"{}\"\ncursor_fg = \"{}\"\ncursor_border = \"{}\"\nselection_bg = \"{}\"\nselection_fg = \"{}\"\nansi = [{}]\nbrights = [{}]\n\n[metadata]\nname = \"{name}\"\n",
+            hex(t.terminal_fg),
+            hex(t.content),
+            hex(t.text),
+            hex(t.content),
+            hex(t.text),
+            hex(selection),
+            hex(t.text),
+            list(&ansi[..8]),
+            list(&ansi[8..])
+        );
+        out.push((format!("wezterm/obserwatorium-{slug}.toml"), w));
+    }
+    out.push((
+        "windows-terminal.json".into(),
+        format!("[\n{}\n]\n", wt.join(",\n")),
+    ));
+    out
+}
+
+#[cfg(test)]
+mod themes {
+    /// `DIVIDER_WRITE_THEMES=1` rewrites the files instead of comparing.
+    #[test]
+    fn shipped_terminal_themes_match_the_palette() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/themes");
+        let write = std::env::var_os("DIVIDER_WRITE_THEMES").is_some();
+        for (path, text) in super::shipped_terminal_themes() {
+            let file = root.join(&path);
+            if write {
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(&file, &text).unwrap();
+            } else {
+                let shipped = std::fs::read_to_string(&file).unwrap_or_default();
+                assert!(
+                    shipped == text,
+                    "assets/themes/{path} differs from palette.rs; regenerate with \
+                     DIVIDER_WRITE_THEMES=1 cargo test -p divider-desktop --no-default-features shipped_terminal_themes"
+                );
+            }
+        }
+        // The Windows Terminal file is valid JSON with both schemes.
+        let wt: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(root.join("windows-terminal.json")).unwrap())
+                .unwrap();
+        assert_eq!(wt.as_array().map(Vec::len), Some(2));
+        assert_eq!(wt[0]["background"], "#0F1526");
+    }
+}

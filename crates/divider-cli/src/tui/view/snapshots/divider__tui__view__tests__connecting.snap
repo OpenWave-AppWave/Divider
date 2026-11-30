@@ -1,0 +1,16 @@
+---
+source: crates/divider-cli/src/tui/view/tests.rs
+expression: term.backend()
+---
+" ≡ vps · +                                                                              connecting… "
+"╭ Sessions ──────────────────╮                                                                      "
+"│                            │                                                                      "
+"│                            │                                                                      "
+"│                            │                                                                      "
+"│                            │                          Connecting to vps…                          "
+"│                            │      this can take a moment the first time (installing Divider)      "
+"│                            │                                                                      "
+"│                            │                                                                      "
+"│                            │                                                                      "
+"╰────────────────────────────╯                                                                      "
+" ^B prefix   ^B v split   ^B ←→ move   ^B c new tab   ^B g goto   ^B i inbox              ^B q quit "

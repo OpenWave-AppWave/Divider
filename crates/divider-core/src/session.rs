@@ -8,6 +8,7 @@
 //! stalled client never slows the program.
 
 use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -182,10 +183,13 @@ impl Session {
                 c
             }
         };
-        if let Some(cwd) = &spec.cwd {
-            cmd.cwd(cwd);
-        } else if let Some(home) = std::env::var_os("HOME") {
-            cmd.cwd(home);
+        let start = spec
+            .cwd
+            .as_ref()
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(PathBuf::from));
+        if let Some(dir) = &start {
+            cmd.cwd(dir);
         }
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
@@ -229,6 +233,7 @@ impl Session {
             status: Default::default(),
             parent: spec.helper.as_ref().map(|h| h.parent),
             outlive: spec.helper.as_ref().is_some_and(|h| h.outlive),
+            project: start.as_deref().map(project_of).unwrap_or_default(),
         }));
         let (tx, rx) = mpsc::channel();
         let gate = Arc::new((Mutex::new(0usize), Condvar::new()));
@@ -1031,6 +1036,16 @@ pub(crate) fn is_terminal_reply(data: &[u8]) -> bool {
         rest = &after[len..];
     }
     !data.is_empty()
+}
+
+/// The repository root of `dir` (nearest ancestor holding `.git`, a
+/// directory or a worktree's file), else `dir` itself (spec 005 spaces).
+pub(crate) fn project_of(dir: &Path) -> String {
+    dir.ancestors()
+        .find(|a| !a.as_os_str().is_empty() && a.join(".git").exists())
+        .unwrap_or(dir)
+        .to_string_lossy()
+        .into_owned()
 }
 
 #[cfg(test)]

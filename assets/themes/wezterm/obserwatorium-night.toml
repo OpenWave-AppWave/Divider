@@ -1,0 +1,14 @@
+# Obserwatorium Night — Divider (DESIGN.md); generated from palette.rs
+[colors]
+foreground = "#C9D1E3"
+background = "#0F1526"
+cursor_bg = "#E8ECF5"
+cursor_fg = "#0F1526"
+cursor_border = "#E8ECF5"
+selection_bg = "#373D4E"
+selection_fg = "#E8ECF5"
+ansi = ["#2F3546", "#F19293", "#79C68A", "#C8B055", "#7EB4F9", "#D299DF", "#3DC6D4", "#CDD1DF"]
+brights = ["#848CA2", "#FFAFAE", "#9AD9A7", "#DAC77E", "#9ECBFF", "#E3B4EE", "#75D9E5", "#E8ECF5"]
+
+[metadata]
+name = "Obserwatorium Night"

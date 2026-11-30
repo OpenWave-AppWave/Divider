@@ -23,8 +23,8 @@ use std::time::Duration;
 
 use divider_proto::rpc::{
     AttachParams, AttachResult, DetachParams, ExitedNotice, FocusParams, HelloParams, KeysParams,
-    ReadParams, RemovedNotice, RenameParams, ResizeParams, SessionRef, StatusEntry, StatusSnapshot,
-    method,
+    LayoutKey, LayoutParams, LayoutResult, ReadParams, RemovedNotice, RenameParams, ResizeParams,
+    SessionRef, StatusEntry, StatusSnapshot, method,
 };
 use divider_proto::{Frame, PROTOCOL_VERSION, Priority};
 use serde_json::{Value, json};
@@ -366,6 +366,27 @@ impl Client {
     /// daemon answers at the latest after `timeout_ms`.
     pub async fn wait_session(&self, params: WaitParams) -> Result<WaitResult, Error> {
         self.shared.link()?.call(method::SESSION_WAIT, params).await
+    }
+
+    /// The layout a client saved under `key` on this host (spec 005);
+    /// `None` if nothing was saved.
+    pub async fn get_layout(&self, key: &str) -> Result<Option<Value>, Error> {
+        let p = LayoutKey { key: key.into() };
+        let r: LayoutResult = self.shared.link()?.call(method::LAYOUT_GET, p).await?;
+        Ok(Some(r.layout).filter(|l| !l.is_null()))
+    }
+
+    /// Saves `layout` under `key` on this host, replacing what was there.
+    pub async fn set_layout(&self, key: &str, layout: Value) -> Result<(), Error> {
+        let p = LayoutParams {
+            key: key.into(),
+            layout,
+        };
+        self.shared
+            .link()?
+            .call::<Value>(method::LAYOUT_SET, p)
+            .await
+            .map(drop)
     }
 
     pub async fn attach(&self, session: &str, cols: u16, rows: u16) -> Result<Attachment, Error> {

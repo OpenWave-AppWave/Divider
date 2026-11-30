@@ -3,6 +3,7 @@
 #![cfg(unix)]
 
 pub mod daemon;
+pub mod layout;
 pub mod paths;
 pub mod proxy;
 pub mod ring;

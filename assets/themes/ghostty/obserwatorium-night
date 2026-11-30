@@ -1,0 +1,22 @@
+# Obserwatorium Night — Divider (DESIGN.md); generated from palette.rs
+palette = 0=#2F3546
+palette = 1=#F19293
+palette = 2=#79C68A
+palette = 3=#C8B055
+palette = 4=#7EB4F9
+palette = 5=#D299DF
+palette = 6=#3DC6D4
+palette = 7=#CDD1DF
+palette = 8=#848CA2
+palette = 9=#FFAFAE
+palette = 10=#9AD9A7
+palette = 11=#DAC77E
+palette = 12=#9ECBFF
+palette = 13=#E3B4EE
+palette = 14=#75D9E5
+palette = 15=#E8ECF5
+background = #0F1526
+foreground = #C9D1E3
+cursor-color = #E8ECF5
+selection-background = #373D4E
+selection-foreground = #E8ECF5

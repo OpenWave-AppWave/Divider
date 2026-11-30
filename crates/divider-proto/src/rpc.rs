@@ -48,6 +48,9 @@ pub mod method {
     pub const SESSION_READ: &str = "session.read";
     /// Until a session stops working, exits or prints something.
     pub const SESSION_WAIT: &str = "session.wait";
+    /// A client's layout saved on this host (spec 005).
+    pub const LAYOUT_GET: &str = "layout.get";
+    pub const LAYOUT_SET: &str = "layout.set";
 }
 
 /// Error codes: JSON-RPC's own, then Divider's (positive).
@@ -288,6 +291,10 @@ pub struct SessionInfo {
     /// A helper that survives its parent's end.
     #[serde(default, skip_serializing_if = "is_false")]
     pub outlive: bool,
+    /// Repository root of the session's start directory, else that
+    /// directory (spec 005 spaces); empty from an older daemon.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub project: String,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -695,6 +702,26 @@ pub struct WaitResult {
     pub exit_code: Option<u32>,
 }
 
+/// Params of `layout.get` (spec 005).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LayoutKey {
+    pub key: String,
+}
+
+/// Params of `layout.set`: any JSON value, stored as is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LayoutParams {
+    pub key: String,
+    pub layout: Value,
+}
+
+/// Result of `layout.get`: `null` when nothing was saved.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LayoutResult {
+    pub key: String,
+    pub layout: Value,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -868,5 +895,32 @@ mod tests {
         assert_eq!(serde_json::from_value::<WaitResult>(v).unwrap(), r);
         let s: SendParams = params(json!({"session": "x", "text": "hi"})).unwrap();
         assert!(!s.force && s.timeout_ms.is_none());
+    }
+
+    #[test]
+    fn layout_methods_and_project_field() {
+        let old = json!({"id": 1, "name": "a", "command": [], "cwd": "/", "cols": 80,
+            "rows": 24, "state": "running", "exit_code": null, "created_ms": 1,
+            "last_activity_ms": 1, "attached": 0, "seq": 0});
+        let mut info: SessionInfo = serde_json::from_value(old).unwrap();
+        assert_eq!(info.project, "");
+        assert!(
+            serde_json::to_value(&info)
+                .unwrap()
+                .get("project")
+                .is_none()
+        );
+        info.project = "/src/app".into();
+        assert_eq!(serde_json::to_value(&info).unwrap()["project"], "/src/app");
+        let p: LayoutParams = params(json!({"key": "tui", "layout": {"version": 1}})).unwrap();
+        assert_eq!(p.layout["version"], 1);
+        assert!(params::<LayoutParams>(json!({"key": "tui"})).is_err());
+        let r = LayoutResult {
+            key: "tui".into(),
+            layout: Value::Null,
+        };
+        let v = serde_json::to_value(&r).unwrap();
+        assert!(v["layout"].is_null());
+        assert_eq!(serde_json::from_value::<LayoutResult>(v).unwrap(), r);
     }
 }

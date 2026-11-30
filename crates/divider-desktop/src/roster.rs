@@ -592,6 +592,7 @@ mod tests {
             },
             parent: None,
             outlive: false,
+            project: String::new(),
         }
     }
 

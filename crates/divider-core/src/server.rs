@@ -9,8 +9,9 @@ use std::time::Duration;
 
 use divider_proto::rpc::{
     self, AttachParams, CreateOptions, CreateParams, DetachParams, FocusParams, HelloParams,
-    HelloResult, KeysParams, ReadParams, RenameParams, ReportParams, ResizeParams, RpcError,
-    SendParams, SessionInfo, SessionRef, WaitParams, WaitUntil, code, method,
+    HelloResult, KeysParams, LayoutKey, LayoutParams, LayoutResult, ReadParams, RenameParams,
+    ReportParams, ResizeParams, RpcError, SendParams, SessionInfo, SessionRef, WaitParams,
+    WaitUntil, code, method,
 };
 use divider_proto::{Frame, Message, PROTOCOL_VERSION, Priority, SendQueue};
 use serde_json::{Value, json};
@@ -304,6 +305,26 @@ impl Daemon {
                     Err(e) => Err(e),
                 }
             }
+            method::LAYOUT_GET => rpc::params::<LayoutKey>(params).and_then(|p| {
+                check_layout_key(&p.key)?;
+                let layout = crate::layout::load(&self.paths.state, &p.key);
+                Ok(json!(LayoutResult { key: p.key, layout }))
+            }),
+            method::LAYOUT_SET => rpc::params::<LayoutParams>(params).and_then(|p| {
+                check_layout_key(&p.key)?;
+                let bytes = serde_json::to_vec(&p.layout).expect("json value serializes");
+                if bytes.len() > crate::layout::MAX_BYTES {
+                    return Err(invalid(format!(
+                        "layout is larger than {} bytes",
+                        crate::layout::MAX_BYTES
+                    )));
+                }
+                crate::layout::save(&self.paths.state, &p.key, &bytes)
+                    .map(|()| json!({}))
+                    .map_err(|e| {
+                        RpcError::new(code::INTERNAL, format!("cannot save the layout: {e}"))
+                    })
+            }),
             _ => Err(RpcError::new(
                 code::METHOD_NOT_FOUND,
                 format!("unknown method {name}"),
@@ -681,6 +702,16 @@ fn install_bin(paths: &Paths, exe: &Path) -> std::io::Result<PathBuf> {
 
 fn invalid(message: impl Into<String>) -> RpcError {
     RpcError::new(code::INVALID_PARAMS, message)
+}
+
+fn check_layout_key(key: &str) -> Result<(), RpcError> {
+    if crate::layout::valid_key(key) {
+        Ok(())
+    } else {
+        Err(invalid(format!(
+            "bad layout key {key:?} (want [a-z0-9_-]{{1,32}})"
+        )))
+    }
 }
 
 struct Conn {

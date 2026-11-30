@@ -24,6 +24,8 @@ pub struct Paths {
     /// Count of running sessions, so the next daemon can report lost ones.
     pub live: PathBuf,
     pub log: PathBuf,
+    /// Client state shared by every instance (spec 005 layouts).
+    pub state: PathBuf,
 }
 
 impl Paths {
@@ -47,6 +49,7 @@ impl Paths {
             pid: run.join("daemon.pid"),
             live: run.join("sessions"),
             log: root.join("log").join(format!("daemon-{instance}.log")),
+            state: root.join("state"),
             run,
         }
     }

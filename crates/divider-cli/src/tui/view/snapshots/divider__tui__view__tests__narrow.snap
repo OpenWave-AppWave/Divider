@@ -1,0 +1,28 @@
+---
+source: crates/divider-cli/src/tui/view/tests.rs
+expression: term.backend()
+---
+" ≡ vps · divider  ◆ web  +                           ◆ 1  ✓ 1  2/2  connecting… "
+"╭ ◔ web · codex · Working · 4m ────────────────────────────────────────────────╮"
+"│$ npm run dev                                                                 │"
+"│ready on :3000                                                                │"
+"│$                                                                             │"
+"│                                                                              │"
+"│                                                                              │"
+"│                                                                              │"
+"│                                                                              │"
+"│                                                                              │"
+"│                                                                              │"
+"│                                                                              │"
+"│                                                                              │"
+"│                                                                              │"
+"│                                                                              │"
+"│                                                                              │"
+"│                                                                              │"
+"│                                                                              │"
+"│                                                                              │"
+"│                                                                              │"
+"│                                                                              │"
+"│                                                                              │"
+"╰──────────────────────────────────────────────────────────────────────────────╯"
+" ^B prefix   ^B v split   ^B ←→ move   ^B c new tab   ^B g goto       ^B q quit "

@@ -12,6 +12,7 @@ mod skill;
 mod status;
 mod target;
 mod term;
+mod tui;
 
 use std::ffi::OsString;
 use std::io::IsTerminal;
@@ -25,6 +26,7 @@ use divider_client::{
     SessionState,
 };
 
+use crate::agent::HostArg;
 use crate::attach::Ended;
 use crate::target::Target;
 use crate::term::{Band, Input};
@@ -62,13 +64,26 @@ enum Command {
         json: bool,
     },
     /// Connect to a host (installing Divider there if needed) and show the daemon
-    Connect { host: Option<String> },
+    Connect {
+        #[arg(id = "host_pos", value_name = "HOST")]
+        host: Option<String>,
+        #[command(flatten)]
+        host_flag: HostArg,
+    },
     /// List sessions (without a host outside a session: list the hosts)
     #[command(alias = "ls")]
-    List { host: Option<String> },
+    List {
+        #[arg(id = "host_pos", value_name = "HOST")]
+        host: Option<String>,
+        #[command(flatten)]
+        host_flag: HostArg,
+    },
     /// Start a session and attach to it
     New {
+        #[arg(id = "host_pos", value_name = "HOST")]
         host: Option<String>,
+        #[command(flatten)]
+        host_flag: HostArg,
         #[arg(long)]
         name: Option<String>,
         /// Working directory on the host
@@ -108,33 +123,52 @@ enum Command {
     Attach {
         #[arg(value_name = "[HOST] SESSION", num_args = 1..=2, required = true)]
         args: Vec<String>,
+        #[command(flatten)]
+        host_flag: HostArg,
     },
     /// Detach every client from a session
     Detach {
         #[arg(value_name = "[HOST] SESSION", num_args = 1..=2, required = true)]
         args: Vec<String>,
+        #[command(flatten)]
+        host_flag: HostArg,
     },
     /// Rename a session
     Rename {
         #[arg(value_name = "[HOST] SESSION NAME", num_args = 2..=3, required = true)]
         args: Vec<String>,
+        #[command(flatten)]
+        host_flag: HostArg,
     },
     /// End a session's program and remove the session
     Kill {
         #[arg(value_name = "[HOST] SESSION", num_args = 1..=2, required = true)]
         args: Vec<String>,
+        #[command(flatten)]
+        host_flag: HostArg,
     },
     /// Show what the agents are doing (JSON when piped)
     Status {
         /// HOST, then optionally one session's summary and records
         #[arg(value_name = "HOST [SESSION]", num_args = 0..=2)]
         args: Vec<String>,
+        #[command(flatten)]
+        host_flag: HostArg,
         /// Keep printing every change
         #[arg(short, long)]
         follow: bool,
         /// JSON output on a terminal too
         #[arg(long)]
         json: bool,
+    },
+    /// Full-screen workspace: live panes in tabs and splits, sessions and their status
+    Tui {
+        #[command(flatten)]
+        host_flag: HostArg,
+        /// Prefix key for this run: ctrl+<letter>, ctrl+space, alt+<letter>, f1-f12
+        /// (default ctrl+b, or `prefix` in tui.toml)
+        #[arg(long, value_name = "KEY")]
+        prefix: Option<String>,
     },
     /// Report a Claude Code hook event to the daemon (run by the hooks)
     #[cfg(unix)]
@@ -225,11 +259,20 @@ struct Connector {
 }
 
 impl Connector {
-    /// Connects to the host in `args` (or the session's host, see
-    /// [`target`]): `fixed` is the number of positionals besides the host.
-    async fn split(&self, args: &[String], fixed: usize) -> Result<(Client, Vec<String>), Error> {
-        let (host, rest) = target::split(args.to_vec(), fixed);
-        Ok((self.connect(host).await?, rest))
+    /// Connects to the host in `--host` or `args` (or the session's host,
+    /// see [`target`]): `fixed` is the number of positionals besides the
+    /// host, `own` the most the command takes with `--host`.
+    async fn split(
+        &self,
+        flag: &HostArg,
+        args: &[String],
+        fixed: usize,
+        own: usize,
+    ) -> Result<Result<(Client, Vec<String>), ExitCode>, Error> {
+        match target::pick(flag.host.clone(), args.to_vec(), fixed, own) {
+            Ok((host, rest)) => Ok(Ok((self.connect(host).await?, rest))),
+            Err(e) => Ok(Err(usage(&e))),
+        }
     }
 
     async fn connect(&self, host: Option<String>) -> Result<Client, Error> {
@@ -268,19 +311,48 @@ impl Connector {
     }
 }
 
+/// A usage error: message on stderr, exit 2.
+fn usage(message: &str) -> ExitCode {
+    eprintln!("divider: {message}");
+    ExitCode::from(2)
+}
+
 async fn run(cli: &Cli) -> Result<ExitCode, Error> {
     #[cfg(unix)]
     links::ensure();
+    let command = cli.command.as_ref().expect("checked in main");
+    // The TUI reads the terminal itself (one stdin reader, R12).
+    if let Command::Tui { host_flag, prefix } = command {
+        let target = target::resolve(host_flag.host.clone(), target::session_socket())
+            .unwrap_or_else(|| Target::Host("local".into()));
+        let host_label = match &target {
+            Target::Host(h) => h.clone(),
+            Target::Session(_) => "this host".into(),
+        };
+        return tui::run(tui::Options {
+            target,
+            host_label,
+            prefix: prefix.clone(),
+            ssh_config: cli.ssh_config.clone(),
+            host_binaries: cli.host_binaries.clone(),
+        })
+        .await;
+    }
     let input = Input::start();
     let hosts = Connector {
         ssh_config: cli.ssh_config.clone(),
         host_binaries: cli.host_binaries.clone(),
         input: input.clone(),
     };
-    let command = cli.command.as_ref().expect("checked in main");
+    // `--host` or the positional of the older commands, not both.
+    let one = |pos: &Option<String>, flag: &HostArg| target::one(flag.host.clone(), pos.clone());
     match command {
         Command::Hosts { json } => print_hosts(*json),
-        Command::Connect { host } => {
+        Command::Connect { host, host_flag } => {
+            let host = match one(host, host_flag) {
+                Ok(h) => h,
+                Err(e) => return Ok(usage(&e)),
+            };
             let client = hosts.connect(host.clone()).await?;
             let info = client.info();
             if let Some(r) = client.connect_report() {
@@ -302,17 +374,22 @@ async fn run(cli: &Cli) -> Result<ExitCode, Error> {
             let n = client.list_sessions().await?.len();
             println!("{n} session(s)");
         }
-        Command::List { host } => {
+        Command::List { host, host_flag } => {
+            let host = match one(host, host_flag) {
+                Ok(h) => h,
+                Err(e) => return Ok(usage(&e)),
+            };
             if host.is_none() && target::session_socket().is_none() {
                 print_hosts(false);
                 return Ok(ExitCode::SUCCESS);
             }
-            let client = hosts.connect(host.clone()).await?;
+            let client = hosts.connect(host).await?;
             report_daemon(&client.info());
             print_sessions(&client.list_sessions().await?);
         }
         Command::New {
             host,
+            host_flag,
             name,
             cwd,
             detached,
@@ -320,6 +397,10 @@ async fn run(cli: &Cli) -> Result<ExitCode, Error> {
             outlive_parent,
             command,
         } => {
+            let host = match one(host, host_flag) {
+                Ok(h) => h,
+                Err(e) => return Ok(usage(&e)),
+            };
             let client = hosts.connect(host.clone()).await?;
             let (cols, rows) = term::size();
             let mut options = CreateOptions::default();
@@ -371,27 +452,48 @@ async fn run(cli: &Cli) -> Result<ExitCode, Error> {
             return agent::read(&client, a).await;
         }
         Command::Skill { .. } => unreachable!("handled in main"),
-        Command::Attach { args } => {
-            let (client, rest) = hosts.split(args, 1).await?;
+        Command::Attach { args, host_flag } => {
+            let (client, rest) = match hosts.split(host_flag, args, 1, 1).await? {
+                Ok(v) => v,
+                Err(code) => return Ok(code),
+            };
             return attach(&client, &rest[0], &input).await;
         }
-        Command::Detach { args } => {
-            let (client, rest) = hosts.split(args, 1).await?;
+        Command::Detach { args, host_flag } => {
+            let (client, rest) = match hosts.split(host_flag, args, 1, 1).await? {
+                Ok(v) => v,
+                Err(code) => return Ok(code),
+            };
             client.detach_all(&rest[0]).await?;
         }
-        Command::Rename { args } => {
-            let (client, rest) = hosts.split(args, 2).await?;
+        Command::Rename { args, host_flag } => {
+            let (client, rest) = match hosts.split(host_flag, args, 2, 2).await? {
+                Ok(v) => v,
+                Err(code) => return Ok(code),
+            };
             let info = client.rename_session(&rest[0], &rest[1]).await?;
             println!("{} (id {})", info.name, info.id);
         }
-        Command::Kill { args } => {
-            let (client, rest) = hosts.split(args, 1).await?;
+        Command::Kill { args, host_flag } => {
+            let (client, rest) = match hosts.split(host_flag, args, 1, 1).await? {
+                Ok(v) => v,
+                Err(code) => return Ok(code),
+            };
             client.kill_session(&rest[0]).await?;
         }
-        Command::Status { args, follow, json } => {
-            let (client, rest) = hosts.split(args, 0).await?;
+        Command::Status {
+            args,
+            host_flag,
+            follow,
+            json,
+        } => {
+            let (client, rest) = match hosts.split(host_flag, args, 0, 1).await? {
+                Ok(v) => v,
+                Err(code) => return Ok(code),
+            };
             status::run(&client, rest.first().map(String::as_str), *follow, *json).await?;
         }
+        Command::Tui { .. } => unreachable!("handled above"),
         #[cfg(unix)]
         Command::Daemon { .. }
         | Command::Proxy { .. }

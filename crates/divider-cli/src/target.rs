@@ -26,6 +26,31 @@ pub fn split(mut args: Vec<String>, fixed: usize) -> (Option<String>, Vec<String
     }
 }
 
+pub const HOST_TWICE: &str = "give the host once: --host or the first argument";
+
+/// The host of a command with one optional host positional and `--host`.
+pub fn one(flag: Option<String>, positional: Option<String>) -> Result<Option<String>, String> {
+    match (flag, positional) {
+        (Some(_), Some(_)) => Err(HOST_TWICE.into()),
+        (flag, positional) => Ok(flag.or(positional)),
+    }
+}
+
+/// [`split`] with `--host`: given the flag, every positional is the
+/// command's own (at most `own` of them).
+pub fn pick(
+    flag: Option<String>,
+    args: Vec<String>,
+    fixed: usize,
+    own: usize,
+) -> Result<(Option<String>, Vec<String>), String> {
+    match flag {
+        Some(_) if args.len() > own => Err(HOST_TWICE.into()),
+        Some(host) => Ok((Some(host), args)),
+        None => Ok(split(args, fixed)),
+    }
+}
+
 /// The target for an optional host, given `DIVIDER_SOCKET`.
 pub fn resolve(host: Option<String>, session_socket: Option<OsString>) -> Option<Target> {
     match (host, session_socket) {
@@ -90,5 +115,38 @@ mod tests {
         );
         assert_eq!(resolve(None, Some(OsString::new())), None);
         assert_eq!(resolve(None, None), None);
+    }
+
+    #[test]
+    fn host_flag_or_positional_but_not_both() {
+        let s = |x: &str| Some(x.to_owned());
+        assert_eq!(one(s("vps"), None), Ok(s("vps")));
+        assert_eq!(one(None, s("vps")), Ok(s("vps")));
+        assert_eq!(one(None, None), Ok(None));
+        assert_eq!(one(s("vps"), s("vps")), Err(HOST_TWICE.into()));
+        // attach: `--host vps api` = `vps api`.
+        assert_eq!(
+            pick(s("vps"), v(&["api"]), 1, 1),
+            Ok((s("vps"), v(&["api"])))
+        );
+        assert_eq!(
+            pick(None, v(&["vps", "api"]), 1, 1),
+            Ok((s("vps"), v(&["api"])))
+        );
+        assert_eq!(
+            pick(s("vps"), v(&["local", "api"]), 1, 1),
+            Err(HOST_TWICE.into())
+        );
+        // rename, status.
+        assert_eq!(
+            pick(s("vps"), v(&["a", "b"]), 2, 2),
+            Ok((s("vps"), v(&["a", "b"])))
+        );
+        assert_eq!(pick(s("vps"), v(&["3"]), 0, 1), Ok((s("vps"), v(&["3"]))));
+        assert_eq!(pick(s("vps"), v(&[]), 0, 1), Ok((s("vps"), v(&[]))));
+        assert_eq!(
+            pick(s("vps"), v(&["vps", "3"]), 0, 1),
+            Err(HOST_TWICE.into())
+        );
     }
 }
