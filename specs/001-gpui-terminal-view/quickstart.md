@@ -26,8 +26,10 @@ Delivery folder `divider-artifacts/001/`: `divider-desktop.exe`, `workloads/` (f
    pause); note how long the window takes to appear.
 
 Expected: a window whose glass reaches the top edge (desktop visible and blurred behind it),
-Divider's title bar with a workspace tab, a `+` button and the three window buttons, and one
-PowerShell pane with a spectral top edge (it is focused).
+Divider's title bar with one workspace tab, the `+ Shell` and `Open replay…` buttons and the
+three window buttons, and one PowerShell pane (click it: the spectral top edge appears on the
+focused pane). In the checks below, "+ → New local shell" is the `+ Shell` button and
+"+ → Open replay…" is the `Open replay…` button. The pane may need a click before it takes keys.
 
 ## 2. Manual checks (write results into the report's manual items)
 

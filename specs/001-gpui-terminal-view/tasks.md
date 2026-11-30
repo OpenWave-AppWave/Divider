@@ -108,3 +108,19 @@ T003/T004/T005; T007/T008/T009; T017/T019/T020/T021 (different files, pure logic
 MVP = Setup + Foundational + US1 on replay/local sources, then US2 (the gate is the reason M0
 exists), then US3 glass and title bar, then US4. One integration owner (this agent); builds
 run once per phase because the build host has little disk.
+
+## Implementation status (2026-11-30, /speckit-implement)
+
+Done (code on branch `001-gpui-terminal-view`): T001–T023, T025–T029 (host tests 84/84,
+Windows and host clippy `-D warnings` clean), T030 (release exe + workloads in
+`$DIVIDER_ARTIFACTS/001/`).
+
+Partial:
+- **T024** — the title bar has the Divider wordmark, one workspace tab, "+ Shell" and
+  "Open replay…" buttons and gpui-kit's window buttons (Snap Layouts, drag, double-click
+  maximize). Multiple workspace tabs (decision 1) are not built yet: one workspace per window.
+- **T031** — nothing was verified on Windows yet: GUI behaviour, glass, timings and the
+  digest match on Windows are for the owner (quickstart.md).
+
+Not verifiable here: the GUI has never run (the VPS cannot run Windows binaries and cannot
+build GPUI for Linux).

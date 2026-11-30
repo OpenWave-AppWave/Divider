@@ -70,7 +70,7 @@ The seam where bytes enter (contract: [contracts/byte-source.md](contracts/byte-
 | name | string | `[a-z0-9_]+`, unique in the manifest |
 | file | path relative to the workloads dir | `.vt` raw or `.cast` asciicast v2 |
 | bytes | u64 | file size |
-| sha256 | hex | checked before a run; mismatch → workload error |
+| fnv64 | hex (FNV-1a 64 of the file) | checked before a run; mismatch → workload error (integrity only; avoids a sha2 dependency) |
 | grid | (cols, rows) | the grid the digest was taken at |
 | screen_digest | hex (FNV-1a 64) | final screen text + attributes + cursor at `grid` |
 | shipped | bool | false only for `dump_100mb` (regenerated on the PC from the same generator) |
