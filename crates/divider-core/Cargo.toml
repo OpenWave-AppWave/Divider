@@ -11,7 +11,7 @@ testkit = []
 
 [dependencies]
 divider-proto = { path = "../divider-proto" }
-ghostty-vt = "=0.9.0+ghostty-vt.1.0.1"
+ghostty-vt = "=0.9.0"
 libc = "0.2"
 portable-pty = "0.9"
 serde = "1"
