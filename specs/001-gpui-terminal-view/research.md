@@ -133,3 +133,145 @@ Claude Code turns OSC 7501 on only if the terminal answers `ESC]7501;?` **before
 4. Engine: `ghostty-vt` 0.9 (GUI and daemon).
 5. `gpui-fast`: not measured (not asked; ponytail — one backend).
 6. Gate: fixed thresholds plus ≤ 1.5× Windows Terminal for the 100 MB dump.
+
+
+# Phase 0 decisions (/speckit-plan, 2026-11-30)
+
+Verified on the VPS while planning (builds and probes actually run, unlike the pre-plan scout).
+
+## R1. Cross-building GPUI for Windows
+
+- **Decision**: vendor `gpui-pre-windows` =0.3.14 into `vendor/gpui-pre-windows`, wired with
+  `[patch.crates-io]`; compile shaders at runtime with `D3DCompile` from `include_str!` HLSL in
+  every profile; drop the build script (it only ran fxc). `shaders.hlsl` `#include`s
+  `alpha_correction.hlsl` — verified — so the vendored copy removes the directive and the Rust
+  side prepends the file with `concat!(include_str!(..))`; no include handler is needed.
+- **Rationale**: the only path that builds release *and* debug from Linux and runs on Windows.
+- **Alternatives**: fxc output committed (needs a Windows SDK per shader change); upstream PR
+  (excluded by the owner).
+- **Verified**: `scripts/xwin.sh check -p divider-desktop` succeeds against the patched crate.
+- **Cost**: 16 shader compilations at window creation (optimisation level 3); measured by the
+  owner as part of start-up. Caching the blobs on disk is the fallback if start-up is slow.
+
+## R2. Windows manifest resource (new finding)
+
+- gpui-pre's default feature `windows-manifest` embeds `gpui.manifest.xml` through
+  `embed-resource`, which on Linux needs `llvm-rc` plus a target C preprocessor (clang-cl).
+  Neither exists on the VPS and installing LLVM (~1 GB) is not possible on the full root disk.
+- **Decision**: `scripts/zig-windres`, a GNU-windres-compatible front end over `zig rc`
+  (Zig is already required), selected through `RC_x86_64_pc_windows_msvc` by `scripts/xwin.sh`.
+  embed-resource's windres path skips the C preprocessor; `zig rc` preprocesses itself. The
+  resulting `.res` is linked by `lld-link`, which detects resource files by content.
+- **Alternative**: disable `windows-manifest` (needs patching gpui-kit and gpui-pre too, and the
+  manifest carries DPI awareness and common-controls v6).
+
+## R3. libghostty-vt for MSVC
+
+- **Decision**: `GHOSTTY_VT_PREBUILT_MSVC=1` (official GNU-ABI zip, sha-checked, linked by
+  lld through cargo-xwin). On the Linux host the crate builds from source with Zig 0.17 for
+  tests. `ghostty-vt` declares `rust-version = 1.96`; the integrator updated stable to 1.100.1.
+- **Static CRT**: `.cargo/config.toml` sets `+crt-static` for `x86_64-pc-windows-msvc` so the
+  exe needs no VC++ redistributable (FR-013).
+
+## R4. gpui-cn port to gpui-kit 0.11
+
+- **Decision**: copy gpui-cn 0.9.0 `src/terminal/` (+ `shell.rs`) into
+  `crates/divider-desktop/src/terminal/` with attribution (NOTICE, file headers kept).
+  Changes: `gpui_kit::base::async_util` → `smol::channel` (it is a re-export of it, which makes
+  the engine side GPUI-free and host-testable); gpui-cn theme tokens → Pryzmat constants;
+  right-click context-menu passthrough → PuTTY routing; a fixed-grid option for the benchmark.
+- **Finding**: the GPUI APIs the module uses did not drift between gpui-kit 0.8.1 and 0.11 —
+  the copied module type-checked for Windows after only the import changes above.
+- Kitty graphics, links, IME and park logic are kept as ported (removing them costs more than
+  keeping them; ConPTY drops APC anyway, the future remote path does not).
+
+## R5. Frame timing source
+
+- **Decision**: gpui-kit feature `profiler` → `gpui::profiler::FrameTimingCollector`, enabled with
+  `set_trace_enabled(true)` only in benchmark mode. Each frame yields a `Draw` event
+  (`draw_start..draw_end`, display `refresh_interval`) followed by a `Present` event.
+  **Frame time** = draw duration + present (submission) duration, i.e. main-thread work per
+  frame. **Dropped frames** = Σ max(0, ⌈frame time / budget⌉ − 1) at the 144 Hz budget
+  (6.944 ms), reported as a share of (frames + dropped); the real refresh rate is recorded too.
+- **Alternatives**: PresentMon (external tool, unverified with DirectComposition); timing from
+  inside an element (misses layout and present).
+
+## R6. CPU and memory
+
+- CPU % = Δ(kernel + user time from `GetProcessTimes`) / (Δ wall × logical processors) × 100:
+  the Task Manager convention (share of the whole machine). The report also gives % of one core.
+- Memory = `PROCESS_MEMORY_COUNTERS_EX.PrivateUsage` (private bytes), as the gpui-fps HUD.
+
+## R7. Workloads
+
+- **Decision**: deterministic generators in `src/workloads.rs`, written to files on the VPS by
+  `divider-workloads` together with `manifest.json` (size, sha256, expected final-screen digest
+  at the benchmark grid). The benchmark verifies the sha256, replays each file and compares the
+  final-screen digest with the VPS reference → automated cross-platform correctness check
+  (SC-008 part 1) and determinism (US2-2). The 100 MB dump is not shipped (disk); the desktop
+  regenerates it from the same generator and checks it against the manifest sha256.
+- vtebench-style payloads (dense_cells, scrolling, unicode, sync_medium_cells equivalents) are
+  re-implemented as generators (vtebench is Apache-2.0 but its payloads are shell scripts run
+  in a terminal; we need byte files without a pty in between).
+- Recorded agent TUI session: no interactive agent can be recorded unattended on the VPS, so
+  the shipped `agent_tui.cast` is a synthetic, timed asciicast v2 imitating Claude Code's
+  inline TUI (synchronized-output redraws of a status box, a spinner at 10 Hz, streamed
+  markdown, coloured diffs). Real sessions recorded with `asciinema rec` can be dropped into the
+  workloads directory and run with `--replay`.
+
+## R8. Fonts
+
+- Instrument Sans static Regular/Medium/SemiBold from the upstream repo (OFL 1.1, `OFL.txt`
+  kept as `LICENSE-InstrumentSans.txt`); Monaspace Neon static Regular/Bold/Italic/BoldItalic
+  v1.400 (OFL 1.1, `LICENSE-MonaspaceNeon.txt`). Checked with fontTools: all four Monaspace
+  faces and all three Instrument Sans faces cover ą ć ę ł ń ó ś ź ż and capitals; Monaspace
+  also covers box drawing and block elements, but not U+23BF `⎿` (used by Claude Code) →
+  system fallback (`Segoe UI Symbol`). Ligatures are disabled in the terminal font.
+
+## R9. Title bar and Snap Layouts
+
+- gpui-component's `TitleBar` already maps its window buttons to `WindowControlArea::{Min,Max,
+  Close}` (→ `HTMAXBUTTON` in `WM_NCHITTEST`, which is what Snap Layouts needs), drag areas
+  to `WindowControlArea::Drag`, and double-click to `zoom_window`. We use it with
+  `TitleBar::window_options()` and put our own content (workspace tabs, new-pane menu) inside.
+
+## R10. Transparency fallback
+
+- Glass is used when Windows "Transparency effects" is on (`HKCU\...\Themes\Personalize\
+  EnableTransparency` ≠ 0), the session is not Remote Desktop (`GetSystemMetrics(SM_REMOTESESSION)`)
+  and `--opaque` is not given. Otherwise the window is `Opaque` and every glass level uses the
+  opaque tint (DESIGN.md). Re-evaluated when the OS appearance changes and when the window is
+  activated (Windows broadcasts both settings through `WM_SETTINGCHANGE`).
+
+# Decisions taken while the owner was away
+
+The owner said "go and code"; these are the conservative choices made without asking:
+
+1. **Title-bar tabs are workspace tabs.** Each title-bar tab owns one gpui-kit `DockArea`
+   (with its own tab groups and splits). Hoisting dock tab groups into the title bar is not
+   supported by the dock skin; workspace tabs keep the glass reaching the top edge with tabs
+   and window buttons in it (US3-5).
+2. **Right-click pastes, no context menu;** middle click does nothing; Shift+Insert also pastes
+   (PuTTY). With mouse reporting on, Shift bypasses it (FR-005, edge case).
+3. **Frame time = main-thread draw + present per frame** from GPUI's profiler (R5); drops are
+   judged against the 144 Hz budget the owner fixed, whatever the monitor's real rate.
+4. **CPU uses the Task Manager convention** (share of the whole machine); memory is private bytes.
+5. **SC-001 gates every single-pane flood workload** (dense cells, scrolling, unicode,
+   synchronized output), not only one, so a slow shaping path cannot hide.
+6. **Manual items in the report**: SC-002 (needs the Windows Terminal time; the owner may pass
+   it with `--wt-dump-secs` to have it evaluated), SC-003 (needs spec 002), the visual part of
+   SC-008, SC-009 and SC-010. The verdict line is "automated gates PASS/FAIL" plus the list of
+   pending manual items; the ADR-004 verdict is the owner's to record.
+7. **Synthetic agent TUI session** (R7) instead of a real recording.
+8. **Default window content**: one workspace with one local shell pane (pwsh if on PATH, else
+   Windows PowerShell — herdr's rule from the port); the "+" menu adds local shells or replay
+   panes (file picker). No remote pane until spec 002's client lands.
+9. **Kitty graphics kept** from the port (storage limit 10 MB per screen, default).
+10. **Scrollback**: the engine's byte-based limit is raised so a pane holds ≥ 10,000 lines of
+    200-column text (FR-002); the memory scenario checks the 300 MB budget with it.
+11. **Pinning syntax**: `ghostty-vt = "=0.9.0"` — Cargo ignores build metadata in requirements
+    and warns about it; the resolved package is `0.9.0+ghostty-vt.1.0.1` (same as spec 002).
+12. **Shared target dir housekeeping**: deleted stale rustc-1.93 artifacts (old cargo layout:
+    `debug/deps`, `debug/.fingerprint`, `debug/build/*-<hash>`) and unused-platform crate
+    sources from the cargo registry (re-extracted from the cache when needed) to keep the
+    volume above 1.5 GB free.
