@@ -1,0 +1,18 @@
+[package]
+name = "divider-client"
+description = "Divider client runtime: SSH bootstrap, connection, reconnect, attach"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+divider-proto = { path = "../divider-proto" }
+getrandom = "0.2"
+serde = "1"
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["rt", "process", "io-util", "net", "sync", "time", "macros"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "test-util"] }

@@ -1,0 +1,80 @@
+//! `divider attach`: the session in the local terminal, raw mode, until the
+//! detach key, the program's exit or a detach by someone else.
+
+use std::time::{Duration, Instant};
+
+use divider_client::{AttachEvent, Client, ConnectionState, Error};
+
+use crate::detach::DetachFilter;
+use crate::term::{self, Input, RawMode};
+
+/// Modes a full-screen program may leave on; reset after detaching, as
+/// tmux does, so the local shell is usable again.
+const RESTORE: &[u8] =
+    b"\x1b[?1049l\x1b[?25h\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?1l\x1b>\x1b[0m\r\n";
+const TICK: Duration = Duration::from_millis(100);
+
+pub enum Ended {
+    Detached,
+    DetachedByOther,
+    Exited(Option<u32>),
+}
+
+pub async fn run(client: &Client, session: &str, input: &Input) -> Result<Ended, Error> {
+    let (cols, rows) = term::size();
+    let mut attachment = client.attach(session, cols, rows).await?;
+    let ended = {
+        let _raw = RawMode::enable();
+        let mut filter = DetachFilter::default();
+        let mut state = client.state();
+        let mut size = (cols, rows);
+        let mut tick = tokio::time::interval(TICK);
+        loop {
+            tokio::select! {
+                event = attachment.next() => match event {
+                    Some(AttachEvent::Snapshot { bytes, .. } | AttachEvent::Output { bytes, .. }) => {
+                        term::write_out(&bytes);
+                    }
+                    Some(AttachEvent::Resized { .. }) => {}
+                    Some(AttachEvent::Exited { exit_code }) => break Ended::Exited(exit_code),
+                    Some(AttachEvent::Detached) | None => break Ended::DetachedByOther,
+                },
+                chunk = input.recv() => {
+                    let Some(chunk) = chunk else {
+                        break Ended::Detached; // stdin closed
+                    };
+                    let (bytes, detach) = filter.feed(&chunk, Instant::now());
+                    if !bytes.is_empty() {
+                        attachment.send_input(&bytes);
+                    }
+                    if detach {
+                        break Ended::Detached;
+                    }
+                }
+                _ = tick.tick() => {
+                    if filter.timed_out(Instant::now()) {
+                        break Ended::Detached;
+                    }
+                    let now = term::size();
+                    if now != size {
+                        size = now;
+                        attachment.resize(now.0, now.1);
+                    }
+                }
+                Ok(()) = state.changed() => {
+                    // The window title shows the link state without
+                    // drawing over the program's screen.
+                    let s = state.borrow_and_update().clone();
+                    if let ConnectionState::Reconnecting { attempt, error } = s {
+                        term::write_out(format!("\x1b]2;divider: reconnecting (attempt {attempt}: {error})\x07").as_bytes());
+                    }
+                }
+            }
+        }
+    };
+    term::write_out(RESTORE);
+    if matches!(ended, Ended::Detached) {
+        let _ = attachment.detach().await;
+    }
+    Ok(ended)
+}

@@ -1,0 +1,191 @@
+//! The local terminal: raw mode, keyboard bytes, size, prompts and status
+//! colours. Windows console specifics live here only.
+
+use std::io::{IsTerminal, Read, Write};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use divider_client::{Prompt, Prompter};
+use tokio::sync::{Mutex, mpsc};
+
+/// Keyboard bytes from a reader thread, shared by the attach loop and
+/// prompts (a prompt takes the lock while it reads a line).
+#[derive(Clone)]
+pub struct Input(Arc<Mutex<mpsc::UnboundedReceiver<Vec<u8>>>>);
+
+impl Input {
+    pub fn start() -> Input {
+        let (tx, rx) = mpsc::unbounded_channel();
+        std::thread::spawn(move || {
+            let mut stdin = std::io::stdin();
+            let mut buf = [0u8; 4096];
+            loop {
+                match stdin.read(&mut buf) {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => {
+                        if tx.send(buf[..n].to_vec()).is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+        Input(Arc::new(Mutex::new(rx)))
+    }
+
+    /// The next chunk of input; `None` at end of input.
+    pub async fn recv(&self) -> Option<Vec<u8>> {
+        self.0.lock().await.recv().await
+    }
+}
+
+static RAW_USERS: AtomicUsize = AtomicUsize::new(0);
+
+/// Raw mode while alive (nested guards are fine); a no-op without a tty.
+pub struct RawMode {
+    active: bool,
+}
+
+impl RawMode {
+    pub fn enable() -> RawMode {
+        if !std::io::stdin().is_terminal() {
+            return RawMode { active: false };
+        }
+        if RAW_USERS.fetch_add(1, Ordering::SeqCst) == 0 {
+            let _ = crossterm::terminal::enable_raw_mode();
+            #[cfg(windows)]
+            windows_vt(true);
+        }
+        RawMode { active: true }
+    }
+}
+
+impl Drop for RawMode {
+    fn drop(&mut self) {
+        if self.active && RAW_USERS.fetch_sub(1, Ordering::SeqCst) == 1 {
+            #[cfg(windows)]
+            windows_vt(false);
+            let _ = crossterm::terminal::disable_raw_mode();
+        }
+    }
+}
+
+/// Keys as VT sequences on stdin and VT sequences honoured on stdout, so
+/// bytes pass through unchanged as on Unix terminals.
+#[cfg(windows)]
+fn windows_vt(on: bool) {
+    use crossterm_winapi::{ConsoleMode, Handle};
+    const ENABLE_VIRTUAL_TERMINAL_INPUT: u32 = 0x0200;
+    const ENABLE_VIRTUAL_TERMINAL_PROCESSING: u32 = 0x0004;
+    let set = |handle: std::io::Result<Handle>, flag: u32| {
+        if let Ok(h) = handle {
+            let mode = ConsoleMode::from(h);
+            if let Ok(m) = mode.mode() {
+                let _ = mode.set_mode(if on { m | flag } else { m & !flag });
+            }
+        }
+    };
+    set(Handle::current_in_handle(), ENABLE_VIRTUAL_TERMINAL_INPUT);
+    if on {
+        set(
+            Handle::current_out_handle(),
+            ENABLE_VIRTUAL_TERMINAL_PROCESSING,
+        );
+    }
+}
+
+/// The local terminal size, 80x24 when unknown.
+pub fn size() -> (u16, u16) {
+    match crossterm::terminal::size() {
+        Ok((c, r)) if c > 0 && r > 0 => (c, r),
+        _ => (80, 24),
+    }
+}
+
+/// Writes to stdout and flushes (attach output must not wait in a buffer).
+pub fn write_out(bytes: &[u8]) {
+    let mut out = std::io::stdout().lock();
+    let _ = out.write_all(bytes);
+    let _ = out.flush();
+}
+
+/// Messages from divider itself go to stderr, with CRLF so they render in
+/// raw mode too.
+pub fn note(text: &str) {
+    let mut err = std::io::stderr().lock();
+    let _ = write!(err, "{}\r\n", text.replace('\n', "\r\n"));
+    let _ = err.flush();
+}
+
+/// Prompts on the local terminal, reading from the shared input.
+pub fn prompter(input: Input) -> Prompter {
+    Arc::new(move |p: Prompt| {
+        let input = input.clone();
+        Box::pin(async move { ask(&input, &p).await })
+    })
+}
+
+async fn ask(input: &Input, p: &Prompt) -> Option<String> {
+    let _raw = RawMode::enable();
+    let mut err = std::io::stderr();
+    let _ = write!(err, "\r\n{} ", p.text.trim_end().replace('\n', "\r\n"));
+    let _ = err.flush();
+    let mut line: Vec<u8> = Vec::new();
+    let mut rx = input.0.lock().await;
+    'read: loop {
+        let chunk = rx.recv().await?;
+        for b in chunk {
+            match b {
+                b'\r' | b'\n' => break 'read,
+                0x03 | 0x04 => {
+                    let _ = write!(err, "\r\n");
+                    return None;
+                }
+                0x7f | 0x08 => {
+                    if line.pop().is_some() && !p.is_secret() {
+                        let _ = write!(err, "\x08 \x08");
+                    }
+                }
+                _ => {
+                    line.push(b);
+                    if !p.is_secret() {
+                        let _ = err.write_all(&[b]);
+                    }
+                }
+            }
+        }
+        let _ = err.flush();
+    }
+    let _ = write!(err, "\r\n");
+    let _ = err.flush();
+    Some(String::from_utf8_lossy(&line).into_owned())
+}
+
+/// A status word in its Pryzmat band colour (DESIGN.md: CLI colours only
+/// status words), plain when stdout is not a terminal or `NO_COLOR` is set.
+pub fn status_word(word: &str, band: Band) -> String {
+    if !std::io::stdout().is_terminal() || std::env::var_os("NO_COLOR").is_some() {
+        return word.to_owned();
+    }
+    let truecolor = std::env::var("COLORTERM").is_ok_and(|c| c == "truecolor" || c == "24bit");
+    let (rgb, ansi256) = match band {
+        Band::Blue => ((0x5b, 0xc8, 0xff), 81),
+        Band::Green => ((0x6f, 0xe3, 0xa0), 115),
+        Band::Red => ((0xff, 0x6b, 0x8a), 204),
+    };
+    if truecolor {
+        format!("\x1b[38;2;{};{};{}m{word}\x1b[39m", rgb.0, rgb.1, rgb.2)
+    } else {
+        format!("\x1b[38;5;{ansi256}m{word}\x1b[39m")
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum Band {
+    /// working
+    Blue,
+    /// done
+    Green,
+    /// error
+    Red,
+}

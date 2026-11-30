@@ -1,0 +1,734 @@
+//! Divider client runtime: connect to a host over the system `ssh`
+//! (bootstrapping the daemon), manage sessions, and attach with automatic
+//! reconnect and exact resume. API contract:
+//! `specs/002-daemon-ssh-reattach/contracts/client-api.md`.
+
+mod askpass;
+pub mod bootstrap;
+mod error;
+mod link;
+mod ssh;
+
+use std::collections::HashMap;
+use std::ffi::OsString;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use divider_proto::rpc::{
+    AttachParams, AttachResult, DetachParams, ExitedNotice, HelloParams, RenameParams,
+    ResizeParams, SessionRef, code, method,
+};
+use divider_proto::{Frame, PROTOCOL_VERSION, Priority};
+use serde_json::{Value, json};
+use tokio::io::BufReader;
+use tokio::sync::{mpsc, watch};
+
+pub use askpass::askpass_main;
+pub use bootstrap::ConnectReport;
+pub use divider_proto::rpc::{CreateParams, HelloResult, SessionInfo, SessionState};
+pub use error::Error;
+use link::{BoxRead, BoxWrite, Link, Sink};
+
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+/// Answers a prompt; `None` cancels.
+pub type Prompter = Arc<dyn Fn(Prompt) -> BoxFuture<'static, Option<String>> + Send + Sync>;
+
+/// Consumed output between two acks (the daemon allows 512 KiB in flight).
+const ACK_EVERY: u64 = 64 * 1024;
+const BACKOFF_START: Duration = Duration::from_millis(250);
+const BACKOFF_MAX: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone)]
+pub struct ConnectOptions {
+    /// SSH config name or `user@host`.
+    pub host: String,
+    pub ssh_program: PathBuf,
+    /// Extra `ssh` arguments placed before the host, e.g. `["-F", "cfg"]`.
+    pub ssh_args: Vec<OsString>,
+    /// Directory with `<platform>/divider`; default `divider-hosts` next to
+    /// the current executable.
+    pub host_binaries: Option<PathBuf>,
+    /// Program `ssh` runs for prompts; default the current executable,
+    /// which must call [`askpass_main`] first thing in `main`.
+    pub askpass_program: Option<PathBuf>,
+}
+
+impl ConnectOptions {
+    pub fn new(host: impl Into<String>) -> Self {
+        Self {
+            host: host.into(),
+            ssh_program: PathBuf::from("ssh"),
+            ssh_args: Vec::new(),
+            host_binaries: None,
+            askpass_program: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromptKind {
+    /// Confirm an unknown host key (answer `yes`, `no` or a fingerprint).
+    HostKey,
+    /// Password or key passphrase; remembered in memory by the client.
+    Password,
+    /// A 2FA or other keyboard-interactive answer; never remembered.
+    Code,
+    /// The host stops user processes at logout: enable lingering? (`yes`/`no`)
+    EnableLinger,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Prompt {
+    pub kind: PromptKind,
+    pub text: String,
+}
+
+impl Prompt {
+    /// Input should be hidden.
+    pub fn is_secret(&self) -> bool {
+        matches!(self.kind, PromptKind::Password | PromptKind::Code)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConnectionState {
+    Connecting,
+    Connected,
+    Reconnecting { attempt: u32, error: String },
+    Disconnected { error: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AttachEvent {
+    /// Reset the terminal and feed `bytes`; output continues at `seq`.
+    Snapshot { seq: u64, bytes: Vec<u8> },
+    /// Output at position `seq`, contiguous with what came before.
+    Output { seq: u64, bytes: Vec<u8> },
+    /// Another client made the session this size.
+    Resized { cols: u16, rows: u16 },
+    /// The program exited; the attachment stays open.
+    Exited { exit_code: Option<u32> },
+    /// Detached by someone else or the session was killed; no more events.
+    Detached,
+}
+
+/// A connection to one host's daemon. Cheap to clone; the connection ends
+/// when the last clone (and every `Attachment`) is dropped or on `close`.
+#[derive(Clone)]
+pub struct Client {
+    shared: Arc<Shared>,
+    _guard: Arc<CloseOnDrop>,
+}
+
+struct CloseOnDrop(Arc<Shared>);
+
+impl Drop for CloseOnDrop {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
+impl Client {
+    /// Connects over `ssh`, installing the daemon if needed.
+    pub async fn connect(opts: ConnectOptions, prompter: Prompter) -> Result<Client, Error> {
+        Self::start(Dialer::Ssh {
+            opts,
+            prompter,
+            cache: Default::default(),
+            linger_declined: AtomicBool::new(false),
+        })
+        .await
+    }
+
+    /// Connects to a daemon socket on this machine (on-host clients, tests).
+    #[cfg(unix)]
+    pub async fn connect_unix(socket: impl Into<PathBuf>) -> Result<Client, Error> {
+        Self::start(Dialer::Unix(socket.into())).await
+    }
+
+    async fn start(dialer: Dialer) -> Result<Client, Error> {
+        let shared = Arc::new(Shared {
+            dialer,
+            state: watch::channel(ConnectionState::Connecting).0,
+            closed: watch::channel(false).0,
+            link: Mutex::new(None),
+            attachments: Mutex::new(HashMap::new()),
+            next_channel: AtomicU32::new(1),
+            info: Mutex::new(None),
+            report: Mutex::new(None),
+        });
+        let link = shared.establish().await?;
+        tokio::spawn(supervise(shared.clone(), link));
+        Ok(Client {
+            _guard: Arc::new(CloseOnDrop(shared.clone())),
+            shared,
+        })
+    }
+
+    /// The daemon of the current (or last) connection.
+    pub fn info(&self) -> HelloResult {
+        self.shared
+            .info
+            .lock()
+            .expect("info")
+            .clone()
+            .expect("set by connect")
+    }
+
+    /// What the last bootstrap did (`None` for `connect_unix`).
+    pub fn connect_report(&self) -> Option<ConnectReport> {
+        self.shared.report.lock().expect("report").clone()
+    }
+
+    pub fn state(&self) -> watch::Receiver<ConnectionState> {
+        self.shared.state.subscribe()
+    }
+
+    /// Stops reconnecting and ends the connection.
+    pub async fn close(&self) {
+        self.shared.close();
+    }
+
+    pub async fn list_sessions(&self) -> Result<Vec<SessionInfo>, Error> {
+        self.shared
+            .link()?
+            .call(method::SESSION_LIST, json!({}))
+            .await
+    }
+
+    pub async fn create_session(&self, params: CreateParams) -> Result<SessionInfo, Error> {
+        self.shared
+            .link()?
+            .call(method::SESSION_CREATE, params)
+            .await
+    }
+
+    pub async fn rename_session(&self, session: &str, name: &str) -> Result<SessionInfo, Error> {
+        let p = RenameParams {
+            session: session.into(),
+            name: name.into(),
+        };
+        self.shared.link()?.call(method::SESSION_RENAME, p).await
+    }
+
+    pub async fn kill_session(&self, session: &str) -> Result<(), Error> {
+        let p = SessionRef {
+            session: session.into(),
+        };
+        self.shared
+            .link()?
+            .call::<Value>(method::SESSION_KILL, p)
+            .await
+            .map(drop)
+    }
+
+    /// Detaches every client of `session`.
+    pub async fn detach_all(&self, session: &str) -> Result<(), Error> {
+        let p = DetachParams {
+            channel: None,
+            session: Some(session.into()),
+        };
+        self.shared
+            .link()?
+            .call::<Value>(method::SESSION_DETACH, p)
+            .await
+            .map(drop)
+    }
+
+    pub async fn attach(&self, session: &str, cols: u16, rows: u16) -> Result<Attachment, Error> {
+        let link = self.shared.link()?;
+        let channel = self.shared.next_channel.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.shared.attachments.lock().expect("attachments").insert(
+            channel,
+            Slot {
+                session: session.to_owned(),
+                cols,
+                rows,
+                tx,
+                received: None,
+                snapshot: Vec::new(),
+            },
+        );
+        let params = AttachParams {
+            session: session.into(),
+            channel,
+            cols,
+            rows,
+            last_seq: None,
+            visible: true,
+        };
+        match link
+            .call::<AttachResult>(method::SESSION_ATTACH, params)
+            .await
+        {
+            Ok(result) => {
+                // Reattach by id: names can change.
+                if let Some(slot) = self
+                    .shared
+                    .attachments
+                    .lock()
+                    .expect("attachments")
+                    .get_mut(&channel)
+                {
+                    slot.session = result.session.id.to_string();
+                }
+                Ok(Attachment {
+                    client: self.clone(),
+                    channel,
+                    rx,
+                    session: result.session,
+                    consumed: 0,
+                    acked: 0,
+                    detached: false,
+                })
+            }
+            Err(e) => {
+                self.shared
+                    .attachments
+                    .lock()
+                    .expect("attachments")
+                    .remove(&channel);
+                Err(e)
+            }
+        }
+    }
+}
+
+/// A live view of one session. Events arrive in stream order; feeding them
+/// to one emulator reproduces the session exactly.
+pub struct Attachment {
+    client: Client,
+    channel: u32,
+    rx: mpsc::UnboundedReceiver<AttachEvent>,
+    session: SessionInfo,
+    consumed: u64,
+    acked: u64,
+    detached: bool,
+}
+
+impl Attachment {
+    pub fn session(&self) -> &SessionInfo {
+        &self.session
+    }
+
+    /// The next event; `None` once detached or the client closed. Taking
+    /// events is what lets the daemon send more (credit).
+    pub async fn next(&mut self) -> Option<AttachEvent> {
+        let event = self.rx.recv().await?;
+        let ack_now = match &event {
+            AttachEvent::Output { seq, bytes } => {
+                self.consumed = seq + bytes.len() as u64;
+                self.consumed - self.acked >= ACK_EVERY
+            }
+            AttachEvent::Snapshot { seq, .. } => {
+                self.consumed = *seq;
+                true
+            }
+            _ => false,
+        };
+        if ack_now && let Some(link) = self.client.shared.current_link() {
+            self.acked = self.consumed;
+            link.send(
+                Priority::Control,
+                Frame::Ack {
+                    channel: self.channel,
+                    seq: self.consumed,
+                },
+            );
+        }
+        Some(event)
+    }
+
+    /// Sends keyboard input unchanged; dropped while reconnecting.
+    pub fn send_input(&self, bytes: &[u8]) {
+        if let Some(link) = self.client.shared.current_link() {
+            link.send(
+                Priority::Input,
+                Frame::Input {
+                    channel: self.channel,
+                    data: bytes.to_vec(),
+                },
+            );
+        }
+    }
+
+    pub fn resize(&self, cols: u16, rows: u16) {
+        if let Some(slot) = self
+            .client
+            .shared
+            .attachments
+            .lock()
+            .expect("attachments")
+            .get_mut(&self.channel)
+        {
+            (slot.cols, slot.rows) = (cols, rows);
+        }
+        if let Some(link) = self.client.shared.current_link() {
+            let p = ResizeParams {
+                channel: self.channel,
+                cols,
+                rows,
+            };
+            link.send_request(Priority::Input, method::SESSION_RESIZE, p);
+        }
+    }
+
+    pub async fn detach(mut self) -> Result<(), Error> {
+        self.detached = true;
+        self.client
+            .shared
+            .attachments
+            .lock()
+            .expect("attachments")
+            .remove(&self.channel);
+        let p = DetachParams {
+            channel: Some(self.channel),
+            session: None,
+        };
+        self.client
+            .shared
+            .link()?
+            .call::<Value>(method::SESSION_DETACH, p)
+            .await
+            .map(drop)
+    }
+}
+
+impl Drop for Attachment {
+    fn drop(&mut self) {
+        if self.detached {
+            return;
+        }
+        self.client
+            .shared
+            .attachments
+            .lock()
+            .expect("attachments")
+            .remove(&self.channel);
+        if let Some(link) = self.client.shared.current_link() {
+            let p = DetachParams {
+                channel: Some(self.channel),
+                session: None,
+            };
+            link.send_request(Priority::Control, method::SESSION_DETACH, p);
+        }
+    }
+}
+
+struct Slot {
+    /// Session id (or the reference used to attach until the reply).
+    session: String,
+    cols: u16,
+    rows: u16,
+    tx: mpsc::UnboundedSender<AttachEvent>,
+    /// End of the output received so far: where a reattach resumes.
+    received: Option<u64>,
+    snapshot: Vec<u8>,
+}
+
+enum Dialer {
+    Ssh {
+        opts: ConnectOptions,
+        prompter: Prompter,
+        cache: askpass::Cache,
+        linger_declined: AtomicBool,
+    },
+    #[cfg(unix)]
+    Unix(PathBuf),
+}
+
+type Dialed = (
+    BoxRead,
+    BoxWrite,
+    Option<tokio::process::Child>,
+    Option<ConnectReport>,
+);
+
+impl Dialer {
+    async fn dial(&self) -> Result<Dialed, Error> {
+        match self {
+            #[cfg(unix)]
+            Dialer::Unix(path) => {
+                let stream = tokio::net::UnixStream::connect(path).await?;
+                let (rd, wr) = stream.into_split();
+                Ok((Box::new(rd), Box::new(wr), None, None))
+            }
+            Dialer::Ssh {
+                opts,
+                prompter,
+                cache,
+                linger_declined,
+            } => {
+                let askpass = askpass::Askpass::start(prompter.clone(), cache.clone()).await?;
+                let (mut child, stderr) = ssh::spawn(opts, &askpass)?;
+                let mut wr = child.stdin.take().expect("piped stdin");
+                let mut rd = BufReader::new(child.stdout.take().expect("piped stdout"));
+                let ask_linger = || -> BoxFuture<'_, bool> {
+                    Box::pin(async move {
+                        if linger_declined.load(Ordering::Relaxed) {
+                            return false;
+                        }
+                        let text = "This host stops your programs when you log out. Keep Divider sessions \
+                                    running after logout? This runs `loginctl enable-linger` for your account. [yes/no]";
+                        let answer = prompter(Prompt {
+                            kind: PromptKind::EnableLinger,
+                            text: text.into(),
+                        })
+                        .await;
+                        let yes = answer.is_some_and(|a| {
+                            matches!(a.trim().to_lowercase().as_str(), "y" | "yes")
+                        });
+                        linger_declined.store(!yes, Ordering::Relaxed);
+                        yes
+                    })
+                };
+                let find = |platform: &str| {
+                    bootstrap::find_host_binary(opts.host_binaries.as_deref(), platform)
+                };
+                match bootstrap::converse(&mut rd, &mut wr, find, ask_linger).await {
+                    Ok(report) => Ok((Box::new(rd), Box::new(wr), Some(child), Some(report))),
+                    Err(e) => {
+                        let _ = child.start_kill();
+                        if matches!(e, Error::Disconnected | Error::Io(_)) {
+                            // Let ssh finish writing why it stopped.
+                            let _ =
+                                tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            let why = stderr.text();
+                            return Err(Error::Ssh(if why.is_empty() {
+                                "connection closed during bootstrap".into()
+                            } else {
+                                why
+                            }));
+                        }
+                        Err(e)
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct Shared {
+    dialer: Dialer,
+    state: watch::Sender<ConnectionState>,
+    closed: watch::Sender<bool>,
+    link: Mutex<Option<Arc<Link>>>,
+    attachments: Mutex<HashMap<u32, Slot>>,
+    next_channel: AtomicU32,
+    info: Mutex<Option<HelloResult>>,
+    report: Mutex<Option<ConnectReport>>,
+}
+
+impl Shared {
+    fn current_link(&self) -> Option<Arc<Link>> {
+        self.link
+            .lock()
+            .expect("link")
+            .clone()
+            .filter(|l| !l.is_dead())
+    }
+
+    fn link(&self) -> Result<Arc<Link>, Error> {
+        if *self.closed.borrow() {
+            return Err(Error::Closed);
+        }
+        self.current_link().ok_or(Error::Disconnected)
+    }
+
+    fn close(&self) {
+        self.closed.send_replace(true);
+        if let Some(link) = self.link.lock().expect("link").take() {
+            link.kill("closed");
+        }
+        self.state.send_replace(ConnectionState::Disconnected {
+            error: "closed".into(),
+        });
+    }
+
+    async fn establish(self: &Arc<Self>) -> Result<Arc<Link>, Error> {
+        let (rd, wr, child, report) = self.dialer.dial().await?;
+        let sink: Arc<dyn Sink> = self.clone();
+        let link = Link::start(rd, wr, child, Arc::downgrade(&sink));
+        let hello = HelloParams {
+            protocol: PROTOCOL_VERSION,
+            client_version: env!("CARGO_PKG_VERSION").into(),
+        };
+        let info: HelloResult = match link.call(method::HELLO, hello).await {
+            Ok(info) => info,
+            Err(Error::Disconnected) => {
+                let why = link.reason().unwrap_or_default();
+                return Err(Error::Protocol(format!(
+                    "connection lost during hello: {why}"
+                )));
+            }
+            Err(e) => {
+                link.kill("hello failed");
+                return Err(e);
+            }
+        };
+        if *self.closed.borrow() {
+            link.kill("closed");
+            return Err(Error::Closed);
+        }
+        *self.info.lock().expect("info") = Some(info);
+        *self.report.lock().expect("report") = report;
+        *self.link.lock().expect("link") = Some(link.clone());
+        self.state.send_replace(ConnectionState::Connected);
+        Ok(link)
+    }
+
+    /// Re-attaches every open attachment from where its stream stopped.
+    async fn reattach_all(&self, link: &Link) {
+        let wanted: Vec<AttachParams> = {
+            let mut slots = self.attachments.lock().expect("attachments");
+            slots
+                .iter_mut()
+                .map(|(&channel, s)| {
+                    s.snapshot.clear();
+                    AttachParams {
+                        session: s.session.clone(),
+                        channel,
+                        cols: s.cols,
+                        rows: s.rows,
+                        last_seq: s.received,
+                        visible: true,
+                    }
+                })
+                .collect()
+        };
+        for p in wanted {
+            let channel = p.channel;
+            match link.call::<AttachResult>(method::SESSION_ATTACH, p).await {
+                Ok(_) => {}
+                Err(Error::Rpc(e)) if e.code == code::NO_SUCH_SESSION => {
+                    if let Some(slot) = self
+                        .attachments
+                        .lock()
+                        .expect("attachments")
+                        .remove(&channel)
+                    {
+                        let _ = slot.tx.send(AttachEvent::Detached);
+                    }
+                }
+                Err(_) => return, // the new link died too; the supervisor retries
+            }
+        }
+    }
+}
+
+impl Sink for Shared {
+    fn frame(&self, _link: &Link, frame: Frame) -> Result<(), String> {
+        let mut slots = self.attachments.lock().expect("attachments");
+        match frame {
+            Frame::Output { channel, seq, data } => {
+                let Some(slot) = slots.get_mut(&channel) else {
+                    return Ok(());
+                };
+                let end = seq + data.len() as u64;
+                let (seq, data) = match slot.received {
+                    Some(have) if seq > have => {
+                        return Err(format!(
+                            "gap in output of channel {channel}: have {have}, got {seq}"
+                        ));
+                    }
+                    Some(have) if end <= have => return Ok(()), // duplicate
+                    Some(have) => (have, data[(have - seq) as usize..].to_vec()),
+                    None => (seq, data),
+                };
+                slot.received = Some(end);
+                let _ = slot.tx.send(AttachEvent::Output { seq, bytes: data });
+            }
+            Frame::Snapshot {
+                channel,
+                seq,
+                last,
+                data,
+            } => {
+                let Some(slot) = slots.get_mut(&channel) else {
+                    return Ok(());
+                };
+                slot.snapshot.extend_from_slice(&data);
+                if last {
+                    slot.received = Some(seq);
+                    let bytes = std::mem::take(&mut slot.snapshot);
+                    let _ = slot.tx.send(AttachEvent::Snapshot { seq, bytes });
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn notification(&self, name: &str, params: Value) {
+        let channel = params["channel"].as_u64().unwrap_or(0) as u32;
+        let mut slots = self.attachments.lock().expect("attachments");
+        let event = match name {
+            method::SESSION_RESIZED => {
+                let Ok(p) = serde_json::from_value::<ResizeParams>(params) else {
+                    return;
+                };
+                AttachEvent::Resized {
+                    cols: p.cols,
+                    rows: p.rows,
+                }
+            }
+            method::SESSION_EXITED => {
+                let Ok(p) = serde_json::from_value::<ExitedNotice>(params) else {
+                    return;
+                };
+                AttachEvent::Exited {
+                    exit_code: p.exit_code,
+                }
+            }
+            method::SESSION_DETACHED => {
+                if let Some(slot) = slots.remove(&channel) {
+                    let _ = slot.tx.send(AttachEvent::Detached);
+                }
+                return;
+            }
+            _ => return,
+        };
+        if let Some(slot) = slots.get(&channel) {
+            let _ = slot.tx.send(event);
+        }
+    }
+}
+
+/// Keeps the connection alive: on a drop, reconnects with backoff and
+/// re-attaches, until the client is closed.
+async fn supervise(shared: Arc<Shared>, mut link: Arc<Link>) {
+    let mut closed = shared.closed.subscribe();
+    loop {
+        let mut error = tokio::select! {
+            reason = link.closed() => reason,
+            _ = closed.wait_for(|c| *c) => return,
+        };
+        let mut delay = BACKOFF_START;
+        let mut attempt = 0;
+        link = loop {
+            attempt += 1;
+            shared.state.send_replace(ConnectionState::Reconnecting {
+                attempt,
+                error: error.clone(),
+            });
+            tokio::select! {
+                _ = tokio::time::sleep(delay) => {}
+                _ = closed.wait_for(|c| *c) => return,
+            }
+            match shared.establish().await {
+                Ok(l) => break l,
+                Err(Error::Closed) => return,
+                Err(e) => {
+                    error = e.to_string();
+                    delay = (delay * 2).min(BACKOFF_MAX);
+                }
+            }
+        };
+        shared.reattach_all(&link).await;
+    }
+}
