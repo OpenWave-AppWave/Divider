@@ -188,3 +188,20 @@ in `docs/decisions.md`. Each decision below: what was chosen, why, what else was
 - D5. The desktop computes the host list when the dialog opens (one `wsl.exe --list` on Windows).
 - D6. The desktop's Windows job object now allows breakaway, so a keeper started from a Divider
   PowerShell pane survives that pane (research §1 trap).
+- D7. `divider list` without a host outside a session prints the host list exactly like
+  `divider hosts` (JSON when piped), matching the spec's "`divider list` shows `wsl:Ubuntu`".
+- D8. The `~/.ssh/config` parser moved from the desktop into `divider-client` (behind `hosts()`),
+  not exported: the desktop and CLI only need the merged host list.
+- D9. At start on macOS/Linux the desktop reopens every *detached* local session, including ones
+  the CLI created; sessions attached elsewhere (another window, a terminal) are left alone.
+- D10. The transports' stderr tail decodes leniently (NULs of UTF-16 dropped, empty lines
+  skipped); for SSH this only drops blank lines from error messages.
+- D11. The local e2e suite (`tests/local.rs`) shares `Screen`/`create`/`reconnected`/
+  `next_status` with `e2e.rs` through `tests/common/mod.rs` instead of copying them.
+- D12. Not verifiable on the VPS and left to the owner (quickstart §4): real `wsl.exe` pipe
+  binary-safety and throughput, breakaway behaviour, UTF-16 stderr of a real `wsl.exe`, cold-start
+  time, Windows on ARM.
+- D13. SC-002 measured on the VPS (Linux aarch64) with the release `divider-linux-aarch64`, fresh
+  `HOME`: first `new local -d` including install, daemon start in its own scope and the session
+  180 ms; warm `list local` 56–64 ms; warm `new local -d` 70 ms. Debug builds take ~2.5 s
+  (unoptimised sha256 of a large debug binary), so the test asserts the bounds in release only.
