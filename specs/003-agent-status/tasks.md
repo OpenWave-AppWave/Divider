@@ -6,6 +6,9 @@ quickstart.md. **Tests**: required (constitution V: parsers, state machines, con
 Format: `- [ ] T### [P?] [US?] description — file`. `[P]` = no dependency on an unfinished task
 and a different file.
 
+**Status (2026-11-30)**: T001–T030 implemented and verified (see research.md "Live runs" and the
+final report); T031 (artifacts) done after verification. Checkboxes below are left as the plan.
+
 ## Phase 1: Setup
 
 - [ ] T001 Add `memchr = "2"` and `toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] }` to `crates/divider-core/Cargo.toml`; create the

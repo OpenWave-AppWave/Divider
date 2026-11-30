@@ -146,7 +146,8 @@ pub fn workload(kind: Workload, seed: u64, lines: u64, cols: u16, rows: u16) -> 
                         out.extend_from_slice(b"\x1b[?1049l");
                     }
                 }
-                if rng.below(3) == 0 {
+                // Not from `rng`: the rest of the workload stays as before.
+                if n % 3 == 0 {
                     out.extend_from_slice(b"\x1b]7501;state=blocked:kind=question:id=job\x1b\\");
                 }
                 // Partial line, so wrapping and the cursor column vary.

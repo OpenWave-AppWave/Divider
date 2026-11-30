@@ -125,7 +125,8 @@ Inputs: `docs/research-m1.md` (OSC 7501 rev 0.4, probe/DA1, hooks, herdr manifes
   otherwise it execs the real program with the exact arguments. Hooks: UserPromptSubmit → working,
   PostToolUse → working, PreToolUse[AskUserQuestion] → blocked/question, PermissionRequest →
   blocked/permission, Notification (permission_prompt → blocked/permission, elicitation_dialog →
-  blocked/question, others ignored), Stop → done, SessionEnd → clear. Synchronous, timeout 5 s,
+  blocked/question, others ignored), Stop → done (SessionEnd is not used: the agent's exit is
+  seen through the foreground process, decision 8). Synchronous, timeout 5 s,
   output nothing (never a permission decision), always exit 0.
 - **Session identity**: `DIVIDER_SESSION=<id>` and `DIVIDER_SOCKET=<socket path>` in every
   session's environment; `divider hook claude` reads the hook JSON on stdin (≤ 1 MiB), maps it, and
@@ -194,3 +195,38 @@ Inputs: `docs/research-m1.md` (OSC 7501 rev 0.4, probe/DA1, hooks, herdr manifes
    user's file and our hooks are not active for that run (7501 still works).
 7. Status notifications are coalesced per session to one per 50 ms; intermediate states can be
    skipped, the turn counter still advances.
+8. Claude Code's `SessionEnd` hook is not used: Claude Code sends `state=clear` itself on exit
+   (observed), and the foreground-process check clears working/blocked of an agent that ends; a
+   hook `done` therefore stays visible after Claude Code exits until it is seen.
+9. A malformed `id` pair (byte outside the value set) discards the report instead of skipping the
+   pair, so it can never fall back to overwriting the root record (spec: "falling back to the root
+   record would let a malformed id overwrite it").
+10. The scanner follows the VT parser: `ESC` inside a DCS/APC payload ends the string, so a probe
+    inside tmux passthrough (`ESC P tmux; ESC ESC ] 7501;? …`) is seen and answered like the
+    emulator would see it.
+11. Live runs used `claude --permission-mode default` (a command-line flag, not the owner's
+    settings) so a permission prompt appears regardless of the owner's auto mode.
+12. A new folder opens Claude Code's trust dialog on "No, exit"; the live test moves to "Yes".
+    The dialog itself is reported as `blocked/permission` ("trust this folder") — observed.
+
+## Live runs (2026-11-30, this VPS, owner's accounts)
+
+`DIVIDER_LIVE=1 cargo test -p divider-cli --test live -- --ignored --nocapture --test-threads=1`
+(real daemon from this branch, real HOME, tiny prompt "Run the shell command touch
+divider-live.txt and then reply with only the word ok."):
+
+| Agent | Client | Observed summary transitions | Sources seen | Result |
+|---|---|---|---|---|
+| Claude Code 2.1.332 | none (daemon answers queries) | idle → working → blocked/permission ("approve Bash: touch divider-live.txt") → working → done, turn 1 | program + hook (UserPromptSubmit, PermissionRequest, PostToolUse, Stop) | pass |
+| Claude Code 2.1.332 | ghostty-vt terminal-like client (answers DA1 etc.) | same | program + hook | pass |
+| omp 19.3.0 | none | idle → working → done, turn 1 (no permission prompt: omp runs shell tools without asking) | program | pass |
+| omp 19.3.0 | terminal-like client | same | program | pass |
+
+- The program status appeared from the first frame in every run: the daemon answered Claude
+  Code's probe (`ESC]7501;?BEL ESC[c`) before DA1, with and without a client; the client never
+  saw the probe.
+- `sha256 ~/.claude/settings.json` identical before and after (SC-007); the owner's own
+  `PermissionRequest`/`Notification` hooks kept running next to ours.
+- An earlier run, before the trust-dialog fix, showed the trust dialog as program
+  `blocked/permission` and Claude Code exiting (code 1) when "No, exit" was confirmed.
+- The reduced recordings are `crates/divider-core/src/status/testdata/{claude,omp}.txt`.

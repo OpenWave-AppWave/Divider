@@ -531,3 +531,39 @@ fn status_get_returns_summary_and_records() {
     assert_eq!(detail["records"][0]["app"], "cargo");
     s.send(Cmd::Kill);
 }
+
+/// SC-006: the scanner next to the emulator on the same bytes. A
+/// measurement: run in release mode (`cargo test --release -p divider-core
+/// scanner_is_cheap -- --ignored --nocapture`); debug builds leave only the
+/// scanner unoptimised.
+#[test]
+#[ignore = "measurement: run with --release"]
+fn scanner_is_cheap_next_to_the_emulator() {
+    let mut data = Vec::new();
+    for (i, kind) in Workload::ALL.into_iter().enumerate() {
+        data.extend(crate::testkit::with_probes(&workload(kind, i as u64, 20_000, COLS, ROWS), 1));
+    }
+    let t = Instant::now();
+    let mut scanner = crate::status::scan::Scanner::default();
+    let mut events = Vec::new();
+    for chunk in data.chunks(64 * 1024) {
+        let mut c = chunk.to_vec();
+        scanner.feed(&mut c, true, &mut events);
+        events.clear();
+    }
+    let scan = t.elapsed();
+    let mut term = new_terminal(COLS, ROWS).unwrap();
+    let t = Instant::now();
+    for chunk in data.chunks(64 * 1024) {
+        term.vt_write(chunk);
+    }
+    let emulate = t.elapsed();
+    let mb = data.len() as f64 / 1e6;
+    println!(
+        "{mb:.1} MB: scanner {:.0} MB/s, emulator {:.0} MB/s, scanner/emulator {:.1} %",
+        mb / scan.as_secs_f64(),
+        mb / emulate.as_secs_f64(),
+        100.0 * scan.as_secs_f64() / emulate.as_secs_f64()
+    );
+    assert!(scan < emulate / 2, "scanner {scan:?} vs emulator {emulate:?}");
+}

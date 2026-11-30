@@ -17,7 +17,6 @@ Settings (`<bin>` = absolute path of the running `divider` binary, shell-quoted)
 | `PermissionRequest` | — | blocked / permission, "Permission to use <tool>" |
 | `Notification` | — | `permission_prompt` → blocked / permission; `elicitation_dialog` → blocked / question; others ignored |
 | `Stop` | — | done |
-| `SessionEnd` | — | clear |
 
 Each hook: `{"type": "command", "command": "<bin> hook claude", "timeout": 5}`, synchronous so
 events arrive in order. The command prints nothing and always exits 0 (it never makes a permission
