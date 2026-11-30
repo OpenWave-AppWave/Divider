@@ -23,6 +23,8 @@ research: `docs/research-m1.md` §4.
 
 ### Session 2026-11-30
 
+- Note (plan, 2026-11-30): spec 008 replaced the v0 "Pryzmat" look with "Obserwatorium" (ADR-016); "Pryzmat" in the input above means the current DESIGN.md system, the spectral edge became the catch-light and status bands became drawn marks.
+
 - Q: Are tabs free-form or per-project spaces? → A: Spaces per project (the repository of the session's working directory, created automatically, renamable), with tabs per task inside a space; the sidebar groups sessions by space with a rolled-up status.
 - Q: How does the TUI behave on small screens (phone, 80×24)? → A: Below about 100 columns the sidebar hides (opened by a key or click), splits collapse into a single pane with switching, and an inbox view (blocked and done sessions) is one key away.
 
@@ -44,7 +46,7 @@ sessions are there, still running.
 **Acceptance Scenarios**:
 
 1. **Given** the TUI is started, **When** the owner creates a session or splits a pane, **Then** a live terminal appears and accepts input immediately.
-2. **Given** several panes, **When** the owner clicks a pane or uses prefix + direction, **Then** focus moves there and only the focused pane shows the spectral top edge.
+2. **Given** several panes, **When** the owner clicks a pane or uses prefix + direction, **Then** focus moves there and only the focused pane shows the catch-light top edge.
 3. **Given** a pane, **When** the owner closes it, **Then** the session keeps running and stays in the sidebar; **When** the owner quits the TUI, **Then** all sessions keep running.
 4. **Given** full-screen programs in panes, **When** the TUI or a pane is resized, **Then** each program redraws to its new size.
 5. **Given** the TUI is started again (same or another machine), **When** it opens, **Then** it restores the previous layout of tabs and panes for that host.
@@ -53,19 +55,19 @@ sessions are there, still running.
 
 ### User Story 2 - Sidebar: who needs me (Priority: P1)
 
-The sidebar lists every session on the host with its name, agent, status band (working, blocked,
+The sidebar lists every session on the host with its name, agent, status mark (working, blocked,
 done-unseen, error, idle, per DESIGN.md) and helper tree. A goto picker filters to blocked or done
 sessions and opens one in the focused pane.
 
 **Why this priority**: Status at a glance is the reason to use Divider over tmux.
 
-**Independent Test**: With three agents running, one blocked, the blocked one is marked in amber at
+**Independent Test**: With three agents running, one blocked, the blocked one is marked with the red-light diamond at
 the top of the picker; opening it clears nothing until it is viewed; a done agent turns idle once its
 pane was focused.
 
 **Acceptance Scenarios**:
 
-1. **Given** sessions with statuses, **When** the TUI shows the sidebar, **Then** each row shows its status band and blocked rows show the agent's message on demand.
+1. **Given** sessions with statuses, **When** the TUI shows the sidebar, **Then** each row shows its status mark and blocked rows show the agent's message on demand.
 2. **Given** a status change on the host, **When** it happens, **Then** the sidebar updates within 200 ms without the owner doing anything.
 3. **Given** the goto picker, **When** the owner filters by blocked or done, **Then** only those sessions are listed and choosing one shows it in the focused pane.
 
@@ -90,11 +92,11 @@ reading docs; they succeed using only the hint bar and mouse.
 
 ---
 
-### User Story 4 - Pryzmat look in a terminal (Priority: P2)
+### User Story 4 - Obserwatorium look in a terminal (Priority: P2)
 
 The TUI follows the TUI rules of DESIGN.md: it does not paint the background (the terminal's own
-transparency or blur shows through), uses the Pryzmat palette in truecolor with a 256-colour fallback,
-rounded borders, and the spectral gradient on the focused pane's top border. Divider ships matching
+transparency or blur shows through), uses the Obserwatorium palette in truecolor with a 256-colour fallback,
+rounded borders, and the catch-light gradient on the focused pane's top border. Divider ships matching
 colour schemes for Windows Terminal, Ghostty and WezTerm.
 
 **Why this priority**: Brand and comfort; the TUI is fully usable without it.
@@ -106,7 +108,7 @@ both are readable; the shipped Windows Terminal scheme applies cleanly.
 
 1. **Given** a truecolor terminal with transparency, **When** the TUI runs, **Then** the terminal background shows through behind chrome and panes.
 2. **Given** a 256-colour terminal, **When** the TUI runs, **Then** colours map to the nearest palette entries and status remains distinguishable.
-3. **Given** the shipped themes, **When** applied to Windows Terminal, Ghostty or WezTerm, **Then** they match the Pryzmat palette.
+3. **Given** the shipped themes, **When** applied to Windows Terminal, Ghostty or WezTerm, **Then** they match the Obserwatorium palette.
 
 ---
 
@@ -145,11 +147,11 @@ into Notepad.
 - **FR-002**: The TUI MUST organise sessions into spaces per project (derived from the repository of the session's working directory, created automatically, renamable) with tabs per task inside each space, and show live terminal panes in those tabs and splits, with create, split, focus, zoom, resize, close (detach) and quit; sessions keep running after close and quit.
 - **FR-003**: Panes MUST render with the same terminal engine as the daemon and desktop, honour the program's keyboard and mouse modes, and pass the prefix key through when pressed twice.
 - **FR-004**: Only visible panes MUST stream full output; others receive status only.
-- **FR-005**: The sidebar MUST list all sessions grouped by space (with each space's rolled-up status), each with name, agent, status band, unseen-done marker and helper tree, updating live; a goto picker and an inbox view MUST filter by status (blocked, done) and open a session in the focused pane; below ~100 columns the sidebar hides and splits collapse to one switchable pane.
+- **FR-005**: The sidebar MUST list all sessions grouped by space (with each space's rolled-up status), each with name, agent, status mark, unseen-done marker and helper tree, updating live; a goto picker and an inbox view MUST filter by status (blocked, done) and open a session in the focused pane; below ~100 columns the sidebar hides and splits collapse to one switchable pane.
 - **FR-006**: Focusing a session in a visible TUI pane MUST count as viewing it (spec 003 done → idle).
 - **FR-007**: The TUI MUST be fully usable with the mouse and with the keyboard; a hint bar MUST always show the prefix, the current mode's main actions and how to quit; `?` MUST show the full key map; the prefix MUST be configurable (default Ctrl+B).
-- **FR-008**: The TUI MUST follow DESIGN.md's TUI rules: no painted background, Pryzmat truecolor with 256-colour fallback, rounded borders, spectral edge on the focused pane only.
-- **FR-009**: Divider MUST ship Pryzmat colour schemes for Windows Terminal, Ghostty and WezTerm.
+- **FR-008**: The TUI MUST follow DESIGN.md's TUI rules: no painted background, Obserwatorium truecolor with 256-colour fallback, rounded borders, catch-light edge on the focused pane only.
+- **FR-009**: Divider MUST ship Obserwatorium colour schemes for Windows Terminal, Ghostty and WezTerm.
 - **FR-010**: Layout (spaces, tabs, splits, which session in which pane) MUST be saved per host and restored on the next start, from any machine.
 - **FR-011**: Scrollback MUST be browsable per pane; selections MUST be copyable to the local clipboard, including over SSH.
 
