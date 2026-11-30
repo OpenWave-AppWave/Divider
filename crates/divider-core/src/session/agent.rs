@@ -556,9 +556,11 @@ impl Owner {
             });
             return;
         }
-        // Reports go when no request is queued and the parent agent can read.
+        // Reports go when no request is queued and the parent agent can read; never once its
+        // process has left the foreground (a done record outlives it, the shell must not get text).
         let status = self.tracker.status();
         let can_read = status.agent.is_some()
+            && !self.tracker.agent_gone()
             && !matches!(status.state, AgentState::Working | AgentState::Blocked);
         if self.agent.reports.is_empty()
             || self.exit.is_some()

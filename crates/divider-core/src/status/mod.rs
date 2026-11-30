@@ -86,6 +86,9 @@ pub struct Tracker {
     focused: bool,
     /// Known agent of the foreground process.
     process_agent: Option<String>,
+    /// The foreground agent process ended and nothing reported since: done/error records stay
+    /// visible, but nobody is left to read input (no helper reports may be typed).
+    agent_left: bool,
     /// Known agent of the session's command (fallback).
     command_agent: Option<String>,
     pending: SessionStatus,
@@ -120,6 +123,7 @@ impl Tracker {
         self.records.apply(report, tick, now_ms);
         self.program_tick = tick;
         self.reported = true;
+        self.agent_left = false;
         self.screen = None;
         self.recompute();
     }
@@ -145,6 +149,7 @@ impl Tracker {
             ReportState::Error => AgentState::Error,
         };
         let tick = self.next_tick();
+        self.agent_left = false;
         self.hook = Some(Simple {
             state,
             kind: kind.filter(|_| state == AgentState::Blocked),
@@ -213,6 +218,7 @@ impl Tracker {
             self.reported = false;
             self.screen = None;
         }
+        self.agent_left = self.process_agent.is_some() && agent.is_none();
         self.process_agent = agent;
         self.recompute();
     }
@@ -223,6 +229,11 @@ impl Tracker {
             self.focused = focused;
             self.recompute();
         }
+    }
+
+    /// Whether the agent's process has left the foreground (and nothing reported since).
+    pub fn agent_gone(&self) -> bool {
+        self.agent_left
     }
 
     /// The agent whose screen rules apply now, if inference may run.

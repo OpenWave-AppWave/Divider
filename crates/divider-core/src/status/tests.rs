@@ -148,6 +148,25 @@ fn the_agent_process_ending_clears_working() {
 }
 
 #[test]
+fn a_done_agent_whose_process_left_cannot_read_reports() {
+    let mut t = t();
+    t.set_process_agent(Some("claude".into()));
+    hook(&mut t, R::Working);
+    hook(&mut t, R::Done);
+    assert!(!t.agent_gone());
+    t.set_process_agent(None);
+    assert_eq!(state(&mut t).0, S::Done, "done outlives the process");
+    assert!(t.agent_gone(), "but nobody is left to read input");
+    rep(&mut t, "state=idle");
+    assert!(
+        !t.agent_gone(),
+        "a new report means an agent is there again"
+    );
+    t.set_process_agent(Some("claude".into()));
+    assert!(!t.agent_gone());
+}
+
+#[test]
 fn done_becomes_idle_once_seen() {
     let mut t = t();
     rep(&mut t, "state=working");

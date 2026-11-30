@@ -214,3 +214,19 @@ addresses, `DIVIDER_SOCKET`).
 7. `read` and foreground `run` print the program's text even when piped (FR-011's JSON rule applies
    to structured results; here the text is the result, and agents read plain text far better than
    an escaped JSON string); `read --json` gives the JSON object.
+
+## Live delegation trial (integrator, 2026-11-30)
+
+SC-001 trial 1/1 passed: inside a local Divider session, `claude -p` (allowed tools: `divider`, `dv`)
+read only `divider --skill`, started omp as a helper with the question, waited, read the answer and
+printed `SECOND OPINION: Yes. 2^61 − 1 … ninth Mersenne prime …`. Only one trial was run to spare
+the owner's subscription; the remaining four trials of SC-001 are left for the owner's normal use.
+
+Defect found and fixed in the same session: after `claude -p` exited, the helper's exit report was
+typed into the parent session's shell, because the parent's `done` record outlives the agent process
+and still named an agent. The tracker now remembers that the foreground agent process left
+(`Tracker::agent_gone`, cleared by any new report or hook), and reports are only typed while an
+agent is actually there (`status::tests::a_done_agent_whose_process_left_cannot_read_reports`).
+
+Observed UX inconsistency (not changed): older commands take the host positionally
+(`divider list local`), the new verbs take `--host local` (`divider wait --host local trial1`).
