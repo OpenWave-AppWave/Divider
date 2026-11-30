@@ -28,7 +28,7 @@ gets `divider status [session] [--follow] [--json]`. All protocol changes are ad
 
 **Primary Dependencies**: existing `ghostty-vt =0.9.0` (screen text for rules), `portable-pty 0.9`
 (foreground process group via `tcgetpgrp`), `tokio`, `serde`, `serde_json`, `libc`; new: `memchr 2`
-(already in the tree through `serde_json`, used directly by the scanner) and `toml 0.8`
+(already in the tree through `serde_json`, used directly by the scanner) and `toml 1` (no default features: `std`, `parse`, `serde`; already locked for the desktop build)
 (screen-rule and settings files, ADR-007's config format). No OSC 7501 crate (research R2), no regex
 (rules use case-insensitive substring matchers, R6), own 25-line base64 decoder (R2).
 
