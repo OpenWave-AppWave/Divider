@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+# Vendored, locally patched third-party crates are not workspace members (see vendor/README.md).
+exclude = ["vendor"]
 
 [workspace.package]
 edition = "2024"
@@ -18,3 +20,8 @@ debug = false
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+# GPUI's Windows backend with two local patches (runtime shader compilation for Linux→Windows
+# cross builds, Windows 11 Acrylic backdrop). Version kept at =0.3.14, as gpui-kit 0.11 pins it.
+[patch.crates-io]
+gpui-pre-windows = { path = "vendor/gpui-pre-windows" }

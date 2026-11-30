@@ -1,0 +1,4 @@
+# Windows binaries must run on a clean Windows 11 without the VC++ redistributable (spec 001
+# FR-013): link the C runtime statically.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

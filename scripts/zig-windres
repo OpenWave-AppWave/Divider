@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# A GNU-windres-compatible front end over `zig rc`, for cross builds from Linux.
+#
+# gpui-pre's build script embeds the Windows application manifest with the
+# `embed-resource` crate, which on non-Windows hosts needs llvm-rc plus a C
+# preprocessor for the target (clang-cl). This VPS has neither; Zig is already
+# required by ghostty-vt-sys, and `zig rc` is a drop-in rc.exe. embed-resource
+# picks this script up through `RC_x86_64_pc_windows_msvc` (scripts/build-windows.sh)
+# and, seeing "GNU windres", calls it as:
+#   --input F --output O --include-dir D --output-format=coff [-I D]... [-D M]...
+# The output is a .res file; lld-link identifies it by content.
+set -euo pipefail
+case "${1:-}" in
+  -V|--version) echo "GNU windres (zig rc wrapper)"; exit 0 ;;
+esac
+input="" output="" args=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --input) input="$2"; shift 2 ;;
+    --output) output="$2"; shift 2 ;;
+    --include-dir|-I) args+=(/i "$2"); shift 2 ;;
+    -D) args+=(/d "$2"); shift 2 ;;
+    --output-format=*) shift ;;
+    *) echo "zig-windres: unsupported argument: $1" >&2; exit 2 ;;
+  esac
+done
+[ -n "$input" ] && [ -n "$output" ] || { echo "zig-windres: --input and --output are required" >&2; exit 2; }
+exec "${ZIG:-zig}" rc /c 65001 "${args[@]}" /fo "$output" -- "$input"

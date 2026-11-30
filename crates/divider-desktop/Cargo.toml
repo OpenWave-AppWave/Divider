@@ -1,0 +1,58 @@
+[package]
+name = "divider-desktop"
+description = "Divider desktop client (GPUI): terminal view spike, benchmark mode."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[features]
+default = ["gui"]
+# The GPUI application. Without it the crate builds only its platform-independent logic
+# (terminal engine, replay, palette, workloads, benchmark report), which is what the Linux
+# build host tests: GPUI's Linux backend needs system libraries the host does not have.
+gui = ["dep:gpui-kit", "dep:image", "dep:portable-pty", "dep:libc"]
+
+[[bin]]
+name = "divider-desktop"
+path = "src/main.rs"
+required-features = ["gui"]
+
+[[bin]]
+name = "divider-workloads"
+path = "src/bin/divider-workloads.rs"
+
+[dependencies]
+# Pinned engine shared with spec 002; the published version is `0.9.0+ghostty-vt.1.0.1`
+# (build metadata is ignored by version requirements).
+ghostty-vt = { version = "=0.9.0", features = ["png"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+smol = "2"
+
+# `profiler` exposes GPUI's per-frame draw/present timings to the benchmark mode.
+gpui-kit = { version = "=0.11.0", features = ["profiler"], optional = true }
+# The pixel buffer GPUI draws Kitty graphics images from (GPUI uses 0.25).
+image = { version = "0.25", default-features = false, optional = true }
+portable-pty = { version = "0.9", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { version = "0.2", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_JobObjects",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[lib]
+# Doc examples in the ported terminal module assume the GUI; tests live in modules.
+doctest = false
