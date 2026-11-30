@@ -3,7 +3,12 @@
 # release artifacts go to artifacts/ (gitignored).
 # The target dir is shared by all checkouts that source this file; path crates get the same
 # artifact names in each, so never build two checkouts at the same time.
-DIVIDER_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/.." && pwd)"
+# Worktrees (e.g. .dev/worktrees/NNN) resolve to the main checkout so they share one .dev/.
+_here="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/.." && pwd)"
+_common="$(git -C "$_here" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)"
+DIVIDER_ROOT="${_common:+$(dirname "$_common")}"
+DIVIDER_ROOT="${DIVIDER_ROOT:-$_here}"
+unset _here _common
 export CARGO_TARGET_DIR="$DIVIDER_ROOT/.dev/target"
 export CARGO_HOME="$DIVIDER_ROOT/.dev/cargo-home"
 export XWIN_CACHE_DIR="$DIVIDER_ROOT/.dev/cache/xwin"
