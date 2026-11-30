@@ -210,6 +210,10 @@ async fn concurrent_trial(sshd: &mut Sshd, n: usize) {
     let pid = a.info().pid;
     assert!(b.info().pid == pid && c.info().pid == pid, "one daemon");
     assert_eq!(daemon_pids(&home.dir), vec![pid as i32]);
+    // Free the disk now (each home holds a copy of the binary).
+    drop((a, b, c));
+    kill_tree(pid as i32);
+    let _ = std::fs::remove_dir_all(home.dir.join(".divider"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -347,7 +351,10 @@ async fn reattach_through_ssh(cycles: usize, seed: u64) {
         &state(&reference),
         "reattached client vs reference",
     );
-    assert!(screen.snapshots >= 1 + cycles / 4);
+    assert!(
+        screen.snapshots > cycles / 4,
+        "one snapshot per fresh attachment"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -559,16 +566,15 @@ fn cli(sshd: &Sshd, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
-/// Runs `divider attach` in a PTY and returns (writer, output buffer, child).
+type PtyChild = Box<dyn portable_pty::Child + Send + Sync>;
+type Captured = Arc<Mutex<Vec<u8>>>;
+
+/// Runs `divider attach` in a PTY and returns (keyboard, captured output, child).
 fn attach_in_pty(
     sshd: &Sshd,
     alias: &str,
     session: &str,
-) -> (
-    Box<dyn Write + Send>,
-    Arc<Mutex<Vec<u8>>>,
-    Box<dyn portable_pty::Child + Send + Sync>,
-) {
+) -> (Box<dyn Write + Send>, Captured, PtyChild) {
     use portable_pty::{CommandBuilder, PtySize, native_pty_system};
     let pty = native_pty_system()
         .openpty(PtySize {
@@ -604,7 +610,7 @@ fn attach_in_pty(
     (writer, out, child)
 }
 
-fn wait_output(out: &Arc<Mutex<Vec<u8>>>, needle: &str) {
+fn wait_output(out: &Captured, needle: &str) {
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         if String::from_utf8_lossy(&out.lock().unwrap()).contains(needle) {
@@ -619,7 +625,7 @@ fn wait_output(out: &Arc<Mutex<Vec<u8>>>, needle: &str) {
     }
 }
 
-fn wait_child(child: &mut Box<dyn portable_pty::Child + Send + Sync>) -> bool {
+fn wait_child(child: &mut PtyChild) -> bool {
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         if let Some(status) = child.try_wait().unwrap() {

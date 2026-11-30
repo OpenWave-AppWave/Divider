@@ -266,3 +266,37 @@ Format per item: Decision / Rationale / Alternatives considered.
 12. **Session names** are 1–64 characters, no control characters, not a number (numbers address ids).
 13. **Manifest pin** keeps `ghostty-vt = "=0.9.0+ghostty-vt.1.0.1"` exactly as agreed with spec 001;
     cargo warns that the build metadata is ignored.
+
+# Implementation results (/speckit-implement, 2026-11-30)
+
+Measured on the dev VPS (aarch64, 16 cores, shared load), debug builds, through the throwaway sshd
+on localhost (`crates/divider-cli/tests/e2e.rs`, `--nocapture` prints the numbers):
+
+| Check | Result |
+|---|---|
+| SC-001 reattach exactness | 102 kill-ssh/re-attach cycles over three workload shapes through ssh (`reattach_is_exact_through_ssh_100_cycles`), plus 300 session-level cycles and 900 emulator-level cuts: all equal to the reference, no gap, no duplicate. |
+| SC-009 concurrent first connects | 20 of 20 trials (3 clients each): one installation, one daemon. |
+| SC-006 stalled client | 64 MB flood: 437 ms with no client, 465 ms with a client that never reads (+6 %); the stalled client receives ≤ 512 KiB, then catches up by snapshot. |
+| FR-009 / SC-008 memory | Daemon RSS 5 MiB idle, 33.5 MiB after two sessions each flooded with 64 MB (≤ 32 MiB per session). |
+| SC-004 connect | 2.3 s with the binary installed, 2.6 s with a 29 MB install, in debug builds where hashing the unoptimised host binary dominates; the < 2 s assertion runs only in release builds. |
+| FR-012 dead link | Paused-clock test: a silent peer is declared dead after 25–30 s (5 × 5 s pings). |
+| Keep-alive offer | With a fake `loginctl` reporting `KillUserProcesses=yes`: asked once; `yes` runs `loginctl enable-linger <user>`, `no` changes nothing. |
+| Prompts | Host-key confirmation and key passphrase asked once each; a reconnect asks nothing; a refused host key aborts before the bootstrap. |
+
+Found and fixed during implementation: `std::io::copy` between the daemon socket and the proxy's
+stdout held daemon output back (the zero-copy path); the proxy uses a plain read/write loop.
+`loginctl show-user -p Linger` replaced the linger file check in the script (it is also what a
+test can fake).
+
+## Open risks
+
+1. **Windows client untested on Windows**: `divider.exe` passes `cargo xwin clippy -D warnings`; the
+   console VT input mode, `ssh.exe` binary-safe pipes and askpass through Win32-OpenSSH need the
+   owner's run (quickstart.md section 3).
+2. **x86_64 Linux suite not run**: no qemu-user and no x86_64 machine on the VPS; the static x86_64
+   binary is built but only exercised by the owner (quickstart.md section 4) or CI.
+3. **macOS host**: see quickstart.md "macOS build".
+4. **Real logout on a `KillUserProcesses=yes` host** was simulated (fake `loginctl`); the
+   `systemd-run --user --scope` path runs only with PAM sessions (not in the test sshd).
+5. **Session environment** inherits the first SSH login's variables (e.g. a stale `SSH_AUTH_SOCK`).
+6. **Debug-build hashing** makes connects slow in development only (see SC-004 row).
