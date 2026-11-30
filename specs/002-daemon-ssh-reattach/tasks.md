@@ -40,10 +40,10 @@ finishes correctly; two simultaneous first connects start one daemon.
 - [X] T011 [US1] Daemon server: connections, send queue, JSON-RPC dispatch, hello with protocol check and lost/other daemons in `crates/divider-core/src/server.rs` (data-model.md Daemon.lost_sessions, Daemon.other_daemons)
 - [X] T012 [US1] Detach (double fork, setsid, SIGHUP ignored, log), `flock`, pid, socket bind in `crates/divider-core/src/daemon.rs` with lock tests (data-model.md Daemon.instance)
 - [X] T013 [US1] Stdio proxy: connect or start the daemon (systemd-run scope when lingering), `DIVIDER1 PROXY` marker, unbuffered copy in `crates/divider-core/src/proxy.rs`
-- [ ] T014 [US1] Client link: framed I/O over any byte stream, request map, channel routing, ping (5 s / 5 s / 5) in `crates/divider-client/src/link.rs`, with a paused-clock test that 5 missed pongs close the link (FR-012)
-- [ ] T015 [US1] `Client` with supervisor: connect, reconnect with backoff, re-attach from last position, `ConnectionState` in `crates/divider-client/src/lib.rs` (contracts/client-api.md)
-- [ ] T016 [US1] Throwaway sshd harness (config, host key, authorized_keys with per-test HOME, ssh_config) in `crates/divider-cli/tests/sshd/mod.rs`
-- [ ] T017 [US1] E2E: kill `ssh` while a program runs → it keeps running and the client reconnects; concurrent first connects → one install, one daemon; daemon killed with `SIGKILL` → next connect reports the lost sessions (spec edge case: host reboot), in `crates/divider-cli/tests/e2e.rs`
+- [X] T014 [US1] Client link: framed I/O over any byte stream, request map, channel routing, ping (5 s / 5 s / 5) in `crates/divider-client/src/link.rs`, with a paused-clock test that 5 missed pongs close the link (FR-012)
+- [X] T015 [US1] `Client` with supervisor: connect, reconnect with backoff, re-attach from last position, `ConnectionState` in `crates/divider-client/src/lib.rs` (contracts/client-api.md)
+- [X] T016 [US1] Throwaway sshd harness (config, host key, authorized_keys with per-test HOME, ssh_config) in `crates/divider-cli/tests/sshd/mod.rs`
+- [X] T017 [US1] E2E: kill `ssh` while a program runs → it keeps running and the client reconnects; concurrent first connects → one install, one daemon; daemon killed with `SIGKILL` → next connect reports the lost sessions (spec edge case: host reboot), in `crates/divider-cli/tests/e2e.rs`
 
 **Checkpoint**: MVP — sessions survive disconnects.
 
@@ -56,8 +56,8 @@ a reference emulator, 100 times.
 
 - [X] T018 [US2] Attach with replay-or-snapshot, credit window and lagged catch-up, size policy and resize notices in `crates/divider-core/src/session.rs` (data-model.md Attachment.sent, Attachment.acked, Attachment.size, Attachment.visible)
 - [X] T019 [US2] Session tests: query answering while detached, exited session, size policy, stalled client, reattach exactness (fast + long), kill, in `crates/divider-core/src/session/tests.rs`
-- [ ] T020 [US2] Client attach: snapshot reassembly, contiguity check (gap → reconnect, overlap trimmed), acks every 64 KiB, `AttachEvent` stream in `crates/divider-client/src/link.rs` and `crates/divider-client/src/lib.rs` (data-model.md Attachment.last_seq)
-- [ ] T021 [US2] E2E reattach exactness through sshd with killed connections at random points (fast subset + `--ignored` 100 cycles) stalled client (program not slowed, catch-up by snapshot), daemon RSS ≤ idle + 32 MiB per flooded session (FR-009, SC-006, SC-008), reattach < 1 s and connect < 2 s on localhost (SC-003, SC-004) in `crates/divider-cli/tests/e2e.rs`
+- [X] T020 [US2] Client attach: snapshot reassembly, contiguity check (gap → reconnect, overlap trimmed), acks every 64 KiB, `AttachEvent` stream in `crates/divider-client/src/link.rs` and `crates/divider-client/src/lib.rs` (data-model.md Attachment.last_seq)
+- [X] T021 [US2] E2E reattach exactness through sshd with killed connections at random points (fast subset + `--ignored` 100 cycles) stalled client (program not slowed, catch-up by snapshot), daemon RSS ≤ idle + 32 MiB per flooded session (FR-009, SC-006, SC-008), reattach < 1 s and connect < 2 s on localhost (SC-003, SC-004) in `crates/divider-cli/tests/e2e.rs`
 
 ## Phase 5: User Story 3 — Zero-install first connect (P2)
 
@@ -65,10 +65,10 @@ a reference emulator, 100 times.
 
 **Independent test**: empty home → one connect → one installed version.
 
-- [ ] T022 [US3] Bootstrap script (`HELLO`, install with temp file, sha256, atomic rename, linger question, `exec proxy`) in `crates/divider-client/src/bootstrap.sh` (contracts/bootstrap.md; data-model.md Host.platform, Host.kill_user_processes, Host.linger)
-- [ ] T023 [US3] Bootstrap driver: platform mapping, host binary lookup, sha256, lockstep conversation, linger prompt in `crates/divider-client/src/bootstrap.rs` with parser tests
-- [ ] T024 [US3] Spawn `ssh` (args, env, Windows `CREATE_NO_WINDOW`, stderr tail) in `crates/divider-client/src/ssh.rs`
-- [ ] T025 [US3] E2E: fresh install, no re-transfer, interrupted transfer recovers, keep-alive question asked and respected with a fake `loginctl` on the test PATH (FR-005), unsupported platform message, in `crates/divider-cli/tests/e2e.rs`
+- [X] T022 [US3] Bootstrap script (`HELLO`, install with temp file, sha256, atomic rename, linger question, `exec proxy`) in `crates/divider-client/src/bootstrap.sh` (contracts/bootstrap.md; data-model.md Host.platform, Host.kill_user_processes, Host.linger)
+- [X] T023 [US3] Bootstrap driver: platform mapping, host binary lookup, sha256, lockstep conversation, linger prompt in `crates/divider-client/src/bootstrap.rs` with parser tests
+- [X] T024 [US3] Spawn `ssh` (args, env, Windows `CREATE_NO_WINDOW`, stderr tail) in `crates/divider-client/src/ssh.rs`
+- [X] T025 [US3] E2E: fresh install, no re-transfer, interrupted transfer recovers, keep-alive question asked and respected with a fake `loginctl` on the test PATH (FR-005), unsupported platform message, in `crates/divider-cli/tests/e2e.rs`
 
 ## Phase 6: User Story 4 — Authentication without friction (P2)
 
@@ -76,8 +76,8 @@ a reference emulator, 100 times.
 
 **Independent test**: password-only account, reconnect without a second prompt.
 
-- [ ] T026 [US4] Askpass server (loopback TCP + token, classification, in-memory password cache with wrong-password eviction) and helper (`askpass_main`) in `crates/divider-client/src/askpass.rs` with tests
-- [ ] T027 [US4] E2E: askpass helper round trip through a real `ssh` prompt (passphrase-protected key) in `crates/divider-cli/tests/e2e.rs`
+- [X] T026 [US4] Askpass server (loopback TCP + token, classification, in-memory password cache with wrong-password eviction) and helper (`askpass_main`) in `crates/divider-client/src/askpass.rs` with tests
+- [X] T027 [US4] E2E: askpass helper round trip through a real `ssh` prompt (passphrase-protected key) in `crates/divider-cli/tests/e2e.rs`
 
 ## Phase 7: User Story 5 — Session management (P3)
 
@@ -85,10 +85,10 @@ a reference emulator, 100 times.
 
 **Independent test**: create three, list, kill one, detach another, list again.
 
-- [ ] T028 [US5] CLI commands and output in `crates/divider-cli/src/main.rs`
-- [ ] T029 [US5] Detach key filter (`Ctrl+\` once detaches, twice sends one) in `crates/divider-cli/src/detach.rs` with tests
-- [ ] T030 [US5] Local terminal: raw mode, Windows VT input, size polling, prompts while attached in `crates/divider-cli/src/term.rs` and attach loop in `crates/divider-cli/src/attach.rs`
-- [ ] T031 [US5] E2E: CLI list/new/rename/kill/detach and the detach key through a PTY in `crates/divider-cli/tests/e2e.rs`
+- [X] T028 [US5] CLI commands and output in `crates/divider-cli/src/main.rs`
+- [X] T029 [US5] Detach key filter (`Ctrl+\` once detaches, twice sends one) in `crates/divider-cli/src/detach.rs` with tests
+- [X] T030 [US5] Local terminal: raw mode, Windows VT input, size polling, prompts while attached in `crates/divider-cli/src/term.rs` and attach loop in `crates/divider-cli/src/attach.rs`
+- [X] T031 [US5] E2E: CLI list/new/rename/kill/detach and the detach key through a PTY in `crates/divider-cli/tests/e2e.rs`
 
 ## Phase 8: Polish & cross-cutting
 

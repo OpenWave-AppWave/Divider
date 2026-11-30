@@ -4,7 +4,7 @@
 //! The proxy keeps no state: when SSH dies only the proxy exits.
 
 use std::fs::File;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::mem::ManuallyDrop;
 use std::os::fd::FromRawFd;
 use std::os::unix::net::UnixStream;
@@ -33,12 +33,28 @@ pub fn run_stdio() -> ! {
     }
     let mut from_daemon = stream.try_clone().unwrap_or_else(|_| std::process::exit(1));
     std::thread::spawn(move || {
-        let _ = io::copy(&mut from_daemon, &mut *stdout);
+        pump(&mut from_daemon, &mut *stdout);
         std::process::exit(0);
     });
     let mut to_daemon = stream;
-    let _ = io::copy(&mut *raw_fd(0), &mut to_daemon);
+    pump(&mut *raw_fd(0), &mut to_daemon);
     std::process::exit(0);
+}
+
+/// Copies until EOF or an error. Plain read/write: `io::copy` may pick a
+/// zero-copy path (splice) that holds data back on these fds.
+fn pump(from: &mut impl Read, to: &mut impl Write) {
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        match from.read(&mut buf) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => {
+                if to.write_all(&buf[..n]).is_err() {
+                    return;
+                }
+            }
+        }
+    }
 }
 
 /// Unbuffered stdin/stdout: `std::io::Stdout` is line-buffered, which would

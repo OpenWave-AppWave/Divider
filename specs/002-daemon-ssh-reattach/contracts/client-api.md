@@ -37,6 +37,7 @@ impl Client {
     pub async fn connect(opts: ConnectOptions, prompter: Prompter) -> Result<Client, Error>;
     #[cfg(unix)] pub async fn connect_unix(socket: &Path) -> Result<Client, Error>; // on-host / tests
     pub fn info(&self) -> HelloResult;                      // daemon of the current connection
+    pub fn connect_report(&self) -> Option<ConnectReport>;  // platform, install id, transferred, keep-alive
     pub fn state(&self) -> watch::Receiver<ConnectionState>;
     pub async fn close(&self);                              // stop reconnecting, end ssh
 }

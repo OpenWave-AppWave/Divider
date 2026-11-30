@@ -1,0 +1,27 @@
+[package]
+name = "divider-cli"
+description = "The `divider` binary: command-line client, daemon and stdio proxy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "divider"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+crossterm = "0.29"
+divider-client = { path = "../divider-client" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
+
+[target.'cfg(unix)'.dependencies]
+divider-core = { path = "../divider-core" }
+
+[target.'cfg(windows)'.dependencies]
+crossterm_winapi = "0.9"
+
+[target.'cfg(unix)'.dev-dependencies]
+divider-core = { path = "../divider-core", features = ["testkit"] }
+ghostty-vt = "=0.9.0+ghostty-vt.1.0.1"
+portable-pty = "0.9"
