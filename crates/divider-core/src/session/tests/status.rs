@@ -581,7 +581,11 @@ fn scanner_is_cheap_next_to_the_emulator() {
         mb / emulate.as_secs_f64(),
         100.0 * scan.as_secs_f64() / emulate.as_secs_f64()
     );
-    // SC-006: under 5 % of the emulator's time.
+    // SC-006: under 5 % of the emulator's time. Only meaningful optimised: a debug build leaves
+    // the scanner unoptimised while the emulator is a prebuilt release library.
+    if cfg!(debug_assertions) {
+        return;
+    }
     assert!(
         scan * 20 < emulate,
         "scanner {scan:?} vs emulator {emulate:?}"
