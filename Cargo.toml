@@ -8,6 +8,13 @@ license = "Apache-2.0"
 repository = "local"
 version = "0.0.1"
 
+# Small target dirs: the dev VPS has little disk; line tables keep backtraces usable.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 [profile.release]
 lto = "thin"
 codegen-units = 1
