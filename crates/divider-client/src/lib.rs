@@ -1,13 +1,17 @@
-//! Divider client runtime: connect to a host over the system `ssh`
-//! (bootstrapping the daemon), manage sessions, and attach with automatic
-//! reconnect and exact resume. API contract:
-//! `specs/002-daemon-ssh-reattach/contracts/client-api.md`.
+//! Divider client runtime: connect to a host — over the system `ssh`, on
+//! this computer, or in a WSL distro — bootstrapping the daemon, manage
+//! sessions, and attach with automatic reconnect and exact resume. API
+//! contracts: `specs/002-daemon-ssh-reattach/contracts/client-api.md`,
+//! `specs/006-local-host/contracts/client-api.md`.
 
 mod askpass;
 pub mod bootstrap;
 mod error;
+mod hosts;
 mod link;
+mod local;
 mod ssh;
+mod wsl;
 
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -33,7 +37,9 @@ pub use divider_proto::rpc::{
     SessionStatus, StatusDetail, StatusRecord, StatusSource,
 };
 pub use error::Error;
+pub use hosts::{HostAddress, HostEntry, hosts};
 use link::{BoxRead, BoxWrite, Link, Sink};
+pub use wsl::wsl_distros;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// Answers a prompt; `None` cancels.
@@ -46,7 +52,8 @@ const BACKOFF_MAX: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone)]
 pub struct ConnectOptions {
-    /// SSH config name or `user@host`.
+    /// Host address: `local`, `wsl:<name>`, an SSH config name or
+    /// `user@host` (`ssh:<name>` forces SSH); see [`HostAddress`].
     pub host: String,
     pub ssh_program: PathBuf,
     /// Extra `ssh` arguments placed before the host, e.g. `["-F", "cfg"]`.
@@ -150,9 +157,23 @@ impl Drop for CloseOnDrop {
 }
 
 impl Client {
-    /// Connects over `ssh`, installing the daemon if needed.
-    pub async fn connect(opts: ConnectOptions, prompter: Prompter) -> Result<Client, Error> {
-        Self::start(Dialer::Ssh {
+    /// Connects to the host `opts.host` names ([`HostAddress`]): over `ssh`,
+    /// on this computer, or in a WSL distro, installing the daemon if needed.
+    /// The prompter is only asked for SSH hosts.
+    pub async fn connect(mut opts: ConnectOptions, prompter: Prompter) -> Result<Client, Error> {
+        let transport = match HostAddress::parse(&opts.host)? {
+            HostAddress::Local => Transport::Local,
+            HostAddress::Wsl(distro) => Transport::Wsl {
+                program: wsl::program().ok_or_else(wsl::unavailable)?,
+                distro,
+            },
+            HostAddress::Ssh(host) => {
+                opts.host = host;
+                Transport::Ssh
+            }
+        };
+        Self::start(Dialer::Host {
+            transport,
             opts,
             prompter,
             cache: Default::default(),
@@ -220,10 +241,13 @@ impl Client {
     }
 
     pub async fn create_session(&self, params: CreateParams) -> Result<SessionInfo, Error> {
-        self.shared
+        let info = self
+            .shared
             .link()?
             .call(method::SESSION_CREATE, params)
-            .await
+            .await?;
+        self.shared.session_created();
+        Ok(info)
     }
 
     /// `create_session` with options (e.g. no Claude Code hook injection).
@@ -239,7 +263,9 @@ impl Client {
         ) {
             p.extend(o);
         }
-        self.shared.link()?.call(method::SESSION_CREATE, p).await
+        let info = self.shared.link()?.call(method::SESSION_CREATE, p).await?;
+        self.shared.session_created();
+        Ok(info)
     }
 
     /// Summary and records of one session's status.
@@ -558,7 +584,8 @@ struct Feed {
 }
 
 enum Dialer {
-    Ssh {
+    Host {
+        transport: Transport,
         opts: ConnectOptions,
         prompter: Prompter,
         cache: askpass::Cache,
@@ -566,6 +593,58 @@ enum Dialer {
     },
     #[cfg(unix)]
     Unix(PathBuf),
+}
+
+/// How the bootstrap's `sh -s` is reached (specs/006 contracts/transports.md).
+enum Transport {
+    Ssh,
+    Local,
+    Wsl { program: PathBuf, distro: String },
+}
+
+impl Transport {
+    /// No first bootstrap line within this time fails the connect (SSH has
+    /// its own `ConnectTimeout` and may wait for the owner's prompts).
+    fn hello_timeout(&self) -> Option<Duration> {
+        match self {
+            Transport::Ssh => None,
+            Transport::Local => Some(Duration::from_secs(30)),
+            Transport::Wsl { .. } => Some(Duration::from_secs(60)),
+        }
+    }
+
+    fn timed_out(&self) -> Error {
+        let limit = self.hello_timeout().map_or(0, |d| d.as_secs());
+        let msg = match self {
+            Transport::Wsl { distro, .. } => {
+                format!("wsl: distro {distro:?} did not start within {limit} s")
+            }
+            _ => format!("local: the shell did not answer within {limit} s"),
+        };
+        Error::Io(std::io::Error::new(std::io::ErrorKind::TimedOut, msg))
+    }
+
+    /// The error for a transport that ended during the bootstrap, from its
+    /// last stderr lines.
+    fn ended(&self, why: String) -> Error {
+        match self {
+            Transport::Ssh => Error::Ssh(if why.is_empty() {
+                "connection closed during bootstrap".into()
+            } else {
+                why
+            }),
+            Transport::Local => Error::Io(std::io::Error::other(if why.is_empty() {
+                "local: the shell ended during bootstrap".to_owned()
+            } else {
+                format!("local: {why}")
+            })),
+            Transport::Wsl { .. } => Error::Io(std::io::Error::other(if why.is_empty() {
+                "wsl: wsl.exe ended during bootstrap".to_owned()
+            } else {
+                format!("wsl: {why}")
+            })),
+        }
+    }
 }
 
 type Dialed = (
@@ -584,19 +663,34 @@ impl Dialer {
                 let (rd, wr) = stream.into_split();
                 Ok((Box::new(rd), Box::new(wr), None, None))
             }
-            Dialer::Ssh {
+            Dialer::Host {
+                transport,
                 opts,
                 prompter,
                 cache,
                 linger_declined,
             } => {
-                let askpass = askpass::Askpass::start(prompter.clone(), cache.clone()).await?;
-                let (mut child, stderr) = ssh::spawn(opts, &askpass)?;
+                // Lives until the bootstrap is done (ssh asks before it).
+                let mut _askpass = None;
+                let (mut child, stderr) = match transport {
+                    Transport::Ssh => {
+                        let askpass =
+                            askpass::Askpass::start(prompter.clone(), cache.clone()).await?;
+                        let spawned = ssh::spawn(opts, &askpass)?;
+                        _askpass = Some(askpass);
+                        spawned
+                    }
+                    Transport::Local => local::spawn()?,
+                    Transport::Wsl { program, distro } => wsl::spawn(program, distro)?,
+                };
                 let mut wr = child.stdin.take().expect("piped stdin");
                 let mut rd = BufReader::new(child.stdout.take().expect("piped stdout"));
                 let ask_linger = || -> BoxFuture<'_, bool> {
                     Box::pin(async move {
-                        if linger_declined.load(Ordering::Relaxed) {
+                        // Local and WSL sessions end with the login or the distro by design.
+                        if !matches!(transport, Transport::Ssh)
+                            || linger_declined.load(Ordering::Relaxed)
+                        {
                             return false;
                         }
                         let text = "This host stops your programs when you log out. Keep Divider sessions \
@@ -616,21 +710,34 @@ impl Dialer {
                 let find = |platform: &str| {
                     bootstrap::find_host_binary(opts.host_binaries.as_deref(), platform)
                 };
-                match bootstrap::converse(&mut rd, &mut wr, find, ask_linger).await {
-                    Ok(report) => Ok((Box::new(rd), Box::new(wr), Some(child), Some(report))),
+                let copy = matches!(transport, Transport::Wsl { .. });
+                let talk = bootstrap::converse(
+                    &mut rd,
+                    &mut wr,
+                    find,
+                    ask_linger,
+                    copy,
+                    transport.hello_timeout(),
+                );
+                match talk.await {
+                    Ok(report) => {
+                        if let Transport::Wsl { program, distro } = transport {
+                            wsl::start_keeper(program, distro, &report.install_id);
+                        }
+                        Ok((Box::new(rd), Box::new(wr), Some(child), Some(report)))
+                    }
+                    Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::TimedOut => {
+                        let _ = child.start_kill();
+                        Err(transport.timed_out())
+                    }
                     Err(e) => {
                         let _ = child.start_kill();
                         if matches!(e, Error::Disconnected | Error::Io(_)) {
-                            // Let ssh finish writing why it stopped.
+                            // Let the transport finish writing why it stopped.
                             let _ =
                                 tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
                             tokio::time::sleep(Duration::from_millis(50)).await;
-                            let why = stderr.text();
-                            return Err(Error::Ssh(if why.is_empty() {
-                                "connection closed during bootstrap".into()
-                            } else {
-                                why
-                            }));
+                            return Err(transport.ended(stderr.text()));
                         }
                         Err(e)
                     }
@@ -677,6 +784,18 @@ impl Shared {
         self.state.send_replace(ConnectionState::Disconnected {
             error: "closed".into(),
         });
+    }
+
+    /// A session was created: a WSL distro's keeper must be running.
+    fn session_created(&self) {
+        if let Dialer::Host {
+            transport: Transport::Wsl { program, distro },
+            ..
+        } = &self.dialer
+            && let Some(report) = self.report.lock().expect("report").as_ref()
+        {
+            wsl::start_keeper(program, distro, &report.install_id);
+        }
     }
 
     async fn establish(self: &Arc<Self>) -> Result<Arc<Link>, Error> {

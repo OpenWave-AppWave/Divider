@@ -15,9 +15,9 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-    SetInformationJobObject, TerminateJobObject,
+    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject,
 };
 #[cfg(test)]
 use windows_sys::Win32::System::JobObjects::{
@@ -47,7 +47,9 @@ unsafe impl Send for Job {}
 unsafe impl Sync for Job {}
 
 impl Job {
-    /// An empty job with kill-on-close set.
+    /// An empty job with kill-on-close set. Processes started with
+    /// `CREATE_BREAKAWAY_FROM_JOB` may leave it: the WSL keeper (spec 006) must
+    /// outlive the pane that ran the command starting it.
     pub(crate) fn new() -> io::Result<Self> {
         // SAFETY: null attributes and name create an anonymous job.
         let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
@@ -59,7 +61,8 @@ impl Job {
         };
         // SAFETY: the structure is plain data; zero is a valid start.
         let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
-        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        limits.BasicLimitInformation.LimitFlags =
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
         let size = u32::try_from(std::mem::size_of_val(&limits)).map_err(io::Error::other)?;
         // SAFETY: the buffer is the structure the class names, of its size.
         if unsafe {

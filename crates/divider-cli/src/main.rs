@@ -1,28 +1,38 @@
-//! `divider`: the command-line client, and on hosts the daemon and the
-//! stdio proxy the bootstrap starts.
+//! `divider`: the command-line client, and on hosts the daemon, the stdio
+//! proxy the bootstrap starts and the WSL keeper.
 
 mod attach;
 mod detach;
+#[cfg(unix)]
+mod keep;
 mod status;
+mod target;
 mod term;
 
 use std::ffi::OsString;
+use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use divider_client::{
-    Client, ConnectOptions, CreateOptions, CreateParams, Error, SessionInfo, SessionState,
+    Client, ConnectOptions, CreateOptions, CreateParams, Error, HostAddress, SessionInfo,
+    SessionState,
 };
 
 use crate::attach::Ended;
+use crate::target::Target;
 use crate::term::{Band, Input};
 
 #[derive(Parser)]
 #[command(
     name = "divider",
     version,
-    about = "Divider: terminal sessions that survive disconnects, over plain SSH"
+    about = "Divider: terminal sessions that survive disconnects, on this computer, in WSL or over plain SSH",
+    after_help = "HOST is `local` (this computer), `wsl:<distro>` (Windows), or an SSH host \
+                  (`ssh:<name>` forces SSH). Inside a Divider session it may be omitted: \
+                  commands then go to the host the session runs on."
 )]
 struct Cli {
     /// ssh config file (passed to ssh as -F)
@@ -37,14 +47,20 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// List the hosts this computer can reach
+    Hosts {
+        /// JSON output on a terminal too
+        #[arg(long)]
+        json: bool,
+    },
     /// Connect to a host (installing Divider there if needed) and show the daemon
-    Connect { host: String },
-    /// List sessions
+    Connect { host: Option<String> },
+    /// List sessions (without a host outside a session: list the hosts)
     #[command(alias = "ls")]
-    List { host: String },
+    List { host: Option<String> },
     /// Start a session and attach to it
     New {
-        host: String,
+        host: Option<String>,
         #[arg(long)]
         name: Option<String>,
         /// Working directory on the host
@@ -61,22 +77,30 @@ enum Command {
         command: Vec<String>,
     },
     /// Attach to a session (Ctrl+\ detaches; twice sends Ctrl+\)
-    Attach { host: String, session: String },
+    Attach {
+        #[arg(value_name = "[HOST] SESSION", num_args = 1..=2, required = true)]
+        args: Vec<String>,
+    },
     /// Detach every client from a session
-    Detach { host: String, session: String },
+    Detach {
+        #[arg(value_name = "[HOST] SESSION", num_args = 1..=2, required = true)]
+        args: Vec<String>,
+    },
     /// Rename a session
     Rename {
-        host: String,
-        session: String,
-        name: String,
+        #[arg(value_name = "[HOST] SESSION NAME", num_args = 2..=3, required = true)]
+        args: Vec<String>,
     },
     /// End a session's program and remove the session
-    Kill { host: String, session: String },
+    Kill {
+        #[arg(value_name = "[HOST] SESSION", num_args = 1..=2, required = true)]
+        args: Vec<String>,
+    },
     /// Show what the agents are doing (JSON when piped)
     Status {
-        host: String,
-        /// One session's summary and records (default: every session)
-        session: Option<String>,
+        /// HOST, then optionally one session's summary and records
+        #[arg(value_name = "HOST [SESSION]", num_args = 0..=2)]
+        args: Vec<String>,
         /// Keep printing every change
         #[arg(short, long)]
         follow: bool,
@@ -101,6 +125,14 @@ enum Command {
     Proxy {
         #[arg(long)]
         stdio: bool,
+    },
+    /// Keep this WSL distro awake while it has running sessions (run by the client)
+    #[cfg(unix)]
+    #[command(hide = true)]
+    Keep {
+        /// Seconds without a running session before exiting
+        #[arg(long, default_value_t = 30)]
+        grace: u64,
     },
 }
 
@@ -131,6 +163,10 @@ fn main() -> ExitCode {
         .enable_all()
         .build()
         .expect("tokio runtime");
+    #[cfg(unix)]
+    if let Command::Keep { grace } = &cli.command {
+        return runtime.block_on(keep::run(Duration::from_secs(*grace)));
+    }
     let result = runtime.block_on(run(cli));
     // The stdin reader thread may still block on a read.
     runtime.shutdown_background();
@@ -143,19 +179,69 @@ fn main() -> ExitCode {
     }
 }
 
-async fn run(cli: Cli) -> Result<ExitCode, Error> {
-    let input = Input::start();
-    let connect = |host: &str| {
+/// How commands connect: options from the command line, prompts on the
+/// terminal.
+struct Connector {
+    ssh_config: Option<PathBuf>,
+    host_binaries: Option<PathBuf>,
+    input: Input,
+}
+
+impl Connector {
+    /// Connects to the host in `args` (or the session's host, see
+    /// [`target`]): `fixed` is the number of positionals besides the host.
+    async fn split(&self, args: &[String], fixed: usize) -> Result<(Client, Vec<String>), Error> {
+        let (host, rest) = target::split(args.to_vec(), fixed);
+        Ok((self.connect(host).await?, rest))
+    }
+
+    async fn connect(&self, host: Option<String>) -> Result<Client, Error> {
+        match target::resolve(host, target::session_socket()) {
+            Some(Target::Host(host)) => self.connect_host(&host).await,
+            #[cfg(unix)]
+            Some(Target::Session(socket)) => Client::connect_unix(socket).await,
+            #[cfg(not(unix))]
+            Some(Target::Session(_)) => unreachable!("no session socket off Unix"),
+            None => Err(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                target::NO_HOST,
+            ))),
+        }
+    }
+
+    async fn connect_host(&self, host: &str) -> Result<Client, Error> {
         let mut opts = ConnectOptions::new(host);
-        if let Some(cfg) = &cli.ssh_config {
+        if let Some(cfg) = &self.ssh_config {
             opts.ssh_args = vec![OsString::from("-F"), cfg.clone().into_os_string()];
         }
-        opts.host_binaries = cli.host_binaries.clone();
-        Client::connect(opts, term::prompter(input.clone()))
+        opts.host_binaries = self.host_binaries.clone();
+        let connecting = Client::connect(opts, term::prompter(self.input.clone()));
+        let Ok(HostAddress::Wsl(distro)) = HostAddress::parse(host) else {
+            return connecting.await;
+        };
+        // A stopped distro boots first (FR-009): say so when it takes a while.
+        tokio::pin!(connecting);
+        tokio::select! {
+            done = &mut connecting => done,
+            _ = tokio::time::sleep(Duration::from_secs(1)) => {
+                term::note(&format!("divider: starting WSL distro {distro}…"));
+                connecting.await
+            }
+        }
+    }
+}
+
+async fn run(cli: Cli) -> Result<ExitCode, Error> {
+    let input = Input::start();
+    let hosts = Connector {
+        ssh_config: cli.ssh_config.clone(),
+        host_binaries: cli.host_binaries.clone(),
+        input: input.clone(),
     };
     match &cli.command {
+        Command::Hosts { json } => print_hosts(*json),
         Command::Connect { host } => {
-            let client = connect(host).await?;
+            let client = hosts.connect(host.clone()).await?;
             let info = client.info();
             if let Some(r) = client.connect_report() {
                 let how = if r.transferred {
@@ -163,7 +249,8 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
                 } else {
                     "already installed"
                 };
-                println!("{host}: {} {how} ({})", r.install_id, r.platform);
+                let name = host.as_deref().unwrap_or("this session's host");
+                println!("{name}: {} {how} ({})", r.install_id, r.platform);
                 if r.kills_at_logout && !r.linger_enabled {
                     println!(
                         "note: this host stops your programs at logout; sessions end when you log out"
@@ -176,7 +263,11 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
             println!("{n} session(s)");
         }
         Command::List { host } => {
-            let client = connect(host).await?;
+            if host.is_none() && target::session_socket().is_none() {
+                print_hosts(false);
+                return Ok(ExitCode::SUCCESS);
+            }
+            let client = hosts.connect(host.clone()).await?;
             report_daemon(&client.info());
             print_sessions(&client.list_sessions().await?);
         }
@@ -188,7 +279,7 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
             no_hooks,
             command,
         } => {
-            let client = connect(host).await?;
+            let client = hosts.connect(host.clone()).await?;
             let (cols, rows) = term::size();
             let mut options = CreateOptions::default();
             options.hooks = !no_hooks;
@@ -210,35 +301,66 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
                 return attach(&client, &info.id.to_string(), &input).await;
             }
         }
-        Command::Attach { host, session } => {
-            let client = connect(host).await?;
-            return attach(&client, session, &input).await;
+        Command::Attach { args } => {
+            let (client, rest) = hosts.split(args, 1).await?;
+            return attach(&client, &rest[0], &input).await;
         }
-        Command::Detach { host, session } => connect(host).await?.detach_all(session).await?,
-        Command::Rename {
-            host,
-            session,
-            name,
-        } => {
-            let info = connect(host).await?.rename_session(session, name).await?;
+        Command::Detach { args } => {
+            let (client, rest) = hosts.split(args, 1).await?;
+            client.detach_all(&rest[0]).await?;
+        }
+        Command::Rename { args } => {
+            let (client, rest) = hosts.split(args, 2).await?;
+            let info = client.rename_session(&rest[0], &rest[1]).await?;
             println!("{} (id {})", info.name, info.id);
         }
-        Command::Kill { host, session } => connect(host).await?.kill_session(session).await?,
-        Command::Status {
-            host,
-            session,
-            follow,
-            json,
-        } => {
-            let client = connect(host).await?;
-            status::run(&client, session.as_deref(), *follow, *json).await?;
+        Command::Kill { args } => {
+            let (client, rest) = hosts.split(args, 1).await?;
+            client.kill_session(&rest[0]).await?;
+        }
+        Command::Status { args, follow, json } => {
+            let (client, rest) = hosts.split(args, 0).await?;
+            status::run(&client, rest.first().map(String::as_str), *follow, *json).await?;
         }
         #[cfg(unix)]
-        Command::Daemon { .. } | Command::Proxy { .. } | Command::Hook { .. } => {
+        Command::Daemon { .. }
+        | Command::Proxy { .. }
+        | Command::Hook { .. }
+        | Command::Keep { .. } => {
             unreachable!("handled in main")
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// `divider hosts` (contracts/hosts.md): JSON when piped or asked.
+fn print_hosts(json: bool) {
+    let hosts = divider_client::hosts();
+    let kind = |a: &HostAddress| match a {
+        HostAddress::Local => "local",
+        HostAddress::Wsl(_) => "wsl",
+        HostAddress::Ssh(_) => "ssh",
+    };
+    if json || !std::io::stdout().is_terminal() {
+        let list: Vec<_> = hosts
+            .iter()
+            .map(|h| serde_json::json!({"host": h.address.to_string(), "kind": kind(&h.address)}))
+            .collect();
+        println!("{}", serde_json::Value::Array(list));
+        return;
+    }
+    println!("{:<20} KIND", "HOST");
+    for h in &hosts {
+        let kind = match &h.address {
+            HostAddress::Local if cfg!(windows) => {
+                "this computer (not yet on Windows: use a WSL distro)"
+            }
+            HostAddress::Local => "this computer",
+            HostAddress::Wsl(_) => "WSL distro",
+            HostAddress::Ssh(_) => "ssh",
+        };
+        println!("{:<20} {kind}", h.address.to_string());
+    }
 }
 
 async fn attach(client: &Client, session: &str, input: &Input) -> Result<ExitCode, Error> {
