@@ -302,3 +302,8 @@ The owner said "go and code"; these are the conservative choices made without as
     skipped) as buttons and accepts any typed `host` or `user@host`.
 19. **Host binaries.** `divider-hosts\` from spec 002 is shipped next to the exe in the 001
     delivery (ConnectOptions default), so the owner copies one folder.
+20. **Delivered exe built without LTO.** The second delivery (with remote panes) was built with
+    `CARGO_PROFILE_RELEASE_LTO=off`: thin LTO makes every dependency rlib carry LLVM bitcode
+    and the volume had too little free space. Same `opt-level = 3`, `codegen-units = 1`; the
+    workspace profile still says `lto = "thin"`. Frame-time effect expected to be small
+    [inference]; rebuild with LTO before the final ADR-004 verdict if disk allows.
