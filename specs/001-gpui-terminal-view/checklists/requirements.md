@@ -13,7 +13,7 @@
 
 ## Requirement Completeness
 
-- [ ] No [NEEDS CLARIFICATION] markers remain — 1 marker: owner's PC specs (refresh rate)
+- [x] No [NEEDS CLARIFICATION] markers remain — frame budget fixed at 144 Hz by the owner
 - [x] Requirements are testable and unambiguous
 - [x] Success criteria are measurable
 - [x] Success criteria are technology-agnostic (no implementation details)
@@ -34,4 +34,4 @@
 1. This is a technology spike: the technology under test (GPU UI toolkit, terminal engine) is the
    subject of the decision gate, so it is named — only in Context and Assumptions, never in
    requirements or success criteria.
-2. Remaining marker blocks only the exact frame budget; thresholds default to 120 Hz.
+2. All markers resolved (2026-11-30). Spec ready for `/speckit-clarify`.

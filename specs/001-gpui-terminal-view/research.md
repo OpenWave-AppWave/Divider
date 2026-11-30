@@ -128,7 +128,7 @@ Claude Code turns OSC 7501 on only if the terminal answers `ESC]7501;?` **before
 ## Owner answers (round 4)
 
 1. Local Windows shells: in scope as a secondary smoke test, outside the performance gate.
-2. PC specs: not provided yet — thresholds assume 120 Hz.
+2. PC specs: not provided; the owner fixed the frame budget at 144 Hz (6.9 ms / 13.9 ms), superseding the 120 Hz proposal above.
 3. Shaders: compile at runtime with `D3DCompile` (fix a); everything builds on the VPS.
 4. Engine: `ghostty-vt` 0.9 (GUI and daemon).
 5. `gpui-fast`: not measured (not asked; ponytail — one backend).

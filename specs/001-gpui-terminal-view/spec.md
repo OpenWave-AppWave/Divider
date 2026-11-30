@@ -143,13 +143,13 @@ of the performance gate.
 
 ### Measurable Outcomes
 
-Measured on the owner's PC, release build, display at [NEEDS CLARIFICATION: owner's GPU, resolution, refresh rate and scaling not yet provided — thresholds below assume a 120 Hz display; the frame budget scales with the actual refresh rate].
+Measured on the owner's PC, release build. The frame budget targets a 144 Hz display (one frame ≈ 6.9 ms, two frames ≈ 13.9 ms) regardless of the owner's actual monitor, as the owner decided; the benchmark records the real refresh rate alongside the results.
 
-- **SC-001**: Single 200×50 pane under output flood: mean frame time ≤ 8.3 ms and P95 ≤ 16.7 ms.
+- **SC-001**: Single 200×50 pane under output flood: mean frame time ≤ 6.9 ms and P95 ≤ 13.9 ms.
 - **SC-002**: Dumping 100 MB of text completes in no more than 1.5× the time Windows Terminal needs on the same machine.
 - **SC-003**: Keystroke echo latency under load ≤ 50 ms.
 - **SC-004**: Recorded agent TUI session: fewer than 5% dropped frames.
-- **SC-005**: 20 panes (about 100×30 each) with 4 streaming: P95 frame time ≤ 16.7 ms.
+- **SC-005**: 20 panes (about 100×30 each) with 4 streaming: P95 frame time ≤ 13.9 ms.
 - **SC-006**: Idle window with 20 panes: CPU usage below 1%.
 - **SC-007**: Memory ≤ 300 MB with 10 panes holding 10,000 lines of scrollback each.
 - **SC-008**: Rendering correctness: the visual comparison checklist (US1 scenario 3) passes for every workload; zero crashes during the full benchmark and a 10-minute manual session.
