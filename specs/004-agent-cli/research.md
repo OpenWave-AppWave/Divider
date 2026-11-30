@@ -116,13 +116,12 @@ addresses, `DIVIDER_SOCKET`).
 
 ## R8 — Helper trees
 
-- **Decision**: `run` inside a session (`DIVIDER_SESSION` set and no `--host`) passes
+- **Decision**: `run` and `new` inside a session (`DIVIDER_SESSION` set and no host given) pass
   `parent: <id>` in `session.create`; the daemon checks the parent exists, records it in
   `SessionInfo.parent` (and `outlive`), and hands the helper's owner the parent owner's channel for
   reports. When a session's program exits or the session is killed, the daemon removes and kills
   its whole subtree (BFS over `parent`), stopping at helpers started with `--outlive-parent`
   (their own helpers stay too). `list` shows the tree (children indented under their parent).
-  `divider new` keeps spec 002 behaviour (no parent): it is the owner's verb, not an agent's.
 - **Rationale**: hc trees via env address; round 5 decision 5 (helpers end with their parent).
 
 ## R9 — Reports into the parent
@@ -203,11 +202,15 @@ addresses, `DIVIDER_SOCKET`).
 
 1. `DIVIDER_SESSION` is both the address and the "runs under Divider" marker (FR-009); no new
    variable.
-2. `divider new` does not record a parent (R8); only `run` creates helpers.
-3. `--host` on the new verbs disables helper recording even when it names the session's own host
-   (the CLI cannot tell two daemons apart by address).
+2. `divider new` inside a session records the parent too (FR-007 says every session started from
+   inside one); it gets `--outlive-parent` so the owner can opt out.
+3. `--host` on the new verbs (or a host positional on `new`) disables helper recording even when
+   it names the session's own host (the CLI cannot tell two daemons apart by address).
 4. A send's limit covers readiness and draft together (one deadline, default 60 s, `--wait SECS`).
 5. Reports to a parent without an identified agent are dropped, not queued (typing into a shell
    runs text as commands).
 6. Exited sessions stay listed (spec 002); `run` foreground does not remove its session, so
    `read` still works afterwards.
+7. `read` and foreground `run` print the program's text even when piped (FR-011's JSON rule applies
+   to structured results; here the text is the result, and agents read plain text far better than
+   an escaped JSON string); `read --json` gives the JSON object.

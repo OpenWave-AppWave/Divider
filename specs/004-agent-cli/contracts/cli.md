@@ -1,7 +1,9 @@
 # Contract: `divider` CLI verbs (spec 004)
 
 `divider` and `dv` are the same binary (R11). Spec 002/003/006 commands (`hosts`, `connect`,
-`list`/`ls`, `new`, `attach`, `detach`, `rename`, `kill`, `status`) are unchanged except where noted.
+`list`/`ls`, `new`, `attach`, `detach`, `rename`, `kill`, `status`) are unchanged except where noted:
+`list` (below) and `new`, which inside a session without a host records the new session as a
+helper like `run` and accepts `--outlive-parent`.
 
 ## Target host
 
