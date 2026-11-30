@@ -1,39 +1,196 @@
-//! The window's root view: the glass title bar and the dock holding the terminal panes.
+//! The window's root view (contract "Window layout"): glass title bar with the tab strip, the
+//! sidebar card, the dock's split tree of pane cards, the status line, the command palette, the
+//! glass dialog, the empty state and the demo toggles.
 
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
+use gpui_kit::base::Placement;
 use gpui_kit::base::{h_flex, v_flex};
-use gpui_kit::component::TitleBar;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::dock::{DockArea, DockLayout, DockPlacement, DockSkin, panel_handle};
+use gpui_kit::component::dock::{
+    DockArea, DockLayout, DockPlacement, DockSkin, InsertTarget, NodeId, PanelId, panel_handle,
+};
+use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
+use gpui_kit::component::{IconName, Sizable as _, TitleBar, WindowExt as _};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use divider_client::{HostAddress, Prompter};
-use gpui_kit::component::input::{Input, InputState};
 
-use crate::remote::{RemoteSource, host_label};
-use crate::ui::pane::TerminalPane;
-use crate::ui::prompt;
-use crate::ui::theme::{self, Pryzmat, UI_FAMILY};
+use crate::glass::{Glass, Surface};
+use crate::palette::Mode;
+use crate::remote::{HostEvent, RemoteSource, host_label};
+use crate::roster::{Mark, Roster, Row, RowKey};
+use crate::settings::Settings;
+use crate::terminal::TerminalEvent;
+use crate::ui::marks::status_mark;
+use crate::ui::palette_view::{self, PaletteCommand};
+use crate::ui::pane::{SourceKind, TerminalPane};
+use crate::ui::sidebar::{RosterState, Sidebar, SidebarEvent, now_ms};
+use crate::ui::theme::{
+    self, GAP, Look, RADIUS_SM, TEXT_BODY, TEXT_SMALL, UI_FAMILY, overlay_dialog,
+};
+use crate::ui::{platform, prompt};
+
+gpui_kit::actions!(
+    divider,
+    [
+        /// Open or close the command palette.
+        OpenPalette,
+        /// Demo: night ↔ dawn.
+        ToggleMode,
+        /// Demo: glass ↔ solid.
+        ToggleSolid,
+        /// Demo: workspace ↔ empty state.
+        ToggleEmpty,
+        /// Split the focused card: a new pane to its right.
+        SplitRight,
+        /// Split the focused card: a new pane below it.
+        SplitDown,
+        /// Close the focused pane (its session keeps running).
+        ClosePane,
+        /// Move focus to the card on the left.
+        FocusLeft,
+        /// Move focus to the card on the right.
+        FocusRight,
+        /// Move focus to the card above.
+        FocusUp,
+        /// Move focus to the card below.
+        FocusDown,
+    ]
+);
+
+/// The workspace key bindings (contract "Keys", [`crate::keys`]); the F-keys only in `--demo`.
+#[must_use]
+pub fn key_bindings(demo: bool) -> Vec<KeyBinding> {
+    use crate::keys;
+    let mut bindings = vec![
+        KeyBinding::new(keys::PALETTE, OpenPalette, None),
+        KeyBinding::new(keys::SPLIT_RIGHT, SplitRight, None),
+        KeyBinding::new(keys::SPLIT_DOWN, SplitDown, None),
+        KeyBinding::new(keys::CLOSE_PANE, ClosePane, None),
+        KeyBinding::new(keys::FOCUS_LEFT, FocusLeft, None),
+        KeyBinding::new(keys::FOCUS_RIGHT, FocusRight, None),
+        KeyBinding::new(keys::FOCUS_UP, FocusUp, None),
+        KeyBinding::new(keys::FOCUS_DOWN, FocusDown, None),
+    ];
+    if demo {
+        bindings.push(KeyBinding::new("f2", ToggleMode, None));
+        bindings.push(KeyBinding::new("f3", ToggleSolid, None));
+        bindings.push(KeyBinding::new("f4", ToggleEmpty, None));
+    }
+    bindings
+}
+
+/// What this window is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// Normal use: hosts are watched, the slider value persists.
+    Live,
+    /// `--demo`: canned sessions, no host watched, nothing written.
+    Demo,
+    /// `--bench`: no watchers, no animation, so the spec 001 gates measure the same work.
+    Bench,
+}
 
 pub struct Workspace {
+    kind: Kind,
     dock: Entity<DockArea>,
     _skin: Rc<DockSkin>,
     panes: Vec<Entity<TerminalPane>>,
+    /// When each local/replay pane opened (its roster row's age).
+    opened: HashMap<EntityId, u64>,
+    selected: Option<EntityId>,
+    /// Focus-tracking subscriptions of the panes.
+    _pane_subscriptions: Vec<Subscription>,
+    roster: Entity<RosterState>,
+    sidebar: Entity<Sidebar>,
     force_opaque: bool,
+    /// Demo overrides (F2, F3) of the OS mode and of glass availability.
+    mode_override: Option<Mode>,
+    solid_override: Option<bool>,
+    /// Demo empty state (F4): the roster put aside while it shows.
+    stashed: Option<Roster>,
+    glass_level: f32,
+    opacity: Entity<SliderState>,
+    watched: HashSet<String>,
+    host_events: smol::channel::Sender<HostEvent>,
+    /// Last window title set (the badge).
+    title: String,
+    /// Holds keyboard focus when no terminal shows (empty state), so the actions still reach
+    /// the workspace.
+    focus: FocusHandle,
     /// Answers SSH prompts of every remote pane through dialogs in this window.
     prompter: Prompter,
-    _prompts: Task<()>,
+    _tasks: Vec<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl Workspace {
-    pub fn new(force_opaque: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        kind: Kind,
+        force_opaque: bool,
+        glass_level: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let (dock, skin) = DockSkin::dock_area("workspace", Some(1), window, cx);
+        skin.set_toggle_button_visible(false, cx);
+        skin.set_split_divider_line_visible(false, cx);
+        let roster = cx.new(|_| RosterState {
+            roster: if kind == Kind::Demo {
+                Roster::from_rows(crate::demo::rows(now_ms()))
+            } else {
+                Roster::default()
+            },
+            selected: None,
+        });
+        let sidebar = cx.new(|cx| Sidebar::new(roster.clone(), cx));
+        let opacity = cx.new(|_| {
+            SliderState::new()
+                .min(70.)
+                .max(100.)
+                .step(1.)
+                .default_value(glass_level * 100.)
+        });
         let subscriptions = vec![
-            // FR-012 / FR-010: follow the OS theme and transparency setting live.
+            // FR-006 / FR-004: follow the OS mode and transparency setting live.
             cx.observe_window_appearance(window, |this, window, cx| this.refresh_look(window, cx)),
-            cx.observe_window_activation(window, |this, window, cx| this.refresh_look(window, cx)),
+            cx.observe_window_activation(window, |this, window, cx| {
+                this.refresh_look(window, cx);
+                for pane in &this.panes {
+                    pane.read(cx).report_focus(window, cx);
+                }
+            }),
+            cx.observe(&roster, |this, _, cx| this.sync(cx)),
+            cx.subscribe_in(&sidebar, window, |this, _, event, window, cx| match event {
+                SidebarEvent::Open(key) => this.open_row(key, window, cx),
+                SidebarEvent::Palette => this.toggle_palette(window, cx),
+            }),
+            cx.subscribe_in(
+                &opacity,
+                window,
+                |this, _, event: &SliderEvent, window, cx| match event {
+                    SliderEvent::Change(value) => {
+                        this.glass_level = value.end() / 100.;
+                        this.refresh_look(window, cx);
+                    }
+                    SliderEvent::Release(value) => {
+                        if this.kind == Kind::Live {
+                            let settings =
+                                Settings::default().with_terminal_level(value.end() / 100.);
+                            if let Err(error) = settings.save() {
+                                window.push_notification(
+                                    format!("Glass opacity not saved: {error}"),
+                                    cx,
+                                );
+                            }
+                        }
+                    }
+                },
+            ),
         ];
         let (prompter, requests) = prompt::channel();
         let prompts = cx.spawn_in(window, async move |_, cx| {
@@ -46,20 +203,221 @@ impl Workspace {
                 }
             }
         });
-        Self {
+        let (host_events, events) = smol::channel::unbounded();
+        let hosts = cx.spawn(async move |this, cx| {
+            while let Ok(event) = events.recv().await {
+                if this
+                    .update(cx, |ws, cx| ws.apply_host_event(event, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        let mut workspace = Self {
+            kind,
             dock,
             _skin: skin,
             panes: Vec::new(),
+            opened: HashMap::new(),
+            selected: None,
+            _pane_subscriptions: Vec::new(),
+            roster,
+            sidebar,
             force_opaque,
+            mode_override: None,
+            solid_override: None,
+            stashed: None,
+            glass_level,
+            opacity,
+            watched: HashSet::new(),
+            host_events,
+            title: String::new(),
+            focus: cx.focus_handle(),
             prompter,
-            _prompts: prompts,
+            _tasks: vec![prompts, hosts],
             _subscriptions: subscriptions,
+        };
+        if kind == Kind::Demo {
+            let first = workspace
+                .roster
+                .read(cx)
+                .roster
+                .palette_order()
+                .first()
+                .map(|r| r.key.clone());
+            if let Some(key) = first {
+                workspace.open_row(&key, window, cx);
+            }
         }
+        workspace
     }
 
     /// The prompter remote sources of this window use.
     pub fn prompter(&self) -> Prompter {
         self.prompter.clone()
+    }
+
+    pub fn panes(&self) -> &[Entity<TerminalPane>] {
+        &self.panes
+    }
+
+    // ----- hosts and the roster -------------------------------------------------------------
+
+    /// Starts watching `host`'s sessions for the sidebar (research R9).
+    fn watch(&mut self, host: &str, cx: &mut Context<Self>) {
+        if self.kind != Kind::Live || !self.watched.insert(host.to_owned()) {
+            return;
+        }
+        let label = host_label(host);
+        self.roster.update(cx, |state, cx| {
+            state.roster.watch(host, &label);
+            cx.notify();
+        });
+        crate::remote::runtime().spawn(crate::remote::watch_host(
+            host.to_owned(),
+            self.prompter(),
+            self.host_events.clone(),
+        ));
+    }
+
+    /// Starts watching this computer (macOS/Linux, where it is a daemon host).
+    pub fn watch_local(&mut self, cx: &mut Context<Self>) {
+        self.watch("local", cx);
+    }
+
+    fn apply_host_event(&mut self, event: HostEvent, cx: &mut Context<Self>) {
+        self.roster.update(cx, |state, cx| {
+            let before = state.roster.clone();
+            match &event {
+                HostEvent::Link { host, link } => state.roster.set_link(host, link.clone()),
+                HostEvent::Sessions { host, sessions } => {
+                    state.roster.apply_sessions(host, sessions);
+                }
+                HostEvent::Status { host, event } => state.roster.apply_status(host, event),
+            }
+            if state.roster != before {
+                cx.notify();
+            }
+        });
+        // A pane's session id may have become known since the last change.
+        self.sync(cx);
+    }
+
+    /// The roster key of `pane`.
+    fn key_of(pane: &Entity<TerminalPane>, cx: &App) -> RowKey {
+        pane.read(cx)
+            .session_key()
+            .unwrap_or(RowKey::Pane(pane.entity_id().as_u64()))
+    }
+
+    /// Pushes rows into panes, keeps the selection in the roster model, redraws.
+    fn sync(&mut self, cx: &mut Context<Self>) {
+        let rows: Vec<(Entity<TerminalPane>, Option<Row>)> = {
+            let roster = &self.roster.read(cx).roster;
+            self.panes
+                .iter()
+                .map(|pane| {
+                    let row = pane
+                        .read(cx)
+                        .session_key()
+                        .and_then(|key| roster.get(&key).cloned());
+                    (pane.clone(), row)
+                })
+                .collect()
+        };
+        for (pane, row) in rows {
+            pane.update(cx, |pane, cx| pane.set_row(row, cx));
+        }
+        let selected = self
+            .selected
+            .and_then(|id| self.panes.iter().find(|p| p.entity_id() == id))
+            .map(|pane| Self::key_of(pane, cx));
+        self.roster.update(cx, |state, cx| {
+            if state.selected != selected {
+                state.selected = selected;
+                cx.notify();
+            }
+        });
+        cx.notify();
+    }
+
+    /// Rows for panes that are not daemon sessions (local shell, replay).
+    fn refresh_pane_rows(&mut self, cx: &mut Context<Self>) {
+        let rows: Vec<Row> = self
+            .panes
+            .iter()
+            .filter_map(|pane| {
+                let p = pane.read(cx);
+                let note = match p.kind() {
+                    SourceKind::Local => "not persistent",
+                    SourceKind::Replay(_) => "replay",
+                    SourceKind::Remote(_) | SourceKind::Demo(_) => return None,
+                };
+                let opened = self.opened.get(&pane.entity_id()).copied().unwrap_or(0);
+                Some(Row::for_pane(
+                    pane.entity_id().as_u64(),
+                    &p.label(cx),
+                    note,
+                    opened,
+                ))
+            })
+            .collect();
+        self.roster.update(cx, |state, cx| {
+            state.roster.set_panes(rows);
+            cx.notify();
+        });
+    }
+
+    // ----- panes ------------------------------------------------------------------------------
+
+    /// Opens the pane showing `key`: an open pane is selected; otherwise the session is attached
+    /// (live) or its demo screen opened (demo).
+    pub fn open_row(&mut self, key: &RowKey, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(pane) = self
+            .panes
+            .iter()
+            .find(|p| Self::key_of(p, cx) == *key)
+            .cloned()
+        {
+            self.focus_pane(&pane, window, cx);
+        } else if self.kind == Kind::Demo {
+            let row = self.roster.read(cx).roster.get(key).cloned();
+            if let Some(row) = row {
+                let pane = cx.new(|cx| TerminalPane::demo(&row, window, cx));
+                self.add_pane(pane, window, cx);
+            }
+        } else if let RowKey::Session { host, id } = key {
+            self.add_attached(host, &id.to_string(), window, cx);
+        }
+        if self.kind == Kind::Demo {
+            // Live rows learn "seen" from the daemon once the focused pane reports it.
+            self.roster.update(cx, |state, cx| {
+                state.roster.mark_seen(key);
+                cx.notify();
+            });
+        }
+    }
+
+    /// Focuses `pane`'s terminal (the card gets the catch-light, the tab turns active).
+    fn focus_pane(
+        &mut self,
+        pane: &Entity<TerminalPane>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.selected = Some(pane.entity_id());
+        pane.read(cx).focus_handle(cx).focus(window, cx);
+        self.sync(cx);
+    }
+
+    /// The focused card's tab-group node in the dock.
+    fn focused_node(&self, cx: &App) -> Option<NodeId> {
+        let id = self.selected?;
+        self.dock
+            .read(cx)
+            .layout(DockPlacement::Center)?
+            .find_panel_node(PanelId::from(id))
     }
 
     /// Adds a pane with a new session on `host` (FR-007a).
@@ -72,7 +430,9 @@ impl Workspace {
         let source = RemoteSource::new(host.clone(), self.prompter(), status);
         let pane = cx.new(|cx| TerminalPane::remote(&host, source, statuses, window, cx));
         self.add_pane(pane, window, cx);
+        self.watch(&host, cx);
     }
+
     /// Adds a pane attached to the existing `session` on `host`.
     pub fn add_attached(
         &mut self,
@@ -85,6 +445,7 @@ impl Workspace {
         let source = RemoteSource::new(host, self.prompter(), status).attach_to(session);
         let pane = cx.new(|cx| TerminalPane::remote(host, source, statuses, window, cx));
         self.add_pane(pane, window, cx);
+        self.watch(host, cx);
     }
 
     /// Opens a pane for every session on `host` that no client is attached to (spec 006 US3:
@@ -98,6 +459,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let host = host.to_owned();
+        self.watch(&host, cx);
         let (tx, rx) = smol::channel::bounded(1);
         let (query, prompter) = (host.clone(), self.prompter());
         crate::remote::runtime().spawn(async move {
@@ -109,36 +471,329 @@ impl Workspace {
             let Ok(result) = rx.recv().await else {
                 return;
             };
-            let _ = this.update_in(cx, |ws, window, cx| {
-                use gpui_kit::component::WindowExt as _;
-                match result {
-                    Ok(ids) if !ids.is_empty() => {
-                        for id in ids {
-                            ws.add_attached(&host, &id, window, cx);
-                        }
+            let _ = this.update_in(cx, |ws, window, cx| match result {
+                Ok(ids) if !ids.is_empty() => {
+                    for id in ids {
+                        ws.add_attached(&host, &id, window, cx);
                     }
-                    Ok(_) if at_start => ws.add_remote(&host, window, cx),
-                    Ok(_) => window.push_notification(
-                        format!("{}: no detached sessions to reopen", host_label(&host)),
-                        cx,
-                    ),
-                    Err(error) => {
-                        window.push_notification(format!("{}: {error}", host_label(&host)), cx);
-                        if at_start {
-                            let pane = cx.new(|cx| TerminalPane::local(window, cx));
-                            ws.add_pane(pane, window, cx);
-                        }
+                }
+                Ok(_) if at_start => ws.add_remote(&host, window, cx),
+                Ok(_) => window.push_notification(
+                    format!("{}: no detached sessions to reopen", host_label(&host)),
+                    cx,
+                ),
+                Err(error) => {
+                    window.push_notification(format!("{}: {error}", host_label(&host)), cx);
+                    if at_start {
+                        let pane = cx.new(|cx| TerminalPane::local(window, cx));
+                        ws.add_pane(pane, window, cx);
                     }
                 }
             });
         })
         .detach();
     }
+    /// Adds `pane` beside the focused card (alternating right and below, so repeated opens
+    /// bisect the space) and focuses it.
+    pub fn add_pane(
+        &mut self,
+        pane: Entity<TerminalPane>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let placement = if self.panes.len() % 2 == 1 {
+            Placement::Right
+        } else {
+            Placement::Bottom
+        };
+        self.insert_pane(pane, placement, window, cx);
+    }
 
-    /// The host list (contracts/desktop.md): This computer, the WSL distros, the
+    /// Adds `pane` as a new card split off the focused one (`placement` side). Every card is
+    /// its own tab group, so no tab strip appears inside cards.
+    fn insert_pane(
+        &mut self,
+        pane: Entity<TerminalPane>,
+        placement: Placement,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let anchor = self.focused_node(cx);
+        self.track(&pane, window, cx);
+        self.panes.push(pane.clone());
+        let panel = panel_handle(pane.clone());
+        let id = PanelId::from(pane.entity_id());
+        let first = self.panes.len() == 1;
+        self.dock.update(cx, |dock, cx| {
+            if first {
+                let layout = DockLayout::tabs().panel_view(panel, cx);
+                dock.set_center(layout, window, cx);
+                return;
+            }
+            dock.add_panel_view(panel, DockPlacement::Center, None, window, cx);
+            let node = anchor.or_else(|| {
+                dock.layout(DockPlacement::Center)
+                    .map(|tree| tree.root().id())
+            });
+            if let Some(node) = node {
+                dock.move_panel(
+                    id,
+                    InsertTarget::Split {
+                        node,
+                        placement,
+                        size: None,
+                    },
+                    window,
+                    cx,
+                );
+            }
+        });
+        self.refresh_pane_rows(cx);
+        self.focus_pane(&pane, window, cx);
+    }
+
+    /// Bookkeeping for a new pane: dock handle for header drags, open time, focus tracking.
+    fn track(&mut self, pane: &Entity<TerminalPane>, window: &mut Window, cx: &mut Context<Self>) {
+        let dock = self.dock.downgrade();
+        pane.update(cx, |p, _| p.set_dock(dock));
+        self.opened.insert(pane.entity_id(), now_ms());
+        let id = pane.entity_id();
+        let terminal = pane.read(cx).terminal().clone();
+        self._pane_subscriptions.push(cx.subscribe_in(
+            &terminal,
+            window,
+            move |this, _, event: &TerminalEvent, _, cx| {
+                if matches!(event, TerminalEvent::Focused) && this.selected != Some(id) {
+                    this.selected = Some(id);
+                    this.sync(cx);
+                }
+            },
+        ));
+    }
+
+    /// Closes the pane `id`: its session keeps running on the host (constitution I).
+    fn close_pane(&mut self, id: EntityId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(index) = self.panes.iter().position(|p| p.entity_id() == id) else {
+            return;
+        };
+        let pane = self.panes.remove(index);
+        self.opened.remove(&id);
+        self.dock
+            .update(cx, |dock, cx| dock.remove_panel(pane.clone(), window, cx));
+        pane.update(cx, |pane, cx| {
+            pane.terminal().update(cx, |t, cx| t.close(cx))
+        });
+        self.refresh_pane_rows(cx);
+        let next = self
+            .panes
+            .get(index.min(self.panes.len().saturating_sub(1)))
+            .cloned();
+        match next {
+            Some(next) => self.focus_pane(&next, window, cx),
+            None => {
+                self.selected = None;
+                self.sync(cx);
+            }
+        }
+    }
+
+    /// Splits the focused card with a new pane on the same host (demo: the next unopened row).
+    fn split(&mut self, placement: Placement, window: &mut Window, cx: &mut Context<Self>) {
+        let focused = self
+            .selected
+            .and_then(|id| self.panes.iter().find(|p| p.entity_id() == id))
+            .map(|p| p.read(cx).kind().clone());
+        let pane = match focused {
+            _ if self.kind == Kind::Demo => {
+                let open: Vec<RowKey> = self.panes.iter().map(|p| Self::key_of(p, cx)).collect();
+                let row = self
+                    .roster
+                    .read(cx)
+                    .roster
+                    .palette_order()
+                    .into_iter()
+                    .find(|r| !open.contains(&r.key))
+                    .cloned();
+                let Some(row) = row else { return };
+                cx.new(|cx| TerminalPane::demo(&row, window, cx))
+            }
+            Some(SourceKind::Remote(host)) => {
+                let (status, statuses) = smol::channel::unbounded();
+                let source = RemoteSource::new(host.clone(), self.prompter(), status);
+                cx.new(|cx| TerminalPane::remote(&host, source, statuses, window, cx))
+            }
+            _ if cfg!(windows) => cx.new(|cx| TerminalPane::local(window, cx)),
+            _ => {
+                let (status, statuses) = smol::channel::unbounded();
+                let source = RemoteSource::new("local", self.prompter(), status);
+                self.watch("local", cx);
+                cx.new(|cx| TerminalPane::remote("local", source, statuses, window, cx))
+            }
+        };
+        self.insert_pane(pane, placement, window, cx);
+    }
+
+    /// Moves focus to the nearest card whose centre lies in `direction` (dx, dy) from the
+    /// focused card's centre.
+    fn move_focus(&mut self, dx: f32, dy: f32, window: &mut Window, cx: &mut Context<Self>) {
+        let center = |b: Bounds<Pixels>| {
+            let c = b.center();
+            (f32::from(c.x), f32::from(c.y))
+        };
+        let Some(current) = self
+            .selected
+            .and_then(|id| self.panes.iter().find(|p| p.entity_id() == id))
+        else {
+            return;
+        };
+        let (x0, y0) = center(current.read(cx).bounds());
+        let target = self
+            .panes
+            .iter()
+            .filter(|p| p.entity_id() != current.entity_id())
+            .filter_map(|p| {
+                let (x, y) = center(p.read(cx).bounds());
+                let along = (x - x0) * dx + (y - y0) * dy;
+                let across = ((x - x0) * dy - (y - y0) * dx).abs();
+                (along > 1.).then_some((along + 2. * across, p.clone()))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, p)| p);
+        if let Some(pane) = target {
+            self.focus_pane(&pane, window, cx);
+        }
+    }
+
+    /// Replaces every pane with `panes` laid out `columns` wide (the benchmark): the same dock
+    /// split tree, built in one step.
+    pub fn set_grid(
+        &mut self,
+        panes: Vec<Entity<TerminalPane>>,
+        columns: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for old in &self.panes {
+            old.update(cx, |pane, cx| {
+                pane.terminal().update(cx, |t, cx| t.close(cx));
+            });
+        }
+        self.opened.clear();
+        self._pane_subscriptions.clear();
+        for pane in &panes {
+            self.track(pane, window, cx);
+        }
+        self.panes = panes;
+        self.selected = self.panes.first().map(Entity::entity_id);
+        let layout = grid_layout(&self.panes, columns.max(1), cx);
+        self.dock
+            .update(cx, |dock, cx| dock.set_center(layout, window, cx));
+        self.refresh_pane_rows(cx);
+        self.sync(cx);
+    }
+
+    /// "+": a session on this computer's daemon (macOS/Linux); on Windows, until spec 007,
+    /// the non-persistent PowerShell pane.
+    fn new_shell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if cfg!(windows) {
+            let pane = cx.new(|cx| TerminalPane::local(window, cx));
+            self.add_pane(pane, window, cx);
+        } else {
+            self.add_remote("local", window, cx);
+        }
+    }
+
+    fn open_replay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Open replay".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = paths.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.add_replay(&path, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Adds a pane replaying `path`; a file that cannot be opened is reported in a pane-less
+    /// notification instead of crashing.
+    pub fn add_replay(
+        &mut self,
+        path: &std::path::Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match crate::replay::Recording::open(path) {
+            Ok(_) => {
+                let path = path.to_owned();
+                let pane = cx.new(|cx| {
+                    TerminalPane::replay_file(&path, window, cx).expect("the file was just opened")
+                });
+                self.add_pane(pane, window, cx);
+            }
+            Err(error) => {
+                window.push_notification(format!("Cannot open {}: {error}", path.display()), cx);
+            }
+        }
+    }
+
+    /// A palette command.
+    pub fn run_command(
+        &mut self,
+        command: PaletteCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match command {
+            PaletteCommand::NewLocal => self.new_shell(window, cx),
+            PaletteCommand::Hosts => self.open_hosts_dialog(window, cx),
+            PaletteCommand::OpenReplay => self.open_replay(window, cx),
+            PaletteCommand::SplitRight => self.split(Placement::Right, window, cx),
+            PaletteCommand::SplitDown => self.split(Placement::Bottom, window, cx),
+            PaletteCommand::ClosePane => {
+                if let Some(id) = self.selected {
+                    self.close_pane(id, window, cx);
+                }
+            }
+            PaletteCommand::Glass => self.open_glass_dialog(window, cx),
+        }
+    }
+
+    // ----- overlays ---------------------------------------------------------------------------
+
+    fn toggle_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if window.has_active_dialog(cx) {
+            window.close_dialog(cx);
+            return;
+        }
+        let rows: Vec<Row> = self
+            .roster
+            .read(cx)
+            .roster
+            .palette_order()
+            .into_iter()
+            .cloned()
+            .collect();
+        let hosts = if self.kind == Kind::Demo {
+            Vec::new()
+        } else {
+            divider_client::hosts()
+        };
+        palette_view::open(cx.entity().downgrade(), rows, hosts, window, cx);
+    }
+
+    /// The host list (spec 006 contracts/desktop.md): This computer, the WSL distros, the
     /// `~/.ssh/config` hosts, each with "New terminal" and "Reopen", then any address typed in.
     fn open_hosts_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        use gpui_kit::component::WindowExt as _;
         let input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("ssh host, user@host, wsl:<distro> or local")
         });
@@ -189,7 +844,7 @@ impl Workspace {
             };
             let (enter_input, enter_open) = (input.clone(), open.clone());
             let (ok_input, ok_open) = (input.clone(), open);
-            dialog
+            overlay_dialog(dialog, cx)
                 .title("Hosts")
                 .child(v_flex().gap_2().children(rows).child(Input::new(&input)))
                 .on_ok(move |_, window, cx| {
@@ -212,176 +867,387 @@ impl Workspace {
         });
     }
 
-    /// Re-reads dark/light and glass availability; applies a change to the window, the
+    /// Glass opacity (contract "Settings"): the terminal layer 70–100 %, chrome follows.
+    fn open_glass_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let opacity = self.opacity.clone();
+        let available = !self.force_opaque && platform::glass_available();
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let look = Look::get(cx).clone();
+            let value = opacity.read(cx).value().end();
+            let note = if available {
+                "Terminal layer; the title bar and sidebar follow. Text stays above the contrast floor."
+            } else {
+                "Transparency effects are off, so the window is solid."
+            };
+            overlay_dialog(dialog, cx)
+                .title("Glass opacity")
+                .w(px(380.))
+                .child(
+                    v_flex()
+                        .gap(px(12.))
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .text_size(px(TEXT_BODY))
+                                .child("Terminal layer")
+                                .child(
+                                    div()
+                                        .text_color(look.muted)
+                                        .child(format!("{value:.0} %")),
+                                ),
+                        )
+                        .child(Slider::new(&opacity).disabled(!available))
+                        .child(
+                            div()
+                                .text_size(px(TEXT_SMALL))
+                                .text_color(look.muted)
+                                .child(note),
+                        ),
+                )
+        });
+    }
+
+    // ----- look -------------------------------------------------------------------------------
+
+    /// The look this window should wear now.
+    pub fn desired_look(&self, window: &Window) -> Look {
+        let mode = self
+            .mode_override
+            .unwrap_or_else(|| theme::mode_for(window.appearance()));
+        let solid = self
+            .solid_override
+            .unwrap_or_else(|| self.force_opaque || !platform::glass_available());
+        Look::new(
+            mode,
+            Glass::new(self.glass_level, solid),
+            self.kind == Kind::Bench || platform::reduced_motion(),
+        )
+    }
+
+    /// Re-reads mode, glass availability and motion; applies a change to the window, the
     /// component theme and every terminal.
     pub fn refresh_look(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let look = theme::current(self.force_opaque, window);
-        let current = Pryzmat::get(cx);
-        if current.mode == look.mode && current.glass == look.glass {
+        let look = self.desired_look(window);
+        let current = Look::get(cx);
+        if current.mode == look.mode
+            && current.glass == look.glass
+            && current.reduced_motion == look.reduced_motion
+        {
             return;
         }
+        let mode_changed = current.mode != look.mode;
         let colors = look.terminal_colors();
         window.set_background_appearance(look.window_background());
         theme::install(look, window, cx);
-        for pane in &self.panes {
-            let terminal = pane.read(cx).terminal().clone();
-            terminal.update(cx, |t, cx| t.set_colors(colors.clone(), cx));
+        if mode_changed {
+            for pane in &self.panes {
+                let terminal = pane.read(cx).terminal().clone();
+                terminal.update(cx, |t, cx| t.set_colors(colors.clone(), cx));
+            }
         }
         cx.notify();
     }
 
-    pub fn panes(&self) -> &[Entity<TerminalPane>] {
-        &self.panes
+    fn toggle_mode(&mut self, _: &ToggleMode, window: &mut Window, cx: &mut Context<Self>) {
+        let next = match Look::get(cx).mode {
+            Mode::Dark => Mode::Light,
+            Mode::Light => Mode::Dark,
+        };
+        self.mode_override = Some(next);
+        self.refresh_look(window, cx);
     }
 
-    /// Adds `pane` as a new tab in the center group.
-    pub fn add_pane(
-        &mut self,
-        pane: Entity<TerminalPane>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.dock.update(cx, |dock, cx| {
-            dock.add_panel_view(
-                panel_handle(pane.clone()),
-                DockPlacement::Center,
-                None,
-                window,
-                cx,
-            );
+    fn toggle_solid(&mut self, _: &ToggleSolid, window: &mut Window, cx: &mut Context<Self>) {
+        self.solid_override = Some(!Look::get(cx).glass.solid());
+        self.refresh_look(window, cx);
+    }
+
+    fn toggle_empty(&mut self, _: &ToggleEmpty, window: &mut Window, cx: &mut Context<Self>) {
+        let stashed = self.stashed.take();
+        let showing_empty = stashed.is_none();
+        self.roster.update(cx, |state, cx| {
+            match stashed {
+                Some(roster) => state.roster = roster,
+                None => self.stashed = Some(std::mem::take(&mut state.roster)),
+            }
+            cx.notify();
         });
-        self.panes.push(pane);
-        cx.notify();
-    }
-
-    /// Replaces every pane with `panes` laid out `columns` wide in rows of splits.
-    pub fn set_grid(
-        &mut self,
-        panes: Vec<Entity<TerminalPane>>,
-        columns: usize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let columns = columns.max(1);
-        let mut rows = DockLayout::v_split();
-        for chunk in panes.chunks(columns) {
-            let mut row = DockLayout::h_split();
-            for pane in chunk {
-                row = row.child(
-                    DockLayout::tabs().panel_view(panel_handle(pane.clone()), cx),
-                    None,
-                );
-            }
-            rows = rows.child(row, None);
-        }
-        for old in &self.panes {
-            old.update(cx, |pane, cx| {
-                pane.terminal().update(cx, |t, cx| t.close(cx))
-            });
-        }
-        self.dock
-            .update(cx, |dock, cx| dock.set_center(rows, window, cx));
-        self.panes = panes;
-        cx.notify();
-    }
-
-    /// "+ Shell": a session on this computer's daemon (macOS/Linux); on Windows, until spec 007,
-    /// the non-persistent PowerShell pane.
-    fn new_shell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if cfg!(windows) {
-            let pane = cx.new(|cx| TerminalPane::local(window, cx));
-            self.add_pane(pane, window, cx);
-        } else {
-            self.add_remote("local", window, cx);
+        if showing_empty {
+            self.focus.focus(window, cx);
+        } else if let Some(pane) = self
+            .selected
+            .and_then(|id| self.panes.iter().find(|p| p.entity_id() == id))
+        {
+            pane.read(cx).focus_handle(cx).focus(window, cx);
         }
     }
 
-    fn open_replay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let paths = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some("Open replay".into()),
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            let Ok(Ok(Some(paths))) = paths.await else {
-                return;
+    fn on_palette(&mut self, _: &OpenPalette, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_palette(window, cx);
+    }
+
+    // ----- render -----------------------------------------------------------------------------
+
+    /// The empty state shows: nothing open and nothing on any host, or the demo's F4.
+    fn empty(&self, cx: &App) -> bool {
+        self.stashed.is_some() || (self.panes.is_empty() && self.roster.read(cx).roster.is_empty())
+    }
+
+    fn title_bar(&self, look: &Look, cx: &mut Context<Self>) -> impl IntoElement {
+        let (needs_you, specs) = {
+            let roster = &self.roster.read(cx).roster;
+            let specs: Vec<(EntityId, SharedString, Mark)> = if self.stashed.is_some() {
+                Vec::new()
+            } else {
+                self.panes
+                    .iter()
+                    .map(|pane| {
+                        let id = pane.entity_id();
+                        let p = pane.read(cx);
+                        let row = p
+                            .session_key()
+                            .and_then(|k| roster.get(&k))
+                            .or_else(|| roster.get(&RowKey::Pane(id.as_u64())));
+                        (id, p.label(cx), row.map_or(Mark::Ring, Row::mark))
+                    })
+                    .collect()
             };
-            let Some(path) = paths.into_iter().next() else {
-                return;
-            };
-            let _ = this.update_in(cx, |this, window, cx| {
-                this.add_replay(&path, window, cx);
-            });
-        })
-        .detach();
-    }
-
-    /// Adds a pane replaying `path`; a file that cannot be opened is reported in a pane-less
-    /// notification instead of crashing.
-    pub fn add_replay(
-        &mut self,
-        path: &std::path::Path,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        match crate::replay::Recording::open(path) {
-            Ok(_) => {
-                let path = path.to_owned();
-                let pane = cx.new(|cx| {
-                    TerminalPane::replay_file(&path, window, cx).expect("the file was just opened")
-                });
-                self.add_pane(pane, window, cx);
-            }
-            Err(error) => {
-                use gpui_kit::component::WindowExt as _;
-                window.push_notification(format!("Cannot open {}: {error}", path.display()), cx);
-            }
-        }
-    }
-
-    fn title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let look = Pryzmat::get(cx);
-        TitleBar::new().bg(look.chrome()).child(
+            (roster.counts().needs_you > 0, specs)
+        };
+        let tabs: Vec<AnyElement> = specs
+            .into_iter()
+            .map(|(id, label, mark)| {
+                let active = self.selected == Some(id);
+                tab(id, label, mark, active, look, cx)
+            })
+            .collect();
+        let app_mark = div()
+            .flex_none()
+            .size(px(14.))
+            .rounded_full()
+            .border(px(1.4))
+            .border_color(look.text)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(div().size(px(4.)).rounded_full().bg(if needs_you {
+                look.red_light
+            } else {
+                look.muted
+            }));
+        TitleBar::new().bg(look.fill(Surface::Title)).child(
             h_flex()
-                .gap_2()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .gap(px(6.))
                 .items_center()
                 .font_family(UI_FAMILY)
-                .text_size(px(13.))
-                .text_color(look.text)
-                .child(div().font_weight(FontWeight::SEMIBOLD).child("Divider"))
+                .text_size(px(TEXT_BODY))
+                .child(app_mark)
                 .child(
-                    // The workspace tab (one workspace in this build; see research.md).
-                    div()
-                        .px_2()
-                        .py(px(2.))
-                        .rounded(px(theme::RADIUS_SM))
-                        .border_1()
-                        .border_color(look.border)
-                        .bg(look.content())
-                        .child("Workspace"),
+                    h_flex()
+                        .id("tabs")
+                        .min_w_0()
+                        .gap(px(4.))
+                        .overflow_x_scroll()
+                        .children(tabs),
                 )
                 .child(
                     Button::new("new-shell")
                         .ghost()
-                        .label("+ Shell")
+                        .small()
+                        .icon(IconName::Plus)
+                        .tooltip("New terminal on this computer")
                         .on_click(cx.listener(|this, _, window, cx| this.new_shell(window, cx))),
                 )
+                .child(div().flex_1())
                 .child(
-                    Button::new("open-replay")
+                    Button::new("hosts")
                         .ghost()
-                        .label("Open replay…")
-                        .on_click(cx.listener(|this, _, window, cx| this.open_replay(window, cx))),
-                )
-                .child(
-                    Button::new("open-remote")
-                        .ghost()
-                        .label("Hosts…")
+                        .small()
+                        .icon(IconName::Network)
+                        .tooltip("Hosts…")
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.open_hosts_dialog(window, cx);
                         })),
+                )
+                .child(
+                    Button::new("glass")
+                        .ghost()
+                        .small()
+                        .icon(IconName::Settings)
+                        .tooltip("Glass opacity…")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_glass_dialog(window, cx);
+                        })),
                 ),
         )
+    }
+
+    fn status_line(&self, look: &Look, cx: &App) -> impl IntoElement {
+        let roster = &self.roster.read(cx).roster;
+        let counts = roster.counts();
+        let summary = if self.kind == Kind::Demo && self.stashed.is_none() {
+            format!("Demo workspace · {}", roster.status_summary())
+        } else {
+            roster.status_summary()
+        };
+        let item = |mark: Mark, n: usize, label: &str, color: Hsla| {
+            (n > 0).then(|| {
+                h_flex()
+                    .gap(px(6.))
+                    .items_center()
+                    .text_color(color)
+                    .child(status_mark(mark, look, 0.))
+                    .child(format!("{n} {label}"))
+            })
+        };
+        h_flex()
+            .flex_none()
+            .h(px(36.))
+            .bg(look.fill(Surface::Title))
+            .px(px(22.))
+            .items_center()
+            .justify_between()
+            .text_size(px(TEXT_SMALL))
+            .text_color(look.muted)
+            .child(summary)
+            .child(
+                h_flex()
+                    .gap(px(18.))
+                    .children(item(
+                        Mark::Diamond,
+                        counts.needs_you,
+                        "need you",
+                        look.red_light,
+                    ))
+                    .children(item(Mark::Arc, counts.working, "working", look.muted))
+                    .children(item(Mark::Check, counts.done, "done", look.muted)),
+            )
+    }
+
+    fn empty_state(&self, look: &Look, cx: &mut Context<Self>) -> impl IntoElement {
+        let demo = self.kind == Kind::Demo;
+        look.card(Surface::Content)
+            .flex_1()
+            .h_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                v_flex()
+                    .max_w(px(440.))
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .text_size(px(16.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(look.text)
+                            .child("No sessions yet"),
+                    )
+                    .child(div().text_size(px(TEXT_BODY)).text_color(look.muted).child(
+                        "Divider runs your agents on this computer and on any SSH host; \
+                             they keep running when you close the window.",
+                    ))
+                    .child(
+                        h_flex()
+                            .gap(px(8.))
+                            .pt(px(4.))
+                            .child(
+                                Button::new("empty-local")
+                                    .primary()
+                                    .label("Open a terminal on this computer")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        if demo {
+                                            this.toggle_empty(&ToggleEmpty, window, cx);
+                                        } else {
+                                            this.new_shell(window, cx);
+                                        }
+                                    })),
+                            )
+                            .child(
+                                Button::new("empty-hosts")
+                                    .ghost()
+                                    .label("Add a host…")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_hosts_dialog(window, cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(TEXT_SMALL))
+                            .text_color(look.muted)
+                            .child("Hosts come from ~/.ssh/config and your WSL distros."),
+                    ),
+            )
+    }
+}
+
+/// One title-bar tab: mark, label, and a close button on the active tab.
+fn tab(
+    id: EntityId,
+    label: SharedString,
+    mark: Mark,
+    active: bool,
+    look: &Look,
+    cx: &mut Context<Workspace>,
+) -> AnyElement {
+    let base = h_flex()
+        .id(ElementId::Name(format!("tab-{}", id.as_u64()).into()))
+        .flex_none()
+        .max_w(px(200.))
+        .h(px(28.))
+        .px(px(10.))
+        .gap(px(8.))
+        .items_center()
+        .rounded(px(RADIUS_SM))
+        .cursor_pointer()
+        .text_color(if active { look.text } else { look.muted })
+        .when(active, |s| {
+            s.bg(look.chip())
+                .border_1()
+                .border_color(look.edge_outer)
+                .shadow(vec![look.catch_light_edge()])
+        })
+        .when(!active, |s| {
+            s.hover(|s| s.text_color(look.text).bg(look.hover))
+        })
+        .child(status_mark(mark, look, 0.))
+        .child(div().min_w_0().truncate().child(label))
+        .on_click(cx.listener(move |this, _, window, cx| {
+            if let Some(pane) = this.panes.iter().find(|p| p.entity_id() == id).cloned() {
+                this.focus_pane(&pane, window, cx);
+            }
+        }));
+    if active {
+        base.child(
+            div()
+                .id(ElementId::Name(format!("tab-close-{}", id.as_u64()).into()))
+                .flex_none()
+                .size(px(16.))
+                .rounded(px(4.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(look.muted)
+                .hover(|s| s.text_color(look.text).bg(look.hover))
+                .child(gpui_kit::component::Icon::new(IconName::Close).xsmall())
+                .tooltip(|window, cx| {
+                    gpui_kit::component::tooltip::Tooltip::new(
+                        "Close pane (the session keeps running)",
+                    )
+                    .build(window, cx)
+                })
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.close_pane(id, window, cx);
+                })),
+        )
+        .into_any_element()
+    } else {
+        base.into_any_element()
     }
 }
 
@@ -392,7 +1258,6 @@ fn host_button(
     workspace: WeakEntity<Workspace>,
     action: impl Fn(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static,
 ) -> Button {
-    use gpui_kit::component::WindowExt as _;
     Button::new(id)
         .ghost()
         .label(label)
@@ -402,16 +1267,92 @@ fn host_button(
         })
 }
 
+/// Rows of horizontal splits, `columns` panes each.
+fn grid_layout(panes: &[Entity<TerminalPane>], columns: usize, cx: &App) -> DockLayout {
+    let mut rows = DockLayout::v_split();
+    for chunk in panes.chunks(columns.max(1)) {
+        let mut row = DockLayout::h_split();
+        for pane in chunk {
+            row = row.child(
+                DockLayout::tabs().panel_view(panel_handle(pane.clone()), cx),
+                None,
+            );
+        }
+        rows = rows.child(row, None);
+    }
+    rows
+}
+
 impl Render for Workspace {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (text, chrome) = {
-            let look = Pryzmat::get(cx);
-            (look.text, look.chrome())
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let look = Look::get(cx).clone();
+        let title = self.roster.read(cx).roster.window_title();
+        if title != self.title {
+            window.set_window_title(&title);
+            self.title = title;
+        }
+        let empty = self.empty(cx);
+        let center = if empty {
+            self.empty_state(&look, cx).into_any_element()
+        } else {
+            // Cards pad themselves by half the gap; pull the dock out by the same amount so
+            // the outer cards line up with the sidebar.
+            div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .m(px(-GAP / 2.))
+                .child(self.dock.clone())
+                .into_any_element()
         };
         v_flex()
             .size_full()
-            .text_color(text)
-            .child(self.title_bar(cx))
-            .child(div().flex_1().min_h_0().bg(chrome).child(self.dock.clone()))
+            .track_focus(&self.focus)
+            // Solid fallback: the gaps between cards get the opaque ink too.
+            .when(look.glass.solid(), |s| {
+                s.bg(theme::hsla(look.tokens.ink, 1.0))
+            })
+            .key_context("Workspace")
+            .on_action(cx.listener(Self::on_palette))
+            .on_action(cx.listener(Self::toggle_mode))
+            .on_action(cx.listener(Self::toggle_solid))
+            .on_action(cx.listener(Self::toggle_empty))
+            .on_action(cx.listener(|this, _: &SplitRight, window, cx| {
+                this.split(Placement::Right, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SplitDown, window, cx| {
+                this.split(Placement::Bottom, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ClosePane, window, cx| {
+                if let Some(id) = this.selected {
+                    this.close_pane(id, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &FocusLeft, window, cx| {
+                this.move_focus(-1., 0., window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &FocusRight, window, cx| {
+                this.move_focus(1., 0., window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &FocusUp, window, cx| {
+                this.move_focus(0., -1., window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &FocusDown, window, cx| {
+                this.move_focus(0., 1., window, cx);
+            }))
+            .font_family(UI_FAMILY)
+            .text_color(look.text)
+            .child(self.title_bar(&look, cx))
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .px(px(GAP))
+                    .pt(px(4.))
+                    .gap(px(GAP))
+                    .child(self.sidebar.clone())
+                    .child(center),
+            )
+            .child(self.status_line(&look, cx))
     }
 }

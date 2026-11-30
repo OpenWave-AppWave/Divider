@@ -10,6 +10,13 @@ pub fn glass_available() -> bool {
     imp::glass_available()
 }
 
+/// Whether the user turned animation effects off (Windows: Settings → Accessibility → Animation
+/// effects); the tracking arc then stands still (spec 008 R16).
+#[must_use]
+pub fn reduced_motion() -> bool {
+    imp::reduced_motion()
+}
+
 /// CPU time (kernel + user) used by this process so far.
 #[must_use]
 pub fn process_cpu_time() -> Option<Duration> {
@@ -46,7 +53,9 @@ mod imp {
         HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegGetValueW,
     };
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_REMOTESESSION};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, SM_REMOTESESSION, SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
+    };
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(Some(0)).collect()
@@ -105,6 +114,15 @@ mod imp {
         // Missing value: Windows' default is on.
         .is_none_or(|v| v != 0);
         transparency && !remote
+    }
+
+    pub fn reduced_motion() -> bool {
+        let mut enabled: i32 = 1;
+        // SAFETY: SPI_GETCLIENTAREAANIMATION writes one BOOL into the given buffer.
+        let ok = unsafe {
+            SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&raw mut enabled).cast(), 0)
+        };
+        ok != 0 && enabled == 0
     }
 
     fn duration(time: FILETIME) -> Duration {
@@ -174,6 +192,9 @@ mod imp {
     use std::time::Duration;
 
     pub fn glass_available() -> bool {
+        false
+    }
+    pub fn reduced_motion() -> bool {
         false
     }
     pub fn process_cpu_time() -> Option<Duration> {

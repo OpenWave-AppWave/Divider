@@ -24,7 +24,7 @@ use crate::terminal::TerminalStatus;
 use crate::terminal::headless::screen_digest;
 use crate::ui::pane::TerminalPane;
 use crate::ui::platform;
-use crate::ui::theme::Pryzmat;
+use crate::ui::theme::Look;
 use crate::ui::workspace::Workspace;
 use crate::workloads::{Entry, Manifest, fnv64, hex, spec};
 
@@ -109,7 +109,9 @@ async fn run(
         result.gates = evaluate(&ECHO_SCENARIO, &result, options.wt_dump_secs);
         results.push(result);
     }
-    let glass = cx.update(|_, cx| Pryzmat::get(cx).glass).unwrap_or(false);
+    let glass = cx
+        .update(|_, cx| !Look::get(cx).glass.solid())
+        .unwrap_or(false);
     let scale = cx.update(|window, _| f64::from(window.scale_factor())).ok();
     let (frame, p95) = budget_ms();
     let manual = manual_items(options.wt_dump_secs, remote.is_some());

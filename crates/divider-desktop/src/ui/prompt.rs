@@ -63,7 +63,7 @@ pub fn show(request: PromptRequest, window: &mut Window, cx: &mut App) {
             let (ok, cancel, close) = (reply.clone(), reply.clone(), reply.clone());
             let (ok_input, enter_input) = (input.clone(), input.clone());
             let enter = reply.clone();
-            dialog
+            crate::ui::theme::overlay_dialog(dialog, cx)
                 .title(title.clone())
                 .child(
                     v_flex()
@@ -103,10 +103,10 @@ pub fn show(request: PromptRequest, window: &mut Window, cx: &mut App) {
                 )
         });
     } else {
-        window.open_dialog(cx, move |dialog, _, _| {
+        window.open_dialog(cx, move |dialog, _, cx| {
             let (yes, no, cancel, close) =
                 (reply.clone(), reply.clone(), reply.clone(), reply.clone());
-            dialog
+            crate::ui::theme::overlay_dialog(dialog, cx)
                 .title(title.clone())
                 .child(text.clone())
                 .on_cancel(move |_, _, _| {

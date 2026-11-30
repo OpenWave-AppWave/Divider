@@ -11,14 +11,16 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use divider_client::{
     AttachEvent, Client, ConnectOptions, ConnectionState, CreateParams, HostAddress, Prompter,
+    SessionInfo, StatusEvent,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
+use crate::roster::HostLink;
 use crate::terminal::{ByteHandle, ByteSink, ByteSource, ExitStatus, Viewport};
 
 /// The client runtime: one background thread driving a current-thread tokio runtime, so the
@@ -166,6 +168,106 @@ async fn client_for(host: &str, prompter: Prompter) -> Result<Client, divider_cl
     Ok(client)
 }
 
+/// What a host watcher reports to the window (research R9).
+#[derive(Debug)]
+pub enum HostEvent {
+    Link {
+        host: String,
+        link: HostLink,
+    },
+    Sessions {
+        host: String,
+        sessions: Vec<SessionInfo>,
+    },
+    Status {
+        host: String,
+        event: StatusEvent,
+    },
+}
+
+/// How often the watcher re-lists sessions (names, cwd, exits, new sessions).
+const LIST_EVERY: Duration = Duration::from_secs(5);
+/// Wait before connecting again after a failed connect.
+const RETRY_AFTER: Duration = Duration::from_secs(30);
+
+/// The connection state as the sidebar shows it.
+#[must_use]
+pub fn host_link(state: &ConnectionState) -> HostLink {
+    match state {
+        ConnectionState::Connecting => HostLink::Connecting,
+        ConnectionState::Connected => HostLink::Connected,
+        ConnectionState::Reconnecting { .. } => HostLink::Reconnecting,
+        ConnectionState::Disconnected { error } => HostLink::Disconnected(error.clone()),
+    }
+}
+
+/// Watches `host` on the client runtime: its sessions every few seconds, their status live
+/// (spec 003 `status.subscribe`), and the connection state; ends when `events` closes. Shares the
+/// host's client with its panes, so it opens no connection of its own when one exists.
+pub async fn watch_host(
+    host: String,
+    prompter: Prompter,
+    events: smol::channel::Sender<HostEvent>,
+) {
+    let send = |event: HostEvent| events.try_send(event).is_ok();
+    while !events.is_closed() {
+        let client = match client_for(&host, prompter.clone()).await {
+            Ok(client) => client,
+            Err(error) => {
+                let link = HostLink::Disconnected(error.to_string());
+                if !send(HostEvent::Link {
+                    host: host.clone(),
+                    link,
+                }) {
+                    return;
+                }
+                tokio::time::sleep(RETRY_AFTER).await;
+                continue;
+            }
+        };
+        let mut state = client.state();
+        let link = host_link(&state.borrow_and_update());
+        if !send(HostEvent::Link {
+            host: host.clone(),
+            link,
+        }) {
+            return;
+        }
+        let Ok(mut feed) = client.subscribe_status().await else {
+            tokio::time::sleep(RETRY_AFTER).await;
+            continue;
+        };
+        let mut every = tokio::time::interval(LIST_EVERY);
+        loop {
+            tokio::select! {
+                _ = every.tick() => {
+                    if let Ok(sessions) = client.list_sessions().await
+                        && !send(HostEvent::Sessions { host: host.clone(), sessions })
+                    {
+                        return;
+                    }
+                }
+                event = feed.next() => {
+                    let Some(event) = event else { break };
+                    if !send(HostEvent::Status { host: host.clone(), event }) {
+                        return;
+                    }
+                }
+                changed = state.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                    let link = host_link(&state.borrow_and_update());
+                    if !send(HostEvent::Link { host: host.clone(), link }) {
+                        return;
+                    }
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
 /// Ids of `host`'s sessions that no client is attached to (the desktop's "Reopen").
 pub async fn detached_sessions(
     host: &str,
@@ -202,6 +304,35 @@ pub struct RemoteSource {
     status: smol::channel::Sender<RemoteStatus>,
     probes: Option<Arc<Mutex<EchoProbes>>>,
     kill_on_close: bool,
+    /// The session id once attached (the roster row this pane shows).
+    session_id: Arc<OnceLock<u64>>,
+    /// Whether the owner is looking at this pane (a done agent becomes seen, spec 003).
+    focus: watch::Receiver<bool>,
+    focus_tx: Arc<watch::Sender<bool>>,
+}
+
+/// What a pane keeps of its remote source: the session id once known, and where to report focus.
+#[derive(Clone, Debug)]
+pub struct SessionLink {
+    id: Arc<OnceLock<u64>>,
+    focus: Arc<watch::Sender<bool>>,
+}
+
+impl SessionLink {
+    /// The attached session's id, once the attach succeeded.
+    #[must_use]
+    pub fn id(&self) -> Option<u64> {
+        self.id.get().copied()
+    }
+
+    /// Reports whether the owner looks at the pane; sends only changes.
+    pub fn set_focused(&self, focused: bool) {
+        self.focus.send_if_modified(|current| {
+            let changed = *current != focused;
+            *current = focused;
+            changed
+        });
+    }
 }
 
 impl RemoteSource {
@@ -212,6 +343,7 @@ impl RemoteSource {
         prompter: Prompter,
         status: smol::channel::Sender<RemoteStatus>,
     ) -> Self {
+        let (focus_tx, focus) = watch::channel(false);
         Self {
             host: host.into(),
             command: Vec::new(),
@@ -220,6 +352,18 @@ impl RemoteSource {
             status,
             probes: None,
             kill_on_close: false,
+            session_id: Arc::default(),
+            focus,
+            focus_tx: Arc::new(focus_tx),
+        }
+    }
+
+    /// The pane's handle on the session id and focus reporting.
+    #[must_use]
+    pub fn link(&self) -> SessionLink {
+        SessionLink {
+            id: self.session_id.clone(),
+            focus: self.focus_tx.clone(),
         }
     }
 
@@ -335,6 +479,12 @@ async fn pump(
             return;
         }
     };
+    let _ = source.session_id.set(attachment.session().id);
+    let mut focus = source.focus.clone();
+    let mut focus_open = true;
+    if *focus.borrow_and_update() {
+        attachment.set_focused(true);
+    }
     let mut state = client.state();
     let _ = status.try_send(RemoteStatus::from_connection(&state.borrow_and_update()));
     loop {
@@ -392,6 +542,13 @@ async fn pump(
                     return;
                 }
             },
+            changed = focus.changed(), if focus_open => {
+                if changed.is_err() {
+                    focus_open = false;
+                    continue;
+                }
+                attachment.set_focused(*focus.borrow_and_update());
+            }
             changed = state.changed() => {
                 if changed.is_err() {
                     continue;
@@ -465,6 +622,41 @@ mod tests {
         assert_eq!(host_label("local"), "This computer");
         assert_eq!(host_label("wsl:Debian"), "Debian (WSL)");
         assert_eq!(host_label("vps"), "vps");
+    }
+
+    #[test]
+    fn connection_states_map_to_sidebar_links() {
+        assert_eq!(host_link(&ConnectionState::Connected), HostLink::Connected);
+        assert_eq!(
+            host_link(&ConnectionState::Connecting),
+            HostLink::Connecting
+        );
+        let reconnecting = ConnectionState::Reconnecting {
+            attempt: 2,
+            error: "eof".into(),
+        };
+        assert_eq!(host_link(&reconnecting), HostLink::Reconnecting);
+        let gone = ConnectionState::Disconnected {
+            error: "refused".into(),
+        };
+        assert_eq!(host_link(&gone), HostLink::Disconnected("refused".into()));
+    }
+
+    #[test]
+    fn the_session_link_reports_only_focus_changes() {
+        let (status, _) = smol::channel::unbounded();
+        let prompter: Prompter = Arc::new(|_| Box::pin(async { None }));
+        let source = RemoteSource::new("vps", prompter, status);
+        let link = source.link();
+        assert_eq!(link.id(), None);
+        let mut focus = source.focus.clone();
+        link.set_focused(false);
+        assert!(!focus.has_changed().unwrap());
+        link.set_focused(true);
+        assert!(focus.has_changed().unwrap());
+        assert!(*focus.borrow_and_update());
+        source.session_id.set(7).unwrap();
+        assert_eq!(link.id(), Some(7));
     }
 
     #[test]

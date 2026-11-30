@@ -4,6 +4,7 @@
 
 use gpui_kit::{Hsla, rgb};
 
+use crate::palette::CELL_MIN_CONTRAST;
 use crate::terminal::frame::{Color, Rgb, Style, TerminalColors};
 
 /// Foreground and background resolution for one frame's palette.
@@ -62,21 +63,36 @@ impl<'a> Palette<'a> {
         }
     }
 
+    fn resolve_rgb(self, color: Color, fallback: Rgb) -> Rgb {
+        match color {
+            Color::Default => fallback,
+            Color::Indexed(index) => self.colors.palette[usize::from(index)],
+            Color::Rgb(value) => value,
+        }
+    }
+
     /// Effective foreground and background for a run: inverse before faint,
-    /// so an inverted faint cell dims the swapped foreground.
+    /// so an inverted faint cell dims the swapped foreground. A foreground the
+    /// program set below the minimum contrast against its background is moved
+    /// until it reaches it (spec 008 R6); default, faint and invisible runs are
+    /// left as they are.
     pub(crate) fn style(self, style: &Style) -> (Hsla, Hsla) {
-        let mut foreground = self.resolve(style.foreground, self.foreground());
-        let mut background = self.resolve(style.background, self.background());
+        let mut foreground = self.resolve_rgb(style.foreground, self.colors.foreground);
+        let mut background = self.resolve_rgb(style.background, self.colors.background);
         if style.inverse {
             std::mem::swap(&mut foreground, &mut background);
         }
+        let default = style.foreground == Color::Default && style.background == Color::Default;
         if style.invisible {
             foreground = background;
+        } else if !style.faint && !default {
+            foreground = crate::palette::ensure_contrast(foreground, background, CELL_MIN_CONTRAST);
         }
+        let mut foreground = hsla(foreground);
         if style.faint {
             foreground.a *= 0.5;
         }
-        (foreground, background)
+        (foreground, hsla(background))
     }
 
     /// The underline color, falling back to the effective foreground.
