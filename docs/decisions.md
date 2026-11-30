@@ -95,6 +95,19 @@ Wymaganie: Divider działa nie tylko na serwerach, ale też na samym komputerze 
 
 Konstytucja 1.1.0: zasada VII „Every Machine Is a Host”.
 
+## Odpowiedzi właściciela (runda 7 — szczegóły lokalnego hosta)
+
+| # | Temat | Decyzja |
+|---|---|---|
+| 1 | Gdzie dziś działają agenci | Nie na PC (VS Code → VPS → herdr) → kolejność wg ryzyka: lokalny Unix → WSL → natywny Windows |
+| 2 | WSL po zamknięciu okna | Ukryty proces „keeper” `wsl.exe` uruchamiany przez daemona, bez zmian w `.wslconfig` |
+| 3 | ConPTY na natywnym Windows | Dołączona para `conpty.dll` + `OpenConsole.exe` 1.25 (Microsoft.Windows.Console.ConPTY) |
+| 4 | Windows jako host po SSH + sesje admina | W zakresie (spec 007); sesje z podwyższonymi uprawnieniami oddzielone od zwykłych |
+
+Podział: **006** — „Ten komputer”: lokalny macOS/Linux + dystrybucje WSL + desktop (host lokalny na górze listy, koniec jednorazowych paneli ConPTY). **007** — natywny daemon Windows (lokalnie i jako host SSH). Kolejność realizacji: 003 → 006 → 004 → 005 → 007 (natywny Windows na końcu, bo właściciel nie uruchamia dziś agentów na PC, a 004/005 są najbliżej jego obecnej pracy z herdr). Research: `docs/research-local-host.md`.
+
+Uwaga z testów: wygląd desktopu (spec 001) do przeróbki w osobnym przebiegu designu (krytyka `impeccable` + podgląd okna na VPS przez Xvfb/lavapipe); właściciel odłożył to na później.
+
 ---
 
 ## ADR-001 — Serwer jest właścicielem workspace'u
