@@ -19,6 +19,13 @@ or what keys do — is addressed by a hint bar that is always visible.
 Decisions: `docs/decisions.md` round 5 and ADR-005/013; look: `DESIGN.md` (TUI/CLI section);
 research: `docs/research-m1.md` §4.
 
+## Clarifications
+
+### Session 2026-11-30
+
+- Q: Are tabs free-form or per-project spaces? → A: Spaces per project (the repository of the session's working directory, created automatically, renamable), with tabs per task inside a space; the sidebar groups sessions by space with a rolled-up status.
+- Q: How does the TUI behave on small screens (phone, 80×24)? → A: Below about 100 columns the sidebar hides (opened by a key or click), splits collapse into a single pane with switching, and an inbox view (blocked and done sessions) is one key away.
+
 ## User Scenarios & Testing *(mandatory)*
 
 ### User Story 1 - Workspace of live panes (Priority: P1)
@@ -123,7 +130,7 @@ into Notepad.
 ### Edge Cases
 
 - Running inside tmux or another multiplexer: works; prefix clash is resolved by configuration; status and colours degrade gracefully.
-- Tiny terminal (e.g. 80×24 or a phone): sidebar collapses; panes remain usable.
+- Small terminal (below ~100 columns, e.g. 80×24 or a phone): the sidebar hides and opens on a key or click, splits collapse to one pane with switching, and the inbox view (blocked and done sessions) is one key away.
 - Many sessions (50+): sidebar scrolls; only visible panes stream full output.
 - Connection drop when used with `--host`: panes show reconnecting and resume exactly (spec 002).
 - Session killed elsewhere (desktop, CLI): its pane shows "ended" and the sidebar updates.
@@ -135,20 +142,21 @@ into Notepad.
 ### Functional Requirements
 
 - **FR-001**: `divider tui` MUST run against the local daemon on the host and against a remote host with `--host`, using the spec 002 client and the spec 003 status feed.
-- **FR-002**: The TUI MUST show live terminal panes in tabs and splits, with create, split, focus, zoom, resize, close (detach) and quit; sessions keep running after close and quit.
+- **FR-002**: The TUI MUST organise sessions into spaces per project (derived from the repository of the session's working directory, created automatically, renamable) with tabs per task inside each space, and show live terminal panes in those tabs and splits, with create, split, focus, zoom, resize, close (detach) and quit; sessions keep running after close and quit.
 - **FR-003**: Panes MUST render with the same terminal engine as the daemon and desktop, honour the program's keyboard and mouse modes, and pass the prefix key through when pressed twice.
 - **FR-004**: Only visible panes MUST stream full output; others receive status only.
-- **FR-005**: The sidebar MUST list all sessions with name, agent, status band, unseen-done marker and helper tree, updating live; a goto picker MUST filter by status and open a session in the focused pane.
+- **FR-005**: The sidebar MUST list all sessions grouped by space (with each space's rolled-up status), each with name, agent, status band, unseen-done marker and helper tree, updating live; a goto picker and an inbox view MUST filter by status (blocked, done) and open a session in the focused pane; below ~100 columns the sidebar hides and splits collapse to one switchable pane.
 - **FR-006**: Focusing a session in a visible TUI pane MUST count as viewing it (spec 003 done → idle).
 - **FR-007**: The TUI MUST be fully usable with the mouse and with the keyboard; a hint bar MUST always show the prefix, the current mode's main actions and how to quit; `?` MUST show the full key map; the prefix MUST be configurable (default Ctrl+B).
 - **FR-008**: The TUI MUST follow DESIGN.md's TUI rules: no painted background, Pryzmat truecolor with 256-colour fallback, rounded borders, spectral edge on the focused pane only.
 - **FR-009**: Divider MUST ship Pryzmat colour schemes for Windows Terminal, Ghostty and WezTerm.
-- **FR-010**: Layout (tabs, splits, which session in which pane) MUST be saved per host and restored on the next start, from any machine.
+- **FR-010**: Layout (spaces, tabs, splits, which session in which pane) MUST be saved per host and restored on the next start, from any machine.
 - **FR-011**: Scrollback MUST be browsable per pane; selections MUST be copyable to the local clipboard, including over SSH.
 
 ### Key Entities
 
-- **Layout**: per host; tabs, split tree, pane → session mapping, focused pane, zoom state.
+- **Space**: a project (repository root or working directory), its display name, its tabs and rolled-up status.
+- **Layout**: per host; spaces, tabs, split tree, pane → session mapping, focused pane, zoom state.
 - **Pane view**: a session shown in a pane, its scroll position and selection.
 - **Key map**: prefix, bindings, configurable by the owner.
 
