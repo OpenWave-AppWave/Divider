@@ -1474,6 +1474,7 @@ dependencies = [
 name = "divider-desktop"
 version = "0.0.1"
 dependencies = [
+ "divider-client",
  "ghostty-vt",
  "gpui-kit",
  "image",
@@ -1482,6 +1483,7 @@ dependencies = [
  "serde",
  "serde_json",
  "smol",
+ "tokio",
  "windows-sys 0.61.2",
 ]
 

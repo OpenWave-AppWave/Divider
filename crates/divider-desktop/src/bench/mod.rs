@@ -34,6 +34,9 @@ pub enum Layout {
     },
     /// The previous scenario's panes, left alone for `seconds`.
     Idle { seconds: u64 },
+    /// One remote pane (`--remote`) under output load; `probes` keystrokes are typed and their
+    /// echo timed (SC-003).
+    Echo { probes: usize },
     /// `panes` panes each fed `workload` once.
     Fill {
         panes: usize,
@@ -54,6 +57,8 @@ pub enum Metric {
     WallVsWindowsTerminal,
     /// Fewest scrollback rows held by any pane.
     ScrollbackRowsMin,
+    /// P95 keystroke echo latency on a remote pane.
+    EchoP95Ms,
 }
 
 impl Metric {
@@ -67,6 +72,7 @@ impl Metric {
             Self::PrivateMb => "private_mb",
             Self::WallVsWindowsTerminal => "wall_s",
             Self::ScrollbackRowsMin => "scrollback_rows_min",
+            Self::EchoP95Ms => "echo_p95_ms",
         }
     }
 
@@ -253,14 +259,33 @@ pub const SCENARIOS: &[Scenario] = &[
     },
 ];
 
-/// The manual items always listed in the report (SC-002 only without `--wt-dump-secs`).
+/// SC-003, run only with `--remote`: keystroke echo through spec 002's client while the
+/// session prints continuously. Latency is measured from typing to the echo's arrival in the
+/// byte stream (before rendering, which the frame gates cover).
+pub const ECHO_SCENARIO: Scenario = Scenario {
+    id: "echo_latency",
+    title: "Remote keystroke echo under load",
+    layout: Layout::Echo { probes: 50 },
+    gates: &[Gate {
+        criterion: "SC-003",
+        metric: Metric::EchoP95Ms,
+        op: Op::Le,
+        threshold: 50.0,
+    }],
+};
+
+/// The manual items always listed in the report (SC-002 only without `--wt-dump-secs`, SC-003
+/// only without `--remote`).
 #[must_use]
-pub fn manual_items(wt_dump_secs: Option<f64>) -> Vec<&'static str> {
+pub fn manual_items(wt_dump_secs: Option<f64>, remote: bool) -> Vec<&'static str> {
     let mut items = Vec::new();
     if wt_dump_secs.is_none() {
         items.push("SC-002");
     }
-    items.extend(["SC-003", "SC-008-visual", "SC-009", "SC-010"]);
+    if !remote {
+        items.push("SC-003");
+    }
+    items.extend(["SC-008-visual", "SC-009", "SC-010"]);
     items
 }
 
@@ -343,6 +368,7 @@ fn evaluate_gate(gate: &Gate, result: &ScenarioResult, wt_dump_secs: Option<f64>
         Metric::PrivateMb => result.private_mb,
         #[allow(clippy::cast_precision_loss)]
         Metric::ScrollbackRowsMin => result.scrollback_rows_min.map(|rows| rows as f64),
+        Metric::EchoP95Ms => result.echo_p95_ms,
         Metric::WallVsWindowsTerminal => {
             out.value = result.wall_s;
             let Some(wt) = wt_dump_secs else {
@@ -422,7 +448,7 @@ mod tests {
                 Layout::Single { workload }
                 | Layout::Grid { workload, .. }
                 | Layout::Fill { workload, .. } => workload,
-                Layout::Idle { .. } => continue,
+                Layout::Idle { .. } | Layout::Echo { .. } => continue,
             };
             assert!(crate::workloads::spec(workload).is_some(), "{workload}");
         }
@@ -521,9 +547,19 @@ mod tests {
     }
 
     #[test]
-    fn manual_items_drop_sc002_with_a_windows_terminal_time() {
-        assert!(manual_items(None).contains(&"SC-002"));
-        assert!(!manual_items(Some(3.0)).contains(&"SC-002"));
-        assert!(manual_items(Some(3.0)).contains(&"SC-003"));
+    fn manual_items_drop_measured_criteria() {
+        assert!(manual_items(None, false).contains(&"SC-002"));
+        assert!(!manual_items(Some(3.0), false).contains(&"SC-002"));
+        assert!(manual_items(Some(3.0), false).contains(&"SC-003"));
+        assert!(!manual_items(None, true).contains(&"SC-003"));
+    }
+
+    #[test]
+    fn echo_gate_uses_the_p95_latency() {
+        let mut r = measured();
+        r.echo_p95_ms = Some(42.0);
+        assert_eq!(evaluate(&ECHO_SCENARIO, &r, None)[0].result, Outcome::Pass);
+        r.echo_p95_ms = Some(51.0);
+        assert_eq!(evaluate(&ECHO_SCENARIO, &r, None)[0].result, Outcome::Fail);
     }
 }

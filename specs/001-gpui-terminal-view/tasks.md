@@ -124,3 +124,11 @@ Partial:
 
 Not verifiable here: the GUI has never run (the VPS cannot run Windows binaries and cannot
 build GPUI for Linux).
+
+## Phase 8: Remote source (closes FR-007a / US1-1 and analysis finding C2; small change after spec 002 merged)
+
+- [X] T032 [US1] Remote byte source over `divider-client` (`Client::connect`, `create_session`, `attach`): Snapshot/Output fed to the engine (snapshots begin with RIS + erase scrollback), input/resize forwarded, close = detach, one client per host, connection state to the pane, in `crates/divider-desktop/src/remote.rs` + tests (ssh config hosts, status labels, echo probes)
+- [X] T033 [US1] `divider_client::askpass_main()` first in `src/main.rs`; `--remote <ssh-host>` in `src/cli.rs` (+ tests); remote pane at start and "Remote…" host picker (ssh config hosts or typed host) in `src/ui/workspace.rs`; connection pill (connecting / reconnecting n / disconnected / detached) in `src/ui/pane.rs`
+- [X] T034 [US1] SSH prompts as gpui-kit dialogs (masked password/code, yes/no host key and keep-alive) on the UI thread resolving the client's future, in `src/ui/prompt.rs`
+- [X] T035 [US2] SC-003 `echo_latency` scenario when `--bench --remote <host>` is given (P95 ≤ 50 ms over 50 typed tokens under output load; session killed afterwards), in `src/bench/mod.rs` and `src/bench/runner.rs`; SC-003 stays manual without `--remote`
+- [X] T036 Ship `divider-hosts/` (from spec 002 artifacts) next to the exe in `$DIVIDER_ARTIFACTS/001/`; quickstart section 4

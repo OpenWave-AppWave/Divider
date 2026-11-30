@@ -6,6 +6,7 @@ use gpui_kit::base::v_flex;
 use gpui_kit::component::dock::{BasePanel, Panel, PanelEvent};
 use gpui_kit::*;
 
+use crate::remote::{RemoteSource, RemoteStatus, Tone};
 use crate::replay::{Recording, ReplaySource};
 use crate::terminal::{
     Engine, LocalTerminalOptions, Terminal, TerminalConfig, TerminalEvent, TerminalState,
@@ -18,11 +19,15 @@ use crate::workloads::engine_options;
 pub enum SourceKind {
     Local,
     Replay(String),
+    Remote(String),
 }
 
 pub struct TerminalPane {
     terminal: Entity<TerminalState>,
     kind: SourceKind,
+    /// Connection state of a remote pane.
+    remote_status: Option<RemoteStatus>,
+    _status_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -71,6 +76,40 @@ impl TerminalPane {
         ))
     }
 
+    /// A pane on `host` fed by `source`; `status` carries its connection state.
+    pub fn remote(
+        host: &str,
+        source: RemoteSource,
+        status: smol::channel::Receiver<RemoteStatus>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let config = TerminalConfig::default().with_colors(Pryzmat::get(cx).terminal_colors());
+        let engine = Engine::new(source, engine_options());
+        let terminal = cx.new(|cx| TerminalState::new(engine, config, window, cx));
+        let mut pane = Self::with_terminal(terminal, SourceKind::Remote(host.to_owned()), cx);
+        pane.remote_status = Some(RemoteStatus::Connecting);
+        pane._status_task = Some(cx.spawn(async move |this, cx| {
+            while let Ok(status) = status.recv().await {
+                if this
+                    .update(cx, |pane, cx| {
+                        pane.remote_status = Some(status);
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }));
+        pane
+    }
+
+    /// The connection state of a remote pane.
+    pub fn remote_status(&self) -> Option<&RemoteStatus> {
+        self.remote_status.as_ref()
+    }
+
     fn with_terminal(
         terminal: Entity<TerminalState>,
         kind: SourceKind,
@@ -87,6 +126,8 @@ impl TerminalPane {
         Self {
             terminal,
             kind,
+            remote_status: None,
+            _status_task: None,
             _subscriptions: subscriptions,
         }
     }
@@ -103,6 +144,7 @@ impl TerminalPane {
         match &self.kind {
             SourceKind::Local => "Local shell".into(),
             SourceKind::Replay(name) => format!("Replay · {name}").into(),
+            SourceKind::Remote(host) => host.clone().into(),
         }
     }
 }
@@ -154,11 +196,41 @@ impl Render for TerminalPane {
                 .border_t_1()
                 .border_color(look.border)
         };
+        let status = self
+            .remote_status
+            .as_ref()
+            .and_then(RemoteStatus::label)
+            .map(|(text, tone)| {
+                let dot = match tone {
+                    Tone::Muted => look.muted,
+                    Tone::Amber => amber,
+                    Tone::Red => red,
+                };
+                div()
+                    .absolute()
+                    .top_2()
+                    .right_2()
+                    .px_2()
+                    .py_1()
+                    .rounded(px(crate::ui::theme::RADIUS_SM))
+                    .bg(look.overlay)
+                    .border_1()
+                    .border_color(look.border)
+                    .text_size(px(11.))
+                    .text_color(look.text)
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(div().size(px(6.)).rounded_full().bg(dot))
+                    .child(text)
+            });
         v_flex().size_full().child(edge).child(
             div()
+                .relative()
                 .flex_1()
                 .min_h_0()
-                .child(Terminal::new("terminal", &self.terminal)),
+                .child(Terminal::new("terminal", &self.terminal))
+                .children(status),
         )
     }
 }

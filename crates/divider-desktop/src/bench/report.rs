@@ -58,6 +58,10 @@ pub struct ScenarioResult {
     pub wall_s: Option<f64>,
     pub mb_per_s: Option<f64>,
     pub scrollback_rows_min: Option<usize>,
+    /// Keystroke echo latency on a remote pane (SC-003): P95, mean and samples.
+    pub echo_p95_ms: Option<f64>,
+    pub echo_mean_ms: Option<f64>,
+    pub echo_samples: usize,
     pub digests: Vec<DigestCheck>,
     pub gates: Vec<GateResult>,
     pub error: Option<String>,

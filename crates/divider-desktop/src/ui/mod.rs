@@ -2,6 +2,7 @@
 
 pub mod pane;
 pub mod platform;
+pub mod prompt;
 pub mod theme;
 pub mod workspace;
 
@@ -51,12 +52,16 @@ pub fn run(options: Options) {
                 theme::install(look, window, cx);
                 let bench = options.bench.clone();
                 let replays = options.replays.clone();
+                let remote = options.remote.clone();
                 let workspace = cx.new(|cx| {
                     let mut workspace = Workspace::new(opaque, window, cx);
                     if bench.is_none() {
-                        if replays.is_empty() {
+                        if replays.is_empty() && remote.is_none() {
                             let pane = cx.new(|cx| TerminalPane::local(window, cx));
                             workspace.add_pane(pane, window, cx);
+                        }
+                        if let Some(host) = &remote {
+                            workspace.add_remote(host, window, cx);
                         }
                         for path in &replays {
                             workspace.add_replay(path, window, cx);
@@ -65,7 +70,7 @@ pub fn run(options: Options) {
                     workspace
                 });
                 if let Some(bench) = bench {
-                    crate::bench::runner::start(workspace.clone(), bench, window, cx);
+                    crate::bench::runner::start(workspace.clone(), bench, remote, window, cx);
                 }
                 workspace
             });

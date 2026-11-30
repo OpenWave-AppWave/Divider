@@ -275,3 +275,30 @@ The owner said "go and code"; these are the conservative choices made without as
     `debug/deps`, `debug/.fingerprint`, `debug/build/*-<hash>`) and unused-platform crate
     sources from the cargo registry (re-extracted from the cache when needed) to keep the
     volume above 1.5 GB free.
+
+## Remote source (after spec 002 merged, 2026-11-30)
+
+13. **Remote pane = new session.** Opening a remote pane creates a new login-shell session on
+    the host and attaches; closing the pane only detaches (the session keeps running —
+    constitution I). Attaching to an existing session from the desktop is left to M2's
+    session list. One `Client` (one `ssh`) per host is shared by all panes on it (ADR-002).
+14. **Snapshot handling.** Spec 002's snapshot bytes start with RIS + erase scrollback, so the
+    adapter feeds them as they are: that is the "reset the terminal" step. No engine reset API
+    was added.
+15. **Client runtime.** One background thread drives a current-thread tokio runtime for all
+    clients; the GPUI thread only exchanges channel messages with it. Backpressure: the pump
+    waits on the engine's 1 MB read queue (off the runtime thread) before taking the next
+    event, which pauses the daemon's credit for that attachment only.
+16. **Status pill.** Connecting (muted), reconnecting n (amber), disconnected (red), detached
+    (muted); nothing while connected. Input typed while reconnecting is dropped by the client
+    (contract).
+17. **SC-003 measurement.** With `--bench --remote <host>`, scenario `echo_latency` starts
+    `sh -c 'while :; do seq 1 200; sleep 0.02; done & exec cat'` on the host (output load +
+    PTY echo), types 50 tokens 100 ms apart and times each from typing to the first appearance
+    of its echo in the attachment's byte stream (before rendering; rendering cost is covered by
+    the frame gates). Gate: P95 ≤ 50 ms; fewer than half the echoes → invalid. The session is
+    killed afterwards (benchmark sessions only). Without `--remote`, SC-003 stays manual.
+18. **Host picker.** "Remote…" lists the `Host` names of `%USERPROFILE%\.ssh\config` (patterns
+    skipped) as buttons and accepts any typed `host` or `user@host`.
+19. **Host binaries.** `divider-hosts\` from spec 002 is shipped next to the exe in the 001
+    delivery (ConnectOptions default), so the owner copies one folder.

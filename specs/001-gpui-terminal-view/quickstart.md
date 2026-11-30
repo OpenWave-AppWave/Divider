@@ -82,3 +82,23 @@ Optional: run the whole suite once more with `--opaque` to measure the cost of g
 
 Send back the `bench-results` folder (both `.json` and `.txt`) and the manual-check results.
 The ADR-004 verdict (SC-010) is recorded in `docs/decisions.md` from them.
+
+## 4. Remote panes (spec 002 client) and SC-003
+
+The delivery folder holds `divider-hosts\` (the daemon binaries for Linux/macOS hosts, from
+`$DIVIDER_ARTIFACTS/002/`) next to `divider-desktop.exe`; keep them together. Windows'
+OpenSSH client (`ssh.exe`) must be on PATH and the host reachable as in `ssh <host>`.
+
+1. `.\divider-desktop.exe --remote <host>` (a `Host` from `~\.ssh\config` or `user@host`):
+   a remote pane opens; password / 2FA prompts appear as dialogs (masked), an unknown host key
+   and the keep-alive offer (`loginctl enable-linger`) as yes/no. A shell appears within 3 s
+   of authentication (US1-1). The `Remote…` button opens more remote panes (host list from
+   your ssh config, or type a host).
+2. Run `htop`, `vim` and an agent CLI for 10 minutes (US1 independent test).
+3. Pull the network cable / disable Wi-Fi for ~10 s: the pane shows an amber
+   "Reconnecting (n)…" pill, then continues where it left off when the network returns.
+4. Close the pane, reopen with `Remote…`: the old session keeps running on the host
+   (`divider ls` there), the new pane gets a new session.
+5. SC-003: `.\divider-desktop.exe --bench --remote <host>` runs the whole suite plus
+   `echo_latency` (answer any SSH prompt; the benchmark waits up to 120 s). Its session is
+   killed at the end. The report then lists SC-003 as measured instead of manual.

@@ -12,7 +12,11 @@ use crate::bench::report::{
     Budget, Build, DigestCheck, MB, Machine, Report, ScenarioResult, file_stamp, rfc3339,
 };
 use crate::bench::stats::{FRAME_BUDGET, cpu_percent, frame_stats};
-use crate::bench::{Layout, SCENARIO_TIMEOUT, Scenario, budget_ms, evaluate, manual_items, select};
+use std::sync::{Arc, Mutex};
+
+use crate::bench::{
+    ECHO_SCENARIO, Layout, SCENARIO_TIMEOUT, Scenario, budget_ms, evaluate, manual_items, select,
+};
 use crate::cli::BenchOptions;
 use crate::replay::{Recording, ReplaySource};
 use crate::terminal::TerminalStatus;
@@ -31,6 +35,7 @@ const TICK: Duration = Duration::from_millis(100);
 pub fn start(
     workspace: Entity<Workspace>,
     options: BenchOptions,
+    remote: Option<String>,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -57,6 +62,7 @@ pub fn start(
 async fn run(
     workspace: &Entity<Workspace>,
     options: &BenchOptions,
+    remote: Option<&str>,
     workloads: &Path,
     out: &Path,
     cx: &mut AsyncWindowContext,
@@ -89,10 +95,15 @@ async fn run(
         result.gates = evaluate(scenario, &result, options.wt_dump_secs);
         results.push(result);
     }
+    if let Some(host) = remote {
+        let mut result = run_echo(host, workspace, cx).await;
+        result.gates = evaluate(&ECHO_SCENARIO, &result, options.wt_dump_secs);
+        results.push(result);
+    }
     let glass = cx.update(|_, cx| Pryzmat::get(cx).glass).unwrap_or(false);
     let scale = cx.update(|window, _| f64::from(window.scale_factor())).ok();
     let (frame, p95) = budget_ms();
-    let manual = manual_items(options.wt_dump_secs);
+    let manual = manual_items(options.wt_dump_secs, remote.is_some());
     let report = Report {
         schema: 1,
         started: rfc3339(started),
@@ -237,6 +248,7 @@ async fn run_scenario(
                 }
             }
             Layout::Idle { seconds } => duration = Some(Duration::from_secs(seconds)),
+            Layout::Echo { .. } => return Err("the echo scenario needs --remote".into()),
         }
         Ok(())
     })();
