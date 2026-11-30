@@ -3,6 +3,7 @@
 
 mod attach;
 mod detach;
+mod status;
 mod term;
 
 use std::ffi::OsString;
@@ -10,7 +11,9 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use divider_client::{Client, ConnectOptions, CreateParams, Error, SessionInfo, SessionState};
+use divider_client::{
+    Client, ConnectOptions, CreateOptions, CreateParams, Error, SessionInfo, SessionState,
+};
 
 use crate::attach::Ended;
 use crate::term::{Band, Input};
@@ -50,6 +53,9 @@ enum Command {
         /// Do not attach
         #[arg(short, long)]
         detached: bool,
+        /// Do not give Claude Code Divider's session-only status hooks
+        #[arg(long)]
+        no_hooks: bool,
         /// Program and arguments (default: your login shell)
         #[arg(last = true)]
         command: Vec<String>,
@@ -66,6 +72,22 @@ enum Command {
     },
     /// End a session's program and remove the session
     Kill { host: String, session: String },
+    /// Show what the agents are doing (JSON when piped)
+    Status {
+        host: String,
+        /// One session's summary and records (default: every session)
+        session: Option<String>,
+        /// Keep printing every change
+        #[arg(short, long)]
+        follow: bool,
+        /// JSON output on a terminal too
+        #[arg(long)]
+        json: bool,
+    },
+    /// Report a Claude Code hook event to the daemon (run by the hooks)
+    #[cfg(unix)]
+    #[command(hide = true)]
+    Hook { agent: String },
     /// Run the daemon (started by the proxy)
     #[cfg(unix)]
     #[command(hide = true)]
@@ -100,6 +122,9 @@ fn main() -> ExitCode {
             };
         }
         Command::Proxy { .. } => divider_core::proxy::run_stdio(),
+        Command::Hook { agent } => {
+            return ExitCode::from(divider_core::status::hooks::run_hook(agent));
+        }
         _ => {}
     }
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -160,18 +185,24 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
             name,
             cwd,
             detached,
+            no_hooks,
             command,
         } => {
             let client = connect(host).await?;
             let (cols, rows) = term::size();
+            let mut options = CreateOptions::default();
+            options.hooks = !no_hooks;
             let info = client
-                .create_session(CreateParams {
-                    name: name.clone(),
-                    command: command.clone(),
-                    cwd: cwd.clone(),
-                    cols,
-                    rows,
-                })
+                .create_session_with(
+                    CreateParams {
+                        name: name.clone(),
+                        command: command.clone(),
+                        cwd: cwd.clone(),
+                        cols,
+                        rows,
+                    },
+                    options,
+                )
                 .await?;
             if *detached {
                 println!("{} (id {})", info.name, info.id);
@@ -193,8 +224,19 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
             println!("{} (id {})", info.name, info.id);
         }
         Command::Kill { host, session } => connect(host).await?.kill_session(session).await?,
+        Command::Status {
+            host,
+            session,
+            follow,
+            json,
+        } => {
+            let client = connect(host).await?;
+            status::run(&client, session.as_deref(), *follow, *json).await?;
+        }
         #[cfg(unix)]
-        Command::Daemon { .. } | Command::Proxy { .. } => unreachable!("handled in main"),
+        Command::Daemon { .. } | Command::Proxy { .. } | Command::Hook { .. } => {
+            unreachable!("handled in main")
+        }
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -235,8 +277,8 @@ fn print_sessions(sessions: &[SessionInfo]) {
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
     println!(
-        "{:<4} {:<16} {:<12} {:<9} {:>4} {:>9}  COMMAND",
-        "ID", "NAME", "STATE", "SIZE", "ATT", "ACTIVE"
+        "{:<4} {:<16} {:<12} {:<24} {:<12} {:<9} {:>4} {:>9}  COMMAND",
+        "ID", "NAME", "STATE", "STATUS", "AGENT", "SIZE", "ATT", "ACTIVE"
     );
     for s in sessions {
         let (word, band) = match (s.state, s.exit_code) {
@@ -253,9 +295,11 @@ fn print_sessions(sessions: &[SessionInfo]) {
             s.command.join(" ")
         };
         println!(
-            "{:<4} {:<16} {state} {:<9} {:>4} {:>9}  {command}",
+            "{:<4} {:<16} {state} {} {:<12} {:<9} {:>4} {:>9}  {command}",
             s.id,
             s.name,
+            status::cell(&s.status, 24),
+            status::agent(&s.status),
             format!("{}x{}", s.cols, s.rows),
             s.attached,
             ago(now.saturating_sub(s.last_activity_ms)),

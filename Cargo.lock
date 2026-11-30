@@ -1441,6 +1441,7 @@ dependencies = [
  "divider-core",
  "ghostty-vt",
  "portable-pty",
+ "serde_json",
  "tokio",
  "windows-sys 0.61.2",
 ]
@@ -1465,10 +1466,12 @@ dependencies = [
  "divider-proto",
  "ghostty-vt",
  "libc",
+ "memchr",
  "portable-pty",
  "serde",
  "serde_json",
  "tokio",
+ "toml 1.2.3+spec-1.1.0",
 ]
 
 [[package]]

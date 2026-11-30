@@ -113,15 +113,21 @@ pub fn workload(kind: Workload, seed: u64, lines: u64, cols: u16, rows: u16) -> 
                     log_line(&mut rng, &mut out, n);
                     n += 1;
                 }
+                // Agents report status around their full-screen sessions.
+                out.extend_from_slice(b"\x1b]7501;state=working:app=wl\x07");
                 out.extend_from_slice(b"\x1b[?1049h\x1b[?1h\x1b=\x1b[?1000;1006h\x1b[?25l");
                 for _ in 0..(5 + rng.below(20)) {
                     frame(&mut rng, &mut out, cols, rows, n);
                     n += 1;
                 }
                 out.extend_from_slice(b"\x1b[?25h\x1b[?1000;1006l\x1b[?1l\x1b>\x1b[?1049l");
+                out.extend_from_slice(b"\x1b]7501;state=done:app=wl\x1b\\\x1b]133;A\x07");
             }
             Workload::Mixed => {
                 out.extend_from_slice(format!("\x1b]0;job {n}\x07").as_bytes());
+                out.extend_from_slice(
+                    format!("\x1b]7501;state=working:id=job:progress={}\x07", n % 101).as_bytes(),
+                );
                 for _ in 0..(1 + rng.below(30)) {
                     log_line(&mut rng, &mut out, n);
                     n += 1;
@@ -140,6 +146,9 @@ pub fn workload(kind: Workload, seed: u64, lines: u64, cols: u16, rows: u16) -> 
                         out.extend_from_slice(b"\x1b[?1049l");
                     }
                 }
+                if rng.below(3) == 0 {
+                    out.extend_from_slice(b"\x1b]7501;state=blocked:kind=question:id=job\x1b\\");
+                }
                 // Partial line, so wrapping and the cursor column vary.
                 out.extend_from_slice(WORDS[rng.below(WORDS.len() as u64) as usize].as_bytes());
             }
@@ -148,6 +157,27 @@ pub fn workload(kind: Workload, seed: u64, lines: u64, cols: u16, rows: u16) -> 
     if kind == Workload::Mixed {
         out.extend_from_slice(b"\x1b[?1049l\r\nend\r\n");
     }
+    out
+}
+
+/// `data` with OSC 7501 capability probes (each followed by a DA1 query, as
+/// Claude Code sends them) after some line ends.
+pub fn with_probes(data: &[u8], seed: u64) -> Vec<u8> {
+    let mut rng = Rng::new(seed ^ 0x7501);
+    let mut out = Vec::with_capacity(data.len() + data.len() / 100);
+    for line in data.split_inclusive(|&b| b == b'\n') {
+        out.extend_from_slice(line);
+        if line.ends_with(b"\r\n") && rng.below(40) == 0 {
+            out.extend_from_slice(b"\x1b]7501;?\x07\x1b[c");
+        }
+    }
+    out
+}
+
+/// What clients receive for program output `data`: probes removed.
+pub fn visible(data: &[u8]) -> Vec<u8> {
+    let mut out = data.to_vec();
+    crate::status::scan::Scanner::default().feed(&mut out, false, &mut Vec::new());
     out
 }
 

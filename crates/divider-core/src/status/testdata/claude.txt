@@ -1,0 +1,11 @@
+# Claude Code 2.1.332, recorded live through dividerd on 2026-11-30 (spec 003
+# live run, client attached, `claude --permission-mode default`, prompt "Run the
+# shell command touch divider-live.txt and then reply with only the word ok."),
+# reduced to its status sequences in order (no screen text, no account details).
+# Format as in codex.txt.
+# expect: idle working blocked working done
+\e]7501;state=idle:app=claude-code\a
+\e]7501;state=working:app=claude-code\a
+\e]7501;state=blocked:app=claude-code:kind=permission:msg=YXBwcm92ZSBCYXNoOiB0b3VjaCBkaXZpZGVyLWxpdmUudHh0\a
+\e]7501;state=working:app=claude-code\a
+\e]7501;state=done:app=claude-code\a

@@ -222,6 +222,7 @@ pub fn status_word(word: &str, band: Band) -> String {
     let truecolor = std::env::var("COLORTERM").is_ok_and(|c| c == "truecolor" || c == "24bit");
     let (rgb, ansi256) = match band {
         Band::Blue => ((0x5b, 0xc8, 0xff), 81),
+        Band::Amber => ((0xff, 0xb5, 0x47), 215),
         Band::Green => ((0x6f, 0xe3, 0xa0), 115),
         Band::Red => ((0xff, 0x6b, 0x8a), 204),
     };
@@ -236,6 +237,8 @@ pub fn status_word(word: &str, band: Band) -> String {
 pub enum Band {
     /// working
     Blue,
+    /// blocked: needs you
+    Amber,
     /// done
     Green,
     /// error

@@ -13,13 +13,13 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use divider_proto::rpc::{
-    AttachParams, AttachResult, DetachParams, ExitedNotice, HelloParams, RenameParams,
-    ResizeParams, SessionRef, method,
+    AttachParams, AttachResult, DetachParams, ExitedNotice, FocusParams, HelloParams,
+    RemovedNotice, RenameParams, ResizeParams, SessionRef, StatusEntry, StatusSnapshot, method,
 };
 use divider_proto::{Frame, PROTOCOL_VERSION, Priority};
 use serde_json::{Value, json};
@@ -28,7 +28,10 @@ use tokio::sync::{mpsc, watch};
 
 pub use askpass::askpass_main;
 pub use bootstrap::ConnectReport;
-pub use divider_proto::rpc::{CreateParams, HelloResult, SessionInfo, SessionState};
+pub use divider_proto::rpc::{
+    AgentState, BlockedKind, CreateOptions, CreateParams, HelloResult, SessionInfo, SessionState,
+    SessionStatus, StatusDetail, StatusRecord, StatusSource,
+};
 pub use error::Error;
 use link::{BoxRead, BoxWrite, Link, Sink};
 
@@ -115,6 +118,21 @@ pub enum AttachEvent {
     Detached,
 }
 
+/// A change in the status of a host's sessions (spec 003).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StatusEvent {
+    /// Every session's current status (first event, and after each
+    /// reconnect); replaces what you had.
+    Snapshot(Vec<(u64, SessionStatus)>),
+    Changed {
+        session: u64,
+        status: SessionStatus,
+    },
+    Removed {
+        session: u64,
+    },
+}
+
 /// A connection to one host's daemon. Cheap to clone; the connection ends
 /// when the last clone (and every `Attachment`) is dropped or on `close`.
 #[derive(Clone)]
@@ -159,6 +177,8 @@ impl Client {
             next_channel: AtomicU32::new(1),
             info: Mutex::new(None),
             report: Mutex::new(None),
+            feeds: Mutex::new(Vec::new()),
+            next_feed: AtomicU64::new(1),
         });
         let link = shared.establish().await?;
         tokio::spawn(supervise(shared.clone(), link));
@@ -206,6 +226,52 @@ impl Client {
             .await
     }
 
+    /// `create_session` with options (e.g. no Claude Code hook injection).
+    pub async fn create_session_with(
+        &self,
+        params: CreateParams,
+        options: CreateOptions,
+    ) -> Result<SessionInfo, Error> {
+        let mut p = serde_json::to_value(params).expect("params serialize");
+        if let (Some(p), Value::Object(o)) = (
+            p.as_object_mut(),
+            serde_json::to_value(options).expect("options serialize"),
+        ) {
+            p.extend(o);
+        }
+        self.shared.link()?.call(method::SESSION_CREATE, p).await
+    }
+
+    /// Summary and records of one session's status.
+    pub async fn session_status(&self, session: &str) -> Result<StatusDetail, Error> {
+        let p = SessionRef {
+            session: session.into(),
+        };
+        self.shared.link()?.call(method::STATUS_GET, p).await
+    }
+
+    /// Live status of every session: a [`StatusEvent::Snapshot`] first,
+    /// then each change in order; a new snapshot after every reconnect.
+    pub async fn subscribe_status(&self) -> Result<StatusFeed, Error> {
+        let link = self.shared.link()?;
+        let id = self.shared.next_feed.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.shared.feeds.lock().expect("feeds").push(Feed {
+            id,
+            tx,
+            ready: false,
+        });
+        let feed = StatusFeed {
+            client: self.clone(),
+            id,
+            rx,
+        };
+        // The daemon queues the snapshot before this response.
+        link.call::<Value>(method::STATUS_SUBSCRIBE, json!({}))
+            .await
+            .map(|_| feed)
+    }
+
     pub async fn rename_session(&self, session: &str, name: &str) -> Result<SessionInfo, Error> {
         let p = RenameParams {
             session: session.into(),
@@ -251,6 +317,7 @@ impl Client {
                 tx,
                 received: None,
                 snapshot: Vec::new(),
+                focused: false,
             },
         );
         let params = AttachParams {
@@ -358,6 +425,29 @@ impl Attachment {
         }
     }
 
+    /// The owner is (not) looking at this session (focused pane of a
+    /// visible window, or a CLI attach): a `done` agent counts as seen.
+    /// Kept across reconnects.
+    pub fn set_focused(&self, focused: bool) {
+        if let Some(slot) = self
+            .client
+            .shared
+            .attachments
+            .lock()
+            .expect("attachments")
+            .get_mut(&self.channel)
+        {
+            slot.focused = focused;
+        }
+        if let Some(link) = self.client.shared.current_link() {
+            let p = FocusParams {
+                channel: self.channel,
+                focused,
+            };
+            link.send_request(Priority::Control, method::SESSION_FOCUS, p);
+        }
+    }
+
     pub fn resize(&self, cols: u16, rows: u16) {
         if let Some(slot) = self
             .client
@@ -430,6 +520,41 @@ struct Slot {
     /// End of the output received so far: where a reattach resumes.
     received: Option<u64>,
     snapshot: Vec<u8>,
+    focused: bool,
+}
+
+/// Live status of a host's sessions; see [`Client::subscribe_status`].
+pub struct StatusFeed {
+    client: Client,
+    id: u64,
+    rx: mpsc::UnboundedReceiver<StatusEvent>,
+}
+
+impl StatusFeed {
+    /// The next event; `None` once the client is closed.
+    pub async fn next(&mut self) -> Option<StatusEvent> {
+        self.rx.recv().await
+    }
+}
+
+impl Drop for StatusFeed {
+    fn drop(&mut self) {
+        let shared = &self.client.shared;
+        let mut feeds = shared.feeds.lock().expect("feeds");
+        feeds.retain(|f| f.id != self.id);
+        if feeds.is_empty()
+            && let Some(link) = shared.current_link()
+        {
+            link.send_request(Priority::Control, method::STATUS_UNSUBSCRIBE, json!({}));
+        }
+    }
+}
+
+struct Feed {
+    id: u64,
+    tx: mpsc::UnboundedSender<StatusEvent>,
+    /// Has had its first snapshot (changes before it are not for it).
+    ready: bool,
 }
 
 enum Dialer {
@@ -524,6 +649,8 @@ struct Shared {
     next_channel: AtomicU32,
     info: Mutex<Option<HelloResult>>,
     report: Mutex<Option<ConnectReport>>,
+    feeds: Mutex<Vec<Feed>>,
+    next_feed: AtomicU64,
 }
 
 impl Shared {
@@ -593,27 +720,33 @@ impl Shared {
 
     /// Re-attaches every open attachment from where its stream stopped.
     async fn reattach_all(&self, link: &Link) {
-        let wanted: Vec<AttachParams> = {
+        let wanted: Vec<(AttachParams, bool)> = {
             let mut slots = self.attachments.lock().expect("attachments");
             slots
                 .iter_mut()
                 .map(|(&channel, s)| {
                     s.snapshot.clear();
-                    AttachParams {
+                    let p = AttachParams {
                         session: s.session.clone(),
                         channel,
                         cols: s.cols,
                         rows: s.rows,
                         last_seq: s.received,
                         visible: true,
-                    }
+                    };
+                    (p, s.focused)
                 })
                 .collect()
         };
-        for p in wanted {
+        for (p, focused) in wanted {
             let channel = p.channel;
             match link.call::<AttachResult>(method::SESSION_ATTACH, p).await {
-                Ok(_) => {}
+                Ok(_) => {
+                    if focused {
+                        let p = FocusParams { channel, focused };
+                        link.send_request(Priority::Control, method::SESSION_FOCUS, p);
+                    }
+                }
                 // The new link died too; the supervisor retries everything.
                 Err(Error::Disconnected | Error::Closed) => return,
                 // This attachment cannot resume (session gone, bad size…):
@@ -630,6 +763,57 @@ impl Shared {
                 }
             }
         }
+    }
+
+    /// Re-subscribes the status feeds on a new link (a snapshot follows).
+    fn resubscribe(&self, link: &Link) {
+        if !self.feeds.lock().expect("feeds").is_empty() {
+            link.send_request(Priority::Control, method::STATUS_SUBSCRIBE, json!({}));
+        }
+    }
+
+    /// Delivers a status notification to the feeds; `false` if it is not one.
+    fn status_notification(&self, name: &str, params: &Value) -> bool {
+        let event = match name {
+            method::STATUS_SNAPSHOT => {
+                let Ok(s) = serde_json::from_value::<StatusSnapshot>(params.clone()) else {
+                    return true;
+                };
+                let event = StatusEvent::Snapshot(
+                    s.sessions
+                        .into_iter()
+                        .map(|e| (e.session, e.status))
+                        .collect(),
+                );
+                let mut feeds = self.feeds.lock().expect("feeds");
+                feeds.retain_mut(|f| {
+                    f.ready = true;
+                    f.tx.send(event.clone()).is_ok()
+                });
+                return true;
+            }
+            method::STATUS_CHANGED => {
+                let Ok(e) = serde_json::from_value::<StatusEntry>(params.clone()) else {
+                    return true;
+                };
+                StatusEvent::Changed {
+                    session: e.session,
+                    status: e.status,
+                }
+            }
+            method::STATUS_REMOVED => {
+                let Ok(r) = serde_json::from_value::<RemovedNotice>(params.clone()) else {
+                    return true;
+                };
+                StatusEvent::Removed { session: r.session }
+            }
+            _ => return false,
+        };
+        self.feeds
+            .lock()
+            .expect("feeds")
+            .retain(|f| !f.ready || f.tx.send(event.clone()).is_ok());
+        true
     }
 }
 
@@ -677,6 +861,9 @@ impl Sink for Shared {
     }
 
     fn notification(&self, name: &str, params: Value) {
+        if self.status_notification(name, &params) {
+            return;
+        }
         let channel = params["channel"].as_u64().unwrap_or(0) as u32;
         let mut slots = self.attachments.lock().expect("attachments");
         let event = match name {
@@ -742,5 +929,6 @@ async fn supervise(shared: Arc<Shared>, mut link: Arc<Link>) {
             }
         };
         shared.reattach_all(&link).await;
+        shared.resubscribe(&link);
     }
 }
