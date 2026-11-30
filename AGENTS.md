@@ -60,4 +60,7 @@ crates/            Rust workspace members (`Cargo.toml` at root globs `crates/*`
 - The VPS cannot run Windows binaries; the owner tests them on Windows 11.
 
 <!-- SPECKIT START -->
+For additional context about technologies to be used, project structure,
+shell commands, and other important information, read the current plan
+at specs/002-daemon-ssh-reattach/plan.md
 <!-- SPECKIT END -->
