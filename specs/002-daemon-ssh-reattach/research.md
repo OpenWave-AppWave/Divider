@@ -114,3 +114,155 @@ Two changes to ADR-002:
 4. Password/2FA: keys + ssh-agent first; password in memory only while the client runs.
 5. Reattach history: screen + 10,000 lines.
 6. Hosts in M0: Linux (x86_64, aarch64) and macOS.
+
+# Phase 0 results (/speckit-plan, 2026-11-30)
+
+Format per item: Decision / Rationale / Alternatives considered.
+
+## R1 — Screen snapshot fidelity with `ghostty-vt` 0.9 (risk #1, resolved)
+
+- **Decision**: the snapshot is VT bytes built in `divider-core::vt::vt_snapshot`:
+  `RIS` + `CSI 3 J`; if the alternate screen is active, the primary screen is formatted from an
+  independent copy (`snapshot::encode` → `Decoder::decode` → `CAN` + the matching leave sequence
+  `?1049l`/`?1047l`/`?47l`), followed by `CSI r` + cursor and the enter sequence; then the active
+  screen; each screen preceded by `CUP(saved cursor)` + `DECSC`; then OSC 2 title; then
+  `Terminal::continuation()` (unfinished parser input). Formatting uses `Format::Vt`, `unwrap`,
+  every extra, and a selection covering the whole screen including history.
+- **Rationale** (measured, `crates/divider-core/src/vt/tests.rs`): without a selection the formatter
+  covers only the visible rows (no history); it does not carry the title or the DECSC saved cursor
+  (a later `?1049l`/`ESC 8` jumped to the wrong place); it emits the scrolling region after the
+  content, and the region is shared by both screens, so the primary part leaked its region into the
+  alternate part. With those fixes, 900 random cut points over three workload shapes (log with
+  wide chars and wrapping, full-screen frames with scroll regions and sync output, mixed with titles,
+  hyperlinks, modes and unclosed alternate screens), with the server fed in 4 KiB chunks that split
+  sequences and UTF-8, give identical state right after the snapshot and after the rest of the
+  stream: active screen, cursor, saved cursor, pending wrap, visibility, title, 16 modes, VT-formatted
+  content with history, and the primary screen when the alternate one is active.
+- **Alternatives**: libghostty binary snapshots (`snapshot::encode`) are exact but only another
+  ghostty can read them; the shared contract with spec 001 asks for VT bytes and the CLI writes to
+  any local terminal. Kept as an internal tool (copies). Replaying the ring only (Eternal Terminal)
+  fails once history exceeds 4 MiB.
+- **Scrollback**: libghostty prunes whole pages; a 10,000-line limit kept 9,490 lines. The limit is
+  set to 11,000 so at least 10,000 remain; the byte cap is 24 MiB (≤ 32 MiB with the ring).
+
+## R2 — Build of `ghostty-vt` (risk #2)
+
+- **Decision**: build from source with Zig 0.17.1 on Linux (the sys crate's default); Rust ≥ 1.96 is
+  required (`rust-version = "1.96"`), the VPS toolchain is 1.100.1. musl targets via
+  `cargo zigbuild`; macOS via the prebuilt XCFramework that the sys crate downloads (no Zig needed),
+  see R8.
+- **Rationale**: first native build took ~6 min (zig), later builds are cached.
+
+## R3 — Bootstrap conversation
+
+- **Decision**: lockstep over `ssh -T -o ServerAliveInterval=15 -o ServerAliveCountMax=3 host sh -s`
+  (contracts/bootstrap.md). The whole script is one shell function called on the last line, so the
+  shell has read it completely before any command reads stdin, and the client sends nothing until
+  the script asks (`DIVIDER1 SEND`, `DIVIDER1 ASK-LINGER`): no shell (dash reads in blocks) or `head`
+  (BSD uses stdio) can swallow bytes meant for the next step.
+- **Install**: `head -c <size>` into `~/.divider/bin/.tmp.<pid>`, size check, `sha256sum` or
+  `shasum -a 256`, `chmod 755`, `mkdir -p bin/<id>`, `mv -f` (atomic rename on one filesystem;
+  concurrent installers write identical content). A trap removes the temp file on exit/HUP; stale
+  temp files older than 10 minutes are removed (killed transfers).
+- **Alternatives**: scp/sftp need a second connection (no ControlMaster on Windows) → second prompt.
+
+## R4 — Daemon lifetime and keep-alive
+
+- **Decision**: `divider daemon` double-forks, `setsid`, ignores SIGHUP, stdio → `/dev/null`, stderr →
+  `~/.divider/log/daemon-<instance>.log`, then takes `flock` on `~/.divider/run/<instance>/daemon.lock`
+  (losers exit), records the pid, binds `d.sock` (0600 in a 0700 dir). The proxy starts it, inside
+  `systemd-run --user --scope` when the user lingers and `XDG_RUNTIME_DIR` is set (falls back to a
+  plain start). The bootstrap script reports `KillUserProcesses` (`loginctl show-session` without
+  arguments prints the manager's properties) and linger (`/var/lib/systemd/linger/<user>`); with
+  kill-on-logout and no linger the client asks the owner (prompt kind `EnableLinger`) before running
+  `loginctl enable-linger`.
+- **Rationale**: a named `systemd-run` unit would collide between instances and HOMEs; a scope gets a
+  generated name and inherits the environment.
+
+## R5 — Flow control and stalled clients
+
+- **Decision**: the PTY reader only waits for the owner thread to parse (1 MiB gate), never for
+  clients. Each subscriber has a 512 KiB credit window (`sent - acked`); the client acks every
+  64 KiB it has consumed. The ring is the per-subscriber queue: when a subscriber's next position has
+  left the ring, it gets a snapshot. Measured: a never-acking client receives ≤ 512 KiB while a
+  24 MB producer runs to completion; after acking it catches up by snapshot to the same state as a
+  fresh attach.
+
+## R6 — Authentication prompts
+
+- **Decision**: `SSH_ASKPASS=<client binary>`, `SSH_ASKPASS_REQUIRE=force`, `DIVIDER_ASKPASS=<127.0.0.1:port>`,
+  `DIVIDER_ASKPASS_TOKEN=<64 hex>`. The binary started with `DIVIDER_ASKPASS` set acts as the helper:
+  it sends token + prompt over loopback TCP and prints the answer. The client classifies prompts
+  (host key / password or passphrase / other code), asks through the app's prompter, caches
+  passwords and passphrases in memory for the `Client`'s lifetime, and drops a cached answer that
+  ssh asks for again in the same attempt (wrong password).
+- **Alternatives**: named pipes (`interprocess`) add a dependency for the same result; a ConPTY
+  around ssh.exe would parse prompts from screen text.
+
+## R7 — Throwaway sshd for tests
+
+- **Decision**: tests start `/usr/sbin/sshd -D -e -f <dir>/sshd_config` on a free localhost port
+  with a generated host key, `AuthorizedKeysFile <dir>/authorized_keys`, `StrictModes no`,
+  `UsePAM no`, and `PermitUserEnvironment yes`; each test home is selected with an
+  `environment="HOME=..."` option in authorized_keys. The client uses `-F <dir>/ssh_config` (port,
+  identity, `UserKnownHostsFile`). Nothing in `/etc/ssh` or `~/.ssh` is touched.
+
+## R8 — Cross builds
+
+- **Decision**: `cargo zigbuild --release --target {aarch64,x86_64}-unknown-linux-musl -p divider-cli`
+  (static); `cargo xwin build --release --target x86_64-pc-windows-msvc -p divider-cli` (the Windows
+  client does not link `ghostty-vt`: `divider-core` is a unix-only dependency); macOS: see
+  quickstart.md for the result of `cargo zigbuild --target aarch64-apple-darwin` on the VPS and the
+  build-on-Mac fallback.
+- **Host binaries for upload**: `divider-hosts/<os>-<arch>/divider` next to the client binary
+  (artifact layout), overridable with `--host-binaries <dir>`; the client's own binary is used when
+  the host has the client's platform.
+
+## R9 — Dependencies (constitution III)
+
+| Crate | Why not std / existing |
+|---|---|
+| `ghostty-vt` | Owner decision (round 4): terminal engine shared with the desktop. |
+| `portable-pty` | PTY spawn + resize + process group; already in docs/stack.md. |
+| `tokio` | Socket server with many connections; client process/pipe I/O and timers. |
+| `serde`, `serde_json` | JSON-RPC payloads. |
+| `libc` | fork/setsid/flock/kill/dup2 (no wrapper crate). |
+| `sha2` | Integrity check of the uploaded binary (std has no hash). |
+| `getrandom` 0.2 | Askpass token from the OS RNG (already in the tree). |
+| `thiserror` | Typed client errors for the GUI. |
+| `clap` | CLI parsing (docs/stack.md). |
+| `crossterm`, `crossterm_winapi` | Raw mode and size on Windows/Unix; Windows VT input mode (crossterm's own dependency). |
+
+## R10 — Reattach exactness through the whole stack
+
+- **Decision**: three levels of test: emulator (R1), session (`cat` on a raw PTY echoes a workload
+  while a subscriber detaches/reattaches at random points, resuming by replay or snapshot), and end
+  to end through sshd with the real client (`--ignored` runs 100 cycles; a fast subset runs by
+  default). Each level compares against a reference `ghostty-vt` fed the whole workload and checks
+  output positions are contiguous (no gap, no duplicate).
+
+## Decisions taken while the owner was away
+
+1. **Run directory per instance**: `~/.divider/run/<version>-<sha16>/{daemon.lock,d.sock,daemon.pid,sessions}`
+   instead of one `~/.divider/run/d.sock` (ADR-002 wording), so different versions never share a
+   socket (spec edge case: an older daemon keeps running, the client reports it via `hello`). The
+   16-hex-digit sha keeps the socket path short (108-byte `sun_path`; longer paths fail with a fix).
+2. **Snapshot format**: VT bytes (R1), as the shared contract with spec 001 requires.
+3. **Who answers terminal queries**: the daemon only while no client is attached; with clients
+   attached their terminal answers, so programs never get two replies.
+4. **Kill**: `session.kill` sends SIGHUP to the process group, SIGKILL after 2 s, and removes the
+   session; an exited session stays listed (with exit code, final screen attachable) until killed.
+5. **Detach key**: `Ctrl+\` arms; a second `Ctrl+\` sends one literal `Ctrl+\`; any other key or
+   400 ms without input detaches (the other key is not sent).
+6. **Input while reconnecting is dropped**, not replayed later (late keystrokes could do damage).
+7. **Reconnect**: forever, backoff 0.25 s doubling to 5 s, until the app closes the client; the state
+   stream shows the attempt and last error.
+8. **Session environment**: inherited from the daemon (started from the first SSH login), plus
+   `TERM=xterm-256color`, `COLORTERM=truecolor`.
+9. **Default colours in the daemon emulator** (fg `#d8d8d8`, bg `#101014`) so OSC 10/11 queries are
+   answered while detached.
+10. **`systemd-run --user --scope`** rather than a named unit (R4).
+11. **Askpass IPC over loopback TCP with a token** rather than named pipes (R6).
+12. **Session names** are 1–64 characters, no control characters, not a number (numbers address ids).
+13. **Manifest pin** keeps `ghostty-vt = "=0.9.0+ghostty-vt.1.0.1"` exactly as agreed with spec 001;
+    cargo warns that the build metadata is ignored.
