@@ -106,7 +106,20 @@ Konstytucja 1.1.0: zasada VII „Every Machine Is a Host”.
 
 Podział: **006** — „Ten komputer”: lokalny macOS/Linux + dystrybucje WSL + desktop (host lokalny na górze listy, koniec jednorazowych paneli ConPTY). **007** — natywny daemon Windows (lokalnie i jako host SSH). Kolejność realizacji: 003 → 006 → 004 → 005 → 007 (natywny Windows na końcu, bo właściciel nie uruchamia dziś agentów na PC, a 004/005 są najbliżej jego obecnej pracy z herdr). Research: `docs/research-local-host.md`.
 
-Uwaga z testów: wygląd desktopu (spec 001) do przeróbki w osobnym przebiegu designu (krytyka `impeccable` + podgląd okna na VPS przez Xvfb/lavapipe); właściciel odłożył to na później.
+Uwaga z testów: wygląd desktopu (spec 001) do przeróbki w osobnym przebiegu designu — patrz runda 8.
+
+## Odpowiedzi właściciela (runda 8 — kierunek wizualny)
+
+Metoda: skill `impeccable` (PRODUCT.md, 7 kierunków ze świata użytkownika, losowanie `concept-seed`, wyzwania z katalogu), research `docs/research-ui.md`, wzorce właściciela: Stencil Tern i herdr app.
+
+| # | Temat | Decyzja |
+|---|---|---|
+| 1 | Pierwszy widok | Sidebar z hostami i agentami („czeka na Ciebie” na górze) + terminal ostatniego agenta |
+| 2 | Ilość szkła | Po zobaczeniu szkiców: **więcej szkła i przezroczystości** niż „subtelnie”, przy zachowaniu ostrego tekstu |
+| 3 | Nie chcemy | Neonów, tęczy przy wielu agentach, grubej chrome, mętnego szkła |
+| 4 | Kierunek | **„Obserwatorium nocą”**: nocny granat jako cienki tint szkła, tekst jak światło gwiazd, jedyny ciepły kolor (czerwone światło) = czeka na Ciebie; stan po kształcie; jasność nazw = świeżość. Kontrakt kierunku: `.impeccable/surfaces/crates-divider-desktop-src-ui-mod-rs.md` |
+
+`DESIGN.md` v0 (Pryzmat) jest zastąpiony; nowy `DESIGN.md` powstanie z gotowego wyglądu (spec 008). Kolejność realizacji: 003 ✓ → 006 → **008 redesign UI** → 004 → 005 → 007 (TUI w 005 dostaje już nową paletę).
 
 ---
 

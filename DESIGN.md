@@ -28,8 +28,15 @@ rounded:
 
 # Design System: Divider
 
-Status: v0 (2026-11-30). Decided: palette, material, modes, TUI background (ADR-013). Fonts and
-exact opacities are proposals, confirmed in the first UI spec on real Windows hardware.
+> **Superseded (2026-11-30).** The owner rejected the v0 look. The new direction is
+> **"Obserwatorium" (night observatory)**, recorded as a direction contract in
+> `.impeccable/surfaces/crates-divider-desktop-src-ui-mod-rs.md` (product record: `PRODUCT.md`,
+> research: `docs/research-ui.md`, decision: `docs/decisions.md` round 8). This file is rewritten
+> from the built world when the redesign spec ships; until then, the direction contract wins
+> wherever it conflicts with the v0 rules below. Kept below for reference: the v0 tokens.
+
+Status (v0, 2026-11-30): palette, material, modes, TUI background (ADR-013). Fonts and exact
+opacities were proposals.
 
 ## Overview
 
