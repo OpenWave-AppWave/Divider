@@ -64,5 +64,5 @@ crates/            Rust workspace members (`Cargo.toml` at root globs `crates/*`
 <!-- SPECKIT START -->
 For additional context about technologies to be used, project structure,
 shell commands, and other important information, read the current plan
-at specs/002-daemon-ssh-reattach/plan.md
+at specs/006-local-host/plan.md
 <!-- SPECKIT END -->
