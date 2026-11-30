@@ -541,7 +541,10 @@ fn status_get_returns_summary_and_records() {
 fn scanner_is_cheap_next_to_the_emulator() {
     let mut data = Vec::new();
     for (i, kind) in Workload::ALL.into_iter().enumerate() {
-        data.extend(crate::testkit::with_probes(&workload(kind, i as u64, 20_000, COLS, ROWS), 1));
+        data.extend(crate::testkit::with_probes(
+            &workload(kind, i as u64, 20_000, COLS, ROWS),
+            1,
+        ));
     }
     let t = Instant::now();
     let mut scanner = crate::status::scan::Scanner::default();
@@ -565,5 +568,8 @@ fn scanner_is_cheap_next_to_the_emulator() {
         mb / emulate.as_secs_f64(),
         100.0 * scan.as_secs_f64() / emulate.as_secs_f64()
     );
-    assert!(scan < emulate / 2, "scanner {scan:?} vs emulator {emulate:?}");
+    assert!(
+        scan < emulate / 2,
+        "scanner {scan:?} vs emulator {emulate:?}"
+    );
 }
