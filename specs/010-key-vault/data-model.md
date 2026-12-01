@@ -111,13 +111,14 @@ ended). Neither state is persisted.
 | `listener` | loopback TCP socket | `127.0.0.1:<ephemeral>`; carried across a handover as a descriptor |
 | `port` | u16 | baked into the session's `HTTPS_PROXY` |
 | `open` | counter | open client connections, ≤ 256 (more get refused at accept) |
-| `state` | enum | `serving` → `draining` (handover prepare) → `serving` (abort) or handed over |
+| `tunnels` | list of (client socket, upstream socket) | open blind tunnels; parked and carried across a handover as descriptors |
+| `state` | enum | `serving` → `draining` (009 prepare: no accept, tunnels parked, ≤ 2 s for inspected requests) → `serving` (abort) or handed over |
 
 ## Certificate authority (host, per daemon)
 
 | Field | Type | Rule |
 |---|---|---|
-| `key` | Secret (P-256) | memory only; in the handover section |
+| `key` | Secret (P-256) | memory only; carried in the handover header field `vault` |
 | `cert` | DER | subject `CN=Divider session proxy <instance>`, `CA:true, pathlen:0`, valid 10 years (research R8) |
 | `fingerprint` | string | first 16 hex of SHA-256 of `cert`; names the public files |
 | `leaves` | cache host → (cert, key) | 24 h validity, memory only, not handed over (re-minted) |

@@ -199,7 +199,7 @@ password; the key works as in Story 2; quitting the TUI forgets the unlocked vau
 - Placeholder sent with an HTTP method the key does not allow, or in a header other than the one the key is restricted to: refused with a message and an audit entry.
 - The owner's shell startup files override the session's proxy or certificate variables: hidden keys stop working (the service sees the placeholder); nothing leaks; the owner's guide shows how to check.
 - Compressed or very large echo responses: only uncompressed bodies are scrubbed; requests that carry a key ask the service for uncompressed responses.
-- Long-running requests through the proxy during a daemon handover: they get up to 10 seconds to finish, then are closed and the program sees a network error; new requests work immediately after.
+- Requests to allowed domains still running when a daemon handover starts: they get up to 2 seconds to finish, then are closed and the program sees a network error; connections to other domains (passed through untouched, e.g. the agent's own model traffic) continue without interruption; new requests work immediately after.
 - Desktop disconnected, laptop closed: sessions keep their keys and keep working.
 - Daemon crash: sessions end with it (spec 002); keys are gone from memory with them.
 - Older host daemon without vault support: the session picker says the host must be updated before keys can be given; no key is sent.
@@ -249,7 +249,7 @@ password; the key works as in Story 2; quitting the TUI forgets the unlocked vau
 - **FR-023**: Key values on a host MUST exist only in the memory of the daemon that runs the session (and, in env mode, in the session's processes); they MUST NEVER be written to any file, log, saved layout, saved session list, crash report or swap where the platform allows preventing it.
 - **FR-024**: Grants MUST last until the session ends or the owner revokes them; disconnecting clients, locking the vault and closing the desktop MUST NOT end them.
 - **FR-025**: A helper started from inside a session MUST inherit the parent's hidden keys (same placeholders) only when the helper's project equals the parent's project, and MUST NOT inherit env-mode keys; revoking an inherited key MUST revoke it in all sessions that share it.
-- **FR-026**: During a daemon handover (spec 009) all grants, placeholders, per-session proxies and the certificate authority MUST move to the new daemon from memory to memory, with no key material on disk; proxied connections still open get up to 10 seconds to finish before being closed; if the new daemon cannot take the keys, the handover MUST NOT proceed.
+- **FR-026**: During a daemon handover (spec 009) all grants, placeholders, per-session proxies, connections passed through untouched, and the certificate authority MUST move to the new daemon from memory to memory, with no key material on disk; inspected connections still open get up to 2 seconds to finish before being closed; if the new daemon cannot take the keys, the handover MUST NOT proceed.
 - **FR-027**: Clients MUST offer key picking only when the host daemon declares vault support, and MUST explain when it does not.
 
 **Visibility and audit**

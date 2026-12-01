@@ -206,7 +206,7 @@ these variables have the same effect (quickstart has a check).
 ## R9 — Host-side memory hygiene
 
 **Decision**: grant values live in a `Secret` type (`zeroize` on drop, `Debug`/`Display` print
-`***`, no `Serialize` except into the handover section). On Linux the daemon calls
+`***`, no `Serialize` except into the handover header field). On Linux the daemon calls
 `prctl(PR_SET_DUMPABLE, 0)` at start (and again after a handover exec, since `execve` resets it),
 which blocks same-uid ptrace and `/proc/<pid>/mem`, and disables core dumps; on macOS
 `setrlimit(RLIMIT_CORE, 0)`. Secret buffers are allocated once and `mlock`ed best-effort (a failure
@@ -248,16 +248,24 @@ grant's lifetime is the union of the sessions sharing it; revoking it affects al
 
 ## R13 — Handover
 
-**Decision**: the vault contributes one handover section `vault/1` (contracts/handover.md): the CA
-(key + certificate), every grant with value and placeholder, the session ids sharing it, counters,
-and per session its proxy listener as a file descriptor. Before 009 freezes sessions, the vault
-stops accepting on its listeners (connections wait in the kernel backlog), lets in-flight proxied
-connections finish for up to 10 s and closes the rest (FR-026). If the target does not accept
-`vault/1` while grants exist, the vault vetoes the handover. On abort, listeners resume.
+**Decision**: the vault adds an optional `vault` field (format 1) to spec 009's handover header
+(contracts/handover.md): the CA (key + certificate), every grant with value and placeholder, the
+session ids sharing it, counters, and the inherited descriptors — per-session proxy listeners and
+the socket pairs of open blind tunnels. In 009's prepare step the vault stops accepting on its
+listeners (connections wait in the kernel backlog), pauses tunnels after flushing what they read,
+gives inspected connections up to 2 s to finish the request in progress and closes the rest. The
+new build proves it can take the keys by listing `vault` in the new optional `capabilities` of
+`daemon.handover`; without it, A refuses while grants are live. On abort, listeners and tunnels
+resume. On macOS the vault part goes into its own `shm_open` object, because 009's macOS memory
+file is a disk file (unlinked, but its pages can reach the disk).
 
-**Rationale**: memory to memory over 009's channel; the listener fds keep the `HTTPS_PROXY` port in
-every session environment valid; TLS state of open connections cannot move, so a bounded drain is
-the honest option.
+**Rationale**: 009 re-executes in place, so descriptors survive by inheritance and the state
+travels in memory; listener fds keep the `HTTPS_PROXY` port in every session environment valid;
+tunnels are just two sockets, so the agent's own model traffic (usually tunnelled) is not cut —
+sessions with hidden keys stay no worse than sessions without; TLS state of inspected connections
+cannot move, so a short bounded drain is the honest option, and 2 s keeps 009's handover target
+(< 3 s) in reach. The tunnel copy loop is written by hand (not `tokio::io::copy_bidirectional`),
+so that it can stop with its buffer flushed.
 
 ## R14 — Audit logs
 
@@ -314,8 +322,8 @@ The owner is reachable only through the integrator; these were decided conservat
 7. Requests that misuse a placeholder (wrong method/header, inspected host not allowed for it) are
    refused with 403 rather than forwarded with the useless placeholder: clearer for the agent, and
    recorded.
-8. In-flight proxied connections get 10 s at handover, then close; handover is vetoed if the target
-   cannot take `vault/1`.
+8. Inspected (allowed-domain) connections get 2 s at handover, then close; tunnels survive; a
+   handover to a build that does not declare `vault` is refused while grants are live.
 9. No screen redaction of env values in v1: by the time a value is on screen it is already in the
    model's context (research §2); redaction would add a false sense of safety and touches exact
    resume.
@@ -333,26 +341,16 @@ The owner is reachable only through the integrator; these were decided conservat
     is not amended here; the tension is justified in plan.md Complexity Tracking and recorded as
     ADR-020 (T044). Whether to amend the principle is left to the owner (`/speckit-constitution`).
 
-## Dependency on spec 009 (assumed contract)
+## Dependency on spec 009 (confirmed contract)
 
-Spec 009 documents were not yet published when this plan was written (its worktree had no
-`specs/009-*` files on 2026-12-01). Assumptions, each checked by task T003 before implementation
-starts and adjusted in contracts/handover.md if 009 differs:
-
-- **A1 Capabilities**: `hello` returns a list of capability strings; 010 adds `vault`.
-- **A2 Sections**: handover state is a list of named, versioned sections; the target announces the
-  sections it accepts before the old daemon commits; any section can veto.
-- **A3 Memory channel**: the state moves over a socket, pipe or inherited descriptor — never a
-  file path; buffers are dropped (and the vault zeroizes its own) after use.
-- **A4 Descriptors**: a section can attach file descriptors (the proxy listeners) that arrive open
-  in the new daemon (`SCM_RIGHTS` or inheritance across `exec`).
-- **A5 Prepare phase**: before freezing sessions, 009 calls each subsystem's bounded "prepare"
-  (the vault needs ≤ 10 s) and "resume" on abort.
-- **A6 Session ids** survive the handover (or 009 provides the old→new mapping).
-- **A7 Platforms**: handover exists only on Linux/macOS; Windows hosts keep the old daemon.
-- **A8 Relay**: if 009's new daemon relays sessions of an older instance, `session.create` with
-  grants is never relayed to a daemon without the `vault` capability (A1 gating applies per owning
-  daemon).
+The first draft of this plan assumed a generic section/veto API (A1–A8). Spec 009's documents were
+published on 2026-12-01 while this plan was written; contracts/handover.md now maps every point to
+the published 009 contract (P1–P9): capability list in `hello`; exec-in-place handover with
+inherited descriptors and an anonymous memory file whose header gets the optional `vault` field;
+`--check-handover` validates it; `daemon.handover` gains optional `capabilities`; relay
+forwarding gains `vault.grants`/`vault.revoke`; codes 20–22 do not collide with 009's 10–12.
+Spec 009's agent was told about the macOS memory file and the extension points. T003 re-reads
+009 at implementation time in case it changed.
 
 ## Residual risks (ranked)
 
@@ -363,6 +361,7 @@ starts and adjusted in contracts/handover.md if 009 differs:
 4. **Misuse through the proxy** — the agent can still use the key's full power; methods and header
    rules narrow it; audit makes it visible.
 5. **Echo endpoints** with compressed bodies escape scrubbing (identity is requested).
-6. **Handover cuts long requests** after 10 s; agents typically retry.
-7. **009 contract drift** (A1–A8) — T003 gate.
+6. **Handover cuts long requests to allowed domains** after 2 s; agents typically retry.
+7. **009 contract drift** (P1–P9) — T003 re-check; 009's macOS memory file stays disk-backed
+   unless 009 adopts `shm_open` (010 then uses its own shm object, contracts/handover.md P4).
 8. **Forgotten master password** — keys must be re-issued; warned at creation.

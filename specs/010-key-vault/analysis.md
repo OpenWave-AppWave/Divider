@@ -21,7 +21,9 @@ findings were resolved in the artifacts directly; each resolution is listed.
 | M5 | Coverage | MEDIUM | spec FR-030 (client log) | Who emits client audit events was not assigned | T016, T017, T025 emit through T015; T016 test counts entries |
 | M6 | Coverage | MEDIUM | spec FR-027 | Client-side capability gate had no test | T010 test against a fake `hello` |
 | M7 | Coverage | MEDIUM | data-model constrained fields | `Vault.identities`, `Vault.projects`, `Project.id` and most Audit entry fields lacked `Entity.field` citations | T007, T013 cite them |
-| M8 | Dependency | MEDIUM | research A1–A8 | Spec 009 documents were not published; capability/section/descriptor APIs are assumed | contracts/handover.md lists every assumed point; T003 gates T034–T036; T010/T011 start on the assumed capability name |
+| M8 | Dependency | MEDIUM | research (first draft A1–A8) | The first draft assumed a generic section/veto handover API; spec 009 published exec-in-place with a memory-file header and inherited fds | contracts/handover.md rewritten to 009's published contract (P1–P9); refusal via new optional `capabilities` in `daemon.handover`; T003 re-checks at implementation; T033–T037 updated |
+| H7 | Security | HIGH | 009 research R1 (macOS memory file in the run directory) vs spec FR-023/FR-026 | On macOS the handover state file is disk-backed; key values would touch the disk | The vault part goes into its own `shm_open` object on macOS (contracts/handover.md P4, T033); 009's agent was told; if 009 adopts `shm_open` the vault rides its file |
+| H8 | Consistency | HIGH | spec FR-026 (first draft: 10 s drain) vs 009 SC-002 (handover < 3 s) | A 10 s drain contradicted 009's handover budget and would also cut tunnelled model traffic at every update | Inspected connections get 2 s; blind tunnels survive as inherited socket pairs (spec FR-026 and edge case, research R13, contracts/proxy.md, T034, T035) |
 | L1 | Terminology | LOW | spec "allowed domains" vs data-model `inject.hosts` | Two words for one concept | The spec speaks to the owner (domains); the data model names the field; contracts say "host pattern" for the syntax. Left as is |
 | L2 | Scope | LOW | SC-005 "under 30 seconds" | Owner-timed, not automated | quickstart step 2; T027 checks the one-dialog flow |
 | L3 | Platform | LOW | SC-002 | Automated compatibility runs on Linux only; macOS is the owner's quickstart | Accepted; macOS gaps documented (research R8) |
@@ -86,10 +88,10 @@ entry (T014). No task restates a constraint that contradicts the data model.
 
 - Functional requirements: 33; success criteria: 8; tasks: 46.
 - Coverage: 41/41 requirements and criteria have ≥ 1 task (100%).
-- Findings: 2 CRITICAL, 6 HIGH, 8 MEDIUM, 3 LOW — CRITICAL and HIGH resolved in the artifacts.
+- Findings: 2 CRITICAL, 8 HIGH, 8 MEDIUM, 3 LOW — CRITICAL and HIGH resolved in the artifacts.
 
 ## Next actions
 
-- Before implementation: T003 (read spec 009's published contracts, adjust contracts/handover.md).
+- Before T034: T003 (re-check spec 009 as merged against contracts/handover.md P1–P9).
 - Owner, through the integrator: whether to reword constitution Principle I (C1); the rest needs
   no owner input.

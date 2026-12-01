@@ -21,11 +21,12 @@ the canonical source, tasks state only additions.
   `tokio-rustls` (ring), `rustls-native-certs`, `rcgen` (ring, pem); `crates/divider-client/Cargo.toml`
   + `age` (armor; x25519 + scrypt are default); `crates/divider-proto/Cargo.toml` + `zeroize`;
   `cargo deny check licenses` passes; `cargo tree -p divider-cli -i aws-lc-sys` is empty.
-- [ ] T003 Spec 009 contract gate: read `specs/009-protocol-v2-handover/` (spec, plan, contracts)
-  once merged or published; confirm or adjust assumptions A1–A8 in `specs/010-key-vault/research.md`
-  and `specs/010-key-vault/contracts/handover.md` (capability list name, section/veto API,
-  descriptor passing, prepare/resume, session id mapping, error-code range 10–19); record the
-  handover module path used by T034. Blocks T034–T036 only.
+- [ ] T003 Spec 009 re-check: before T034, re-read `specs/009-protocol-v2-handover/` as merged
+  and compare with contract points P1–P9 of `specs/010-key-vault/contracts/handover.md` (published
+  009 documents of 2026-12-01: capability list, `daemon.handover` params, header JSON, inherited
+  fds and close-on-exec lists, `--check-handover`, macOS memory file, relay forwarding table, codes
+  10–12); update that contract and research.md R13 for any difference. Blocks T034–T036 and the
+  relay part of T037 only.
 
 ## Phase 2: Foundational (blocks every story)
 
@@ -70,14 +71,14 @@ the canonical source, tasks state only additions.
   Grant.sessions becomes empty), revoke (item / session / both), list rows, counters
   (data-model.md Grant.uses, Grant.last_use_ms). Tests: placeholder keeps the prefix rule and
   length, ≥ 32 random base62 characters, 1000 placeholders distinct; zeroize on last session end.
-- [ ] T010 [P] `crates/divider-client/src/lib.rs`: `capabilities()` from `hello` (per T003; until
-  then the field name assumed in research A1), refuse non-empty `grants` without `vault` (error
+- [ ] T010 [P] `crates/divider-client/src/lib.rs`: `capabilities()` from 009's
+  `HelloResult.capabilities`, refuse non-empty `grants` without `vault` (error
   text T-TOO-OLD of contracts/ui.md), `vault_grants`, `vault_revoke`, `vault_audit`,
   `vault_resolve`; re-export the new types. Test: `create_session_with` with non-empty `grants`
   against a fake `hello` without `vault` fails before anything is sent.
 - [ ] T011 `crates/divider-core/src/server.rs`: dispatch `vault.resolve` (T006) and `vault.audit`
-  (T007); `vault` added to the daemon's capability list (location per T003; until then next to the
-  `hello` result).
+  (T007); `capability::VAULT` added to the daemon's `hello` capabilities (spec 009 constants in
+  `crates/divider-proto/src/rpc.rs`).
 
 **Checkpoint**: wire types, rules, project matching, audit, hardening and the grant store compile
 and are tested; clients can detect vault support.
@@ -152,7 +153,9 @@ and are tested; clients can detect vault support.
   parameter (production: host roots; never the CA), per-request replacement and refusals
   (`host`, `method`, `header` → 403 + `x-divider-refused`), `accept-encoding: identity` + T020
   scrubbing for requests that carried values, Upgrade handshakes, head limit/timeouts, 502 texts,
-  audit `use`/`refuse` via T007, counters via T009.
+  audit `use`/`refuse` via T007, counters via T009; blind tunnels use a hand-written copy loop that
+  can stop with its buffer flushed and park its two sockets (data-model.md Session proxy.tunnels,
+  needed by T034).
 - [ ] T022 [US2] Proxy end-to-end tests in `crates/divider-core/src/vault/tests.rs` (local TLS
   service with a test root, resolver override): replacement in `authorization` and `x-api-key`;
   placeholder to a non-matching inspected host → 403 `host`; method/header restriction → 403;
@@ -223,20 +226,29 @@ and are tested; clients can detect vault support.
   `crates/divider-core/src/session/tests/vault.rs`: helper same project has the placeholder and a
   working proxy; helper in another project has nothing; env key not inherited; outliving helper
   keeps the grant after the parent ends; revoke on the parent affects the helper.
-- [ ] T033 [US4] Section `vault/1` encode/decode in `crates/divider-core/src/vault.rs`
-  (contracts/handover.md): CA, grants (incl. data-model.md Grant.value, Grant.placeholder,
-  Grant.sessions, Grant.uses), proxies with descriptor indices; buffers zeroized after use. Unit
-  test: encode → decode round trip equals; buffer zeroed after drop.
-- [ ] T034 [US4] Handover integration at the module recorded by T003: declare acceptance of
-  `vault/1`; veto when grants exist and the target lacks it (audit `veto`); `prepare` = proxy drain
-  ≤ 10 s (data-model.md Session proxy.state `draining`), `resume` on abort; restore in the new
-  daemon (re-`harden()` first, listeners from descriptors, PEM files re-checked), audit `handover`.
-- [ ] T035 [US4] Handover test (`#[ignore]` until 009 is merged) using 009's harness: hidden keys
-  work after the handover with the same placeholders and ports; `SessionInfo.keys` and
-  `vault.grants` counters preserved; byte search of every file modified under `HOME`/`TMPDIR`
+- [ ] T033 [US4] Handover header field `vault` (format 1) encode/decode in
+  `crates/divider-core/src/vault.rs` (contracts/handover.md): CA, grants (incl. data-model.md
+  Grant.value, Grant.placeholder, Grant.sessions, Grant.uses), proxies and tunnels with their
+  descriptor numbers; macOS variant writing the object into an `shm_open` object (random name,
+  unlinked at once) and leaving `{format, shm_fd, len}` in the header; buffers zeroized after use.
+  Unit tests: round trip equals; buffer zeroed after drop; unknown format rejected.
+- [ ] T034 [US4] Handover integration in `crates/divider-core/src/handover.rs` and
+  `crates/divider-core/src/server.rs` (009 contract points P2–P6 of contracts/handover.md):
+  optional `capabilities` in `daemon.handover` params (`crates/divider-proto/src/rpc.rs`; the
+  client's proxy sends its build's list) and refusal while grants are live without `vault` (audit
+  `veto`); prepare in 009 step 6.1 (data-model.md Session proxy.state `draining`: stop accept,
+  pause tunnels after flushing, ≤ 2 s for inspected requests, then close); resume on thaw; vault
+  fds added to the close-on-exec lists of steps 7.4/8.1; `--check-handover` decodes the field and
+  checks the fds; restore after sessions in step 8 (re-`harden()` first, listeners and tunnels from
+  descriptors, PEM files re-checked), audit `handover`.
+- [ ] T035 [US4] Handover test in `crates/divider-cli/tests/local.rs` using 009's handover harness:
+  hidden keys work after the handover with the same placeholders and ports; `SessionInfo.keys`
+  and `vault.grants` counters preserved; a tunnelled download running across the handover arrives
+  complete and in order; byte search of every file modified under `HOME`/`TMPDIR`/run directory
   during the test → no value or placeholder (SC-004).
-- [ ] T036 [US4] Veto test: a target without `vault/1` (009 test hook) → handover refused, sessions
-  and keys stay with the old daemon and keep working.
+- [ ] T036 [US4] Refusal test in `crates/divider-cli/tests/local.rs`: `daemon.handover` without
+  `vault` in `capabilities` while a grant is live → `HANDOVER_REFUSED`; sessions and keys stay with
+  the old daemon and keep working.
 
 ## Phase 7: User Story 5 — See and revoke; audit without values (P2)
 
@@ -246,8 +258,10 @@ and are tested; clients can detect vault support.
 - [ ] T037 [US5] `crates/divider-core/src/server.rs`: `vault.grants` (one row per session and grant,
   data-model.md Grant.uses, Grant.last_use_ms, Grant.granted_ms, `shared_with`) and `vault.revoke`
   in its three forms (contracts/rpc.md; `NO_SUCH_GRANT`); a session whose last hidden grant is
-  revoked keeps its listener as a blind tunnel. Tests: forms, cascade, counters, one audit entry per
-  revoked row.
+  revoked keeps its listener as a blind tunnel; `crates/divider-core/src/relay.rs` (spec 009)
+  forwards both methods to relayed instances that negotiated `vault` (ids mapped, rows merged —
+  contracts/handover.md P8). Tests: forms, cascade, counters, one audit entry per revoked row, a
+  relayed instance's grants listed and revoked through the relaying daemon.
 - [ ] T038 [US5] CLI `vault grants|revoke|audit [--local]` in `crates/divider-cli/src/vault.rs`;
   tests in `crates/divider-cli/tests/local.rs`.
 - [ ] T039 [US5] Desktop `Session keys on <host>…` (grants table, revoke, revoke all, audit tab) and,
@@ -287,8 +301,9 @@ and are tested; clients can detect vault support.
 
 ## Dependencies
 
-- Phase 1 → Phase 2 → stories. T003 blocks only T034–T036 (and the capability field name in
-  T010/T011, which can start on the assumed name).
+- Phase 1 → Phase 2 → stories. T003 blocks only T034–T036 and the relay part of T037.
+- Implementation starts after spec 009 is merged (T010/T011 need its `capabilities`; the shared
+  `target` directory rules out building both in parallel).
 - US1 (T012–T018) and the core half of US2 (T019–T024) can proceed in parallel after Phase 2;
   T025–T027 need T013; T026 needs T016.
 - US3 needs T023. US4 needs T023 (T032) and T003 (T034–T036). US5 needs T023. US6 needs T013,

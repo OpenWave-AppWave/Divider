@@ -1,7 +1,7 @@
 # Contract: Protocol additions (JSON-RPC over the spec 002/009 frames)
 
 All additions are additive. They are offered only by daemons that declare the capability `vault`
-in `hello` (spec 009, research A1). `divider-client` MUST NOT send `grants` to a daemon without
+in `hello` (spec 009 `HelloResult.capabilities`). `divider-client` MUST NOT send `grants` to a daemon without
 that capability: older daemons ignore unknown fields and would start the session without keys
 after having received their values.
 

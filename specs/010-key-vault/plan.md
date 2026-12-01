@@ -19,9 +19,11 @@ CONNECTs to the session's allowed domains. For those it terminates TLS with a le
 an in-memory per-daemon CA, which the session trusts through `SSL_CERT_FILE` and similar variables.
 In request headers it replaces the placeholder with the real key, honouring method and header
 rules, refuses misuse with 403, and scrubs echoes from uncompressed responses. Helpers in the
-same project share the parent's hidden grants. Grants, the CA and the listener descriptors move
-to a newer daemon as handover section `vault/1`, and the vault vetoes a handover that cannot take
-them. New RPCs: `vault.grants`, `vault.revoke`, `vault.audit`, `vault.resolve`. Both the host and
+same project share the parent's hidden grants. Grants, the CA, the listener descriptors and open
+blind tunnels move to a newer daemon inside spec 009's exec-in-place handover (an optional `vault`
+field in its memory-file header, descriptors inherited), and a handover to a build that does not
+declare `vault` is refused while keys are live. New RPCs: `vault.grants`, `vault.revoke`,
+`vault.audit`, `vault.resolve`. Both the host and
 the client keep JSONL audit logs that never contain values. Surfaces: desktop vault manager,
 "New session in project…" and grants view; TUI key picker and grants view; `divider vault …` and
 `--key` on `new`/`run`.
@@ -55,8 +57,8 @@ bound (SC-006). Session tests (real PTYs): env contains placeholder not value, e
 value, helpers same/other project, validation errors leave no session. CLI end to end
 (`tests/local.rs`, private `HOME`) — `vault init/add/import/list/grants/revoke/audit` with a
 scripted terminal for the password, `new --key`, and a final byte search of every file under the
-private `HOME`/`TMPDIR` for values and placeholders (SC-001, SC-007). Handover — `vault/1` round
-trip unit test now; live handover test against spec 009's harness (ignored until 009 is merged).
+private `HOME`/`TMPDIR` for values and placeholders (SC-001, SC-007). Handover — `vault` header
+field round trip unit test; live handover and refusal tests on spec 009's handover harness.
 Desktop — GPUI headless tests for the picker defaults (nothing ticked) and env label/confirm;
 TUI — `insta` snapshots of the picker, prompt and grants view. Compatibility (SC-002) — scripted
 `curl`, `python3 -m requests`, `node` ≥ 24.5 and `git` against the local TLS service through a real
@@ -91,7 +93,7 @@ Tracking).*
 | II. One protocol, many clients | Every capability is a `divider-proto` addition first (contracts/rpc.md); desktop, TUI and CLI use the same `divider-client` calls; additive change gated by the 009 capability `vault`; compatibility note in contracts/rpc.md. |
 | III. Smallest complete change | No new crate module tree beyond `vault` modules in existing crates; no separate upload RPC (grants ride `session.create`); daemon never parses vault files; TUI does not duplicate the desktop manager (CLI covers management on servers); dependencies justified (research R17); skipped on purpose: HTTP/2, URL/body injection, path rules, upstream proxy chaining, screen redaction, recovery codes, team server. |
 | IV. Agent-agnostic, standards-first | Works for any program honouring standard proxy/CA variables; no agent-specific code. Divider does not store or proxy agent CLIs' own OAuth logins: the vault never reads agent credential stores or performs logins, and refuses `CLAUDE_CODE_OAUTH_TOKEN` as a variable name (data-model.md reserved names); it holds only keys the owner enters (API keys, tokens of other services). |
-| V. Test what can break | Parsers (dotenv, host patterns), crypto file handling, concurrency (lock/generation), security rules (replacement/refusal/scrubbing), memory-only guarantees (byte search), handover section — all tested (Testing above). |
+| V. Test what can break | Parsers (dotenv, host patterns), crypto file handling, concurrency (lock/generation), security rules (replacement/refusal/scrubbing), memory-only guarantees (byte search), handover state and tunnel survival — all tested (Testing above). |
 | VI. Lightweight | Proxy and CA exist only while a session holds hidden keys; blind tunnels copy bytes without parsing; no per-connection allocation of certificates (cache); binary growth measured (T043). |
 | VII. Every machine is a host | Platform differences in one place each: `vault::harden` (prctl/rlimit/mlock per OS), trust-root loading via `rustls-native-certs`, vault path in `divider-client::vault::path`; the proxy is platform-neutral tokio code; handover hooks only where 009 has handover. |
 
@@ -103,14 +105,14 @@ Tracking).*
 specs/010-key-vault/
 ├── spec.md
 ├── plan.md              # this file
-├── research.md          # R1–R17, owner-away decisions, 009 assumptions A1–A8, risks
+├── research.md          # R1–R17, owner-away decisions, 009 dependency, risks
 ├── data-model.md
 ├── quickstart.md        # automated checks + owner steps
 ├── contracts/
 │   ├── vault-file.md    # vault.json format v1, locking, atomic write, team readiness
 │   ├── rpc.md           # session.create grants, SessionInfo.keys, vault.* methods, codes
 │   ├── proxy.md         # session env, listener, CONNECT/inspect/tunnel, rules, scrubbing
-│   ├── handover.md      # section vault/1, sequence, assumed 009 interface
+│   ├── handover.md      # 009 contract points P1–P9, header field `vault`, sequence
 │   ├── cli.md           # divider vault, --key, password entry, skill paragraph
 │   └── ui.md            # desktop dialogs, TUI bindings, fixed honest texts
 ├── checklists/requirements.md
@@ -131,7 +133,7 @@ crates/
 │   └── skill.md               # placeholder paragraph
 ├── divider-core/src/
 │   ├── vault.rs               # GrantStore: validate, placeholders, session env, inherit, revoke,
-│   │                          # list, end-of-session, handover section encode/decode
+│   │                          # list, end-of-session, handover header field encode/decode
 │   ├── vault/project.rs       # project match incl. linked worktree → main folder; vault.resolve
 │   ├── vault/ca.rs            # in-memory CA, leaf cache, public PEM files, trust bundle
 │   ├── vault/proxy.rs         # per-session listener, CONNECT, tunnel, inspect, replace, refuse
@@ -142,7 +144,7 @@ crates/
 │   ├── server.rs              # create(): grants + inheritance + env; vault.* dispatch; session end
 │   ├── session.rs             # SessionInfo.keys from Spawn
 │   ├── daemon.rs              # harden at start; CA file cleanup
-│   └── <009 handover module>  # register section vault/1, prepare/resume hooks (path per 009)
+│   ├── handover.rs, relay.rs  # (spec 009) vault field, fds, refusal, prepare/resume; relay of vault.*
 ├── divider-client/src/
 │   ├── vault.rs               # Vault: create/unlock/lock/edit/save, generation + lock, .bak
 │   ├── vault/path.rs          # per-OS file location

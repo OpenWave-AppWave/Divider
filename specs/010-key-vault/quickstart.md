@@ -125,4 +125,5 @@ Delete the GitHub token at github.com. Optionally `Keys…` → delete project `
 
 Tools that ignore `HTTPS_PROXY` or the certificate variables (Go programs on macOS, Windows
 Schannel tools, pinned-certificate clients, gRPC) fail to authenticate with hidden keys — use env
-mode for them. Requests open during a handover longer than 10 s are cut.
+mode for them. Requests to allowed domains still open 2 s into a handover are cut (other
+connections continue).

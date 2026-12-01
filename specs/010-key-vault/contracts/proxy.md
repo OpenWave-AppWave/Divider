@@ -75,9 +75,10 @@ not pass through the proxy. Env-mode-only sessions get only `<grant.env>=value`.
 
 ## Handover behaviour
 
-`prepare`: stop `accept` on every listener (connections queue in the backlog), stop reading new
-requests on inspected connections after the current one, wait ≤ 10 s for in-flight requests and
-tunnels, then close what is left; report done. `resume` (abort): start accepting again.
+Inside spec 009's prepare step (contracts/handover.md): stop `accept` on every listener
+(connections queue in the backlog); tunnels stop reading, flush what they already read and park
+their two sockets (they continue in the new daemon); inspected connections finish the request in
+progress for up to 2 s, then are closed. Resume (abort): accept again, parked tunnels continue.
 
 ## What is never written anywhere
 
