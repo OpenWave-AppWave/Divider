@@ -124,15 +124,15 @@ rule in research R11.
 
 | Field | Type | Rule |
 |---|---|---|
-| `items` | Vec<PasteItem> | Each `{label, mime, name?, bytes}`; files read when the job starts. |
+| `items` | Vec<PasteItem> | Each `{label, mime, name?, bytes}`; a file's bytes are read when its item starts. |
 | `done` | usize | Items pasted so far. |
 | `sent`, `total` | u64 | Bytes of the current item, for progress. |
 | `started` | Instant | Progress shows after 300 ms. |
 | `cancel` | handle | Button or Esc while shown. |
-| `retried` | bool | One restart after a reconnect (R10). |
 
 States: `Queued` → `Uploading(i)` → `Pasting(i)` → … → `Done` | `Failed(reason, done)` |
-`Cancelled`.
+`Cancelled`. Reconnect restarts happen inside the client library (contracts/client-api.md), not
+in the job.
 
 ## CLI (`crates/divider-cli/src/paste.rs`)
 

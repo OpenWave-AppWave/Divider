@@ -175,7 +175,7 @@ retention.
 
 **Pasting**
 
-- **FR-007**: The protocol MUST offer pasting text into a session without pressing Enter: encoded like any paste (bracketed when the program enabled it, control characters neutralised), written without waiting for readiness or the owner's draft, never between a pending send's paste and its Enter, and refused only when the session does not exist or its program exited.
+- **FR-007**: The protocol MUST offer pasting text into a session without pressing Enter: encoded like any paste (bracketed when the program enabled it, control characters neutralised), written without waiting for readiness, the owner's draft or a blocked state, and never between a pending send's paste and its Enter; it fails only for a missing session, an exited program, invalid text, or an unreachable owning daemon.
 - **FR-008**: Pasting via FR-007 and typing in an attached client MUST record the time of the owner's last input per session, exposed in the session list, so a client can target the session the owner last typed into.
 - **FR-009**: The desktop MUST start an image paste from Ctrl+V and Alt+V (Ctrl+V on macOS) only when the clipboard holds an image or copied files and no text, and when the setting is on (default on); in every other case these keys MUST reach the program unchanged.
 - **FR-010**: The desktop's paste gestures (Ctrl+Shift+V, Shift+Insert, right click and Shift+right click per spec 001, Cmd+V on macOS) MUST paste text as today and otherwise paste the clipboard's image or copied files.

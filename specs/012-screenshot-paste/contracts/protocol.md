@@ -33,7 +33,7 @@ Checked in this order; the message is shown to the owner as is.
 
 ### Transfer
 
-1. Accept: `StreamCredit { grant = 262,144 }` (009 default window).
+1. Accept: `StreamCredit { grant = DEFAULT_WINDOW }` (009's default receive window, 256 KiB).
 2. Client sends exactly `size` bytes (chunks ≤ 64 KiB, within credit), then `END`.
 3. Daemon, while receiving: on the first ≥ 12 bytes (or all bytes when shorter) of an image kind,
    checks the magic (PNG `89 50 4E 47 0D 0A 1A 0A`; JPEG `FF D8 FF`; GIF `GIF87a`/`GIF89a`; WebP

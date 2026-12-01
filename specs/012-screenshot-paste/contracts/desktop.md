@@ -54,9 +54,9 @@ in marks"); no animation besides the changing numbers.
 
 While external files are dragged over a terminal pane: the card's hairline becomes a 1 px
 text-colour inner ring and a centred overlay label (overlay glass 97 %, radius 14, 13 px text)
-reads `Paste 2 files into <agent or session name> on <host>`. It disappears on leave or drop. No
-glass on glass: the label sits on the terminal layer, which is already opaque enough (overlay
-level 97 %).
+reads `Paste 2 files into <agent or session name> on <host>`. It disappears on leave or drop. The
+label uses the existing overlay surface (DESIGN.md: overlays 97 %), so no new surface or text
+colour needs a contrast test.
 
 ## Setting
 
