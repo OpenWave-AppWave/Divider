@@ -136,7 +136,7 @@ Research: `docs/research-m2.md`. Właściciel testuje M0/M1 równolegle; M2 bez 
 | 7 | Aktualizacja a agenci | **Przekazanie sesji do nowego daemona bez przerywania** (Linux/macOS); na Windows nowy klient pokazuje sesje starej wersji |
 | 8 | `run --on B` | Daemon na A łączy się z B po SSH własną konfiguracją i kluczami |
 
-Podział M2 i kolejność (wspólny katalog `target`, więc po kolei): **010** protokół v2 — strumienie bajtów, priorytet Bulk, przekazanie sesji między wersjami daemona → **009** hosty (Include, `ssh -G`, przypinanie, stany), podpinanie istniejących sesji, `run --on` → **011** pliki: API plików w daemonie, eksplorator, Ctrl+P, wyszukiwanie, transfery (w tym przeciąganie na zewnątrz) → **012** edytor główny z LSP przez daemon → **013** zmiany agentów: diffy od HEAD i per tura → **014** porty.
+Podział M2 i kolejność (wspólny katalog `target`, więc po kolei): **009** protokół v2 — strumienie bajtów, priorytet Bulk, przekazanie sesji między wersjami daemona → **010** hosty (Include, `ssh -G`, przypinanie, stany), podpinanie istniejących sesji, `run --on` → **011** pliki: API plików w daemonie, eksplorator, Ctrl+P, wyszukiwanie, transfery (w tym przeciąganie na zewnątrz) → **012** edytor główny z LSP przez daemon → **013** zmiany agentów: diffy od HEAD i per tura → **014** porty.
 
 ---
 
