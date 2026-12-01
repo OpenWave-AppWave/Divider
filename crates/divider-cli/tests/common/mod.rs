@@ -263,3 +263,72 @@ pub fn cpu_time(pid: u32) -> Duration {
     // Clock ticks are 100 per second on Linux.
     Duration::from_millis((f[0] + f[1]) * 10)
 }
+
+/// Spec 009: a second build for `--host-binaries`: this binary with `tag`
+/// appended, so its sha256 (and instance) differs. Returns the directory.
+pub fn second_build(base: &std::path::Path, tag: &str) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = base.join(format!("hosts-{tag}"));
+    let platform = dir.join(format!("linux-{}", std::env::consts::ARCH));
+    let exe = platform.join("divider");
+    if !exe.exists() {
+        std::fs::create_dir_all(&platform).unwrap();
+        let mut bytes = std::fs::read(env!("CARGO_BIN_EXE_divider")).unwrap();
+        bytes.extend_from_slice(format!("\ndivider-test-build {tag}\n").as_bytes());
+        let tmp = platform.join("divider.tmp");
+        std::fs::write(&tmp, bytes).unwrap();
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::rename(&tmp, &exe).unwrap();
+    }
+    dir
+}
+
+/// Pids whose parent is `pid`, sorted.
+pub fn children_of(pid: u32) -> Vec<u32> {
+    let mut out: Vec<u32> = std::fs::read_dir("/proc")
+        .unwrap()
+        .flatten()
+        .filter_map(|p| {
+            let stat = std::fs::read_to_string(p.path().join("stat")).ok()?;
+            let after = &stat[stat.rfind(')')? + 2..];
+            let ppid: u32 = after.split(' ').nth(1)?.parse().ok()?;
+            (ppid == pid).then(|| p.file_name().to_str()?.parse().ok())?
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// The executable a process runs.
+pub fn exe_of(pid: u32) -> String {
+    std::fs::read_link(format!("/proc/{pid}/exe"))
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// The number after the last `marker` in a daemon log.
+pub fn log_number(log: &str, marker: &str) -> u64 {
+    let at = log.rfind(marker).unwrap_or_else(|| panic!("{marker:?} in log:\n{log}"));
+    log[at + marker.len()..]
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect::<String>()
+        .parse()
+        .unwrap()
+}
+
+/// Waits (30 s) until `client` is connected to the daemon of `instance`.
+pub async fn serving(client: &Client, instance: &str) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        if client.info().instance == instance && client.list_sessions().await.is_ok() {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "client still on {}",
+            client.info().instance
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}

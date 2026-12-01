@@ -3,6 +3,7 @@
 #![cfg(unix)]
 
 mod common;
+mod handover;
 mod sshd;
 
 use std::io::{Read, Write};
