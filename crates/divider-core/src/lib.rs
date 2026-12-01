@@ -1,8 +1,12 @@
 //! `dividerd`: the per-user daemon that owns terminal sessions on a host,
-//! and the `proxy` that bridges an SSH session's stdio to it.
-#![cfg(unix)]
+//! and the `proxy` that bridges an SSH session's stdio to it. Unix and
+//! Windows (spec 007); each platform difference lives in one module:
+//! `ipc` (endpoint), `daemon` (lock, detach), `session::terminator`
+//! (process tree), `status::fg` (process table), `conpty` (Windows PTY).
 
+pub mod conpty;
 pub mod daemon;
+pub mod ipc;
 pub mod layout;
 pub mod paths;
 pub mod proxy;
@@ -33,11 +37,7 @@ pub fn config_dir() -> Option<std::path::PathBuf> {
     let xdg = std::env::var_os("XDG_CONFIG_HOME")
         .map(std::path::PathBuf::from)
         .filter(|p| p.is_absolute());
-    let base = xdg.or_else(|| {
-        std::env::var_os("HOME")
-            .filter(|h| !h.is_empty())
-            .map(|h| std::path::PathBuf::from(h).join(".config"))
-    })?;
+    let base = xdg.or_else(|| paths::home_dir().map(|h| h.join(".config")))?;
     Some(base.join("divider"))
 }
 

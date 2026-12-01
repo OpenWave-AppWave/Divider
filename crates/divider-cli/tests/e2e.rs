@@ -735,7 +735,7 @@ async fn a_restarted_daemon_is_never_reattached_by_session_id() {
             .success()
     );
     let other = loop {
-        if let Ok(c) = Client::connect_unix(socket(&home, &install)).await {
+        if let Ok(c) = common::endpoint_client(socket(&home, &install)).await {
             break c;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -806,7 +806,9 @@ async fn resume_after_a_resize_during_the_drop_is_exact() {
     let client = connect(&sshd, &home).await;
     let install = client.connect_report().unwrap().install_id;
     // A second client on the host itself, unaffected by killing ssh.
-    let local = Client::connect_unix(socket(&home, &install)).await.unwrap();
+    let local = common::endpoint_client(socket(&home, &install))
+        .await
+        .unwrap();
     let fifo = home.dir.join("w.fifo");
     assert!(
         Command::new("mkfifo")

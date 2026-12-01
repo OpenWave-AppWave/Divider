@@ -52,9 +52,12 @@ impl StderrTail {
     }
 }
 
+/// Runs `ssh … -- <host> <remote…>`: `sh -s` for the POSIX bootstrap, or
+/// the Windows bootstrap's PowerShell command line.
 pub(crate) fn spawn(
     opts: &ConnectOptions,
     askpass: &Askpass,
+    remote: &[String],
 ) -> Result<(Child, StderrTail), Error> {
     let askpass_program = match &opts.askpass_program {
         Some(p) => p.clone(),
@@ -72,7 +75,7 @@ pub(crate) fn spawn(
         .args(&opts.ssh_args)
         .arg("--")
         .arg(&opts.host)
-        .args(["sh", "-s"])
+        .args(remote)
         .env("SSH_ASKPASS", askpass_program)
         .env("SSH_ASKPASS_REQUIRE", "force")
         .env(ADDR_ENV, askpass.addr.to_string())

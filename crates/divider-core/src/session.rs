@@ -19,7 +19,7 @@ use divider_proto::rpc::{
 };
 use divider_proto::{CHUNK, Frame, Message, Priority};
 use ghostty_vt::{Event, Terminal};
-use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
+use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 
 use crate::ring::{RING_BYTES, Ring};
 use crate::status::hub::Hub;
@@ -28,7 +28,9 @@ use crate::status::{self as agent_status, Tracker};
 use crate::{Outbox, log, now_ms, vt};
 
 mod agent;
+mod terminator;
 pub use agent::{Helper, Reply};
+use terminator::{Master, Terminator};
 
 /// Unacknowledged output allowed in flight per subscriber.
 pub const CREDIT_WINDOW: u64 = 512 * 1024;
@@ -51,6 +53,7 @@ const FG_EVERY: Duration = Duration::from_secs(1);
 
 /// The umask the daemon found at start (before tightening its own), given
 /// to every session's program. Unset (tests, `--foreground`): inherited.
+#[cfg(unix)]
 pub static SESSION_UMASK: std::sync::OnceLock<libc::mode_t> = std::sync::OnceLock::new();
 
 /// What to start.
@@ -171,11 +174,17 @@ impl Session {
             pixel_width: 0,
             pixel_height: 0,
         };
+        // Never the system console host in place of the shipped ConPTY.
+        #[cfg(windows)]
+        crate::conpty::ensure().map_err(std::io::Error::other)?;
         let pty = native_pty_system()
             .openpty(size)
             .map_err(std::io::Error::other)?;
         let argv = spec.exec.as_ref().unwrap_or(&spec.command);
         let mut cmd = match argv.split_first() {
+            None if cfg!(windows) => {
+                CommandBuilder::new(windows_shell(std::env::var_os("PATH").as_deref()))
+            }
             None => CommandBuilder::new_default_prog(),
             Some((prog, args)) => {
                 let mut c = CommandBuilder::new(prog);
@@ -187,7 +196,7 @@ impl Session {
             .cwd
             .as_ref()
             .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(PathBuf::from));
+            .or_else(crate::paths::home_dir);
         if let Some(dir) = &start {
             cmd.cwd(dir);
         }
@@ -204,6 +213,7 @@ impl Session {
             cmd.env(k, v);
         }
         // The daemon runs with umask 077; programs get the login's umask.
+        #[cfg(unix)]
         cmd.umask(SESSION_UMASK.get().copied());
         let mut child = pty
             .slave
@@ -211,6 +221,7 @@ impl Session {
             .map_err(std::io::Error::other)?;
         drop(pty.slave);
         let pid = child.process_id();
+        let terminator = Terminator::new(pid);
         let mut reader = pty
             .master
             .try_clone_reader()
@@ -288,7 +299,7 @@ impl Session {
 
         let owner_meta = meta.clone();
         let tracker = Tracker::new(&spec.command);
-        let master = pty.master;
+        let master = Some(pty.master);
         std::thread::Builder::new()
             .name(format!("session-{}", spec.id))
             .spawn(move || match vt::new_terminal(spec.cols, spec.rows) {
@@ -298,6 +309,7 @@ impl Session {
                     subs: Vec::new(),
                     input: input_tx,
                     master,
+                    terminator,
                     pid,
                     meta: owner_meta,
                     gate,
@@ -376,7 +388,9 @@ struct Owner {
     ring: Ring,
     subs: Vec<Sub>,
     input: Sender<Vec<u8>>,
-    master: Box<dyn MasterPty + Send>,
+    /// `None` once a Windows hangup closed the pseudo console.
+    master: Master,
+    terminator: Terminator,
     pid: Option<u32>,
     meta: Arc<Mutex<SessionInfo>>,
     gate: Arc<(Mutex<usize>, Condvar)>,
@@ -524,7 +538,9 @@ impl Owner {
                 }
             }
             Cmd::Kill => {
-                self.signal(libc::SIGHUP);
+                if self.exit.is_none() {
+                    self.terminator.hangup(&mut self.master);
+                }
                 self.killing = Some(Instant::now() + KILL_GRACE);
                 if self.finalized {
                     self.killing = Some(Instant::now());
@@ -600,22 +616,12 @@ impl Owner {
             && Instant::now() >= at
         {
             if !self.finalized {
-                self.signal(libc::SIGKILL);
+                if self.exit.is_none() {
+                    self.terminator.kill();
+                }
                 self.finalize();
             }
             self.killing = Some(Instant::now());
-        }
-    }
-
-    fn signal(&self, sig: libc::c_int) {
-        if let Some(pid) = self.pid.and_then(|p| i32::try_from(p).ok())
-            && self.exit.is_none()
-        {
-            // The program leads its own process group (the PTY's session).
-            unsafe {
-                libc::kill(-pid, sig);
-                libc::kill(pid, sig);
-            }
         }
     }
 
@@ -690,7 +696,7 @@ impl Owner {
     /// Which agent runs in the foreground (cached per process group).
     fn poll_foreground(&mut self) {
         self.fg_polled = Some(Instant::now());
-        let Some(pgid) = self.master.process_group_leader() else {
+        let Some(pgid) = agent_status::fg::leader(self.master.as_deref(), self.pid) else {
             return;
         };
         if self.fg_pgid == Some(pgid) {
@@ -890,12 +896,14 @@ impl Owner {
         if current == (cols, rows) {
             return;
         }
-        let _ = self.master.resize(PtySize {
-            rows,
-            cols,
-            pixel_width: 0,
-            pixel_height: 0,
-        });
+        if let Some(master) = &self.master {
+            let _ = master.resize(PtySize {
+                rows,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            });
+        }
         self.resized_at = self.ring.end();
         if let Err(e) = self.term.resize(cols, rows, 8, 16) {
             log!("session {}: resize: {e}", self.id());
@@ -1048,5 +1056,25 @@ pub(crate) fn project_of(dir: &Path) -> String {
         .into_owned()
 }
 
-#[cfg(test)]
+/// A session without a command on Windows: the first `pwsh.exe` (a real
+/// Windows executable) in an absolute `PATH` directory, else
+/// `powershell.exe`, which every Windows has (as herdr and Windows Terminal
+/// choose; portable-pty's default would be cmd).
+pub fn windows_shell(path: Option<&std::ffi::OsStr>) -> PathBuf {
+    path.into_iter()
+        .flat_map(std::env::split_paths)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join("pwsh.exe"))
+        .find(|candidate| {
+            let mut magic = [0u8; 2];
+            std::fs::File::open(candidate)
+                .and_then(|mut f| f.read_exact(&mut magic))
+                .is_ok_and(|()| &magic == b"MZ")
+        })
+        .unwrap_or_else(|| PathBuf::from("powershell.exe"))
+}
+
+// The session tests run programs with `sh`; Windows sessions are verified
+// on the owner's PC (specs/007 quickstart.md).
+#[cfg(all(test, unix))]
 mod tests;

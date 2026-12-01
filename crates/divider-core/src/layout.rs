@@ -3,7 +3,6 @@
 //! daemon instance of the user, so a layout outlives a daemon upgrade.
 
 use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -47,19 +46,21 @@ pub fn load(dir: &Path, key: &str) -> Value {
 /// a private temporary file, then renamed over the old one.
 pub fn save(dir: &Path, key: &str, bytes: &[u8]) -> std::io::Result<()> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)?;
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(dir)?;
     let tmp = dir.join(format!(
         ".layout-{key}.{}.{}.tmp",
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
-    let written = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let written = options
         .open(&tmp)
         .and_then(|mut f| {
             f.write_all(bytes)?;
@@ -76,7 +77,6 @@ pub fn save(dir: &Path, key: &str, bytes: &[u8]) -> std::io::Result<()> {
 mod tests {
     use super::*;
     use serde_json::json;
-    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn keys_are_file_name_safe() {
@@ -96,9 +96,13 @@ mod tests {
         let v = json!({"version": 1, "spaces": [{"project": "/src/a"}]});
         save(&dir, "tui", &serde_json::to_vec(&v).unwrap()).unwrap();
         assert_eq!(load(&dir, "tui"), v);
-        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode(&dir), 0o700);
-        assert_eq!(mode(&file(&dir, "tui")), 0o600);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&dir), 0o700);
+            assert_eq!(mode(&file(&dir, "tui")), 0o600);
+        }
         save(&dir, "tui", b"[1]").unwrap();
         assert_eq!(load(&dir, "tui"), json!([1]));
         // No temporary files left behind.

@@ -1646,7 +1646,7 @@ mod live {
     use std::path::{Path, PathBuf};
 
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-    use divider_client::{Client, SessionState};
+    use divider_client::SessionState;
     use divider_core::paths::Paths;
     use divider_core::server::Daemon;
     use ratatui::Terminal;
@@ -1661,7 +1661,7 @@ mod live {
         let _ = std::fs::remove_dir_all(&root);
         let paths = Paths::new(&root, "0.0.1-tui");
         paths.create().unwrap();
-        let listener = tokio::net::UnixListener::bind(&paths.socket).unwrap();
+        let listener = divider_core::ipc::Listener::bind(&paths).unwrap();
         let socket = paths.socket.clone();
         tokio::spawn(Daemon::new(paths, 0).serve(listener));
         socket
@@ -1674,7 +1674,9 @@ mod live {
             depth: Depth::TrueColor,
         };
         let mut app = App::new("test".into(), theme, Chord::DEFAULT, tx);
-        app.handle(Msg::Connected(Client::connect_unix(socket).await));
+        app.handle(Msg::Connected(
+            crate::target::session_client(socket.to_owned()).await,
+        ));
         let term = Terminal::new(TestBackend::new(140, 30)).unwrap();
         (app, rx, term)
     }

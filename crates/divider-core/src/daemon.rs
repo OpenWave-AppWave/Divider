@@ -1,10 +1,10 @@
-//! Starting the daemon: detach from the SSH session, take the per-instance
-//! lock, bind the socket, serve.
+//! Starting the daemon: detach from the starting client, take the
+//! per-instance lock, bind the endpoint, serve. One detach per OS: double
+//! fork on Unix, a re-spawn with breakaway flags on Windows (specs/007
+//! contracts/endpoint.md).
 
 use std::fs::{File, OpenOptions};
 use std::io;
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
 use crate::log;
@@ -20,6 +20,9 @@ pub fn run(foreground: bool) -> io::Result<()> {
     if !foreground && !detach(&paths)? {
         return Ok(());
     }
+    // Sessions must not hold the log (or a starter's pipes) open.
+    #[cfg(windows)]
+    crate::ipc::no_inherit_std_handles();
     let Some(_lock) = try_lock(&paths.lock)? else {
         log!("another daemon holds {}; exiting", paths.lock.display());
         return Ok(());
@@ -30,21 +33,17 @@ pub fn run(foreground: bool) -> io::Result<()> {
         .unwrap_or(0);
     std::fs::write(&paths.live, "0")?;
     std::fs::write(&paths.pid, std::process::id().to_string())?;
-    match std::fs::remove_file(&paths.socket) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-        _ => {}
-    }
     log!(
-        "daemon {} starting, pid {}, {lost} sessions lost since the last run",
+        "daemon {} starting{}, pid {}, {lost} sessions lost since the last run",
         paths.instance,
+        if paths.elevated { " (elevated)" } else { "" },
         std::process::id()
     );
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
     runtime.block_on(async {
-        let listener = tokio::net::UnixListener::bind(&paths.socket)?;
-        std::fs::set_permissions(&paths.socket, std::fs::Permissions::from_mode(0o600))?;
+        let listener = crate::ipc::Listener::bind(&paths)?;
         log!("listening on {}", paths.socket.display());
         Daemon::new(paths, lost).serve(listener).await
     })
@@ -53,7 +52,10 @@ pub fn run(foreground: bool) -> io::Result<()> {
 /// Double fork + `setsid`: the daemon leaves the SSH session's process group
 /// and terminal, ignores SIGHUP, and logs to its file. Returns `true` in the
 /// daemon, `false` in the launching process (after the first child exited).
+#[cfg(unix)]
 fn detach(paths: &Paths) -> io::Result<bool> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
     // Must run before any thread exists (no runtime yet).
     unsafe {
         match libc::fork() {
@@ -75,7 +77,7 @@ fn detach(paths: &Paths) -> io::Result<bool> {
         let _ = crate::session::SESSION_UMASK.set(login_umask);
         libc::signal(libc::SIGHUP, libc::SIG_IGN);
     }
-    if let Some(home) = std::env::var_os("HOME") {
+    if let Some(home) = crate::paths::home_dir() {
         std::env::set_current_dir(home)?;
     }
     let null = OpenOptions::new()
@@ -95,43 +97,89 @@ fn detach(paths: &Paths) -> io::Result<bool> {
     Ok(true)
 }
 
-/// An exclusive `flock` held for the process lifetime, or `None` if
-/// another process holds it.
-pub fn try_lock(path: &Path) -> io::Result<Option<File>> {
-    let file = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .mode(0o600)
-        .open(path)?;
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-        return Ok(Some(file));
+/// Windows has no fork: start `divider daemon --foreground` without a
+/// window, in its own process group, out of the starter's job (sshd and
+/// terminals kill their job's processes when they close), without any of
+/// the starter's handles, logging to its file. Always `false`: the caller
+/// is the launcher.
+#[cfg(windows)]
+fn detach(paths: &Paths) -> io::Result<bool> {
+    use std::io::Write;
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
+    use windows_sys::Win32::System::Threading::{
+        CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW,
+    };
+    crate::ipc::no_inherit_std_handles();
+    let log = || {
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&paths.log)
+    };
+    let mut cmd = Command::new(std::env::current_exe()?);
+    cmd.args(["daemon", "--foreground"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(log()?);
+    if let Some(home) = crate::paths::home_dir() {
+        cmd.current_dir(home);
     }
-    let err = io::Error::last_os_error();
-    if err.raw_os_error() == Some(libc::EWOULDBLOCK) {
-        Ok(None)
-    } else {
-        Err(err)
+    let flags = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP;
+    match cmd
+        .creation_flags(flags | CREATE_BREAKAWAY_FROM_JOB)
+        .spawn()
+    {
+        Ok(_) => {}
+        Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => {
+            let _ = writeln!(
+                log()?,
+                "{} [{}] the starting job does not allow breakaway; the daemon ends with it",
+                crate::now_ms(),
+                std::process::id()
+            );
+            cmd.creation_flags(flags).stderr(log()?).spawn()?;
+        }
+        Err(e) => return Err(e),
+    }
+    Ok(false)
+}
+
+/// An exclusive lock held for the process lifetime (`flock` on Unix,
+/// `LockFileEx` on Windows), or `None` if another process holds it.
+pub fn try_lock(path: &Path) -> io::Result<Option<File>> {
+    let mut options = OpenOptions::new();
+    options.create(true).truncate(false).write(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let file = options.open(path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => Err(e),
     }
 }
 
 /// Instances of other versions whose daemon is running. Probed through the
 /// pid file, never the lock: taking another instance's lock, even briefly,
-/// could make that instance's starting daemon lose it and exit.
+/// could make that instance's starting daemon lose it and exit. An
+/// unelevated daemon does not see elevated ones (FR-008).
 /// shortcut: a stale pid file whose pid was reused reads as running; the
 /// report is informational only.
 pub fn other_daemons(paths: &Paths) -> Vec<String> {
     let Ok(dirs) = std::fs::read_dir(paths.root.join("run")) else {
         return Vec::new();
     };
+    let own = paths.run.file_name().and_then(|n| n.to_str()).unwrap_or("");
     let mut found: Vec<String> = dirs
         .flatten()
         .filter_map(|d| d.file_name().into_string().ok())
-        .filter(|name| *name != paths.instance)
+        .filter(|name| name != own && (paths.elevated || !name.ends_with("-admin")))
         .filter(|name| {
             let pid = std::fs::read_to_string(paths.root.join("run").join(name).join("daemon.pid"));
             pid.ok()
-                .and_then(|p| p.trim().parse::<libc::pid_t>().ok())
+                .and_then(|p| p.trim().parse::<u32>().ok())
                 .is_some_and(alive)
         })
         .collect();
@@ -139,14 +187,37 @@ pub fn other_daemons(paths: &Paths) -> Vec<String> {
     found
 }
 
-fn alive(pid: libc::pid_t) -> bool {
+#[cfg(unix)]
+fn alive(pid: u32) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
     pid > 0
         && (unsafe { libc::kill(pid, 0) } == 0
             || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM))
 }
 
+#[cfg(windows)]
+fn alive(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    // SAFETY: OpenProcess returns a new handle or null; closed below.
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return false;
+        }
+        let mut code = 0u32;
+        let ok = GetExitCodeProcess(process, &raw mut code) != 0;
+        CloseHandle(process);
+        ok && code == STILL_ACTIVE as u32
+    }
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -160,16 +231,20 @@ mod tests {
         assert!(try_lock(&path).unwrap().is_some());
     }
 
+    #[cfg(unix)]
     #[test]
     fn reports_other_running_instances() {
         let dir = test_dir("others");
         let me = Paths::new(&dir, "0.0.2-bbbb");
         let old = Paths::new(&dir, "0.0.1-aaaa");
         let stale = Paths::new(&dir, "0.0.0-cccc");
-        for p in [&me, &old, &stale] {
+        // An elevated daemon (Windows layout) is invisible to normal ones.
+        let admin = Paths::new(&dir, "0.0.1-dddd").windows("S-1-5-21-1", true);
+        for p in [&me, &old, &stale, &admin] {
             p.create().unwrap();
         }
         std::fs::write(&old.pid, std::process::id().to_string()).unwrap();
+        std::fs::write(&admin.pid, std::process::id().to_string()).unwrap();
         let mut gone = std::process::Command::new("true").spawn().unwrap();
         let gone_pid = gone.id();
         gone.wait().unwrap();
@@ -181,6 +256,8 @@ mod tests {
             .unwrap()
             .expect("probe left the lock free");
         drop((held, free));
+        // An elevated daemon sees the others (those running), never itself.
+        assert_eq!(other_daemons(&admin), vec!["0.0.1-aaaa".to_string()]);
     }
 
     pub(crate) fn test_dir(name: &str) -> std::path::PathBuf {

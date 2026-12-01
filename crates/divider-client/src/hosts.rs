@@ -41,14 +41,54 @@ impl HostAddress {
         }
     }
 
-    /// What a person calls it: "This computer", "Ubuntu (WSL)", "vps".
+    /// What a person calls it: "This computer" ("This computer
+    /// (administrator)" in an elevated Windows process, whose local host is
+    /// the elevated daemon), "Ubuntu (WSL)", "vps".
     pub fn label(&self) -> String {
         match self {
+            HostAddress::Local if elevated() => "This computer (administrator)".into(),
             HostAddress::Local => "This computer".into(),
             HostAddress::Wsl(name) => format!("{name} (WSL)"),
             HostAddress::Ssh(name) => name.clone(),
         }
     }
+}
+
+/// This process runs elevated (Windows administrator); always `false` off
+/// Windows.
+pub fn elevated() -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+        use windows_sys::Win32::Security::{
+            GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
+        };
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+        static ELEVATED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+            let mut token: HANDLE = std::ptr::null_mut();
+            // SAFETY: the process pseudo handle and out pointers; the token
+            // is closed below.
+            unsafe {
+                if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut token) == 0 {
+                    return false;
+                }
+                let mut e = TOKEN_ELEVATION { TokenIsElevated: 0 };
+                let mut len = 0u32;
+                let ok = GetTokenInformation(
+                    token,
+                    TokenElevation,
+                    (&raw mut e).cast(),
+                    size_of::<TOKEN_ELEVATION>() as u32,
+                    &raw mut len,
+                ) != 0;
+                CloseHandle(token);
+                ok && e.TokenIsElevated != 0
+            }
+        });
+        *ELEVATED
+    }
+    #[cfg(not(windows))]
+    false
 }
 
 impl fmt::Display for HostAddress {

@@ -254,6 +254,10 @@ pub struct HelloResult {
     pub lost_sessions: u32,
     /// Other Divider daemons of this user still running on the host.
     pub other_daemons: Vec<String>,
+    /// The daemon runs elevated (administrator) on Windows: a separate
+    /// instance only elevated clients reach (spec 007). Absent: `false`.
+    #[serde(default)]
+    pub elevated: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -726,6 +730,20 @@ pub struct LayoutResult {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn hello_result_elevated_is_additive() {
+        let old = r#"{"protocol":1,"daemon_version":"0.0.1","instance":"0.0.1-x","pid":7,"lost_sessions":0,"other_daemons":[]}"#;
+        let r: HelloResult = serde_json::from_str(old).unwrap();
+        assert!(!r.elevated);
+        let new = HelloResult {
+            elevated: true,
+            ..r
+        };
+        let back: HelloResult =
+            serde_json::from_str(&serde_json::to_string(&new).unwrap()).unwrap();
+        assert_eq!(back, new);
+    }
 
     #[test]
     fn round_trips() {

@@ -14,5 +14,13 @@ sha2 = "0.10"
 thiserror = "2"
 tokio = { version = "1", features = ["rt", "process", "io-util", "net", "sync", "time", "macros"] }
 
+# Elevation of this process (the local host's label, spec 007).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Threading",
+] }
+
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "test-util"] }

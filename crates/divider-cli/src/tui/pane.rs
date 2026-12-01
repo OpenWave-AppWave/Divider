@@ -282,7 +282,7 @@ impl Pane {
     }
 
     /// The viewport as text, one line per row, trailing blanks dropped.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub fn screen_text(&self) -> String {
         let (cols, rows) = self.size();
         let top = self.screen_row(0);

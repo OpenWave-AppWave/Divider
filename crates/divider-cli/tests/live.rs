@@ -24,6 +24,17 @@ use ghostty_vt::Event;
 const COLS: u16 = 120;
 const ROWS: u16 = 36;
 
+/// A client of the daemon endpoint `endpoint`.
+async fn endpoint_client(endpoint: &Path) -> Client {
+    let endpoint = endpoint.to_owned();
+    Client::connect_with(move || {
+        let endpoint = endpoint.clone();
+        async move { divider_core::ipc::connect(&endpoint).await }
+    })
+    .await
+    .unwrap()
+}
+
 fn live() -> bool {
     std::env::var_os("DIVIDER_LIVE").is_some_and(|v| v == "1")
 }
@@ -329,7 +340,7 @@ async fn live_claude() {
     let settings = home.join(".claude/settings.json");
     let before = sha256(&settings);
     let daemon = start_daemon(&out);
-    let client = Client::connect_unix(&daemon.socket).await.unwrap();
+    let client = endpoint_client(&daemon.socket).await;
     let modes: &[bool] = match std::env::var("DIVIDER_LIVE_MODE").as_deref() {
         Ok("attached") => &[true],
         Ok("no-client") => &[false],
@@ -449,7 +460,7 @@ async fn live_omp() {
     }
     let out = out_dir();
     let daemon = start_daemon(&out);
-    let client = Client::connect_unix(&daemon.socket).await.unwrap();
+    let client = endpoint_client(&daemon.socket).await;
     for attached in [false, true] {
         let mode = if attached { "attached" } else { "no-client" };
         println!("omp, {mode}");

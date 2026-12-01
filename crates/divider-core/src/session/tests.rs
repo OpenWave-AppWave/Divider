@@ -174,6 +174,32 @@ fn answers_cursor_query_while_no_client_is_attached() {
     s.send(Cmd::Kill);
 }
 
+/// What ConPTY sends at start (`ESC[6n`, then `ESC[c`) and waits for:
+/// without a client the daemon answers both, so a Windows session never
+/// stalls before its prompt (spec 007 FR-004).
+#[test]
+fn answers_conpty_start_queries_while_no_client_is_attached() {
+    let s = spawn(
+        3,
+        &[
+            "sh",
+            "-c",
+            r"stty raw -echo; printf '\033[6n\033[c'; dd bs=1 count=9 2>/dev/null | od -An -c; sleep 30",
+        ],
+    );
+    wait_until("the answers", || s.info().seq > 24);
+    std::thread::sleep(Duration::from_millis(100));
+    let mut c = Client::attach(&s, 1, (COLS, ROWS), None);
+    wait_until("snapshot", || {
+        c.drain();
+        c.next.is_some()
+    });
+    let text = c.text();
+    // The cursor report, then the start of the primary device attributes.
+    assert!(text.contains("1   ;   1   R 033   [   ?"), "{text}");
+    s.send(Cmd::Kill);
+}
+
 #[test]
 fn exited_session_keeps_status_and_final_screen() {
     let s = spawn(2, &["sh", "-c", "echo bye; exit 3"]);

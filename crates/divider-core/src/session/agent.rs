@@ -327,6 +327,14 @@ impl Owner {
             } else {
                 name.as_str()
             };
+            match ctrl_break(name, cfg!(windows)) {
+                Some(Ok(seq)) => {
+                    bytes.extend_from_slice(seq);
+                    continue;
+                }
+                Some(Err(e)) => return reply.err(code::INVALID_PARAMS, e),
+                None => {}
+            }
             let Some(spec) = parse_key(name) else {
                 return reply.err(code::INVALID_PARAMS, format!("unknown key {name:?}"));
             };
@@ -912,9 +920,39 @@ pub(super) fn report_text(
     out
 }
 
+/// Ctrl+Break as win32-input-mode key down and up (VK_CANCEL, scan code
+/// 0x46, left Ctrl): ConPTY turns it into `CTRL_BREAK_EVENT` for the
+/// foreground program (specs/007 contracts/sessions.md). There is no VT
+/// encoding for it, so Unix hosts refuse the key.
+const CTRL_BREAK: &[u8] = b"\x1b[3;70;0;1;8;1_\x1b[3;70;0;0;8;1_";
+
+fn ctrl_break(name: &str, windows: bool) -> Option<Result<&'static [u8], &'static str>> {
+    let named =
+        name.eq_ignore_ascii_case("ctrl+break") || name.eq_ignore_ascii_case("control+break");
+    named.then_some(if windows {
+        Ok(CTRL_BREAK)
+    } else {
+        Err("ctrl+break exists only on Windows hosts")
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ctrl_break_only_on_windows() {
+        assert_eq!(ctrl_break("Ctrl+Break", true), Some(Ok(CTRL_BREAK)));
+        assert_eq!(
+            ctrl_break("ctrl+break", false),
+            Some(Err("ctrl+break exists only on Windows hosts"))
+        );
+        assert_eq!(ctrl_break("ctrl+c", true), None);
+        // Down then up, both win32-input-mode sequences (CSI … _).
+        let text = std::str::from_utf8(CTRL_BREAK).unwrap();
+        assert_eq!(text.matches('_').count(), 2);
+        assert!(text.starts_with("\x1b[3;70;0;1;8;1_"));
+    }
 
     #[test]
     fn draft_counts_typing_and_clears_on_submit() {

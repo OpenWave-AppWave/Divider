@@ -60,13 +60,22 @@ pub fn resolve(host: Option<String>, session_socket: Option<OsString>) -> Option
     }
 }
 
-/// `DIVIDER_SOCKET` of the session this command runs in (Unix hosts only).
+/// `DIVIDER_SOCKET` of the session this command runs in: the daemon's
+/// endpoint (a Unix socket, or a named pipe on Windows).
 pub fn session_socket() -> Option<OsString> {
-    if cfg!(unix) {
-        std::env::var_os("DIVIDER_SOCKET")
-    } else {
-        None
-    }
+    std::env::var_os("DIVIDER_SOCKET")
+}
+
+/// A client of the daemon at `endpoint` on this machine (no bootstrap);
+/// reconnects dial it again.
+pub async fn session_client(
+    endpoint: PathBuf,
+) -> Result<divider_client::Client, divider_client::Error> {
+    divider_client::Client::connect_with(move || {
+        let endpoint = endpoint.clone();
+        async move { divider_core::ipc::connect(&endpoint).await }
+    })
+    .await
 }
 
 /// The id of the session this command runs in, when it talks to that

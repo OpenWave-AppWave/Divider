@@ -1,13 +1,10 @@
-//! `divider proxy --stdio`: what the bootstrap script `exec`s at the end.
-//! Makes sure the daemon runs, prints the `DIVIDER1 PROXY` marker, then
-//! copies bytes between the SSH session's stdio and the daemon socket.
-//! The proxy keeps no state: when SSH dies only the proxy exits.
+//! `divider proxy --stdio`: what the bootstrap starts at the end (or the
+//! local transport on Windows). Makes sure the daemon runs, prints the
+//! `DIVIDER1 PROXY` marker, then copies bytes between its stdio and the
+//! daemon's endpoint. The proxy keeps no state: when the transport dies
+//! only the proxy exits.
 
-use std::fs::File;
-use std::io::{self, Read, Write};
-use std::mem::ManuallyDrop;
-use std::os::fd::FromRawFd;
-use std::os::unix::net::UnixStream;
+use std::io::{self, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -39,17 +36,21 @@ const STARTER_ENV: &[&str] = &[
     "TERMINFO",
 ];
 
-/// Never returns: exits 0 when either side closes, 1 on a start-up error
-/// (reported to the client as `DIVIDER1 ERROR <message>`).
+/// Reports a start-up error to the client (`DIVIDER1 ERROR <message>`).
+fn fail(out: &mut impl Write, e: &io::Error) -> ! {
+    let msg = e.to_string().replace(['\n', '\r'], " ");
+    let _ = writeln!(out, "DIVIDER1 ERROR {msg}");
+    let _ = out.flush();
+    std::process::exit(1);
+}
+
+/// Never returns: exits 0 when either side closes, 1 on a start-up error.
+#[cfg(unix)]
 pub fn run_stdio() -> ! {
     let mut stdout = raw_fd(1);
-    let stream = match connect_or_start() {
+    let stream = match connect_or_start(|p| crate::ipc::connect_blocking(p, None)) {
         Ok(s) => s,
-        Err(e) => {
-            let msg = e.to_string().replace('\n', " ");
-            let _ = writeln!(stdout, "DIVIDER1 ERROR {msg}");
-            std::process::exit(1);
-        }
+        Err(e) => fail(&mut *stdout, &e),
     };
     if stdout.write_all(b"DIVIDER1 PROXY\n").is_err() {
         std::process::exit(1);
@@ -66,7 +67,8 @@ pub fn run_stdio() -> ! {
 
 /// Copies until EOF or an error. Plain read/write: `io::copy` may pick a
 /// zero-copy path (splice) that holds data back on these fds.
-fn pump(from: &mut impl Read, to: &mut impl Write) {
+#[cfg(unix)]
+fn pump(from: &mut impl io::Read, to: &mut impl Write) {
     let mut buf = vec![0u8; 64 * 1024];
     loop {
         match from.read(&mut buf) {
@@ -82,26 +84,86 @@ fn pump(from: &mut impl Read, to: &mut impl Write) {
 
 /// Unbuffered stdin/stdout: `std::io::Stdout` is line-buffered, which would
 /// hold binary frames back until the next newline byte.
-fn raw_fd(fd: i32) -> ManuallyDrop<File> {
-    ManuallyDrop::new(unsafe { File::from_raw_fd(fd) })
+#[cfg(unix)]
+fn raw_fd(fd: i32) -> std::mem::ManuallyDrop<std::fs::File> {
+    use std::os::fd::FromRawFd;
+    std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(fd) })
 }
 
-fn connect_or_start() -> io::Result<UnixStream> {
+/// Never returns. A full-duplex bridge needs overlapped pipe I/O (a
+/// synchronous pipe handle serialises a blocked read with every write), so
+/// the Windows proxy runs on a small tokio runtime.
+#[cfg(windows)]
+pub fn run_stdio() -> ! {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stdout = io::stdout();
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(r) => r,
+        Err(e) => fail(&mut stdout, &e),
+    };
+    let stream = match connect_or_start(|p| runtime.block_on(crate::ipc::connect(p))) {
+        Ok(s) => s,
+        Err(e) => fail(&mut stdout, &e),
+    };
+    if stdout
+        .write_all(b"DIVIDER1 PROXY\n")
+        .and_then(|()| stdout.flush())
+        .is_err()
+    {
+        std::process::exit(1);
+    }
+    runtime.block_on(async move {
+        let (mut from_daemon, mut to_daemon) = tokio::io::split(stream);
+        let up = async {
+            let mut stdin = tokio::io::stdin();
+            let mut buf = vec![0u8; 64 * 1024];
+            while let Ok(n @ 1..) = stdin.read(&mut buf).await {
+                if to_daemon.write_all(&buf[..n]).await.is_err() {
+                    return;
+                }
+            }
+        };
+        let down = async {
+            let mut stdout = tokio::io::stdout();
+            let mut buf = vec![0u8; 64 * 1024];
+            while let Ok(n @ 1..) = from_daemon.read(&mut buf).await {
+                // Flushed per chunk: frames must not wait in a buffer.
+                if stdout.write_all(&buf[..n]).await.is_err() || stdout.flush().await.is_err() {
+                    return;
+                }
+            }
+        };
+        tokio::select! {
+            () = up => {}
+            () = down => {}
+        }
+    });
+    std::process::exit(0);
+}
+
+fn connect_or_start<S>(mut connect: impl FnMut(&Path) -> io::Result<S>) -> io::Result<S> {
     let paths = Paths::from_env()?;
     paths.check_socket_len()?;
     paths.create()?;
-    if let Ok(s) = UnixStream::connect(&paths.socket) {
+    if let Ok(s) = connect(&paths.socket) {
         return Ok(s);
     }
     start_daemon()?;
     let deadline = Instant::now() + START_TIMEOUT;
     loop {
-        match UnixStream::connect(&paths.socket) {
+        match connect(&paths.socket) {
             Ok(s) => return Ok(s),
             Err(e) if Instant::now() >= deadline => {
+                let hint = if cfg!(windows) {
+                    "if Windows Security quarantined divider.exe, restore it and allow it"
+                } else {
+                    "a home directory on a network filesystem may not support flock"
+                };
                 return Err(io::Error::other(format!(
-                    "the daemon did not start within {}s ({e}); see {} on the host \
-                     (a home directory on a network filesystem may not support flock)",
+                    "the daemon did not start within {}s ({e}); see {} on the host ({hint})",
                     START_TIMEOUT.as_secs(),
                     paths.log.display()
                 )));
@@ -137,7 +199,7 @@ fn start_daemon() -> io::Result<()> {
             return Ok(());
         }
     }
-    // `divider daemon` forks the daemon and exits; wait for that.
+    // `divider daemon` detaches the daemon and exits; wait for that.
     let status = daemon(&exe).arg("daemon").stderr(Stdio::piped()).output()?;
     if !status.status.success() {
         return Err(io::Error::other(format!(

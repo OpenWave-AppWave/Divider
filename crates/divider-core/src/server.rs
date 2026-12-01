@@ -16,7 +16,6 @@ use divider_proto::rpc::{
 use divider_proto::{Frame, Message, PROTOCOL_VERSION, Priority, SendQueue};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::mpsc;
 
 use crate::paths::Paths;
@@ -88,7 +87,7 @@ impl Daemon {
         })
     }
 
-    pub async fn serve(self: Arc<Self>, listener: UnixListener) -> std::io::Result<()> {
+    pub async fn serve(self: Arc<Self>, mut listener: crate::ipc::Listener) -> std::io::Result<()> {
         if let Some(mut rx) = self.ended_rx.lock().expect("ended").take() {
             let daemon = self.clone();
             tokio::spawn(async move {
@@ -98,13 +97,13 @@ impl Daemon {
             });
         }
         loop {
-            let (stream, _) = listener.accept().await?;
+            let stream = listener.accept().await?;
             tokio::spawn(self.clone().connection(stream));
         }
     }
 
-    async fn connection(self: Arc<Self>, stream: UnixStream) {
-        let (mut rd, mut wr) = stream.into_split();
+    async fn connection(self: Arc<Self>, stream: crate::ipc::Stream) {
+        let (mut rd, mut wr) = crate::ipc::split(stream);
         let (out, mut queue_rx) = mpsc::unbounded_channel::<(Priority, Vec<u8>)>();
         let writer = tokio::spawn(async move {
             let mut queue = SendQueue::default();
@@ -434,6 +433,7 @@ impl Daemon {
             pid: std::process::id(),
             lost_sessions: self.lost_sessions,
             other_daemons: crate::daemon::other_daemons(&self.paths),
+            elevated: self.paths.elevated,
         }))
     }
 
@@ -485,10 +485,12 @@ impl Daemon {
         let (mut env, exec) = hooks::session_setup(self.hooks.as_ref(), hooks_on, &p.command);
         if let Some(bin) = &self.bin {
             // `divider` and `dv` first on PATH, hooks or not.
-            let bin = bin.to_string_lossy();
             match env.iter_mut().find(|(k, _)| k == "PATH") {
-                Some((_, path)) => *path = format!("{bin}:{path}"),
-                None => env.push(("PATH".into(), format!("{bin}:{}", hooks::daemon_path()))),
+                Some((_, path)) => *path = hooks::prepend_path(bin, path),
+                None => env.push((
+                    "PATH".into(),
+                    hooks::prepend_path(bin, &hooks::daemon_path()),
+                )),
             }
         }
         env.push((
@@ -682,22 +684,39 @@ fn subtree(sessions: impl Iterator<Item = (u64, Option<u64>, bool)>, root: u64) 
 }
 
 /// `run/<instance>/bin` with `divider` and, when no other `dv` is on PATH,
-/// `dv`: put first on every session's PATH (spec 004 R11).
+/// `dv` (`.exe` on Windows): put first on every session's PATH (spec 004
+/// R11).
 fn install_bin(paths: &Paths, exe: &Path) -> std::io::Result<PathBuf> {
     let bin = paths.run.join("bin");
     std::fs::create_dir_all(&bin)?;
-    let link = |name: &str| {
-        let at = bin.join(name);
-        let _ = std::fs::remove_file(&at);
-        std::os::unix::fs::symlink(exe, &at)
-    };
-    link("divider")?;
-    if crate::paths::on_path(&std::env::var_os("PATH").unwrap_or_default(), "dv", &[&bin]) {
-        let _ = std::fs::remove_file(bin.join("dv"));
+    let name = |n: &str| bin.join(format!("{n}{}", std::env::consts::EXE_SUFFIX));
+    place(exe, &name("divider"))?;
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let dv = format!("dv{}", std::env::consts::EXE_SUFFIX);
+    if crate::paths::on_path(&path, &dv, &[&bin]) {
+        let _ = std::fs::remove_file(name("dv"));
     } else {
-        link("dv")?;
+        place(exe, &name("dv"))?;
     }
     Ok(bin)
+}
+
+/// A symlink to the daemon's binary.
+#[cfg(unix)]
+fn place(exe: &Path, at: &Path) -> std::io::Result<()> {
+    let _ = std::fs::remove_file(at);
+    std::os::unix::fs::symlink(exe, at)
+}
+
+/// A hard link to the daemon's binary (symlinks need a privilege), a copy
+/// across volumes. The directory is per instance, so an existing file is
+/// already this binary (and cannot be replaced while a session runs it).
+#[cfg(windows)]
+fn place(exe: &Path, at: &Path) -> std::io::Result<()> {
+    if at.exists() {
+        return Ok(());
+    }
+    std::fs::hard_link(exe, at).or_else(|_| std::fs::copy(exe, at).map(drop))
 }
 
 fn invalid(message: impl Into<String>) -> RpcError {

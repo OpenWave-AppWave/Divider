@@ -1,5 +1,5 @@
-//! `divider`: the command-line client, and on hosts the daemon, the stdio
-//! proxy the bootstrap starts and the WSL keeper.
+//! `divider`: the command-line client, and on hosts (Unix and Windows) the
+//! daemon, the stdio proxy the bootstrap starts and the WSL keeper.
 
 mod agent;
 mod attach;
@@ -171,18 +171,15 @@ enum Command {
         prefix: Option<String>,
     },
     /// Report a Claude Code hook event to the daemon (run by the hooks)
-    #[cfg(unix)]
     #[command(hide = true)]
     Hook { agent: String },
     /// Run the daemon (started by the proxy)
-    #[cfg(unix)]
     #[command(hide = true)]
     Daemon {
         #[arg(long)]
         foreground: bool,
     },
     /// Bridge stdio to the daemon (run by the bootstrap)
-    #[cfg(unix)]
     #[command(hide = true)]
     Proxy {
         #[arg(long)]
@@ -213,7 +210,6 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     };
     // Host-side commands run before any thread exists (the daemon forks).
-    #[cfg(unix)]
     match command {
         Command::Daemon { foreground } => {
             return match divider_core::daemon::run(*foreground) {
@@ -278,10 +274,7 @@ impl Connector {
     async fn connect(&self, host: Option<String>) -> Result<Client, Error> {
         match target::resolve(host, target::session_socket()) {
             Some(Target::Host(host)) => self.connect_host(&host).await,
-            #[cfg(unix)]
-            Some(Target::Session(socket)) => Client::connect_unix(socket).await,
-            #[cfg(not(unix))]
-            Some(Target::Session(_)) => unreachable!("no session socket off Unix"),
+            Some(Target::Session(socket)) => target::session_client(socket).await,
             None => Err(Error::Io(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 target::NO_HOST,
@@ -494,11 +487,11 @@ async fn run(cli: &Cli) -> Result<ExitCode, Error> {
             status::run(&client, rest.first().map(String::as_str), *follow, *json).await?;
         }
         Command::Tui { .. } => unreachable!("handled above"),
+        Command::Daemon { .. } | Command::Proxy { .. } | Command::Hook { .. } => {
+            unreachable!("handled in main")
+        }
         #[cfg(unix)]
-        Command::Daemon { .. }
-        | Command::Proxy { .. }
-        | Command::Hook { .. }
-        | Command::Keep { .. } => {
+        Command::Keep { .. } => {
             unreachable!("handled in main")
         }
     }
@@ -524,9 +517,7 @@ fn print_hosts(json: bool) {
     println!("{:<20} KIND", "HOST");
     for h in &hosts {
         let kind = match &h.address {
-            HostAddress::Local if cfg!(windows) => {
-                "this computer (not yet on Windows: use a WSL distro)"
-            }
+            HostAddress::Local if divider_client::elevated() => "this computer (administrator)",
             HostAddress::Local => "this computer",
             HostAddress::Wsl(_) => "WSL distro",
             HostAddress::Ssh(_) => "ssh",
@@ -556,6 +547,12 @@ fn report_daemon(info: &divider_client::HelloResult) {
             println!("{text}");
         }
     };
+    if info.elevated {
+        say(
+            "note: this daemon runs with administrator rights; only elevated clients reach it"
+                .into(),
+        );
+    }
     if info.lost_sessions > 0 {
         say(format!(
             "note: the previous daemon ended unexpectedly (host reboot?); {} session(s) were lost",

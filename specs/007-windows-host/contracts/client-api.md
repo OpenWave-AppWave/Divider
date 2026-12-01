@@ -7,17 +7,18 @@
 ## `Client`
 
 - Removed: `Client::connect_unix(socket)`.
-- Added: `Client::connect_with(dial: Dial) -> Result<Client, Error>` where
+- Added: `Client::connect_with(connect) -> Result<Client, Error>` where
 
   ```rust
-  pub type BoxRead = Box<dyn AsyncRead + Send + Unpin>;
-  pub type BoxWrite = Box<dyn AsyncWrite + Send + Unpin>;
-  pub type Dial = Arc<dyn Fn() -> BoxFuture<'static, io::Result<(BoxRead, BoxWrite)>> + Send + Sync>;
+  F: Fn() -> Fut + Send + Sync + 'static,
+  Fut: Future<Output = io::Result<S>> + Send + 'static,
+  S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
   ```
 
-  `dial` is called for the first connection and for every reconnect; `connect_report()` is
+  `connect` runs for the first connection and for every reconnect; `connect_report()` is
   `None`. Callers with a daemon endpoint (CLI inside a session, WSL keeper, tests) pass a closure
   around `divider_core::ipc::connect`; the client library itself contains no endpoint code.
+- Added: `divider_client::elevated()` (this process runs elevated; `false` off Windows).
 - `Client::connect(opts, prompter)`: `local` on Windows uses the native local install
   (bootstrap-windows.md); SSH hosts may be Windows (fallback rule). Signature unchanged.
 

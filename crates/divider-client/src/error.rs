@@ -9,7 +9,9 @@ pub enum Error {
     /// The host-side bootstrap reported a failure.
     #[error("bootstrap: {0}")]
     Bootstrap(String),
-    #[error("unsupported host platform: {os} {arch} (supported: Linux x86_64/aarch64, macOS)")]
+    #[error(
+        "unsupported host platform: {os} {arch} (supported: Linux x86_64/aarch64, macOS, Windows x64/arm64)"
+    )]
     UnsupportedPlatform { os: String, arch: String },
     #[error("no host binary for {platform}: looked for {looked}")]
     NoHostBinary { platform: String, looked: String },

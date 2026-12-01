@@ -5,7 +5,7 @@
 use std::process::ExitCode;
 use std::time::Duration;
 
-use divider_client::{Client, SessionState};
+use divider_client::SessionState;
 
 const POLL: Duration = Duration::from_secs(2);
 
@@ -34,7 +34,9 @@ pub async fn run(grace: Duration) -> ExitCode {
     let mut idle = Duration::ZERO;
     loop {
         if client.is_none() {
-            client = Client::connect_unix(&paths.socket).await.ok();
+            client = crate::target::session_client(paths.socket.clone())
+                .await
+                .ok();
         }
         let running = match &client {
             Some(c) => c

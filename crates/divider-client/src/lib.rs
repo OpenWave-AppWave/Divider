@@ -2,7 +2,8 @@
 //! this computer, or in a WSL distro — bootstrapping the daemon, manage
 //! sessions, and attach with automatic reconnect and exact resume. API
 //! contracts: `specs/002-daemon-ssh-reattach/contracts/client-api.md`,
-//! `specs/006-local-host/contracts/client-api.md`.
+//! `specs/006-local-host/contracts/client-api.md`,
+//! `specs/007-windows-host/contracts/client-api.md`.
 
 mod askpass;
 pub mod bootstrap;
@@ -41,13 +42,15 @@ pub use divider_proto::rpc::{
 };
 pub use divider_proto::skill;
 pub use error::Error;
-pub use hosts::{HostAddress, HostEntry, hosts};
+pub use hosts::{HostAddress, HostEntry, elevated, hosts};
 use link::{BoxRead, BoxWrite, Link, Sink};
 pub use wsl::wsl_distros;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// Answers a prompt; `None` cancels.
 pub type Prompter = Arc<dyn Fn(Prompt) -> BoxFuture<'static, Option<String>> + Send + Sync>;
+/// Opens a connection to a daemon endpoint (see [`Client::connect_with`]).
+type Dial = Arc<dyn Fn() -> BoxFuture<'static, std::io::Result<(BoxRead, BoxWrite)>> + Send + Sync>;
 
 /// Consumed output between two acks (the daemon allows 512 KiB in flight).
 const ACK_EVERY: u64 = 64 * 1024;
@@ -62,8 +65,9 @@ pub struct ConnectOptions {
     pub ssh_program: PathBuf,
     /// Extra `ssh` arguments placed before the host, e.g. `["-F", "cfg"]`.
     pub ssh_args: Vec<OsString>,
-    /// Directory with `<platform>/divider`; default `divider-hosts` next to
-    /// the current executable.
+    /// Directory with `<platform>/divider` (Windows: `<platform>/divider.exe`
+    /// with `conpty.dll` and `OpenConsole.exe`); default `divider-hosts`
+    /// next to the current executable.
     pub host_binaries: Option<PathBuf>,
     /// Program `ssh` runs for prompts; default the current executable,
     /// which must call [`askpass_main`] first thing in `main`.
@@ -182,14 +186,29 @@ impl Client {
             prompter,
             cache: Default::default(),
             linger_declined: AtomicBool::new(false),
+            windows: AtomicBool::new(false),
         })
         .await
     }
 
-    /// Connects to a daemon socket on this machine (on-host clients, tests).
-    #[cfg(unix)]
-    pub async fn connect_unix(socket: impl Into<PathBuf>) -> Result<Client, Error> {
-        Self::start(Dialer::Unix(socket.into())).await
+    /// Connects through `connect`, typically to this machine's daemon
+    /// endpoint (`divider_core::ipc::connect`: a command inside a session,
+    /// the WSL keeper, tests); no bootstrap. `connect` runs again for every
+    /// reconnect.
+    pub async fn connect_with<F, Fut, S>(connect: F) -> Result<Client, Error>
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = std::io::Result<S>> + Send + 'static,
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
+    {
+        let dial: Dial = Arc::new(move || {
+            let stream = connect();
+            Box::pin(async move {
+                let (rd, wr) = tokio::io::split(stream.await?);
+                Ok((Box::new(rd) as BoxRead, Box::new(wr) as BoxWrite))
+            })
+        });
+        Self::start(Dialer::Stream(dial)).await
     }
 
     async fn start(dialer: Dialer) -> Result<Client, Error> {
@@ -642,6 +661,8 @@ struct Feed {
     ready: bool,
 }
 
+// One per client, never moved around: the size difference costs nothing.
+#[allow(clippy::large_enum_variant)]
 enum Dialer {
     Host {
         transport: Transport,
@@ -649,9 +670,10 @@ enum Dialer {
         prompter: Prompter,
         cache: askpass::Cache,
         linger_declined: AtomicBool,
+        /// The SSH host turned out to be Windows: reconnects skip `sh -s`.
+        windows: AtomicBool,
     },
-    #[cfg(unix)]
-    Unix(PathBuf),
+    Stream(Dial),
 }
 
 /// How the bootstrap's `sh -s` is reached (specs/006 contracts/transports.md).
@@ -704,104 +726,186 @@ impl Transport {
             })),
         }
     }
+
+    /// A failed bootstrap: the transport's own message for a timeout or an
+    /// ended stream (after it finished writing why), else the error. Also
+    /// the transport's exit code when the stream ended.
+    async fn failed(
+        &self,
+        child: &mut tokio::process::Child,
+        stderr: &ssh::StderrTail,
+        e: Error,
+    ) -> (Error, Option<Option<i32>>) {
+        match e {
+            Error::Io(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                let _ = child.start_kill();
+                (self.timed_out(), None)
+            }
+            Error::Disconnected | Error::Io(_) => {
+                let status = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+                let _ = child.start_kill();
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let code = status.ok().and_then(Result::ok).and_then(|s| s.code());
+                (self.ended(stderr.text()), Some(code))
+            }
+            e => {
+                let _ = child.start_kill();
+                (e, None)
+            }
+        }
+    }
 }
 
-type Dialed = (
+pub(crate) type Dialed = (
     BoxRead,
     BoxWrite,
     Option<tokio::process::Child>,
     Option<ConnectReport>,
 );
 
+/// A bootstrap attempt that did not reach `DIVIDER1 PROXY`.
+struct Failure {
+    error: Error,
+    /// The remote shell could not run this bootstrap: the stream ended
+    /// before HELLO while `ssh` itself did not fail (exit 255), or a POSIX
+    /// layer on Windows answered (specs/007 contracts/bootstrap-windows.md).
+    wrong_shell: bool,
+}
+
+impl From<Error> for Failure {
+    fn from(error: Error) -> Failure {
+        Failure {
+            error,
+            wrong_shell: false,
+        }
+    }
+}
+
 impl Dialer {
     async fn dial(&self) -> Result<Dialed, Error> {
-        match self {
-            #[cfg(unix)]
-            Dialer::Unix(path) => {
-                let stream = tokio::net::UnixStream::connect(path).await?;
-                let (rd, wr) = stream.into_split();
-                Ok((Box::new(rd), Box::new(wr), None, None))
+        let (transport, opts, windows) = match self {
+            Dialer::Stream(dial) => {
+                let (rd, wr) = dial().await?;
+                return Ok((rd, wr, None, None));
             }
             Dialer::Host {
                 transport,
                 opts,
-                prompter,
-                cache,
-                linger_declined,
-            } => {
-                // Lives until the bootstrap is done (ssh asks before it).
-                let mut _askpass = None;
-                let (mut child, stderr) = match transport {
-                    Transport::Ssh => {
-                        let askpass =
-                            askpass::Askpass::start(prompter.clone(), cache.clone()).await?;
-                        let spawned = ssh::spawn(opts, &askpass)?;
-                        _askpass = Some(askpass);
-                        spawned
-                    }
-                    Transport::Local => local::spawn()?,
-                    Transport::Wsl { program, distro } => wsl::spawn(program, distro)?,
-                };
-                let mut wr = child.stdin.take().expect("piped stdin");
-                let mut rd = BufReader::new(child.stdout.take().expect("piped stdout"));
-                let ask_linger = || -> BoxFuture<'_, bool> {
-                    Box::pin(async move {
-                        // Local and WSL sessions end with the login or the distro by design.
-                        if !matches!(transport, Transport::Ssh)
-                            || linger_declined.load(Ordering::Relaxed)
-                        {
-                            return false;
-                        }
-                        let text = "This host stops your programs when you log out. Keep Divider sessions \
-                                    running after logout? This runs `loginctl enable-linger` for your account. [yes/no]";
-                        let answer = prompter(Prompt {
-                            kind: PromptKind::EnableLinger,
-                            text: text.into(),
-                        })
-                        .await;
-                        let yes = answer.is_some_and(|a| {
-                            matches!(a.trim().to_lowercase().as_str(), "y" | "yes")
-                        });
-                        linger_declined.store(!yes, Ordering::Relaxed);
-                        yes
-                    })
-                };
-                let find = |platform: &str| {
-                    bootstrap::find_host_binary(opts.host_binaries.as_deref(), platform)
-                };
-                let copy = matches!(transport, Transport::Wsl { .. });
-                let talk = bootstrap::converse(
-                    &mut rd,
-                    &mut wr,
-                    find,
-                    ask_linger,
-                    copy,
-                    transport.hello_timeout(),
-                );
-                match talk.await {
-                    Ok(report) => {
-                        if let Transport::Wsl { program, distro } = transport {
-                            wsl::start_keeper(program, distro, &report.install_id);
-                        }
-                        Ok((Box::new(rd), Box::new(wr), Some(child), Some(report)))
-                    }
-                    Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::TimedOut => {
-                        let _ = child.start_kill();
-                        Err(transport.timed_out())
-                    }
-                    Err(e) => {
-                        let _ = child.start_kill();
-                        if matches!(e, Error::Disconnected | Error::Io(_)) {
-                            // Let the transport finish writing why it stopped.
-                            let _ =
-                                tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
-                            tokio::time::sleep(Duration::from_millis(50)).await;
-                            return Err(transport.ended(stderr.text()));
-                        }
-                        Err(e)
-                    }
+                windows,
+                ..
+            } => (transport, opts, windows),
+        };
+        #[cfg(windows)]
+        if matches!(transport, Transport::Local) {
+            return local::dial(opts.host_binaries.as_deref()).await;
+        }
+        #[cfg(not(windows))]
+        let _ = opts;
+        let ssh = matches!(transport, Transport::Ssh);
+        if ssh && windows.load(Ordering::Relaxed) {
+            return self.bootstrap(true).await.map_err(|f| f.error);
+        }
+        match self.bootstrap(false).await {
+            Ok(dialed) => Ok(dialed),
+            Err(first) if ssh && first.wrong_shell => match self.bootstrap(true).await {
+                Ok(dialed) => {
+                    windows.store(true, Ordering::Relaxed);
+                    Ok(dialed)
                 }
+                // Not Windows either: the first answer explains best.
+                Err(second) if second.wrong_shell => Err(first.error),
+                Err(second) => Err(second.error),
+            },
+            Err(f) => Err(f.error),
+        }
+    }
+
+    /// One bootstrap over a new transport process: spec 002's `sh -s`, or
+    /// with `windows` the PowerShell bootstrap (SSH only).
+    async fn bootstrap(&self, windows: bool) -> Result<Dialed, Failure> {
+        let Dialer::Host {
+            transport,
+            opts,
+            prompter,
+            cache,
+            linger_declined,
+            ..
+        } = self
+        else {
+            unreachable!("only host dialers bootstrap")
+        };
+        // Lives until the bootstrap is done (ssh asks before it).
+        let mut _askpass = None;
+        let (mut child, stderr) = match transport {
+            Transport::Ssh => {
+                let askpass = askpass::Askpass::start(prompter.clone(), cache.clone())
+                    .await
+                    .map_err(Error::from)?;
+                let remote = if windows {
+                    bootstrap::windows_command()
+                } else {
+                    vec!["sh".to_owned(), "-s".to_owned()]
+                };
+                let spawned = ssh::spawn(opts, &askpass, &remote)?;
+                _askpass = Some(askpass);
+                spawned
             }
+            Transport::Local => local::spawn()?,
+            Transport::Wsl { program, distro } => wsl::spawn(program, distro)?,
+        };
+        let mut wr = child.stdin.take().expect("piped stdin");
+        let mut rd = BufReader::new(child.stdout.take().expect("piped stdout"));
+        let script = if windows { "" } else { bootstrap::SCRIPT };
+        let hello =
+            match bootstrap::hello(&mut rd, &mut wr, script, transport.hello_timeout()).await {
+                Ok(h) if bootstrap::windows_posix(&h.os) => {
+                    let _ = child.start_kill();
+                    return Err(Failure {
+                        error: Error::UnsupportedPlatform {
+                            os: h.os,
+                            arch: h.arch,
+                        },
+                        wrong_shell: true,
+                    });
+                }
+                Ok(h) => h,
+                Err(e) => {
+                    let (error, ended) = transport.failed(&mut child, &stderr, e).await;
+                    // `ssh` exits 255 for its own failures (connect, auth).
+                    let wrong_shell = matches!(ended, Some(code) if code != Some(255));
+                    return Err(Failure { error, wrong_shell });
+                }
+            };
+        let ask_linger = || -> BoxFuture<'_, bool> {
+            Box::pin(async move {
+                // Local and WSL sessions end with the login or the distro by design.
+                if !matches!(transport, Transport::Ssh) || linger_declined.load(Ordering::Relaxed) {
+                    return false;
+                }
+                let text = "This host stops your programs when you log out. Keep Divider sessions \
+                            running after logout? This runs `loginctl enable-linger` for your account. [yes/no]";
+                let answer = prompter(Prompt {
+                    kind: PromptKind::EnableLinger,
+                    text: text.into(),
+                })
+                .await;
+                let yes =
+                    answer.is_some_and(|a| matches!(a.trim().to_lowercase().as_str(), "y" | "yes"));
+                linger_declined.store(!yes, Ordering::Relaxed);
+                yes
+            })
+        };
+        let find =
+            |platform: &str| bootstrap::find_host_binary(opts.host_binaries.as_deref(), platform);
+        let copy = matches!(transport, Transport::Wsl { .. });
+        match bootstrap::install(&mut rd, &mut wr, &hello, find, ask_linger, copy).await {
+            Ok(report) => {
+                if let Transport::Wsl { program, distro } = transport {
+                    wsl::start_keeper(program, distro, &report.install_id);
+                }
+                Ok((Box::new(rd), Box::new(wr), Some(child), Some(report)))
+            }
+            Err(e) => Err(transport.failed(&mut child, &stderr, e).await.0.into()),
         }
     }
 }
@@ -1108,5 +1212,136 @@ async fn supervise(shared: Arc<Shared>, mut link: Arc<Link>) {
         };
         shared.reattach_all(&link).await;
         shared.resubscribe(&link);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    //! The SSH dialer against a fake `ssh` that plays a Windows server
+    //! (specs/007 contracts/bootstrap-windows.md "Which bootstrap runs").
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+
+    /// `posix` is what the fake does for `sh -s`; the Windows bootstrap
+    /// (`-EncodedCommand`) always installs and reaches PROXY, recording the
+    /// request and the payload in `dir`.
+    fn fake_ssh(dir: &Path, posix: &str) -> PathBuf {
+        let path = dir.join("ssh");
+        let script = format!(
+            r#"#!/bin/sh
+case " $* " in
+  *" -EncodedCommand "*)
+    echo "windows" >> '{log}/attempts'
+    printf 'DIVIDER1 HELLO Windows AMD64 no no\n'
+    IFS= read -r req
+    printf '%s\n' "$req" > '{log}/request'
+    printf 'DIVIDER1 SEND\n'
+    size=$(printf '%s' "$req" | cut -d' ' -f2)
+    head -c "$size" > '{log}/payload'
+    printf 'DIVIDER1 INSTALLED\nDIVIDER1 PROXY\n'
+    exec cat > /dev/null
+    ;;
+esac
+echo "posix" >> '{log}/attempts'
+{posix}
+"#,
+            log = dir.display()
+        );
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    fn setup(name: &str, posix: &str) -> (PathBuf, Dialer) {
+        let dir = std::env::temp_dir().join(format!("divider-dial-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let hosts = dir.join("hosts").join("windows-x86_64");
+        std::fs::create_dir_all(&hosts).unwrap();
+        for (file, body) in [
+            ("divider.exe", "EXE"),
+            ("conpty.dll", "DLL"),
+            ("OpenConsole.exe", "HOST"),
+        ] {
+            std::fs::write(hosts.join(file), body).unwrap();
+        }
+        let mut opts = ConnectOptions::new("winpc");
+        opts.ssh_program = fake_ssh(&dir, posix);
+        opts.host_binaries = Some(dir.join("hosts"));
+        opts.askpass_program = Some(PathBuf::from("/bin/true"));
+        let prompter: Prompter = Arc::new(|_| Box::pin(async { None }));
+        let dialer = Dialer::Host {
+            transport: Transport::Ssh,
+            opts,
+            prompter,
+            cache: Default::default(),
+            linger_declined: AtomicBool::new(false),
+            windows: AtomicBool::new(false),
+        };
+        (dir, dialer)
+    }
+
+    fn attempts(dir: &Path) -> String {
+        std::fs::read_to_string(dir.join("attempts")).unwrap_or_default()
+    }
+
+    fn is_windows(d: &Dialer) -> bool {
+        matches!(d, Dialer::Host { windows, .. } if windows.load(Ordering::Relaxed))
+    }
+
+    #[tokio::test]
+    async fn a_shell_without_sh_falls_back_to_the_windows_bootstrap() {
+        // cmd.exe as the default shell: `sh` does not exist (any language).
+        let (dir, dialer) = setup(
+            "cmd",
+            "echo \"'sh' nie jest rozpoznawane jako polecenie\" >&2; exit 1",
+        );
+        let (_, _, child, report) = dialer.dial().await.unwrap();
+        let report = report.unwrap();
+        assert_eq!(report.platform, "windows-x86_64");
+        assert!(report.transferred);
+        assert_eq!(attempts(&dir), "posix\nwindows\n");
+        let request = std::fs::read_to_string(dir.join("request")).unwrap();
+        assert!(
+            request.starts_with(&report.install_id)
+                && request
+                    .trim_end()
+                    .ends_with("files divider.exe:3,conpty.dll:3,OpenConsole.exe:4"),
+            "{request}"
+        );
+        assert_eq!(std::fs::read(dir.join("payload")).unwrap(), b"EXEDLLHOST");
+        drop(child);
+        // Remembered: the next dial goes straight to the Windows bootstrap.
+        assert!(is_windows(&dialer));
+        let (_, _, child, _) = dialer.dial().await.unwrap();
+        drop(child);
+        assert_eq!(attempts(&dir), "posix\nwindows\nwindows\n");
+    }
+
+    #[tokio::test]
+    async fn git_bash_on_the_path_also_means_windows() {
+        let (dir, dialer) = setup(
+            "mingw",
+            "printf 'DIVIDER1 HELLO MINGW64_NT-10.0-26100 x86_64 no no\\n'; exec cat > /dev/null",
+        );
+        let (_, _, child, report) = dialer.dial().await.unwrap();
+        drop(child);
+        assert_eq!(report.unwrap().platform, "windows-x86_64");
+        assert_eq!(attempts(&dir), "posix\nwindows\n");
+    }
+
+    #[tokio::test]
+    async fn ssh_failures_do_not_fall_back() {
+        let (dir, dialer) = setup(
+            "refused",
+            "echo 'ssh: connect to host winpc port 22: Connection refused' >&2; exit 255",
+        );
+        let e = dialer.dial().await.err().unwrap();
+        assert!(
+            matches!(&e, Error::Ssh(m) if m.contains("Connection refused")),
+            "{e}"
+        );
+        assert_eq!(attempts(&dir), "posix\n");
+        assert!(!is_windows(&dialer));
     }
 }

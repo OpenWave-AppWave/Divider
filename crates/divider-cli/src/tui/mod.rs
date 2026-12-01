@@ -187,10 +187,7 @@ async fn connect(
             o.host_binaries = host_binaries;
             Client::connect(o, prompter).await
         }
-        #[cfg(unix)]
-        Target::Session(socket) => Client::connect_unix(socket).await,
-        #[cfg(not(unix))]
-        Target::Session(_) => unreachable!("no session socket off Unix"),
+        Target::Session(socket) => crate::target::session_client(socket).await,
     };
     let _ = tx.send(Msg::Connected(client));
 }

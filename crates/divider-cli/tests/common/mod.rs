@@ -27,6 +27,18 @@ pub async fn create(client: &Client, name: &str, command: &[&str]) -> divider_cl
         .expect("create session")
 }
 
+/// A client of the daemon endpoint `endpoint` on this machine.
+pub async fn endpoint_client(
+    endpoint: impl Into<std::path::PathBuf>,
+) -> Result<Client, divider_client::Error> {
+    let endpoint = endpoint.into();
+    Client::connect_with(move || {
+        let endpoint = endpoint.clone();
+        async move { divider_core::ipc::connect(&endpoint).await }
+    })
+    .await
+}
+
 /// Waits for the client to report `Connected` after a drop.
 pub async fn reconnected(client: &Client) {
     let mut state = client.state();

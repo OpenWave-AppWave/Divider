@@ -3,8 +3,6 @@
 //! `divider hook claude` command that reports hook events back.
 
 use std::io::{Read, Write};
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -44,7 +42,7 @@ pub fn install(paths: &Paths, divider: &Path) -> std::io::Result<HookFiles> {
         bin_dir,
     };
     let bin = divider.to_string_lossy();
-    let command = format!("{} hook claude", sh_quote(&bin));
+    let command = hook_command(&bin, cfg!(windows));
     let hook = json!([{"hooks": [{"type": "command", "command": command, "timeout": 5}]}]);
     let settings = json!({
         "hooks": {
@@ -75,14 +73,30 @@ pub fn install(paths: &Paths, divider: &Path) -> std::io::Result<HookFiles> {
         divider_proto::skill::skill_md().as_bytes(),
         0o644,
     )?;
-    let wrapper = WRAPPER
-        .replace("@DIR@", &sh_quote(&files.bin_dir.to_string_lossy()))
-        .replace("@BIN@", &sh_quote(&bin))
-        .replace("@SETTINGS@", &sh_quote(&files.settings.to_string_lossy()))
-        .replace("@PLUGIN@", &sh_quote(&files.plugin.to_string_lossy()))
-        .replace("@LOG@", &sh_quote(&paths.log.to_string_lossy()));
-    write_atomic(&files.wrapper, wrapper.as_bytes(), 0o755)?;
+    // Windows sessions get the hooks through argv and shell functions
+    // (specs/007 contracts/sessions.md), never a wrapper on PATH.
+    if !cfg!(windows) {
+        let wrapper = WRAPPER
+            .replace("@DIR@", &sh_quote(&files.bin_dir.to_string_lossy()))
+            .replace("@BIN@", &sh_quote(&bin))
+            .replace("@SETTINGS@", &sh_quote(&files.settings.to_string_lossy()))
+            .replace("@PLUGIN@", &sh_quote(&files.plugin.to_string_lossy()))
+            .replace("@LOG@", &sh_quote(&paths.log.to_string_lossy()));
+        write_atomic(&files.wrapper, wrapper.as_bytes(), 0o755)?;
+    }
     Ok(files)
+}
+
+/// The hook command in the settings file. On Windows Claude Code may run
+/// it through Git Bash, PowerShell or cmd, which quote paths differently;
+/// the session's PATH starts with the daemon's bin directory, so the bare
+/// name works in all of them.
+fn hook_command(divider: &str, windows: bool) -> String {
+    if windows {
+        "divider hook claude".to_owned()
+    } else {
+        format!("{} hook claude", sh_quote(divider))
+    }
 }
 
 const WRAPPER: &str = r#"#!/bin/sh
@@ -112,7 +126,10 @@ exec "$real" "$@"
 fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> std::io::Result<()> {
     let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
     std::fs::write(&tmp, bytes)?;
-    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))?;
+    #[cfg(unix)]
+    std::fs::set_permissions(&tmp, std::os::unix::fs::PermissionsExt::from_mode(mode))?;
+    #[cfg(not(unix))]
+    let _ = mode;
     std::fs::rename(&tmp, path)
 }
 
@@ -121,9 +138,22 @@ pub fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
+/// `'…'` for PowerShell.
+fn ps_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
 /// The daemon's `PATH`, which sessions inherit.
 pub fn daemon_path() -> String {
     std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".into())
+}
+
+/// `dir` first in the `PATH` value `path` (`:` or `;` per platform).
+pub fn prepend_path(dir: &Path, path: &str) -> String {
+    let dirs = std::iter::once(dir.to_path_buf()).chain(std::env::split_paths(path));
+    std::env::join_paths(dirs)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| path.to_owned())
 }
 
 /// Environment and argv changes that give Claude Code the hooks in a
@@ -133,15 +163,23 @@ pub fn session_setup(
     enabled: bool,
     command: &[String],
 ) -> (Vec<(String, String)>, Option<Vec<String>>) {
+    setup_for(files, enabled, command, cfg!(windows))
+}
+
+fn setup_for(
+    files: Option<&HookFiles>,
+    enabled: bool,
+    command: &[String],
+    windows: bool,
+) -> (Vec<(String, String)>, Option<Vec<String>>) {
     let Some(f) = files.filter(|_| enabled) else {
         return (Vec::new(), None);
     };
-    let path = daemon_path();
+    if windows {
+        return windows_setup(f, command);
+    }
     let env = vec![
-        (
-            "PATH".to_owned(),
-            format!("{}:{path}", f.bin_dir.to_string_lossy()),
-        ),
+        ("PATH".to_owned(), prepend_path(&f.bin_dir, &daemon_path())),
         // bash imports exported functions, which win over PATH even when
         // startup files put another `claude` first.
         (
@@ -154,18 +192,81 @@ pub fn session_setup(
     ];
     // `…/claude ARGS` as the program bypasses PATH: add the settings here.
     let exec = command.split_first().and_then(|(prog, args)| {
-        (prog.contains('/') && prog.rsplit('/').next() == Some("claude")).then(|| {
-            let mut argv = vec![
-                prog.clone(),
-                "--settings".to_owned(),
-                f.settings.to_string_lossy().into_owned(),
-                "--plugin-dir".to_owned(),
-                f.plugin.to_string_lossy().into_owned(),
-            ];
-            argv.extend_from_slice(args);
-            argv
-        })
+        (prog.contains('/') && prog.rsplit('/').next() == Some("claude"))
+            .then(|| with_settings(f, prog, args))
     });
+    (env, exec)
+}
+
+/// `prog --settings <file> --plugin-dir <dir> args…`.
+fn with_settings(f: &HookFiles, prog: &str, args: &[String]) -> Vec<String> {
+    let mut argv = vec![
+        prog.to_owned(),
+        "--settings".to_owned(),
+        f.settings.to_string_lossy().into_owned(),
+        "--plugin-dir".to_owned(),
+        f.plugin.to_string_lossy().into_owned(),
+    ];
+    argv.extend_from_slice(args);
+    argv
+}
+
+/// Windows (specs/007 contracts/sessions.md): `claude[.exe]` as the program
+/// gets the settings in argv; PowerShell started without arguments (or as
+/// the default shell) gets a session-only `claude` function; Git Bash
+/// imports an exported function. No wrapper on PATH.
+fn windows_setup(
+    f: &HookFiles,
+    command: &[String],
+) -> (Vec<(String, String)>, Option<Vec<String>>) {
+    let file_name = |p: &str| {
+        p.rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(p)
+            .to_ascii_lowercase()
+    };
+    let settings = f.settings.to_string_lossy();
+    let plugin = f.plugin.to_string_lossy();
+    let slashed = |p: &str| sh_quote(&p.replace('\\', "/"));
+    let env = vec![(
+        "BASH_FUNC_claude%%".to_owned(),
+        format!(
+            "() {{ if [ -t 0 ] && [ -t 1 ]; then command claude --settings {} --plugin-dir {} \"$@\"; \
+             else command claude \"$@\"; fi; }}",
+            slashed(&settings),
+            slashed(&plugin)
+        ),
+    )];
+    let powershell = |shell: String| {
+        let function = format!(
+            "function global:claude {{ $c = Get-Command -Name claude -CommandType Application \
+             -ErrorAction SilentlyContinue | Select-Object -First 1; if (-not $c) {{ Write-Error \
+             'claude: command not found'; return }}; & $c.Source --settings {} --plugin-dir {} @args }}",
+            ps_quote(&settings),
+            ps_quote(&plugin)
+        );
+        vec![
+            shell,
+            "-NoLogo".to_owned(),
+            "-NoExit".to_owned(),
+            "-Command".to_owned(),
+            function,
+        ]
+    };
+    let exec = match command.split_first() {
+        None => Some(powershell(
+            crate::session::windows_shell(std::env::var_os("PATH").as_deref())
+                .to_string_lossy()
+                .into_owned(),
+        )),
+        Some((prog, args)) => match file_name(prog).as_str() {
+            "claude" | "claude.exe" => Some(with_settings(f, prog, args)),
+            "pwsh" | "pwsh.exe" | "powershell" | "powershell.exe" if args.is_empty() => {
+                Some(powershell(prog.clone()))
+            }
+            _ => None,
+        },
+    };
     (env, exec)
 }
 
@@ -253,10 +354,8 @@ fn hook(agent: &str) -> Result<(), String> {
     };
     let session = std::env::var("DIVIDER_SESSION").map_err(|_| "DIVIDER_SESSION is not set")?;
     let socket = std::env::var("DIVIDER_SOCKET").map_err(|_| "DIVIDER_SOCKET is not set")?;
-    let mut s = UnixStream::connect(&socket).map_err(|e| format!("connect {socket}: {e}"))?;
-    s.set_read_timeout(Some(Duration::from_secs(3)))
-        .and_then(|()| s.set_write_timeout(Some(Duration::from_secs(3))))
-        .map_err(|e| e.to_string())?;
+    let mut s = crate::ipc::connect_blocking(Path::new(&socket), Some(Duration::from_secs(3)))
+        .map_err(|e| format!("connect {socket}: {e}"))?;
     let hello = HelloParams {
         protocol: PROTOCOL_VERSION,
         client_version: env!("CARGO_PKG_VERSION").into(),
@@ -273,9 +372,9 @@ fn hook(agent: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// A blocking request/response on the daemon socket.
+/// A blocking request/response on the daemon endpoint.
 fn call(
-    s: &mut UnixStream,
+    s: &mut (impl Read + Write),
     id: u64,
     name: &str,
     params: impl serde::Serialize,
@@ -416,5 +515,99 @@ mod tests {
         );
         let (_, exec) = session_setup(Some(&f), true, &cmd(&["/opt/claude-x"]));
         assert_eq!(exec, None);
+    }
+
+    fn windows_files() -> HookFiles {
+        HookFiles {
+            bin_dir: r"C:\Users\Jan O'Żółw\.divider\run\i\agent-bin".into(),
+            wrapper: r"C:\Users\Jan O'Żółw\.divider\run\i\agent-bin\claude".into(),
+            settings: r"C:\Users\Jan O'Żółw\.divider\run\i\claude-settings.json".into(),
+            plugin: r"C:\Users\Jan O'Żółw\.divider\run\i\claude-plugin".into(),
+        }
+    }
+
+    #[test]
+    fn windows_hook_command_is_the_bare_name() {
+        assert_eq!(
+            hook_command(r"C:\x y\divider.exe", true),
+            "divider hook claude"
+        );
+        assert_eq!(
+            hook_command("/a b/divider", false),
+            "'/a b/divider' hook claude"
+        );
+    }
+
+    #[test]
+    fn windows_sessions_get_hooks_per_shell() {
+        let f = windows_files();
+        let cmd = |c: &[&str]| c.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let settings = r"C:\Users\Jan O'Żółw\.divider\run\i\claude-settings.json";
+        let plugin = r"C:\Users\Jan O'Żółw\.divider\run\i\claude-plugin";
+        assert_eq!(
+            setup_for(Some(&f), false, &cmd(&["claude"]), true),
+            (vec![], None)
+        );
+        // claude itself, by name or path, with or without .exe.
+        for prog in ["claude", "claude.exe", r"C:\tools\Claude.EXE"] {
+            let (env, exec) = setup_for(Some(&f), true, &cmd(&[prog, "-c"]), true);
+            assert_eq!(
+                exec.unwrap(),
+                cmd(&[prog, "--settings", settings, "--plugin-dir", plugin, "-c"])
+            );
+            // No wrapper directory on PATH.
+            assert!(env.iter().all(|(k, _)| k != "PATH"), "{env:?}");
+        }
+        // Git Bash: forward slashes, single quotes escaped for sh.
+        let (env, _) = setup_for(Some(&f), true, &cmd(&["bash.exe", "-l"]), true);
+        assert_eq!(env[0].0, "BASH_FUNC_claude%%");
+        assert!(
+            env[0].1.contains(
+                r"--settings 'C:/Users/Jan O'\''Żółw/.divider/run/i/claude-settings.json'"
+            ),
+            "{}",
+            env[0].1
+        );
+        assert!(env[0].1.contains("command claude"));
+        // PowerShell without arguments, or the default shell: a function.
+        for argv in [cmd(&["pwsh"]), cmd(&["powershell.exe"]), vec![]] {
+            let (_, exec) = setup_for(Some(&f), true, &argv, true);
+            let exec = exec.unwrap();
+            if argv.is_empty() {
+                assert_eq!(exec[0], "powershell.exe", "no pwsh on this PATH");
+            } else {
+                assert_eq!(exec[0], argv[0]);
+            }
+            assert_eq!(&exec[1..4], ["-NoLogo", "-NoExit", "-Command"]);
+            assert!(
+                exec[4].starts_with("function global:claude {"),
+                "{}",
+                exec[4]
+            );
+            assert!(
+                exec[4].contains(
+                    r"--settings 'C:\Users\Jan O''Żółw\.divider\run\i\claude-settings.json'"
+                ),
+                "{}",
+                exec[4]
+            );
+        }
+        // PowerShell with a script, cmd, anything else: left alone.
+        for argv in [
+            cmd(&["pwsh", "-File", "x.ps1"]),
+            cmd(&["cmd"]),
+            cmd(&["claude-x"]),
+        ] {
+            assert_eq!(setup_for(Some(&f), true, &argv, true).1, None, "{argv:?}");
+        }
+    }
+
+    #[test]
+    fn path_prepending_uses_the_platform_separator() {
+        let sep = if cfg!(windows) { ";" } else { ":" };
+        assert_eq!(
+            prepend_path(Path::new("/d"), &format!("/a{sep}/b")),
+            format!("/d{sep}/a{sep}/b")
+        );
     }
 }
