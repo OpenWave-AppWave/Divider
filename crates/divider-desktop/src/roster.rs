@@ -7,7 +7,8 @@
 use std::collections::BTreeMap;
 
 use divider_client::{
-    AgentState, BlockedKind, HostAddress, SessionInfo, SessionState, SessionStatus, StatusEvent,
+    AgentState, BlockedKind, HostAddress, KeyBadge, SessionInfo, SessionState, SessionStatus,
+    StatusEvent,
 };
 
 use crate::palette::lerp_oklab;
@@ -85,6 +86,8 @@ pub struct Row {
     status_ms: u64,
     /// For panes that are not sessions: "replay", "demo".
     pub note: Option<&'static str>,
+    /// Keys the session holds (`SessionInfo.keys`: names and modes, never values).
+    pub keys: Vec<KeyBadge>,
 }
 
 /// The last path component of `cwd`, `~` for a home directory.
@@ -144,6 +147,7 @@ impl Row {
             changed_ms: session.last_activity_ms,
             status_ms: 0,
             note: None,
+            keys: session.keys.clone(),
         };
         row.apply_status(&session.status);
         row
@@ -168,6 +172,7 @@ impl Row {
             changed_ms: opened_ms,
             status_ms: 0,
             note: Some(note),
+            keys: Vec::new(),
         }
     }
 

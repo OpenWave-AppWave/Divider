@@ -17,7 +17,7 @@ use gpui_kit::component::{IconName, Sizable as _, TitleBar, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use divider_client::Prompter;
+use divider_client::{Grant, Prompter};
 
 use crate::glass::{Glass, Surface};
 use crate::palette::Mode;
@@ -32,7 +32,9 @@ use crate::ui::sidebar::{RosterState, Sidebar, SidebarEvent, now_ms};
 use crate::ui::theme::{
     self, GAP, Look, RADIUS_SM, TEXT_BODY, TEXT_SMALL, UI_FAMILY, overlay_dialog,
 };
+use crate::ui::vault::{self as vault_ui, VaultState};
 use crate::ui::{platform, prompt};
+use crate::vault_flow::DEFAULT_IDLE_LOCK_MINUTES;
 
 gpui_kit::actions!(
     divider,
@@ -124,6 +126,8 @@ pub struct Workspace {
     focus: FocusHandle,
     /// Answers SSH prompts of every remote pane through dialogs in this window.
     prompter: Prompter,
+    /// The window's key vault (locked or unlocked) and its idle lock (spec 010).
+    vault: Entity<VaultState>,
     _tasks: Vec<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -179,8 +183,7 @@ impl Workspace {
                     }
                     SliderEvent::Release(value) => {
                         if this.kind == Kind::Live {
-                            let settings =
-                                Settings::default().with_terminal_level(value.end() / 100.);
+                            let settings = Settings::load().with_terminal_level(value.end() / 100.);
                             if let Err(error) = settings.save() {
                                 window.push_notification(
                                     format!("Glass opacity not saved: {error}"),
@@ -193,6 +196,12 @@ impl Workspace {
             ),
         ];
         let (prompter, requests) = prompt::channel();
+        let idle = if kind == Kind::Live {
+            Settings::load().vault_idle_lock_minutes
+        } else {
+            DEFAULT_IDLE_LOCK_MINUTES
+        };
+        let vault = cx.new(|cx| VaultState::new(idle, cx));
         let prompts = cx.spawn_in(window, async move |_, cx| {
             while let Ok(request) = requests.recv().await {
                 if cx
@@ -235,6 +244,7 @@ impl Workspace {
             title: String::new(),
             focus: cx.focus_handle(),
             prompter,
+            vault,
             _tasks: vec![prompts, hosts],
             _subscriptions: subscriptions,
         };
@@ -751,6 +761,8 @@ impl Workspace {
                 }
             }
             PaletteCommand::Glass => self.open_glass_dialog(window, cx),
+            PaletteCommand::Keys => self.open_keys(window, cx),
+            PaletteCommand::NewInProject => self.open_new_in_project(window, cx),
         }
     }
 
@@ -769,12 +781,99 @@ impl Workspace {
             .into_iter()
             .cloned()
             .collect();
-        let hosts = if self.kind == Kind::Demo {
-            Vec::new()
+        let (hosts, key_hosts) = if self.kind == Kind::Demo {
+            (Vec::new(), Vec::new())
         } else {
-            divider_client::hosts()
+            let key_hosts = crate::remote::connected_hosts()
+                .into_iter()
+                .map(|h| {
+                    let label = host_label(&h);
+                    (h, label)
+                })
+                .collect();
+            (divider_client::hosts(), key_hosts)
         };
-        palette_view::open(cx.entity().downgrade(), rows, hosts, window, cx);
+        palette_view::open(cx.entity().downgrade(), rows, hosts, key_hosts, window, cx);
+    }
+
+    // ----- key vault (spec 010) ---------------------------------------------------------------
+
+    /// Keys need the owner's own vault: the demo and the benchmark have none.
+    fn vault_available(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.kind == Kind::Live {
+            return true;
+        }
+        window.push_notification("Keys are not available in the demo or the benchmark", cx);
+        false
+    }
+
+    /// `Keys…`: the vault manager.
+    pub fn open_keys(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.vault_available(window, cx) {
+            vault_ui::open_manager(self.vault.clone(), self.prompter(), window, cx);
+        }
+    }
+
+    /// `New session in project…`: project, command and keys in one dialog.
+    pub fn open_new_in_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.vault_available(window, cx) {
+            return;
+        }
+        let mut suggestions: Vec<String> = Vec::new();
+        for row in self.roster.read(cx).roster.palette_order() {
+            let session = matches!(row.key, RowKey::Session { .. });
+            if session && row.agent != "shell" && !suggestions.contains(&row.agent) {
+                suggestions.push(row.agent.clone());
+            }
+        }
+        suggestions.truncate(5);
+        vault_ui::open_new_session(
+            cx.entity().downgrade(),
+            self.vault.clone(),
+            self.prompter(),
+            suggestions,
+            window,
+            cx,
+        );
+    }
+
+    /// `Session keys on <host>…`: the host's grants (revoke) and audit log.
+    pub fn open_session_keys(&mut self, host: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.vault_available(window, cx) {
+            return;
+        }
+        let names: Vec<(u64, String)> = self
+            .roster
+            .read(cx)
+            .roster
+            .palette_order()
+            .into_iter()
+            .filter_map(|row| match &row.key {
+                RowKey::Session { host: h, id } if h == host => Some((*id, row.title())),
+                _ => None,
+            })
+            .collect();
+        vault_ui::open_session_keys(host.to_owned(), names, self.prompter(), window, cx);
+    }
+
+    /// Adds a pane with a new session on `host` in the project `folder`, given `grants`.
+    pub fn add_project_session(
+        &mut self,
+        host: &str,
+        folder: &str,
+        command: Vec<String>,
+        grants: Vec<Grant>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (status, statuses) = smol::channel::unbounded();
+        let source = RemoteSource::new(host, self.prompter(), status)
+            .in_folder(folder)
+            .with_command(command)
+            .with_grants(grants);
+        let pane = cx.new(|cx| TerminalPane::remote(host, source, statuses, window, cx));
+        self.add_pane(pane, window, cx);
+        self.watch(host, cx);
     }
 
     /// The host list (spec 006 contracts/desktop.md): This computer, the WSL distros, the

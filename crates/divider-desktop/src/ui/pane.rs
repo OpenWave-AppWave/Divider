@@ -20,6 +20,7 @@ use crate::terminal::{Engine, Terminal, TerminalConfig, TerminalEvent, TerminalS
 use crate::ui::marks::status_mark;
 use crate::ui::sidebar::now_ms;
 use crate::ui::theme::{GAP, Look, RADIUS_MD, TEXT_BODY, TEXT_SMALL};
+use crate::ui::vault::keys_badge;
 use crate::workloads::engine_options;
 
 /// Where a pane's bytes come from (data-model.md `Pane.source kind`).
@@ -338,6 +339,10 @@ impl Render for TerminalPane {
         let (agent, rest) = self.heading(cx);
         let phrase = self.phrase(&look);
         let mark = self.row.as_ref().map(Row::mark);
+        let badge = self
+            .row
+            .as_ref()
+            .and_then(|row| keys_badge("pane-keys", &row.keys, &look));
         let radius = px(RADIUS_MD);
         let label = self.label(cx);
         let panel = PanelId::from(cx.entity_id());
@@ -391,6 +396,7 @@ impl Render for TerminalPane {
                     .text_color(look.muted)
                     .child(rest),
             )
+            .children(badge)
             .when_some(phrase, |s, (text, color)| {
                 s.child(
                     div()

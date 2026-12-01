@@ -15,8 +15,8 @@ use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use divider_client::{
-    AttachEvent, Client, ConnectOptions, ConnectionState, CreateParams, HostAddress, Prompter,
-    SessionInfo, StatusEvent,
+    AttachEvent, AuditEntry, Client, ConnectOptions, ConnectionState, CreateOptions, CreateParams,
+    Grant, HostAddress, Prompter, SessionInfo, StatusEvent, VaultResolveResult, VaultRevokeResult,
 };
 use tokio::sync::{mpsc, watch};
 
@@ -168,6 +168,35 @@ async fn client_for(host: &str, prompter: Prompter) -> Result<Client, divider_cl
     Ok(client)
 }
 
+/// Whether this window holds a live connection to `host`.
+#[must_use]
+pub fn is_connected(host: &str) -> bool {
+    clients()
+        .lock()
+        .ok()
+        .and_then(|map| {
+            map.get(host)
+                .map(|c| matches!(*c.state().borrow(), ConnectionState::Connected))
+        })
+        .unwrap_or(false)
+}
+
+/// The hosts this window is connected to, sorted.
+#[must_use]
+pub fn connected_hosts() -> Vec<String> {
+    let mut hosts: Vec<String> = clients()
+        .lock()
+        .map(|map| {
+            map.iter()
+                .filter(|(_, c)| matches!(*c.state().borrow(), ConnectionState::Connected))
+                .map(|(host, _)| host.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    hosts.sort();
+    hosts
+}
+
 /// What a host watcher reports to the window (research R9).
 #[derive(Debug)]
 pub enum HostEvent {
@@ -282,6 +311,69 @@ pub async fn detached_sessions(
         .collect())
 }
 
+/// `vault.resolve` of `folder` on `host` (spec 010); `Ok(None)` when the host's Divider has no
+/// `vault` capability (T-TOO-OLD).
+pub async fn vault_resolve(
+    host: &str,
+    prompter: Prompter,
+    folder: &str,
+) -> Result<Option<VaultResolveResult>, divider_client::Error> {
+    let client = client_for(host, prompter).await?;
+    match client.vault_resolve(folder).await {
+        Ok(resolved) => Ok(Some(resolved)),
+        Err(divider_client::Error::NoVault) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// `vault.grants` of every session on `host`.
+pub async fn vault_grants(
+    host: &str,
+    prompter: Prompter,
+) -> Result<Vec<divider_client::GrantRow>, divider_client::Error> {
+    client_for(host, prompter).await?.vault_grants(None).await
+}
+
+/// `vault.revoke` on `host`: one grant (`session` + `item`), a session's grants, or an item in
+/// every session.
+pub async fn vault_revoke(
+    host: &str,
+    prompter: Prompter,
+    session: Option<String>,
+    item: Option<String>,
+) -> Result<VaultRevokeResult, divider_client::Error> {
+    client_for(host, prompter)
+        .await?
+        .vault_revoke(session.as_deref(), item.as_deref())
+        .await
+}
+
+/// `vault.audit` of `host`, at most `limit` entries.
+pub async fn vault_audit(
+    host: &str,
+    prompter: Prompter,
+    limit: u32,
+) -> Result<Vec<AuditEntry>, divider_client::Error> {
+    client_for(host, prompter)
+        .await?
+        .vault_audit(Some(limit), None)
+        .await
+}
+
+/// The live grants on every connected host (hosts without keys or failing are left out).
+pub async fn live_grants(prompter: Prompter) -> Vec<crate::vault_flow::LiveGrant> {
+    let mut out = Vec::new();
+    for host in connected_hosts() {
+        if let Ok(rows) = vault_grants(&host, prompter.clone()).await {
+            out.extend(rows.into_iter().map(|row| crate::vault_flow::LiveGrant {
+                host: host.clone(),
+                row,
+            }));
+        }
+    }
+    out
+}
+
 /// What a person calls `host`: "This computer", "Ubuntu (WSL)", the SSH name.
 #[must_use]
 pub fn host_label(host: &str) -> String {
@@ -298,6 +390,10 @@ enum Command {
 pub struct RemoteSource {
     host: String,
     command: Vec<String>,
+    /// Working directory of a new session (a vault project's folder).
+    cwd: Option<String>,
+    /// Keys for a new session (spec 010); their values are wiped once sent.
+    grants: Vec<Grant>,
     /// Attach to this session instead of creating one.
     session: Option<String>,
     prompter: Prompter,
@@ -347,6 +443,8 @@ impl RemoteSource {
         Self {
             host: host.into(),
             command: Vec::new(),
+            cwd: None,
+            grants: Vec::new(),
             session: None,
             prompter,
             status,
@@ -378,6 +476,20 @@ impl RemoteSource {
     #[must_use]
     pub fn with_command(mut self, command: Vec<String>) -> Self {
         self.command = command;
+        self
+    }
+
+    /// Starts the new session in `folder`.
+    #[must_use]
+    pub fn in_folder(mut self, folder: impl Into<String>) -> Self {
+        self.cwd = Some(folder.into());
+        self
+    }
+
+    /// Gives the new session these keys; refused by a host without `vault` capability.
+    #[must_use]
+    pub fn with_grants(mut self, grants: Vec<Grant>) -> Self {
+        self.grants = grants;
         self
     }
 
@@ -422,7 +534,7 @@ impl ByteSource for RemoteSource {
 }
 
 async fn pump(
-    source: RemoteSource,
+    mut source: RemoteSource,
     sink: ByteSink,
     viewport: Viewport,
     mut commands: mpsc::UnboundedReceiver<Command>,
@@ -449,20 +561,34 @@ async fn pump(
         }
     };
     let (cols, rows) = (viewport.columns(), viewport.rows());
+    let mut grants = std::mem::take(&mut source.grants);
     let attached = async {
         let session = match &source.session {
             Some(session) => session.clone(),
-            None => client
-                .create_session(CreateParams {
+            None => {
+                let params = CreateParams {
                     name: None,
                     command: source.command.clone(),
-                    cwd: None,
+                    cwd: source.cwd.clone(),
                     cols,
                     rows,
-                })
-                .await?
-                .id
-                .to_string(),
+                };
+                let info = if grants.is_empty() {
+                    client.create_session(params).await?
+                } else {
+                    let mut options = CreateOptions::default();
+                    options.grants = std::mem::take(&mut grants);
+                    let info = client.create_session_with(params, options).await?;
+                    crate::vault_flow::record_grants_sent(
+                        &source.host,
+                        info.id,
+                        source.cwd.as_deref().unwrap_or_default(),
+                        &info.keys,
+                    );
+                    info
+                };
+                info.id.to_string()
+            }
         };
         client.attach(&session, cols, rows).await
     }

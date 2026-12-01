@@ -7,6 +7,7 @@ pub mod platform;
 pub mod prompt;
 pub mod sidebar;
 pub mod theme;
+pub mod vault;
 pub mod workspace;
 
 use std::borrow::Cow;

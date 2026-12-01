@@ -1,5 +1,6 @@
 //! The command palette (Ctrl K, research R11): gpui-kit `Command` in a 97 % overlay, agents first
-//! (needs you → working → done → idle), then hosts, then commands.
+//! (needs you → working → done → idle), then hosts, then commands, then the key vault's
+//! `Session keys on <host>…` of connected hosts (spec 010).
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -27,9 +28,13 @@ pub enum PaletteCommand {
     SplitDown,
     ClosePane,
     Glass,
+    /// The key vault manager (spec 010).
+    Keys,
+    /// A session in a vault project, with keys.
+    NewInProject,
 }
 
-const COMMANDS: [(&str, PaletteCommand); 7] = [
+const COMMANDS: [(&str, PaletteCommand); 9] = [
     ("New terminal on this computer", PaletteCommand::NewLocal),
     ("Split right", PaletteCommand::SplitRight),
     ("Split down", PaletteCommand::SplitDown),
@@ -37,6 +42,8 @@ const COMMANDS: [(&str, PaletteCommand); 7] = [
     ("Hosts…", PaletteCommand::Hosts),
     ("Open replay…", PaletteCommand::OpenReplay),
     ("Glass opacity…", PaletteCommand::Glass),
+    ("Keys…", PaletteCommand::Keys),
+    ("New session in project…", PaletteCommand::NewInProject),
 ];
 
 /// The palette's groups, in order.
@@ -45,6 +52,7 @@ enum Section {
     Agents,
     Hosts,
     Commands,
+    KeyHosts,
 }
 
 fn agent_item(row: &Row, look: &Look) -> CommandItem {
@@ -98,17 +106,25 @@ fn agent_item(row: &Row, look: &Look) -> CommandItem {
         })
 }
 
-/// Opens the palette over `workspace` with these agents and hosts.
+/// Opens the palette over `workspace` with these agents and hosts; `key_hosts` (address, label)
+/// are the connected hosts offered as `Session keys on <host>…`.
 pub fn open(
     workspace: WeakEntity<Workspace>,
     rows: Vec<Row>,
     hosts: Vec<HostEntry>,
+    key_hosts: Vec<(String, String)>,
     window: &mut Window,
     cx: &mut App,
 ) {
     let state = cx.new(|cx| CommandState::new(window, cx));
     let keys: Rc<Vec<RowKey>> = Rc::new(rows.iter().map(|r| r.key.clone()).collect());
     let addresses: Rc<Vec<String>> = Rc::new(hosts.iter().map(|h| h.address.to_string()).collect());
+    let key_addresses: Rc<Vec<String>> = Rc::new(
+        key_hosts
+            .iter()
+            .map(|(address, _)| address.clone())
+            .collect(),
+    );
     let first = Cell::new(true);
     window.open_dialog(cx, move |dialog, window, cx| {
         if first.replace(false) {
@@ -128,7 +144,17 @@ pub fn open(
                 .iter()
                 .map(|(label, _)| CommandItem::new().label(*label)),
         );
-        let (workspace, keys, addresses) = (workspace.clone(), keys.clone(), addresses.clone());
+        let key_group = CommandGroup::new().label("Keys").items(
+            key_hosts
+                .iter()
+                .map(|(_, label)| CommandItem::new().label(format!("Session keys on {label}…"))),
+        );
+        let (workspace, keys, addresses, key_addresses) = (
+            workspace.clone(),
+            keys.clone(),
+            addresses.clone(),
+            key_addresses.clone(),
+        );
         let hint = look.muted;
         // Empty groups are left out, so the confirmed section is looked up, not assumed.
         let mut sections = Vec::new();
@@ -146,6 +172,10 @@ pub fn open(
         }
         command = command.group(commands);
         sections.push(Section::Commands);
+        if !key_hosts.is_empty() {
+            command = command.group(key_group);
+            sections.push(Section::KeyHosts);
+        }
         overlay_dialog(dialog, cx)
             .w(px(600.))
             .p_0()
@@ -169,6 +199,11 @@ pub fn open(
                             Some(Section::Commands) => {
                                 if let Some((_, command)) = COMMANDS.get(path.row) {
                                     ws.run_command(*command, window, cx);
+                                }
+                            }
+                            Some(Section::KeyHosts) => {
+                                if let Some(address) = key_addresses.get(path.row) {
+                                    ws.open_session_keys(address, window, cx);
                                 }
                             }
                             None => {}

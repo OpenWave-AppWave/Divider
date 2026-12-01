@@ -161,3 +161,53 @@ fn paint(mark: Mark, ink: Ink, sweep: f32, bounds: Bounds<Pixels>, window: &mut 
         }
     }
 }
+
+/// The key glyph of a session holding keys (spec 010 contracts/ui.md): a ring with a toothed
+/// shaft, drawn like the status marks.
+pub fn key_mark(color: Hsla) -> impl IntoElement {
+    div().size(px(MARK_SIZE)).flex_none().child(
+        canvas(
+            |_, _, _| (),
+            move |bounds, (), window, _| {
+                let c = bounds.center();
+                ring(window, at(c, -3.0, 0.), 2.6, 1.3, color);
+                stroke(window, 1.3, color, |path| {
+                    path.move_to(at(c, -0.4, 0.));
+                    path.line_to(at(c, 6.0, 0.));
+                    path.move_to(at(c, 3.4, 0.));
+                    path.line_to(at(c, 3.4, 2.6));
+                    path.move_to(at(c, 5.4, 0.));
+                    path.line_to(at(c, 5.4, 2.0));
+                });
+            },
+        )
+        .size_full(),
+    )
+}
+
+/// The open-eye glyph of env mode, always shown with "agent can read this" (never colour
+/// alone): an almond with a pupil, drawn.
+pub fn eye_mark(color: Hsla) -> impl IntoElement {
+    div().size(px(MARK_SIZE)).flex_none().child(
+        canvas(
+            |_, _, _| (),
+            move |bounds, (), window, _| {
+                let c = bounds.center();
+                stroke(window, 1.3, color, |path| {
+                    path.move_to(at(c, -6.0, 0.));
+                    path.arc_to(point(px(8.), px(8.)), px(0.), false, true, at(c, 6.0, 0.));
+                    path.arc_to(point(px(8.), px(8.)), px(0.), false, true, at(c, -6.0, 0.));
+                });
+                window.paint_quad(quad(
+                    circle_bounds(c, 1.9),
+                    px(1.9),
+                    color,
+                    px(0.),
+                    transparent_black(),
+                    BorderStyle::Solid,
+                ));
+            },
+        )
+        .size_full(),
+    )
+}
