@@ -43,6 +43,7 @@ and `docs/research-vault.md`, choosing the conservative option, and is recorded 
 - Q: What happens to running sessions when the owner edits or deletes a key they hold? → A: Nothing changes in running sessions (a grant is a copy taken at session start); the vault shows how many live grants hold an older version, and deleting a key offers to revoke its live grants on connected hosts.
 - Q: Does the owner's computer ever send keys to a host other than the ones picked for a session? → A: No. Only the picked keys' values are sent, only to the host running the new session, only when it starts; nothing is preloaded or synced to hosts.
 - Q: How long are audit logs kept? → A: Each log (host and owner's computer) is rotated when it reaches 10 MB, keeping one previous file; files are readable only by the owner's user.
+- Q: Is there a way back from a forgotten master password? → A: Yes (the owner was promised one; answer relayed by the integrator). At vault creation, and later on demand after typing the master password, the app shows a printable recovery key once and offers an encrypted backup of the vault file; the recovery key plus a vault file lets the owner set a new password. The recovery key is never stored in plaintext; the owner confirms it by typing some of its parts.
 
 ## User Scenarios & Testing *(mandatory)*
 
@@ -63,7 +64,7 @@ any key value or key name finds nothing.
 
 **Acceptance Scenarios**:
 
-1. **Given** no vault, **When** the owner creates one, **Then** they must enter a master password twice, are told plainly that a forgotten password cannot be recovered (keys must then be re-issued at their providers), and get an empty vault.
+1. **Given** no vault, **When** the owner creates one, **Then** they enter a master password twice, are shown a printable recovery key once (with the advice to keep it offline, apart from the computer), must confirm it by typing some of its parts, are offered an encrypted backup copy of the vault file, and get an empty vault.
 2. **Given** an unlocked vault, **When** the owner adds a key to a project with a name, variable name, value and allowed domains, **Then** the key appears in that project in hidden mode, and the value is never shown again unless the owner explicitly reveals it.
 3. **Given** a `.env` file, **When** the owner imports it into a project, **Then** every assignment is listed for review with the variables to import preselected; known services get suggested domains; keys without domains are marked "needs domains" and cannot be given to sessions in hidden mode until domains are set or env mode is chosen.
 4. **Given** an unlocked vault left idle, **When** the idle limit passes or the app quits, **Then** the vault locks and opening it again requires the master password.
@@ -207,6 +208,8 @@ password; the key works as in Story 2; quitting the TUI forgets the unlocked vau
 - Owner edits or deletes a key that running sessions hold: running sessions keep the copy they were given; the vault says how many live grants hold an older version; deleting offers to revoke them.
 - Vault file corrupted or truncated: the previous good copy is kept next to it and offered for recovery.
 - Wrong master password: refused; repeated attempts are slowed by the key derivation itself; the attempt is recorded in the local audit log.
+- Forgotten master password: the owner enters the recovery key (with the current vault file or a backup copy) and sets a new password; a recovery key with a typo or one that belongs to another vault is refused before anything changes.
+- Recovery key lost or exposed: the owner (with the master password) replaces it; the old recovery key no longer opens the current vault file, but still opens backup copies made before the replacement.
 - Agent inside a session runs `divider run --key …`: Divider asks for the vault password on a terminal; without a terminal the request is refused (agents cannot obtain keys themselves; helpers inherit automatically).
 
 ## Requirements *(mandatory)*
@@ -215,9 +218,9 @@ password; the key works as in Story 2; quitting the TUI forgets the unlocked vau
 
 **Vault**
 
-- **FR-001**: The owner MUST be able to create a vault on their computer, protected by a master password that is required every time the vault is opened; there is no other unlock method.
+- **FR-001**: The owner MUST be able to create a vault on their computer, protected by a master password that is required every time the vault is opened; the only other way in is the recovery key (FR-034).
 - **FR-002**: Keys MUST be organised by project, where a project is a folder on a host, identified by the host address the owner uses in Divider (`local`, `wsl:<distro>`, SSH host name) and the absolute folder path as that host reports it; a key has a name, an environment variable name, a value, a mode (hidden or env) and, in hidden mode, one or more allowed domains, optionally a list of allowed HTTP methods and optionally one request header it may be sent in.
-- **FR-003**: The vault file MUST reveal no values, names, variable names, domains or folders without the master password, and MUST be stored in a format that allows adding more recipients (team members, devices) later without migrating existing vaults.
+- **FR-003**: The vault file MUST reveal no values, names, variable names, domains or folders without the master password or the recovery key, and MUST be stored in a format that allows adding more recipients (team members, devices) later without migrating existing vaults.
 - **FR-004**: The vault MUST lock after an idle period (default 15 minutes, configurable) and when the app exits; locking MUST NOT take keys away from running sessions.
 - **FR-005**: The owner MUST be able to add, edit, rename, move between projects, reveal (explicit action) and delete keys, add and remove projects, change the master password, and export a backup copy of the encrypted vault. Edits MUST NOT change grants already given to running sessions; the vault MUST show how many live grants hold an older version of a key, and deleting a key MUST offer to revoke its live grants on connected hosts.
 - **FR-006**: The owner MUST be able to import `.env` files into a project, reviewing every entry before import; values are taken literally (no variable expansion); known services get suggested allowed domains; imported keys default to hidden mode.
@@ -260,13 +263,18 @@ password; the key works as in Story 2; quitting the TUI forgets the unlocked vau
 
 **Surfaces**
 
-- **FR-031**: The desktop MUST provide vault management (projects, keys, import, lock, password change, backup), a way to start a session in a project with chosen keys, and a per-host view of grants with revoke and audit log.
+- **FR-031**: The desktop MUST provide vault management (projects, keys, import, lock, password change, backup, recovery key show/replace, recovery with the recovery key), a way to start a session in a project with chosen keys, and a per-host view of grants with revoke and audit log.
 - **FR-032**: The TUI MUST offer key picking when opening a tab in a project space, a password prompt for the host vault, and a view of grants with revoke.
-- **FR-033**: The CLI MUST offer `divider vault` commands to create, show status, manage projects, add, edit (including moving a key to another project), import, list, remove, reveal, change password, back up, list grants, revoke and read the audit log, and `--key` on `divider new` and `divider run` for granting chosen keys; the vault password is read only from a terminal, never from arguments, environment or a pipe; `divider vault --help` carries the honest limits of FR-020–FR-022.
+- **FR-033**: The CLI MUST offer `divider vault` commands to create, show status, manage projects, add, edit (including moving a key to another project), import, list, remove, reveal, change password, back up, show or replace the recovery key, recover with the recovery key, list grants, revoke and read the audit log, and `--key` on `divider new` and `divider run` for granting chosen keys; the vault password and the recovery key are read only from a terminal, never from arguments, environment or a pipe; `divider vault --help` carries the honest limits of FR-020–FR-022.
+
+**Recovery**
+
+- **FR-034**: At vault creation, and later on demand after the master password is typed again, the vault MUST show a printable recovery key exactly once per request and offer to save an encrypted backup copy of the vault file; creation MUST NOT finish until the owner has typed back randomly chosen parts of the key. The recovery key MUST never be stored in plaintext anywhere. Recovery key + a vault file (current or backup) MUST let the owner set a new master password; a mistyped key or a key of another vault MUST be refused before anything is written. The owner MUST be able to replace the recovery key (master password required), after which the old key no longer opens the current file. Showing, using and replacing the recovery key MUST be recorded in the local audit log.
 
 ### Key Entities
 
-- **Vault**: an encrypted file on one machine, opened with a master password; holds projects; ready for more recipients later.
+- **Vault**: an encrypted file on one machine, opened with a master password (or, to set a new password, the recovery key); holds projects; ready for more recipients later.
+- **Recovery key**: a printable, checksummed form of the vault's own secret identity; shown only on request with the master password, never stored in plaintext.
 - **Project**: a named set of keys bound to a folder on a host (later: more locations and members).
 - **Key (vault item)**: name, variable name, value, mode, allowed domains, optional methods and header, version, timestamps, origin (typed, imported).
 - **Grant**: a key given to a session on a host: key identity and rules, value (memory only), placeholder (hidden mode), source (owner, inherited), sessions sharing it, use count, last use.
@@ -286,6 +294,7 @@ password; the key works as in Story 2; quitting the TUI forgets the unlocked vau
 - **SC-006**: The proxy adds at most 50 ms (95th percentile) to a new HTTPS connection on the host, and streamed response chunks are not delayed beyond the time to receive the next bytes of a possible key match.
 - **SC-007**: Every grant, revocation, use and refusal in the test produces exactly one audit entry, and no audit entry contains a value or placeholder.
 - **SC-008**: Revoking a hidden key stops its use for new requests within 1 second in 100% of test runs.
+- **SC-009**: In the test, a vault whose master password is "forgotten" is reopened with its recovery key and a new password with all keys intact; a recovery key with one wrong character is refused; after replacing the recovery key the old one fails on the current file.
 
 ## Assumptions
 

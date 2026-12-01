@@ -36,8 +36,9 @@ Expected: all green; the "no value on disk" test greps every file under the priv
 
 ### 1. Create the vault (US1)
 
-1. Desktop: palette (Ctrl+K) → `Keys…` → create: type a password twice. Check the text says a
-   forgotten password cannot be recovered.
+1. Desktop: palette (Ctrl+K) → `Keys…` → create: type a password twice. The recovery sheet shows
+   the recovery key in groups of 6: write it down (test vault), `Save backup copy…` to a folder,
+   type the 3 requested groups back, `Create vault`.
 2. `Add project` → name `shop`, host `vps`, folder e.g. `~/code/shop` (any git repository on the
    VPS). The folder is shown as the absolute repository root.
 3. `Add key`: name `GitHub`, env `GITHUB_TOKEN`, value = the token, domain `api.github.com`,
@@ -47,7 +48,12 @@ Expected: all green; the "no value on disk" test greps every file under the priv
 5. Open `DATABASE_URL`, switch it to env mode: the confirmation names the model provider and
    transcripts. Confirm. The row now shows the open eye + `agent can read this`.
 6. `Lock now`, reopen with a wrong password (refused), then the right one.
-7. In PowerShell: `Select-String -Path $env:APPDATA\Divider\vault.json -Pattern 'GITHUB|shop|sk-test|github.com'`
+7. Recovery: during step 1 the app showed the recovery key — check you had to type 3 of its groups
+   back and were offered `Save backup copy…`. Now `Lock now` → `Forgot password?` → type the
+   recovery key with one character changed (refused: "does not match this vault") → type it
+   correctly, set a new password → the vault opens with every key. `Recovery key…` asks for the
+   (new) password before showing the key again.
+8. In PowerShell: `Select-String -Path $env:APPDATA\Divider\vault.json -Pattern 'GITHUB|shop|sk-test|github.com'`
    → no matches.
 
 ### 2. Hidden key in a session (US2) — the main test

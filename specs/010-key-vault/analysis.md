@@ -6,7 +6,7 @@ findings were resolved in the artifacts directly; each resolution is listed.
 
 | ID | Category | Severity | Location(s) | Summary | Resolution |
 |----|----------|----------|-------------|---------|------------|
-| C1 | Constitution | CRITICAL | constitution I; spec FR-009, plan | "A client MUST NOT substitute its own … credentials … for the host's": the client sends key values to host sessions | Owner decision round 10 #2 (and its recorded exception to spec 002). Justified in plan.md Complexity Tracking, as Governance allows: keys are added only by explicit per-session choice, never replace host credentials, and are owned by the daemon once granted. ADR-020 records it (T044). Whether to reword Principle I is left to the owner (research decision 16) |
+| C1 | Constitution | CRITICAL | constitution I; spec FR-009, plan | "A client MUST NOT substitute its own … credentials … for the host's": the client sends key values to host sessions | The owner accepted this exception (`docs/decisions.md` round 10, last line; round 10 #2); plan.md's Constitution Check and Complexity Tracking reference it, as Governance allows: keys are added only by explicit per-session choice, never replace host credentials, and are owned by the daemon once granted. ADR-021 records it (T044). No constitution amendment |
 | C2 | Constitution | CRITICAL | constitution IV; data-model reserved names | "Divider MUST NOT proxy or store provider OAuth tokens": nothing stopped storing `CLAUDE_CODE_OAUTH_TOKEN` and proxying it | `CLAUDE_CODE_OAUTH_TOKEN` reserved (data-model.md Item.env, research decision 14); the plan's Principle IV row states it; T005 validates it |
 | H1 | Correctness | HIGH | research R8, data-model CA.cert (first draft: 30 days) | A host daemon runs for months; an expiring CA would break every hidden key at once | CA valid 10 years; its key never leaves memory (research R8, decision 15) |
 | H2 | Inconsistency | HIGH | research R8 / T019 (first draft) | Age-based cleanup of `~/.divider/run/vault/*.pem` could delete another daemon's live CA files and break its sessions | No age-based cleanup; each daemon deletes only its own files on clean exit (research R8, T019) |
@@ -14,7 +14,7 @@ findings were resolved in the artifacts directly; each resolution is listed.
 | H4 | Coverage | HIGH | spec FR-017, T022 | The upstream-certificate refusal path (the guard that keeps keys away from impostors) had no test | T022: wrong name, untrusted root and daemon-CA-issued upstream → 502, value never sent |
 | H5 | Coverage | HIGH | spec FR-005 "move between projects" | No CLI or desktop surface moved a key between projects | contracts/cli.md `vault edit --move-to`, contracts/ui.md key editor project field; T016, T017 |
 | H6 | Inconsistency | HIGH | data-model Audit entry.reason vs contracts/proxy.md | Data model listed `plain_http` (never produced) and missed `upstream_tls`, `limit` | data-model.md reasons aligned with contracts/proxy.md |
-| M1 | Underspecification | MEDIUM | spec FR-020/FR-021 "owner's guide" | No artefact was named as the guide | FR-033: `divider vault --help` carries the limits; contracts/ui.md help panel texts; quickstart "Known limits"; ADR-020 (T044); T016 |
+| M1 | Underspecification | MEDIUM | spec FR-020/FR-021 "owner's guide" | No artefact was named as the guide | FR-033: `divider vault --help` carries the limits; contracts/ui.md help panel texts; quickstart "Known limits"; ADR-021 (T044); T016 |
 | M2 | Coverage | MEDIUM | spec FR-028 | `divider list` did not show keys | T031: keys column with env label |
 | M3 | Coverage | MEDIUM | spec FR-024 | Nothing tested that grants survive the client disconnecting | T026: second connection after the creating CLI left |
 | M4 | Ambiguity | MEDIUM | spec FR-033 "unlock-check" | Unclear command | FR-033 reworded to the commands of contracts/cli.md |
@@ -65,6 +65,7 @@ findings were resolved in the artifacts directly; each resolution is listed.
 | FR-031 | T017, T027, T039 |
 | FR-032 | T040, T041 |
 | FR-033 | T016, T026, T038 |
+| FR-034 | T013, T016, T017, T018 |
 | SC-001 | T024, T026 |
 | SC-002 | T028 |
 | SC-003 | T013 |
@@ -73,6 +74,7 @@ findings were resolved in the artifacts directly; each resolution is listed.
 | SC-006 | T020, T022 |
 | SC-007 | T022, T037 |
 | SC-008 | T022 |
+| SC-009 | T013, T016 |
 
 Unmapped tasks: T001–T003 (setup, 009 gate), T042–T046 (verification, size, docs, review).
 
@@ -86,12 +88,12 @@ entry (T014). No task restates a constraint that contradicts the data model.
 
 ## Metrics
 
-- Functional requirements: 33; success criteria: 8; tasks: 46.
-- Coverage: 41/41 requirements and criteria have ≥ 1 task (100%).
+- Functional requirements: 34; success criteria: 9; tasks: 46.
+- Coverage: 43/43 requirements and criteria have ≥ 1 task (100%).
 - Findings: 2 CRITICAL, 8 HIGH, 8 MEDIUM, 3 LOW — CRITICAL and HIGH resolved in the artifacts.
 
 ## Next actions
 
 - Before T034: T003 (re-check spec 009 as merged against contracts/handover.md P1–P9).
-- Owner, through the integrator: whether to reword constitution Principle I (C1); the rest needs
-  no owner input.
+- Owner input needed: none (Principle I exception already accepted in round 10; recovery path
+  added per the owner's promise relayed by the integrator, FR-034).

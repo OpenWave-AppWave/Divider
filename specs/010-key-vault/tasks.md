@@ -101,10 +101,18 @@ and are tested; clients can detect vault support.
   Item.updated_by, Item.origin, Item.needs_domains — validated with the T005 functions), edit = lock →
   re-read → reload if data-model.md Vault.generation changed → apply → atomic write with `.bak`
   (research R3), password change rewrites only the identity, backup, restore from `.bak`, unknown
-  envelope fields preserved. Tests: round trip; wrong password; tampered blob id → that project
-  damaged, others usable; two writers interleaved keep both edits; `.bak` restore; unlock time in
-  0.3–3 s on the test machine (SC-003, `#[ignore]` on slow CI); byte search of the file for every
-  test name, env, value, domain, folder → none.
+  envelope fields preserved; recovery key per data-model.md Identity recovery key rules and
+  contracts/vault-file.md (show = identity string in groups of 6 after the password is typed again;
+  confirm 3 random groups; recover = normalise, check Bech32 checksum and match against
+  data-model.md Identity.recipient, then new password → Identity.secret; replace = new identity,
+  every project blob re-encrypted, data-model.md Project.recipients updated, one atomic write).
+  Tests: round trip; wrong password; tampered blob id → that project damaged, others usable; two
+  writers interleaved keep both edits; `.bak` restore; unlock time in 0.3–3 s on the test machine
+  (SC-003, `#[ignore]` on slow CI); recovery with the right key and a new password keeps every item;
+  one wrong character / another vault's key → refused, file byte-identical; after replace the old
+  key fails on the current file but opens a backup taken before (SC-009); the recovery key string
+  never appears in the vault file, `.bak`, `.tmp` or the client audit log; byte search of the file
+  for every test name, env, value, domain, folder → none.
 - [ ] T014 [P] [US1] `crates/divider-client/src/vault/dotenv.rs` and `vault/hints.rs`: parser of
   research R15 producing data-model.md Import entry.line, Import entry.env, Import entry.value,
   Import entry.selected, Import entry.suggested_hosts, Import entry.warnings; hint table (≈ 12
@@ -115,20 +123,27 @@ and are tested; clients can detect vault support.
   type can carry a value.
 - [ ] T016 [US1] `crates/divider-cli/src/vault.rs` + `crates/divider-cli/src/main.rs`: password
   prompt (research R16; no terminal → exit 2), `vault init|status|projects|project add|project
-  rm|list|add|edit (incl. --move-to)|rm|reveal|import|passwd|backup` per contracts/cli.md, mode
-  label `env — agent can read this`, `--env-mode` prints T-ENV-CONFIRM and asks `y`, JSON when
-  piped; `divider vault --help` long text carries T-HIDDEN-HELP, T-HIDDEN-LIMITS and T-SAME-USER
+  rm|list|add|edit (incl. --move-to)|rm|reveal|import|passwd|backup|recovery-key [--new]|recover
+  [--file]` per contracts/cli.md (init prints T-RECOVERY and the key once, asks 3 groups back,
+  offers a backup path), mode label `env — agent can read this`, `--env-mode` prints T-ENV-CONFIRM
+  and asks `y`, JSON when piped (never for the recovery key, which is printed only to a terminal);
+  `divider vault --help` long text carries T-HIDDEN-HELP, T-HIDDEN-LIMITS and T-SAME-USER
   (FR-020–FR-022); every command records its client audit event through T015. Tests in
   `crates/divider-cli/tests/local.rs` (private HOME, scripted pseudo-terminal for the password):
-  init → add → import → move → list → wrong password → passwd → list; no terminal refused; the
-  local audit log has one entry per command.
+  init (confirm groups) → add → import → move → list → wrong password → passwd → list → recover
+  with the printed key and a new password → list; wrong confirm groups → init not finished; no
+  terminal refused; the local audit log has one entry per command.
 - [ ] T017 [US1] `crates/divider-desktop/src/ui/vault.rs` (+ `ui/palette_view.rs` `Keys…`,
-  `settings.rs` `vault_idle_lock_minutes`): unlock/create dialog (T-NO-RECOVERY), manager, key
-  editor (incl. moving to another project) with T-HIDDEN-HELP/T-HIDDEN-LIMITS/T-SAME-USER, env
-  switch behind T-ENV-CONFIRM, import review, delete, change password, back up, lock now, idle lock
-  timer (contracts/ui.md); client audit events through T015.
+  `settings.rs` `vault_idle_lock_minutes`): unlock dialog with `Forgot password?` recovery, create
+  flow with the recovery sheet (T-RECOVERY, print, save backup copy, 3-group confirmation), manager,
+  key editor (incl. moving to another project) with T-HIDDEN-HELP/T-HIDDEN-LIMITS/T-SAME-USER, env
+  switch behind T-ENV-CONFIRM, import review, delete, change password, `Recovery key…` (show /
+  replace, password again), back up, lock now, idle lock timer (contracts/ui.md); client audit events
+  through T015.
 - [ ] T018 [US1] Desktop headless tests (`crates/divider-desktop`): env switch does nothing until
-  confirmed; env rows always show the open-eye glyph + T-ENV-LABEL; idle lock forgets the vault.
+  confirmed; env rows always show the open-eye glyph + T-ENV-LABEL; idle lock forgets the vault;
+  create cannot finish without the correct 3 groups; `Recovery key…` asks for the password even
+  when unlocked.
 
 ## Phase 4: User Story 2 — Give a session a hidden key (P1) 🎯 MVP part 2
 
@@ -289,9 +304,10 @@ and are tested; clients can detect vault support.
   in `specs/010-key-vault/research.md` ("Implementation notes").
 - [ ] T043 Measure the static musl `divider` size before/after (research R17); record in
   research.md; if growth > 4 MB, record the cause and the owner decision needed.
-- [ ] T044 [P] Docs: ADR-020 in `docs/decisions.md` (vault, hidden mode, client-held vault as the
-  round 10 exception to spec 002 / constitution I wording, honest limits), status line in the plan
-  section; pointer in `specs/002-daemon-ssh-reattach/plan.md` principle IV row to ADR-020.
+- [ ] T044 [P] Docs: ADR-021 in `docs/decisions.md` (vault, hidden mode, recovery key, the
+  client-held vault as the owner-accepted round 10 exception to spec 002 / constitution I, honest
+  limits; spec 009 holds ADR-020), status line in the plan section; pointer in
+  `specs/002-daemon-ssh-reattach/plan.md` principle IV row to ADR-021.
 - [ ] T045 Verification: `cargo fmt --check`; clippy `-D warnings` for proto/core/client/cli and the
   desktop (host `--no-default-features`, `scripts/xwin.sh` for Windows); `cargo test` for the four
   crates; the ignored handover tests once 009 is merged.

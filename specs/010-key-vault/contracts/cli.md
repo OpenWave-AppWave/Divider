@@ -11,7 +11,7 @@ Values are never printed except by `reveal`.
 
 | Command | Effect |
 |---|---|
-| `vault init` | create the vault: password twice, the no-recovery warning, `y` to confirm |
+| `vault init` | create the vault: password twice; prints the recovery key once (T-RECOVERY), asks for 3 randomly chosen groups back; offers `vault backup` to a path the owner types |
 | `vault status` | file path, whether it exists, project and key counts (no password needed: counts come from the envelope) |
 | `vault projects` | list projects: name, host, folder, key count |
 | `vault project add <name> [--host H] [--path P]` | add a project; `P` defaults to the current directory, `H` to `local`; folder normalised with `vault.resolve` on `H` |
@@ -24,6 +24,8 @@ Values are never printed except by `reveal`.
 | `vault import <file> --project N [--yes]` | parse `.env`, show the review table (line, env, selected, suggested domains, warnings); `--yes` accepts the defaults; imported keys are hidden |
 | `vault passwd` | change the master password |
 | `vault backup <path>` | copy the encrypted file |
+| `vault recovery-key [--new]` | show the recovery key (password typed again); `--new` replaces it (contracts/vault-file.md) and asks for 3 groups back |
+| `vault recover [--file PATH]` | forgotten password: type the recovery key (terminal, echo off), then a new password twice; `--file` recovers a backup copy into place first (the current file is kept as `.bak`) |
 | `vault grants [--host H] [SESSION]` | `vault.grants` on the host: session, key, mode label, source, uses, last use |
 | `vault revoke [--host H] SESSION [KEY]` / `vault revoke [--host H] --key KEY` | `vault.revoke`; env-mode rows print the rotation advice |
 | `vault audit [--host H] [--limit N] [--local]` | host log via `vault.audit`, or the local client log with `--local` |

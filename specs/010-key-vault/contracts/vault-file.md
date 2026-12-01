@@ -74,6 +74,9 @@ Siblings: `vault.json.lock` (lock file, empty), `vault.json.tmp` (during a write
 | unlock | decrypt `identities[0].secret` with the password; wrong password → error, audit `unlock_failed` |
 | edit (any item/project change) | lock → re-read → reload if `generation` changed → apply → re-encrypt only the changed project blob → `generation + 1` → atomic write |
 | change password | re-encrypt `identities[0].secret` only |
+| show recovery key | password typed again → decrypt `identities[0].secret` → display the identity string (data-model.md Identity, recovery key rules); file unchanged; client audit `recovery_shown` |
+| recover | recovery key (checksum valid, public key = `identities[0].recipient`) + new password twice → re-encrypt `identities[0].secret` under the new password (the file may be the current one or a backup restored first); audit `recovered` / `recovery_failed` |
+| replace recovery key | password required → new X25519 identity → re-encrypt every project blob to the new recipient (old one removed from `Project.recipients`) → rewrite `identities[0]` → one atomic write; audit `recovery_replaced` |
 | delete project | remove its entry |
 | backup | copy the current file (as is, encrypted) to a path the owner chooses |
 | restore | offered when `vault.json` fails to parse or decrypt and `vault.json.bak` succeeds |

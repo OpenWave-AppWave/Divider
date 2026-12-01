@@ -288,7 +288,8 @@ confirms. Entries without domains are imported as hidden + "needs domains".
 **Decision**: the CLI reads the password with echo off from the controlling terminal using
 `crossterm` (already a dependency) raw mode; no terminal → refuse (exit 2). The TUI prompts in its
 own prompt line with masked input. No `--password` flag, no environment variable, no stdin pipe
-(FR-033).
+(FR-033). The recovery key is entered the same way and printed only to a terminal (never in JSON
+output); on a server, recovery of the host vault is `divider vault recover`.
 
 **Alternatives**: `rpassword` — a new dependency for what `crossterm` already does.
 
@@ -314,9 +315,15 @@ The owner is reachable only through the integrator; these were decided conservat
    cannot be added to a running session (env cannot change after start).
 4. Locking the vault (idle 15 min, app exit) never revokes live grants (keeps work running,
    constitution I); explicit revoke and session end do.
-5. No recovery code for a forgotten master password: keys can be re-issued at their providers, and
-   a recovery secret would be a second way in; creation warns plainly; backup = copy of the
-   encrypted file.
+5. Recovery (owner's promise, relayed by the integrator, replaces the first draft's "no recovery
+   code"): the recovery key is the vault's age X25519 identity in its standard Bech32 form
+   (`AGE-SECRET-KEY-1…`, checksummed), shown in groups of 6 at creation and on demand after the
+   password is typed again, confirmed by typing 3 random groups back, never stored in plaintext.
+   Recovery = recovery key + vault file (current or backup) → new password. Bech32 rather than a
+   word list: no new dependency or word list to ship, and the checksum catches typos; because it
+   *is* the identity, no second secret exists in the file. Replacing it (password required)
+   re-encrypts every project blob to a new identity; older backups still open with the old key.
+   Creation also offers an encrypted backup copy of the vault file.
 6. Headers only; no URL/body injection; HTTP/1.1 only; no upstream proxy chaining; no path rules
    (methods and one header are the narrowing rules).
 7. Requests that misuse a placeholder (wrong method/header, inspected host not allowed for it) are
@@ -337,9 +344,9 @@ The owner is reachable only through the integrator; these were decided conservat
     OAuth login would break constitution IV; API keys (e.g. `ANTHROPIC_API_KEY`) are allowed.
 15. The daemon CA is valid for 10 years (R8): an expiring CA in a months-old daemon would break
     every hidden key at once; its key never leaves memory.
-16. The constitution's Principle I wording ("a client MUST NOT substitute its own … credentials")
-    is not amended here; the tension is justified in plan.md Complexity Tracking and recorded as
-    ADR-020 (T044). Whether to amend the principle is left to the owner (`/speckit-constitution`).
+16. Principle I: the owner accepted the exception (`docs/decisions.md` round 10, last line); plan.md
+    references it in the Constitution Check and Complexity Tracking; recorded as ADR-021 (T044;
+    spec 009 holds ADR-020). No constitution amendment.
 
 ## Dependency on spec 009 (confirmed contract)
 
@@ -364,4 +371,6 @@ Spec 009's agent was told about the macOS memory file and the extension points. 
 6. **Handover cuts long requests to allowed domains** after 2 s; agents typically retry.
 7. **009 contract drift** (P1–P9) — T003 re-check; 009's macOS memory file stays disk-backed
    unless 009 adopts `shm_open` (010 then uses its own shm object, contracts/handover.md P4).
-8. **Forgotten master password** — keys must be re-issued; warned at creation.
+8. **Recovery key exposure or loss** — anyone with the key and a copy of the vault file can open
+   it; the UI says to keep it offline and lets the owner replace it (older backups still open with
+   the old key). Losing both password and recovery key means re-issuing keys at their services.

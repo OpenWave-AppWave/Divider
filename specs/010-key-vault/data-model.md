@@ -14,7 +14,7 @@ Entities from the spec with the fields and rules the code relies on. Client-side
 | `identities` | list of Identity | v1: exactly one, `id = "owner"` |
 | `projects` | list of ProjectEntry | ids unique |
 
-States: `Locked` (file only) → `Unlocked` (identity decrypted in memory, projects decrypted lazily)
+States: `Locked` (file only) → `Unlocked` (identity decrypted in memory with the master password, projects decrypted lazily; or after recovery, below)
 → `Locked` on idle (default 15 min, `settings.toml [vault] idle_lock_minutes`, 1–1440), app exit or
 explicit lock. Locking zeroizes decrypted data. Creating: password entered twice, non-empty,
 at least 8 characters.
@@ -28,6 +28,19 @@ at least 8 characters.
 | `secret` | string | armored age file holding the X25519 identity, encrypted to an scrypt passphrase recipient (work factor 2^18) |
 
 Changing the password rewrites only `secret`.
+
+**Recovery key** (not stored; derived on display): the decrypted identity string
+`AGE-SECRET-KEY-1…` (age's Bech32 encoding: fixed prefix, checksum detects typos), shown upper-case
+in groups of 6 characters for printing. Rules:
+
+| Rule | Detail |
+|---|---|
+| show | at creation and on request; the master password is typed again even when unlocked; shown once per request, never copied to the clipboard automatically, never logged |
+| confirm | creation finishes only after the owner types back 3 randomly chosen groups correctly |
+| recover | input normalised (spaces/hyphens removed, case-folded); Bech32 checksum valid and its public key equal to `Identity.recipient`, else refused with nothing written; then new password twice → `Identity.secret` rewritten |
+| replace | master password required; new X25519 identity; every project blob re-encrypted with the new recipient replacing the old one in `Project.recipients`; `Identity.recipient`/`Identity.secret` rewritten; new key shown and confirmed as at creation |
+
+Backups made before a replacement still open with the old recovery key (stated in the UI).
 
 ## ProjectEntry (envelope) and Project (decrypted blob)
 
@@ -141,7 +154,7 @@ Never a value or placeholder.
 | Field | Type | Rule |
 |---|---|---|
 | `t` | u64 | Unix ms |
-| `event` | enum | host: `grant`, `inherit`, `revoke`, `use`, `refuse`, `end`, `handover`, `veto`; client: `create`, `unlock`, `unlock_failed`, `lock`, `add`, `edit`, `delete`, `reveal`, `import`, `grant_sent`, `revoke`, `password`, `backup` |
+| `event` | enum | host: `grant`, `inherit`, `revoke`, `use`, `refuse`, `end`, `handover`, `veto`; client: `create`, `unlock`, `unlock_failed`, `lock`, `add`, `edit`, `delete`, `reveal`, `import`, `grant_sent`, `revoke`, `password`, `backup`, `recovery_shown`, `recovered`, `recovery_failed`, `recovery_replaced` |
 | `host` | string | host address (client log) or hostname (host log) |
 | `session` | u64 or null | |
 | `project` | string or null | folder path |

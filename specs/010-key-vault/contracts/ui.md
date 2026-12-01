@@ -14,7 +14,7 @@ Owners: `divider-desktop::ui::vault` and `divider-cli::tui`. Visual language: AD
 | T-HIDDEN-HELP | "Hidden: the session sees a placeholder. Divider puts the real key into HTTPS request headers sent to the allowed domains only. The agent can use the service with this key's permissions, but cannot read the key." |
 | T-HIDDEN-LIMITS | "Only keys sent in HTTPS headers can be hidden. Tools that ignore proxy settings, pin certificates, or use gRPC will fail to authenticate (the key does not leak) — use env mode for them." |
 | T-SAME-USER | "Divider cannot protect keys from other programs running under your own account on that host (outside Divider sessions)." |
-| T-NO-RECOVERY | "If you forget this password, the vault cannot be opened by anyone, including you. Keys would have to be re-issued at their services." |
+| T-RECOVERY | "This is your recovery key. With it and your vault file (or a backup copy), you can set a new password if you forget yours. Print it or write it down and keep it away from this computer. Anyone holding it and a copy of your vault file can open your vault. It will not be shown again unless you ask for it with your password." |
 | T-REVOKE-ENV | "<name> was in env mode: its value is already inside the session and may have been read. Rotate it at its service." |
 | T-TOO-OLD | "Divider on <host> is too old for keys. Update it (reconnect installs the current version)." |
 | T-NO-PROJECT | "Keys belong to projects. Start the session in a project folder that is in your vault." |
@@ -27,8 +27,12 @@ mode choice of the key editor.
 **Palette commands** (added to `PaletteCommand`): `Keys…` (vault manager), `New session in
 project…`, `Session keys on <host>…` (grants and audit of a connected host).
 
-**Unlock dialog**: password field, `Unlock`; wrong password → inline "wrong password"; first use →
-create flow (password twice, T-NO-RECOVERY, `Create vault`). Idle lock after 15 min (setting
+**Unlock dialog**: password field, `Unlock`; wrong password → inline "wrong password"; link
+`Forgot password?` → recovery dialog (recovery key field, optional "use a backup file…", new
+password twice; mistyped or foreign key → "this recovery key does not match this vault", nothing
+changed). First use → create flow: password twice → recovery sheet (T-RECOVERY, key in groups of
+6, `Print…`, `Save backup copy…`) → type 3 random groups back → `Create vault`. Idle lock after
+15 min (setting
 `vault_idle_lock_minutes` in `desktop.json`); `Lock now` in the manager.
 
 **Vault manager** (`Keys…`):
@@ -44,7 +48,9 @@ create flow (password twice, T-NO-RECOVERY, `Create vault`). Idle lock after 15 
   warnings) → `Import N keys`.
 - Delete key: confirmation; if live grants exist on connected hosts, a checkbox "Also revoke it in
   N running sessions" (default on).
-- Footer: `Change password…`, `Back up…`, `Lock now`, help link.
+- Footer: `Change password…`, `Recovery key…` (password again → recovery sheet; `Replace recovery
+  key…` with the note that older backups still open with the old key), `Back up…`, `Lock now`,
+  help link.
 
 **New session in project…**: one dialog — project list (host + folder; offline hosts disabled),
 command (default shell; recent agent commands), keys of the project as checkboxes, **none ticked

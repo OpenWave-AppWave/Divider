@@ -44,7 +44,8 @@ host — `~/.divider/state/vault-audit.jsonl`, public `~/.divider/run/vault/{ca,
 No key material in any file on hosts.
 
 **Testing**: `cargo test`. Unit — vault file round trip, wrong password, damaged blob, `.bak`
-recovery, lock + generation re-read with two writers, KDF time bound (SC-003), dotenv parser
+restore, recovery-key show/recover/replace (SC-009: typo refused, old key fails after replace),
+lock + generation re-read with two writers, KDF time bound (SC-003), dotenv parser
 cases, hint table, env/host/method/header validation, reserved names, placeholder shape and
 entropy, project match incl. linked worktree, scrubber across chunk boundaries and hold-back,
 audit rotation and "no secret fields" check, `Secret` Debug redaction, serde of new wire types
@@ -84,14 +85,16 @@ proxied connections per session; vaults of tens of projects and hundreds of keys
 
 ## Constitution Check
 
-*GATE: passed before Phase 0, re-checked after Phase 1 (one justified tension, see Complexity
-Tracking).*
+*GATE: passed before Phase 0, re-checked after Phase 1. The one exception (Principle I, client
+supplies key values) was accepted by the owner: `docs/decisions.md` round 10, last line ("the
+encrypted vault on the owner's computer is a deliberate exception"); recorded in Complexity
+Tracking and ADR-021. No constitution amendment.*
 
 | Principle | How this plan complies |
 |---|---|
-| I. Server owns the workspace | Grants, placeholders, proxies, CA and audit live in the daemon; they survive client disconnects and vault locks (FR-024); a closed laptop stops nothing. The client supplies key *values* at session start by explicit owner choice — see Complexity Tracking. |
+| I. Server owns the workspace | Grants, placeholders, proxies, CA and audit live in the daemon; they survive client disconnects and vault locks (FR-024); a closed laptop stops nothing. The client supplies key *values* at session start by explicit owner choice — the owner-accepted exception of round 10 (last line); see Complexity Tracking. |
 | II. One protocol, many clients | Every capability is a `divider-proto` addition first (contracts/rpc.md); desktop, TUI and CLI use the same `divider-client` calls; additive change gated by the 009 capability `vault`; compatibility note in contracts/rpc.md. |
-| III. Smallest complete change | No new crate module tree beyond `vault` modules in existing crates; no separate upload RPC (grants ride `session.create`); daemon never parses vault files; TUI does not duplicate the desktop manager (CLI covers management on servers); dependencies justified (research R17); skipped on purpose: HTTP/2, URL/body injection, path rules, upstream proxy chaining, screen redaction, recovery codes, team server. |
+| III. Smallest complete change | No new crate module tree beyond `vault` modules in existing crates; no separate upload RPC (grants ride `session.create`); daemon never parses vault files; TUI does not duplicate the desktop manager (CLI covers management on servers); the recovery key is the vault's existing age identity in its standard checksummed encoding (no word list, no extra secret); dependencies justified (research R17); skipped on purpose: HTTP/2, URL/body injection, path rules, upstream proxy chaining, screen redaction, team server. |
 | IV. Agent-agnostic, standards-first | Works for any program honouring standard proxy/CA variables; no agent-specific code. Divider does not store or proxy agent CLIs' own OAuth logins: the vault never reads agent credential stores or performs logins, and refuses `CLAUDE_CODE_OAUTH_TOKEN` as a variable name (data-model.md reserved names); it holds only keys the owner enters (API keys, tokens of other services). |
 | V. Test what can break | Parsers (dotenv, host patterns), crypto file handling, concurrency (lock/generation), security rules (replacement/refusal/scrubbing), memory-only guarantees (byte search), handover state and tunnel survival — all tested (Testing above). |
 | VI. Lightweight | Proxy and CA exist only while a session holds hidden keys; blind tunnels copy bytes without parsing; no per-connection allocation of certificates (cache); binary growth measured (T043). |
@@ -176,4 +179,4 @@ proxy stack.
 
 | Tension | Why needed | Simpler alternative rejected because |
 |---|---|---|
-| Principle I: "A client MUST NOT substitute its own … credentials … for the host's" — the client supplies key values to host sessions | Owner decision round 10 #2: the main vault is on the owner's computer; round 10 records the deliberate exception to spec 002's "no credentials on the client's disk". Keys are added only by explicit per-session choice, never replace host credentials (SSH keys, agent logins, the host's own env), and once granted are owned by the daemon (they survive client loss). | A host-only vault would satisfy the letter of Principle I but contradicts the owner's decision; syncing the vault to hosts would put every key on every host. Recommended follow-up within this feature: ADR-020 in `docs/decisions.md` records the exception (T044); a constitution wording amendment, if the owner wants one, goes through `/speckit-constitution`. |
+| Principle I: "A client MUST NOT substitute its own … credentials … for the host's" — the client supplies key values to host sessions | Owner decision round 10 #2, and the owner's explicit acceptance of the exception in `docs/decisions.md` round 10, last line ("Zmienia zasadę spec'u 002 … zaszyfrowany vault na komputerze właściciela jest świadomym wyjątkiem"). Keys are added only by explicit per-session choice, never replace host credentials (SSH keys, agent logins, the host's own env), and once granted are owned by the daemon (they survive client loss). | A host-only vault would satisfy the letter of Principle I but contradicts the owner's decision; syncing the vault to hosts would put every key on every host. ADR-021 in `docs/decisions.md` records the accepted exception (T044); no constitution amendment. |
