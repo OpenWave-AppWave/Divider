@@ -438,7 +438,7 @@ fn read_loop(
 }
 
 impl Session {
-    pub fn spawn(spec: Spawn, hub: Arc<Hub>) -> std::io::Result<Session> {
+    pub fn spawn(mut spec: Spawn, hub: Arc<Hub>) -> std::io::Result<Session> {
         let size = PtySize {
             rows: spec.rows,
             cols: spec.cols,
@@ -482,10 +482,13 @@ impl Session {
         // The daemon runs with umask 077; programs get the login's umask.
         #[cfg(unix)]
         cmd.umask(SESSION_UMASK.get().copied());
-        let child = pty
-            .slave
-            .spawn_command(cmd)
-            .map_err(std::io::Error::other)?;
+        let child = pty.slave.spawn_command(cmd);
+        // Env-mode key values and placeholders (spec 010) now live only in
+        // the program's environment.
+        for (_, v) in &mut spec.env {
+            zeroize::Zeroize::zeroize(v);
+        }
+        let child = child.map_err(std::io::Error::other)?;
         drop(pty.slave);
         let pid = child.process_id();
         let reader = pty

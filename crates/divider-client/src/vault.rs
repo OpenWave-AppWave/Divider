@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use age::secrecy::{ExposeSecret, SecretString};
 use divider_proto::rpc::{GrantMode, Secret};
-use divider_proto::vault as rules;
+pub use divider_proto::vault as rules;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use zeroize::Zeroize;
@@ -501,6 +501,19 @@ impl Vault {
                 .iter()
                 .any(|l| l.host == host && l.path == folder)
         })
+    }
+
+    /// The project of a session folder that `vault.resolve` resolved on
+    /// `host`: its own folder first, then a linked worktree's main folder.
+    /// Returns the project and the matching folder (the grants' `project`).
+    pub fn project_for(
+        &self,
+        host: &str,
+        resolved: &divider_proto::rpc::VaultResolveResult,
+    ) -> Option<(&Project, String)> {
+        std::iter::once(&resolved.project)
+            .chain(resolved.main.as_ref())
+            .find_map(|folder| self.project_at(host, folder).map(|p| (p, folder.clone())))
     }
 
     /// One edit (contracts/vault-file.md): lock, re-read, reload if another

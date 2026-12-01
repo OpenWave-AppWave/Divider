@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use clap::{Args, ValueEnum};
 use divider_client::{
-    AttachEvent, Client, CreateOptions, CreateParams, Error, SendParams, SessionState, WaitParams,
-    WaitReason, WaitResult, WaitUntil,
+    AttachEvent, Client, CreateOptions, CreateParams, Error, Grant, SendParams, SessionState,
+    WaitParams, WaitReason, WaitResult, WaitUntil,
 };
 use serde_json::json;
 
@@ -49,6 +49,9 @@ pub struct RunArgs {
     /// Do not give Claude Code Divider's session-only hooks and skill
     #[arg(long)]
     pub no_hooks: bool,
+    /// Give the session this vault key (repeatable; the password is asked on the terminal)
+    #[arg(long = "key", value_name = "NAME")]
+    pub keys: Vec<String>,
     #[command(flatten)]
     pub host: HostArg,
     /// Program and arguments, or one shell string (default: your login shell)
@@ -242,7 +245,13 @@ fn describe(r: &WaitResult) -> String {
     }
 }
 
-pub async fn run(client: &Client, a: &RunArgs, parent: Option<u64>) -> Result<ExitCode, Error> {
+/// `keys`: the folder and grants of `--key` (contracts/cli.md).
+pub async fn run(
+    client: &Client,
+    a: &RunArgs,
+    parent: Option<u64>,
+    keys: Option<(String, Vec<Grant>)>,
+) -> Result<ExitCode, Error> {
     let tty = std::io::stdout().is_terminal();
     let (cols, rows) = if tty { term::size() } else { (120, 40) };
     let mut options = CreateOptions::default();
@@ -250,12 +259,17 @@ pub async fn run(client: &Client, a: &RunArgs, parent: Option<u64>) -> Result<Ex
     options.parent = parent;
     options.outlive = a.outlive_parent;
     options.report = !a.no_report;
+    let mut cwd = a.cwd.clone();
+    if let Some((dir, grants)) = keys {
+        cwd = Some(dir);
+        options.grants = grants;
+    }
     let info = client
         .create_session_with(
             CreateParams {
                 name: a.name.clone(),
                 command: command_argv(&a.command),
-                cwd: a.cwd.clone(),
+                cwd,
                 cols,
                 rows,
             },

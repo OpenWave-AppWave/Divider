@@ -1717,6 +1717,7 @@ dependencies = [
  "crossterm_winapi",
  "divider-client",
  "divider-core",
+ "divider-proto",
  "ghostty-vt",
  "insta",
  "libc",
@@ -1728,6 +1729,7 @@ dependencies = [
  "toml 1.2.3+spec-1.1.0",
  "unicode-width",
  "windows-sys 0.61.2",
+ "zeroize",
 ]
 
 [[package]]

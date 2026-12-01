@@ -38,8 +38,15 @@ const HEAD_TIMEOUT: Duration = Duration::from_secs(30);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Inspected connections get this long at a handover.
 pub const DRAIN_GRACE: Duration = Duration::from_secs(2);
+/// An inspected connection without a byte either way for this long closes
+/// (contracts/proxy.md: idle keep-alive 90 s).
+const IDLE_KEEP_ALIVE: Duration = Duration::from_secs(90);
 /// Copy buffer per tunnel direction.
 const TUNNEL_BUF: usize = 16 * 1024;
+
+/// A parked tunnel's descriptors: client, upstream, and which directions
+/// already ended (client EOF, upstream EOF).
+pub type ParkedFds = (i64, i64, bool, bool);
 
 type ProxyBody = BoxBody<Bytes, hyper::Error>;
 
@@ -184,7 +191,7 @@ impl Proxy {
 
     /// The parked listener and tunnels, for the handover header: their
     /// descriptors stay open until the exec.
-    pub fn parked_fds(&self) -> (Option<i64>, Vec<(i64, i64, bool, bool)>) {
+    pub fn parked_fds(&self) -> (Option<i64>, Vec<ParkedFds>) {
         #[cfg(unix)]
         {
             use std::os::fd::AsRawFd;
@@ -398,6 +405,13 @@ impl Proxy {
             .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             .await?;
         let acceptor = tokio_rustls::TlsAcceptor::from(config);
+        let started = Instant::now();
+        let activity = Arc::new(AtomicU64::new(0));
+        let stream = Active {
+            inner: stream,
+            started,
+            last_ms: activity.clone(),
+        };
         let tls = tokio::time::timeout(HEAD_TIMEOUT, acceptor.accept(stream))
             .await
             .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
@@ -423,15 +437,78 @@ impl Proxy {
             .with_upgrades();
         tokio::pin!(conn);
         let mut ctl = self.ctl.subscribe();
+        let idle = async {
+            loop {
+                let last = Duration::from_millis(activity.load(Ordering::Relaxed));
+                let quiet = started.elapsed().saturating_sub(last);
+                if quiet >= IDLE_KEEP_ALIVE {
+                    return;
+                }
+                tokio::time::sleep(IDLE_KEEP_ALIVE - quiet).await;
+            }
+        };
         let draining = tokio::select! {
             _ = &mut conn => false,
             r = ctl.wait_for(|c| *c != Ctl::Serving) => r.is_ok(),
+            () = idle => true,
         };
         if draining {
             conn.as_mut().graceful_shutdown();
             let _ = tokio::time::timeout(DRAIN_GRACE, conn).await;
         }
         Ok(())
+    }
+}
+
+/// A client socket that records when a byte last moved (milliseconds
+/// after `started`), for the idle keep-alive limit.
+struct Active {
+    inner: TcpStream,
+    started: Instant,
+    last_ms: Arc<AtomicU64>,
+}
+
+impl Active {
+    fn touch(&self) {
+        self.last_ms
+            .store(self.started.elapsed().as_millis() as u64, Ordering::Relaxed);
+    }
+}
+
+impl tokio::io::AsyncRead for Active {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        let r = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if buf.filled().len() > before {
+            self.touch();
+        }
+        r
+    }
+}
+
+impl tokio::io::AsyncWrite for Active {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let r = Pin::new(&mut self.inner).poll_write(cx, data);
+        if matches!(r, Poll::Ready(Ok(n)) if n > 0) {
+            self.touch();
+        }
+        r
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
 
@@ -479,11 +556,7 @@ impl Inspected {
                 .any(|p| host_matches(p, &self.host, self.port))
             {
                 Some("host")
-            } else if g
-                .methods
-                .as_ref()
-                .is_some_and(|m| !m.iter().any(|x| *x == method))
-            {
+            } else if g.methods.as_ref().is_some_and(|m| !m.contains(&method)) {
                 Some("method")
             } else if g
                 .header

@@ -49,7 +49,9 @@ pub fn run(foreground: bool) -> io::Result<()> {
         let instance = paths.instance.clone();
         let daemon = Daemon::new(paths, lost);
         daemon.hold_lock(&instance, lock);
-        daemon.serve(vec![(instance, listener)]).await
+        let served = daemon.clone().serve(vec![(instance, listener)]).await;
+        daemon.vault.remove_files();
+        served
     })
 }
 
@@ -164,7 +166,9 @@ pub fn resume(fd: i32) -> io::Result<()> {
             started.elapsed().as_millis(),
             crate::now_ms()
         );
-        daemon.serve(listeners).await
+        let served = daemon.clone().serve(listeners).await;
+        daemon.vault.remove_files();
+        served
     })
 }
 

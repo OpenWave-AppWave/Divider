@@ -489,7 +489,7 @@ mod tests {
         dup.env = "A".into();
         dup.item = "other".into();
         assert!(check_grants(&[a.clone(), dup], &[]).is_err());
-        assert!(check_grants(&[b.clone()], &["B"]).is_err());
+        assert!(check_grants(std::slice::from_ref(&b), &["B"]).is_err());
         let many: Vec<Grant> = (0..33)
             .map(|i| grant(&format!("K{i}"), GrantMode::Env, "x", &[]))
             .collect();

@@ -28,7 +28,7 @@ use divider_proto::rpc::{
     AttachParams, AttachResult, DetachParams, ExitedNotice, FocusParams, HelloParams, KeysParams,
     LayoutKey, LayoutParams, LayoutResult, ReadParams, RemovedNotice, RenameParams, ResizeParams,
     SessionRef, StatusEntry, StatusSnapshot, VaultAuditParams, VaultAuditResult, VaultGrantsParams,
-    VaultGrantsResult, VaultResolveParams, VaultRevokeParams, capability, method,
+    VaultGrantsResult, VaultResolveParams, VaultRevokeParams, method,
 };
 use divider_proto::{Frame, PROTOCOL_VERSION, Priority};
 use serde_json::{Value, json};
@@ -43,7 +43,7 @@ pub use divider_proto::rpc::{
     GrantRow, HelloResult, KeyBadge, KeySource, KeysResult, ReadResult, RevokedRow, Secret,
     SendParams, SendResult, SessionInfo, SessionState, SessionStatus, StatusDetail, StatusRecord,
     StatusSource, VaultResolveResult, VaultRevokeResult, WaitParams, WaitReason, WaitResult,
-    WaitUntil, code,
+    WaitUntil, capability, code,
 };
 pub use divider_proto::skill;
 pub use error::Error;

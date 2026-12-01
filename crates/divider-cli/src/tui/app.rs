@@ -11,8 +11,8 @@ use crossterm::event::{
     MouseEventKind,
 };
 use divider_client::{
-    AttachEvent, Client, ConnectionState, CreateParams, Error, Prompt as SshPrompt, SessionInfo,
-    SessionState, StatusEvent, code,
+    AttachEvent, Client, ConnectionState, CreateParams, Error, Prompt as SshPrompt, Secret,
+    SessionInfo, SessionState, StatusEvent, VaultResolveResult, code,
 };
 use ratatui::layout::Rect;
 use serde_json::Value;
@@ -22,6 +22,7 @@ use super::keys::{self, Action, Chord, Dir};
 use super::layout::{Axis, Divider, Layout, PaneId, Tab, neighbour};
 use super::pane::{At, Effects, Pane, PaneCmd, PaneState, osc52};
 use super::theme::{Mark, Theme};
+use super::vault::{Checklist, GrantsView, KeyStart, Unlocked, VaultMsg};
 
 /// Below this many columns the sidebar hides and splits collapse (R9).
 pub const NARROW: u16 = 100;
@@ -63,6 +64,7 @@ pub enum Msg {
     },
     Prompt(SshPrompt, oneshot::Sender<Option<String>>),
     Note(String),
+    Vault(VaultMsg),
 }
 
 /// Where a new session goes.
@@ -79,6 +81,10 @@ pub enum Mode {
     Help,
     Picker(Picker),
     Prompt(PromptLine),
+    /// `S`: the keys to give a new tab.
+    Keys(Checklist),
+    /// `V`: grants on the host, or its audit log.
+    Grants(GrantsView),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,12 +141,16 @@ pub struct PromptLine {
     pub text: String,
     pub secret: bool,
     pub kind: PromptKind,
+    /// Shown after the input ("wrong password").
+    pub error: Option<String>,
 }
 
 pub enum PromptKind {
     RenameSpace,
     Command,
     Ssh(oneshot::Sender<Option<String>>),
+    /// The vault password, for the space's resolved project folder.
+    VaultPassword(VaultResolveResult),
 }
 
 /// What a click on a recorded region does.
@@ -153,6 +163,10 @@ pub enum Click {
     Space(usize),
     Session(u64),
     Filter(Filter),
+    /// A checklist row (toggles it).
+    KeyRow(usize),
+    /// A grants or audit row (selects it).
+    GrantRow(usize),
 }
 
 /// Where things are on screen (from the last `arrange`).
@@ -195,6 +209,14 @@ pub struct App {
     pub(super) window_focused: bool,
     pub(super) now_ms: u64,
     pub(super) note: Option<(String, Instant)>,
+    /// The unlocked vault (only in this process; spec 010).
+    pub(super) vault: Option<Unlocked>,
+    /// The host address vault project locations use (`local`, an SSH name).
+    pub(super) vault_host: String,
+    /// `[vault] idle_lock_minutes`.
+    pub(super) idle_lock: Duration,
+    /// A password is being checked.
+    pub(super) unlocking: bool,
     /// Bytes for the host terminal itself (OSC 52), written after a draw.
     pub out: Vec<u8>,
     pub needs_draw: bool,
@@ -202,7 +224,7 @@ pub struct App {
     /// The first connection failed: the TUI ends with this error.
     pub failed: Option<Error>,
     pub last_input: Instant,
-    tx: mpsc::UnboundedSender<Msg>,
+    pub(super) tx: mpsc::UnboundedSender<Msg>,
     drag: Option<Drag>,
     save_at: Option<Instant>,
     refresh_at: Instant,
@@ -266,6 +288,10 @@ impl App {
             window_focused: true,
             now_ms: now_ms(),
             note: None,
+            vault: None,
+            vault_host: "local".into(),
+            idle_lock: Duration::from_secs(15 * 60),
+            unlocking: false,
             out: Vec::new(),
             needs_draw: true,
             quit: false,
@@ -291,6 +317,9 @@ impl App {
         if let Some((_, t)) = &self.note {
             d = d.min(*t + NOTE_FOR);
         }
+        if let Some(t) = self.idle_lock_at() {
+            d = d.min(t);
+        }
         d
     }
 
@@ -305,6 +334,7 @@ impl App {
             self.note = None;
             self.needs_draw = true;
         }
+        self.idle_lock_check(now);
         if self.save_at.is_some_and(|t| now >= t) {
             self.save_at = None;
             self.save();
@@ -317,7 +347,7 @@ impl App {
         }
     }
 
-    fn note(&mut self, text: impl Into<String>) {
+    pub(super) fn note(&mut self, text: impl Into<String>) {
         self.note = Some((text.into(), Instant::now()));
         self.needs_draw = true;
     }
@@ -365,9 +395,11 @@ impl App {
                     label: p.text.trim().to_owned(),
                     text: String::new(),
                     kind: PromptKind::Ssh(reply),
+                    error: None,
                 });
             }
             Msg::Note(text) => self.note(text),
+            Msg::Vault(m) => self.on_vault(m),
         }
     }
 
@@ -793,15 +825,26 @@ impl App {
     // ----- sessions and layout ----------------------------------------------
 
     fn create(&mut self, target: Target, command: Vec<String>) {
-        let Some(client) = self.client.clone() else {
-            self.note("not connected yet");
-            return;
-        };
         let cwd = self
             .layout
             .space()
             .map(|s| s.project.clone())
             .filter(|p| !p.is_empty());
+        self.create_with(target, command, cwd, None);
+    }
+
+    /// A new session in `cwd`, with picked vault keys when `keys` is set.
+    pub(super) fn create_with(
+        &mut self,
+        target: Target,
+        command: Vec<String>,
+        cwd: Option<String>,
+        keys: Option<KeyStart>,
+    ) {
+        let Some(client) = self.client.clone() else {
+            self.note("not connected yet");
+            return;
+        };
         let (cols, rows) = match &target {
             Target::Split { pane, axis } => {
                 let r = self
@@ -826,7 +869,10 @@ impl App {
         };
         let tx = self.tx.clone();
         tokio::spawn(async move {
-            let result = client.create_session(params).await;
+            let result = match keys {
+                None => client.create_session(params).await,
+                Some(k) => k.create(&client, params).await,
+            };
             let _ = tx.send(Msg::Created { target, result });
         });
     }
@@ -930,8 +976,10 @@ impl App {
         });
     }
 
-    /// Before leaving: the layout saved, every pane unfocused and detached.
+    /// Before leaving: the vault forgotten, the layout saved, every pane
+    /// unfocused and detached.
     pub async fn shutdown(&mut self) {
+        self.forget_vault();
         if let (Some(client), true) = (self.client.clone(), self.layout_ok && self.ready) {
             let value = serde_json::to_value(self.layout.save()).expect("layout serializes");
             let _ =
@@ -1015,6 +1063,8 @@ impl App {
             }
             Action::Goto => self.picker(Filter::All),
             Action::Inbox => self.picker(Filter::Inbox),
+            Action::KeysTab => self.keys_tab(),
+            Action::KeysView => self.keys_view(),
             Action::Sidebar => {
                 if self.geo.narrow {
                     self.sidebar_narrow = !self.sidebar_narrow;
@@ -1064,6 +1114,7 @@ impl App {
             text,
             secret: false,
             kind,
+            error: None,
         });
     }
 
@@ -1200,6 +1251,8 @@ impl App {
             Mode::Copy => self.copy_key(&ev),
             Mode::Picker(p) => self.picker_key(p, &ev),
             Mode::Prompt(p) => self.prompt_key(p, &ev),
+            Mode::Keys(c) => self.checklist_key(c, &ev),
+            Mode::Grants(g) => self.grants_key(g, &ev),
         }
     }
 
@@ -1321,10 +1374,16 @@ impl App {
 
     fn prompt_key(&mut self, mut p: PromptLine, ev: &KeyEvent) {
         match ev.code {
-            KeyCode::Esc => {
-                if let PromptKind::Ssh(reply) = p.kind {
+            KeyCode::Esc => match p.kind {
+                PromptKind::Ssh(reply) => {
                     let _ = reply.send(None);
                 }
+                // Zeroized on drop.
+                PromptKind::VaultPassword(_) => drop(Secret::new(p.text)),
+                _ => {}
+            },
+            KeyCode::Enter if matches!(p.kind, PromptKind::VaultPassword(_)) => {
+                self.submit_password(p);
             }
             KeyCode::Enter => self.finish_prompt(p),
             KeyCode::Backspace => {
@@ -1349,6 +1408,7 @@ impl App {
             PromptKind::Ssh(reply) => {
                 let _ = reply.send(Some(p.text));
             }
+            PromptKind::VaultPassword(_) => unreachable!("submitted in prompt_key"),
             PromptKind::RenameSpace => {
                 if let Some(s) = self.layout.space_mut() {
                     s.name = (!text.is_empty()).then_some(text);
@@ -1387,6 +1447,11 @@ impl App {
                 }) => {
                     let _ = reply.send(None);
                 }
+                Mode::Prompt(PromptLine {
+                    kind: PromptKind::VaultPassword(_),
+                    text,
+                    ..
+                }) => drop(Secret::new(text)),
                 Mode::Copy => {
                     self.mode = Mode::Copy;
                     self.leave_copy();
@@ -1416,6 +1481,17 @@ impl App {
                     p.cursor = 0;
                 }
             }
+            Click::KeyRow(i) => {
+                if let Mode::Keys(c) = &mut self.mode {
+                    c.cursor = i;
+                    c.toggle(i);
+                }
+            }
+            Click::GrantRow(i) => {
+                if let Mode::Grants(g) = &mut self.mode {
+                    g.cursor = i;
+                }
+            }
         }
     }
 
@@ -1439,7 +1515,10 @@ impl App {
                 if let Some(c) = self.hit(x, y) {
                     return self.click(c);
                 }
-                if matches!(self.mode, Mode::Picker(_) | Mode::Help) {
+                if matches!(
+                    self.mode,
+                    Mode::Picker(_) | Mode::Help | Mode::Keys(_) | Mode::Grants(_)
+                ) {
                     self.mode = Mode::Normal;
                     return;
                 }

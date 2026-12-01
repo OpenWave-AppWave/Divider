@@ -2,7 +2,7 @@
 //! overlays. Every clickable thing records its rectangle in `App::hits`.
 //! Nothing here sets a background colour.
 
-use divider_client::{SessionInfo, SessionState};
+use divider_client::{GrantMode, SessionInfo, SessionState};
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -17,7 +17,45 @@ use super::app::{
 use super::keys::{self, Action, Dir};
 use super::layout::PaneId;
 use super::pane::PaneState;
-use super::theme::Mark;
+use super::theme::{Depth, Mark};
+
+/// The open-eye glyph env mode shows next to its text (contracts/ui.md).
+const OPEN_EYE: &str = "◉";
+
+/// A mode as every key row shows it: `hidden`, or the open eye and
+/// `env — agent can read this` (never colour alone).
+fn mode_label(mode: GrantMode) -> String {
+    match mode {
+        GrantMode::Hidden => mode.label().to_owned(),
+        GrantMode::Env => format!("{OPEN_EYE} {}", mode.label()),
+    }
+}
+
+/// `s` cut or padded to exactly `w` columns, the last one blank.
+fn pad(s: &str, w: usize) -> String {
+    let s = fit(s, w.saturating_sub(1));
+    let n = w.saturating_sub(s.width());
+    format!("{s}{}", " ".repeat(n))
+}
+
+/// `text` broken into lines of at most `w` columns at spaces.
+fn wrap(text: &str, w: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    for word in text.split(' ') {
+        if !line.is_empty() && line.width() + 1 + word.width() > w {
+            lines.push(std::mem::take(&mut line));
+        }
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(word);
+    }
+    if !line.is_empty() {
+        lines.push(line);
+    }
+    lines
+}
 
 /// One piece of a row: text, style, and what clicking it does.
 struct Seg {
@@ -107,6 +145,8 @@ impl App {
         match &self.mode {
             Mode::Picker(_) => cursor = self.draw_picker(buf),
             Mode::Help => self.draw_help(buf),
+            Mode::Keys(_) => self.draw_checklist(buf),
+            Mode::Grants(_) => self.draw_grants(buf),
             _ => {}
         }
         if let Some(c) = self.draw_hint(buf) {
@@ -305,6 +345,17 @@ impl App {
                 ];
                 if !agent.is_empty() {
                     left.push(seg(format!(" {agent}"), t.muted()));
+                }
+                if !s.keys.is_empty() {
+                    let n = s.keys.len();
+                    let badge = match t.depth {
+                        Depth::TrueColor => format!(" ⚿{n}"),
+                        Depth::Ansi256 => format!(" k:{n}"),
+                    };
+                    left.push(seg(badge, t.muted()));
+                    if s.keys.iter().any(|k| k.mode == GrantMode::Env) {
+                        left.push(seg(" env", t.strong()));
+                    }
                 }
                 rows.push((
                     left,
@@ -511,15 +562,19 @@ impl App {
                 p.text.clone()
             };
             let label = format!(" {}: ", p.label);
-            let hint = if matches!(p.kind, PromptKind::Ssh(_)) {
-                "enter answer · esc cancel"
-            } else {
-                "enter ok · esc cancel"
+            let hint = match p.kind {
+                PromptKind::Ssh(_) => "enter answer · esc cancel",
+                PromptKind::VaultPassword(_) => "enter unlock · esc cancel",
+                _ => "enter ok · esc cancel",
             };
             let segs = vec![seg(label, t.muted()), seg(shown, t.text())];
+            let error = p.error.clone();
             let hw = hint.width() as u16 + 1;
             let end = r.right().saturating_sub(hw);
             let x = self.segs(buf, r.x, r.y, end, segs);
+            if let Some(e) = error {
+                self.segs(buf, x, r.y, end, vec![seg(format!("  {e}"), t.error())]);
+            }
             self.segs(
                 buf,
                 end,
@@ -580,6 +635,24 @@ impl App {
                 item("↑↓".into(), "move", None),
                 item("enter".into(), "open", None),
                 item("tab".into(), "filter", None),
+                item("esc".into(), "close", cancel.clone()),
+            ],
+            Mode::Keys(_) => vec![
+                item("↑↓".into(), "move", None),
+                item("space".into(), "tick", None),
+                item("enter".into(), "start", None),
+                item("esc".into(), "cancel", cancel.clone()),
+            ],
+            Mode::Grants(g) => vec![
+                item("↑↓".into(), "move", None),
+                item("r".into(), "revoke", None),
+                item("R".into(), "revoke all in session", None),
+                item(
+                    "a".into(),
+                    if g.audit.is_some() { "keys" } else { "audit" },
+                    None,
+                ),
+                item("L".into(), "lock vault", None),
                 item("esc".into(), "close", cancel.clone()),
             ],
             Mode::Help => vec![
@@ -787,6 +860,10 @@ impl App {
             "".into(),
             "drag in a pane to copy; wheel scrolls its history".into(),
         ));
+        lines.push((
+            "vault".into(),
+            "manage keys with `divider vault` in any tab".into(),
+        ));
         // One column, or two side by side when the screen is short and wide.
         let body = self.geo.body;
         let rows = body.height.saturating_sub(2).max(1);
@@ -816,6 +893,267 @@ impl App {
             buf.set_stringn(x + 1, y, k, 12, t.strong());
             buf.set_stringn(x + 14, y, fit(h, room), room, t.muted());
         }
+    }
+
+    /// The `S` checklist: the project's keys, Space ticks, Enter starts.
+    fn draw_checklist(&mut self, buf: &mut Buffer) {
+        let t = self.theme;
+        let Mode::Keys(c) = &self.mode else {
+            return;
+        };
+        let title = format!(" Keys · {} ", c.project);
+        let head = format!("  new tab in {}", c.cwd);
+        let mut lines: Vec<(Vec<Seg>, Option<Click>)> = Vec::new();
+        for (i, r) in c.rows.iter().enumerate() {
+            let selected = i == c.cursor;
+            let mut name_style = if r.needs_domains {
+                t.faint()
+            } else {
+                t.strong()
+            };
+            if selected {
+                name_style = name_style.add_modifier(Modifier::UNDERLINED);
+            }
+            let tick = if r.picked { "[x] " } else { "[ ] " };
+            let quiet = if r.needs_domains { t.faint() } else { t.text() };
+            let (mode, mode_style) = if r.needs_domains {
+                ("needs domains".to_owned(), t.faint())
+            } else if r.mode == GrantMode::Env {
+                (mode_label(r.mode), t.strong())
+            } else {
+                (mode_label(r.mode), t.muted())
+            };
+            lines.push((
+                vec![
+                    seg(if selected { "› " } else { "  " }, t.text()),
+                    seg(tick, quiet),
+                    seg(r.name.clone(), name_style),
+                    seg(format!("  {}  ", r.env), quiet),
+                    seg(mode, mode_style),
+                ],
+                Some(Click::KeyRow(i)),
+            ));
+        }
+        if c.rows.is_empty() {
+            lines.push((
+                vec![seg(
+                    "  no keys in this project — add one with `divider vault add`",
+                    t.muted(),
+                )],
+                None,
+            ));
+        }
+        if c.rows.iter().any(|r| r.needs_domains) {
+            lines.push((Vec::new(), None));
+            lines.push((
+                vec![seg(
+                    "  needs domains: give it allowed domains with `divider vault edit`",
+                    t.muted(),
+                )],
+                None,
+            ));
+        }
+        let body = self.geo.body;
+        let w = 76.min(body.width.saturating_sub(4)).max(20.min(body.width));
+        let h = (lines.len() as u16 + 4).min(body.height);
+        let area = centred(body, w, h);
+        Clear.render(area, buf);
+        let block = Block::bordered()
+            .border_type(BorderType::Rounded)
+            .border_style(t.faint())
+            .title(Span::styled(title, t.strong()));
+        let inner = block.inner(area);
+        block.render(area, buf);
+        if inner.height == 0 {
+            return;
+        }
+        self.segs(
+            buf,
+            inner.x,
+            inner.y,
+            inner.right(),
+            vec![seg(head, t.muted())],
+        );
+        for (i, (segs, click)) in lines.into_iter().enumerate() {
+            let y = inner.y + 2 + i as u16;
+            if y >= inner.bottom() {
+                break;
+            }
+            self.segs(buf, inner.x, y, inner.right(), segs);
+            if let Some(c) = click {
+                self.hits.push((Rect::new(inner.x, y, inner.width, 1), c));
+            }
+        }
+    }
+
+    /// The `V` view: the host's grants (or its audit log) and the last
+    /// revoke's notice.
+    fn draw_grants(&mut self, buf: &mut Buffer) {
+        let t = self.theme;
+        let Mode::Grants(g) = &self.mode else {
+            return;
+        };
+        let audit = g.audit.is_some();
+        let title = if audit {
+            format!(" Audit · {} ", self.host)
+        } else {
+            format!(" Keys · {} ", self.host)
+        };
+        let header;
+        let mut rows: Vec<Vec<Seg>> = Vec::new();
+        let empty;
+        match &g.audit {
+            Some(entries) => {
+                header = format!(
+                    "  {}{}{}{}{}detail",
+                    pad("when", 6),
+                    pad("event", 15),
+                    pad("session", 14),
+                    pad("key", 16),
+                    pad("mode", 8)
+                );
+                empty = "no audit entries";
+                for e in entries {
+                    let event = serde_json::to_value(e.event)
+                        .ok()
+                        .and_then(|v| v.as_str().map(str::to_owned))
+                        .unwrap_or_default();
+                    let session = e
+                        .session
+                        .map_or_else(String::new, |id| self.session_name(id));
+                    let detail = [
+                        e.domain.clone(),
+                        e.method.clone(),
+                        e.status.map(|s| s.to_string()),
+                        e.reason.clone(),
+                        e.count.map(|n| format!("{n} key(s)")),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                    // Short here; the open eye still marks env mode.
+                    let mode = match e.mode {
+                        Some(GrantMode::Env) => format!("{OPEN_EYE} env"),
+                        Some(GrantMode::Hidden) => "hidden".to_owned(),
+                        None => String::new(),
+                    };
+                    rows.push(vec![
+                        seg(pad(&age(self.now_ms, e.t), 6), t.muted()),
+                        seg(pad(&event, 15), t.text()),
+                        seg(pad(&session, 14), t.text()),
+                        seg(pad(e.key.as_deref().unwrap_or(""), 16), t.strong()),
+                        seg(pad(&mode, 8), t.text()),
+                        seg(detail, t.muted()),
+                    ]);
+                }
+            }
+            None => {
+                header = format!(
+                    "  {}{}{}{}{}last use",
+                    pad("session", 14),
+                    pad("key", 16),
+                    pad("mode", 29),
+                    pad("source", 11),
+                    pad("uses", 6)
+                );
+                empty = "no session holds a key on this host";
+                for r in &g.rows {
+                    let source = serde_json::to_value(r.source)
+                        .ok()
+                        .and_then(|v| v.as_str().map(str::to_owned))
+                        .unwrap_or_default();
+                    let last = if r.last_use_ms == 0 {
+                        "never".to_owned()
+                    } else {
+                        age(self.now_ms, r.last_use_ms)
+                    };
+                    let mode_style = if r.mode == GrantMode::Env {
+                        t.strong()
+                    } else {
+                        t.muted()
+                    };
+                    rows.push(vec![
+                        seg(pad(&self.session_name(r.session), 14), t.text()),
+                        seg(pad(&r.name, 16), t.strong()),
+                        seg(pad(&mode_label(r.mode), 29), mode_style),
+                        seg(pad(&source, 11), t.muted()),
+                        seg(pad(&r.uses.to_string(), 6), t.text()),
+                        seg(last, t.muted()),
+                    ]);
+                }
+            }
+        }
+        let (cursor, loading) = (g.cursor, g.loading);
+        let body = self.geo.body;
+        let w = 100
+            .min(body.width.saturating_sub(4))
+            .max(20.min(body.width));
+        let notice = g
+            .notice
+            .as_deref()
+            .map(|n| wrap(n, usize::from(w.saturating_sub(6))))
+            .unwrap_or_default();
+        let extra = if notice.is_empty() {
+            0
+        } else {
+            notice.len() as u16 + 1
+        };
+        let h = (rows.len().max(1) as u16 + 3 + extra).clamp(6, body.height.max(1));
+        let area = centred(body, w, h);
+        Clear.render(area, buf);
+        let block = Block::bordered()
+            .border_type(BorderType::Rounded)
+            .border_style(t.faint())
+            .title(Span::styled(title, t.strong()));
+        let inner = block.inner(area);
+        block.render(area, buf);
+        if inner.height < 2 {
+            return;
+        }
+        self.segs(
+            buf,
+            inner.x,
+            inner.y,
+            inner.right(),
+            vec![seg(header, t.muted())],
+        );
+        let list_h = inner.height.saturating_sub(1 + extra).max(1);
+        let list_y = inner.y + 1;
+        if rows.is_empty() {
+            let text = if loading { "loading…" } else { empty };
+            self.segs(
+                buf,
+                inner.x,
+                list_y,
+                inner.right(),
+                vec![seg(format!("  {text}"), t.muted())],
+            );
+        }
+        let cursor = cursor.min(rows.len().saturating_sub(1));
+        let start = cursor.saturating_sub(usize::from(list_h) - 1);
+        for (i, mut segs) in rows.into_iter().enumerate().skip(start) {
+            let y = list_y + (i - start) as u16;
+            if y >= list_y + list_h {
+                break;
+            }
+            let selected = i == cursor;
+            segs.insert(0, seg(if selected { "› " } else { "  " }, t.text()));
+            self.segs(buf, inner.x, y, inner.right(), segs);
+            self.hits
+                .push((Rect::new(inner.x, y, inner.width, 1), Click::GrantRow(i)));
+        }
+        let room = usize::from(inner.width.saturating_sub(2));
+        for (y, line) in (list_y + list_h + 1..inner.bottom()).zip(notice) {
+            buf.set_stringn(inner.x + 2, y, &line, room, t.text());
+        }
+    }
+
+    /// A session's shown name, or `#id` when it is not listed.
+    fn session_name(&self, id: u64) -> String {
+        self.sessions
+            .get(&id)
+            .map_or_else(|| format!("#{id}"), display_name)
     }
 }
 

@@ -2,7 +2,11 @@
 //! of the text, plus checks of the colour rules and of clicks and keys.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
-use divider_client::{AttachEvent, SessionInfo};
+use divider_client::vault::{Inject, Item, Project};
+use divider_client::{
+    AttachEvent, AuditEntry, AuditEvent, GrantMode, GrantRow, KeySource, Secret, SessionInfo,
+    VaultResolveResult,
+};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::style::Color;
@@ -14,6 +18,7 @@ use crate::tui::keys::{Action, Chord};
 use crate::tui::layout::Axis;
 use crate::tui::pane::{Effects, PaneCmd};
 use crate::tui::theme::{Depth, NIGHT, Theme};
+use crate::tui::vault::{Checklist, GrantsView, password_prompt, revoke_env};
 
 const NOW: u64 = 1_800_000_000_000;
 
@@ -403,4 +408,234 @@ fn selection_and_copy_mode_copy_with_osc52() {
     app.on_key(key(KeyCode::Char('y'), KeyModifiers::NONE));
     assert!(matches!(app.mode, Mode::Normal));
     assert_eq!(app.out, crate::tui::pane::osc52(b"$ npm run dev"));
+}
+
+// ----- keys from the vault (spec 010) ------------------------------------------
+
+/// Never on screen: the test keys' value.
+const VALUE: &str = "sk-test-0123456789";
+
+fn screen(term: &Terminal<TestBackend>) -> String {
+    let b = term.backend().buffer();
+    (0..b.area.height)
+        .map(|y| line(term, y))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn item(name: &str, env: &str, mode: GrantMode, hosts: &[&str]) -> Item {
+    Item {
+        id: format!("id-{name}"),
+        name: name.into(),
+        env: env.into(),
+        value: Secret::new(VALUE.into()),
+        mode,
+        inject: Inject {
+            hosts: hosts.iter().map(|h| h.to_string()).collect(),
+            methods: None,
+            header: None,
+        },
+        version: 1,
+        created_ms: NOW,
+        updated_ms: NOW,
+        updated_by: "test".into(),
+        origin: "manual".into(),
+    }
+}
+
+fn project() -> Project {
+    Project {
+        id: "p1".into(),
+        name: "divider".into(),
+        locations: Vec::new(),
+        recipients: Vec::new(),
+        items: vec![
+            item(
+                "OpenAI",
+                "OPENAI_API_KEY",
+                GrantMode::Hidden,
+                &["api.openai.com"],
+            ),
+            item("Database", "DATABASE_URL", GrantMode::Env, &[]),
+            item("Stripe", "STRIPE_KEY", GrantMode::Hidden, &[]),
+        ],
+    }
+}
+
+#[test]
+fn vault_password_prompt_is_masked() {
+    let (mut app, mut term) = workspace(120, 24, Depth::TrueColor);
+    app.mode = Mode::Prompt(password_prompt(VaultResolveResult {
+        project: "/src/divider".into(),
+        main: None,
+    }));
+    for c in "hunter22".chars() {
+        app.on_key(key(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+    draw(&mut app, &mut term);
+    insta::assert_snapshot!("vault_password", term.backend());
+    let hint = line(&term, 23);
+    assert!(hint.starts_with(" Vault password: ••••••••"), "{hint}");
+    assert!(!screen(&term).contains("hunter22"));
+    // A wrong password keeps the prompt open with the reason.
+    if let Mode::Prompt(p) = &mut app.mode {
+        p.text.clear();
+        p.error = Some("wrong password".into());
+    }
+    draw(&mut app, &mut term);
+    let hint = line(&term, 23);
+    assert!(
+        hint.starts_with(" Vault password:   wrong password"),
+        "{hint}"
+    );
+    app.on_key(key(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(matches!(app.mode, Mode::Normal));
+}
+
+#[test]
+fn vault_checklist_rows() {
+    let (mut app, mut term) = workspace(120, 24, Depth::TrueColor);
+    let p = project();
+    app.mode = Mode::Keys(Checklist::new(
+        &p,
+        "/src/divider".into(),
+        "/src/divider".into(),
+    ));
+    draw(&mut app, &mut term);
+    let text = screen(&term);
+    // None ticked by default.
+    assert!(!text.contains("[x]"), "{text}");
+    // Space ticks; `needs domains` rows cannot be ticked.
+    let space = key(KeyCode::Char(' '), KeyModifiers::NONE);
+    app.on_key(space);
+    app.on_key(key(KeyCode::Down, KeyModifiers::NONE));
+    app.on_key(key(KeyCode::Down, KeyModifiers::NONE));
+    app.on_key(space);
+    let Mode::Keys(c) = &app.mode else { panic!() };
+    let picked: Vec<bool> = c.rows.iter().map(|r| r.picked).collect();
+    assert_eq!(picked, [true, false, false]);
+    draw(&mut app, &mut term);
+    insta::assert_snapshot!("vault_checklist", term.backend());
+    let text = screen(&term);
+    assert!(
+        text.contains("[x] OpenAI  OPENAI_API_KEY  hidden"),
+        "{text}"
+    );
+    assert!(
+        text.contains("[ ] Database  DATABASE_URL  ◉ env — agent can read this"),
+        "{text}"
+    );
+    assert!(
+        text.contains("[ ] Stripe  STRIPE_KEY  needs domains"),
+        "{text}"
+    );
+    assert!(!text.contains(VALUE));
+    // A click toggles a row; Esc closes without starting anything.
+    let (x, y) = spot(&app, &Click::KeyRow(1));
+    click(&mut app, x, y);
+    let Mode::Keys(c) = &app.mode else { panic!() };
+    assert!(c.rows[1].picked);
+    app.on_key(key(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(matches!(app.mode, Mode::Normal));
+}
+
+fn grant_row(session: u64, name: &str, env: &str, mode: GrantMode, uses: u64) -> GrantRow {
+    GrantRow {
+        session,
+        item: format!("id-{name}"),
+        version: 1,
+        name: name.into(),
+        env: env.into(),
+        mode,
+        source: KeySource::Owner,
+        hosts: Vec::new(),
+        methods: None,
+        header: None,
+        project: "/src/divider".into(),
+        granted_ms: NOW - 600_000,
+        uses,
+        last_use_ms: if uses > 0 { NOW - 300_000 } else { 0 },
+        shared_with: Vec::new(),
+        instance: None,
+    }
+}
+
+#[test]
+fn vault_grants_view_and_audit() {
+    let (mut app, mut term) = workspace(120, 24, Depth::TrueColor);
+    app.mode = Mode::Grants(GrantsView {
+        rows: vec![
+            grant_row(1, "OpenAI", "OPENAI_API_KEY", GrantMode::Hidden, 3),
+            grant_row(2, "Database", "DATABASE_URL", GrantMode::Env, 0),
+        ],
+        notice: Some(revoke_env("Database")),
+        ..GrantsView::default()
+    });
+    draw(&mut app, &mut term);
+    insta::assert_snapshot!("vault_grants", term.backend());
+    let text = screen(&term);
+    assert!(text.contains("env — agent can read this"), "{text}");
+    assert!(text.contains("Database was in env mode"), "{text}");
+    app.on_key(key(KeyCode::Down, KeyModifiers::NONE));
+    let Mode::Grants(g) = &app.mode else { panic!() };
+    assert_eq!(g.cursor, 1);
+    // `a` switches to the audit list (newest first, as the host sends it).
+    app.on_key(key(KeyCode::Char('a'), KeyModifiers::NONE));
+    let Mode::Grants(g) = &mut app.mode else {
+        panic!()
+    };
+    let mut used = AuditEntry::new(AuditEvent::Use, "vps");
+    used.t = NOW - 120_000;
+    used.session = Some(1);
+    used.key = Some("OpenAI".into());
+    used.mode = Some(GrantMode::Hidden);
+    used.domain = Some("api.openai.com".into());
+    used.method = Some("POST".into());
+    used.status = Some(200);
+    g.audit = Some(vec![used]);
+    g.loading = false;
+    draw(&mut app, &mut term);
+    let text = screen(&term);
+    assert!(text.contains(" Audit · vps "), "{text}");
+    let row = text
+        .lines()
+        .find(|l| l.contains("api.openai.com POST 200"))
+        .unwrap_or_else(|| panic!("{text}"));
+    assert!(row.contains(" use ") && row.contains(" api ") && row.contains(" OpenAI "));
+    app.on_key(key(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(matches!(app.mode, Mode::Normal));
+}
+
+#[test]
+fn sidebar_key_badges() {
+    let keyed = |mode: &str| {
+        json!({"keys": [
+            {"name": "OpenAI", "env": "OPENAI_API_KEY", "mode": "hidden", "source": "owner"},
+            {"name": "Database", "env": "DATABASE_URL", "mode": mode, "source": "owner"},
+        ]})
+    };
+    let list = vec![
+        session(1, "api", "/src/divider", keyed("env")),
+        session(2, "web", "/src/divider", keyed("hidden")),
+        session(4, "4", "/home/ana", json!({})),
+    ];
+    for (depth, name, api, web) in [
+        (Depth::TrueColor, "sidebar_keys", "api ⚿2 env", "web ⚿2"),
+        (
+            Depth::Ansi256,
+            "sidebar_keys_fallback",
+            "api k:2 env",
+            "web k:2",
+        ),
+    ] {
+        let (mut app, _rx) = app(depth);
+        app.load(None, list.clone());
+        let mut term = Terminal::new(TestBackend::new(100, 12)).unwrap();
+        draw(&mut app, &mut term);
+        let text = screen(&term);
+        assert!(text.contains(api), "{text}");
+        assert!(text.contains(&format!("{web} ")), "{text}");
+        assert!(!text.contains(&format!("{web} env")), "{text}");
+        insta::assert_snapshot!(name, term.backend());
+    }
 }

@@ -13,6 +13,9 @@ mod sshd;
 #[cfg(unix)]
 #[path = "local/tui.rs"]
 mod tui_suite;
+#[cfg(unix)]
+#[path = "local/vault.rs"]
+mod vault_suite;
 
 #[cfg(not(unix))]
 fn main() {}
@@ -115,6 +118,16 @@ mod suite {
                 Box::pin(agent_helpers_and_reports()),
             ),
             ("agent_skill", false, Box::pin(agent_skill())),
+            (
+                "vault_cli_and_sessions",
+                false,
+                Box::pin(vault(VaultTest::CliAndSessions)),
+            ),
+            (
+                "vault_handover",
+                false,
+                Box::pin(vault(VaultTest::Handover)),
+            ),
             (
                 "tui_workspace_survives_quit",
                 false,
@@ -262,6 +275,7 @@ printf '%s\n' "$1"
             hosts,
             wsl,
         });
+        super::vault_suite::setup(&env().base);
     }
 
     fn homes() -> Vec<PathBuf> {
@@ -878,6 +892,27 @@ printf '%s\n' "$1"
             TuiTest::Workspace => t::workspace_survives_quit(ctx()).await,
             TuiTest::Latency => t::typing_latency(ctx()).await,
             TuiTest::Cpu => t::cpu_20_sessions_6_panes(ctx()).await,
+        }
+        reset_home();
+    }
+
+    enum VaultTest {
+        CliAndSessions,
+        Handover,
+    }
+
+    /// Spec 010: the key vault against a fresh local daemon.
+    async fn vault(test: VaultTest) {
+        use super::vault_suite as v;
+        reset_home();
+        let ctx = || v::Ctx {
+            base: env().base.clone(),
+            home: env().home.clone(),
+            hosts: env().hosts.clone(),
+        };
+        match test {
+            VaultTest::CliAndSessions => v::cli_and_sessions(ctx()).await,
+            VaultTest::Handover => v::handover(ctx()).await,
         }
         reset_home();
     }

@@ -488,6 +488,15 @@ impl Vault {
         Ok(new)
     }
 
+    /// The daemon is exiting (not handing over): its CA's public files go;
+    /// other daemons' files stay.
+    pub fn remove_files(&self) {
+        if let Some(ca) = &*self.ca.lock().expect("ca") {
+            let _ = std::fs::remove_file(ca.ca_file(&self.run_dir));
+            let _ = std::fs::remove_file(ca.bundle_file(&self.run_dir));
+        }
+    }
+
     pub(crate) fn server_config(&self, host: &str) -> io::Result<Arc<rustls::ServerConfig>> {
         self.ca()?.server_config(host)
     }
