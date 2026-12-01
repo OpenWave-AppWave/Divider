@@ -3,6 +3,7 @@
 //! `mlock` of secret buffers. Raises the bar; same-user attackers stay out of
 //! scope (FR-021).
 
+#[cfg(unix)]
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Called at daemon start and again after a handover exec (`execve` resets
@@ -34,6 +35,7 @@ pub fn harden() {
     }
 }
 
+#[cfg(unix)]
 static MLOCK_FAILED: AtomicBool = AtomicBool::new(false);
 
 /// Keeps `bytes` out of swap where the platform allows; a failure is logged
@@ -54,7 +56,7 @@ pub fn lock(bytes: &[u8]) {
         }
     }
     #[cfg(not(unix))]
-    let _ = &MLOCK_FAILED;
+    let _ = bytes;
 }
 
 /// Undoes [`lock`] before the buffer is freed.

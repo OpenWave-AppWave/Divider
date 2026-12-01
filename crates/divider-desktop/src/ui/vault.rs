@@ -335,9 +335,12 @@ fn with_unlocked(
 
 // ----- unlock, create, recover ---------------------------------------------------------------
 
+/// What runs once the vault is open.
+type Then = Box<dyn FnOnce(&mut Window, &mut App)>;
+
 enum Gate {
     Unlock,
-    Create(CreateFlow),
+    Create(Box<CreateFlow>),
     Recover,
 }
 
@@ -365,7 +368,7 @@ struct GateView {
     message: Option<String>,
     error: Option<String>,
     busy: bool,
-    then: Option<Box<dyn FnOnce(&mut Window, &mut App)>>,
+    then: Option<Then>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -373,14 +376,14 @@ impl GateView {
     fn new(
         state: Entity<VaultState>,
         path: PathBuf,
-        then: Box<dyn FnOnce(&mut Window, &mut App)>,
+        then: Then,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let gate = if flow::vault_exists(&path) {
             Gate::Unlock
         } else {
-            Gate::Create(CreateFlow::new(path.clone()))
+            Gate::Create(Box::new(CreateFlow::new(path.clone())))
         };
         let password = input(window, cx, "master password", true);
         let again = input(window, cx, "the same password again", true);
@@ -1521,7 +1524,7 @@ impl ManagerView {
                 h_flex()
                     .gap(px(10.))
                     .children(flow::METHODS.iter().enumerate().map(|(i, m)| {
-                        let method: &'static str = *m;
+                        let method: &'static str = m;
                         Checkbox::new(("vault-method", i))
                             .label(method)
                             .checked(editor.method_on(method))
