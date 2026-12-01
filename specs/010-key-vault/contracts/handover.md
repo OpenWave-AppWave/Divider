@@ -56,7 +56,7 @@ listings and revoke keep working) — their values are already in the session pr
    listeners, starts serving, checks the PEM files for the CA fingerprint exist (rewrites them if
    missing — public data), audits `handover` with `count` = grants.
 
-## Acceptance (tests in T034–T036)
+## Acceptance (tests in T033, T035, T036)
 
 - Hidden keys work after handover with the same placeholders and ports; `SessionInfo.keys` and
   `vault.grants` unchanged (use counters preserved).

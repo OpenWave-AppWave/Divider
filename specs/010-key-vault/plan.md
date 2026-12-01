@@ -126,11 +126,12 @@ crates/
 │   ├── rpc.rs                 # Grant, GrantMode, KeySource, KeyBadge, Secret, CreateOptions.grants,
 │   │                          # SessionInfo.keys, vault.* methods/params/results, codes 20–22,
 │   │                          # capability name "vault"
+│   ├── vault.rs               # validation rules shared by clients and daemon: env names, reserved
+│   │                          # list, host patterns + matching, methods, header, value bytes
 │   └── skill.md               # placeholder paragraph
 ├── divider-core/src/
 │   ├── vault.rs               # GrantStore: validate, placeholders, session env, inherit, revoke,
 │   │                          # list, end-of-session, handover section encode/decode
-│   ├── vault/rules.rs         # env names, reserved list, host patterns, methods, header, value bytes
 │   ├── vault/project.rs       # project match incl. linked worktree → main folder; vault.resolve
 │   ├── vault/ca.rs            # in-memory CA, leaf cache, public PEM files, trust bundle
 │   ├── vault/proxy.rs         # per-session listener, CONNECT, tunnel, inspect, replace, refuse
