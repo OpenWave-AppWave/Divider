@@ -437,8 +437,22 @@ fn read_loop(
     let _ = tx.send(Cmd::Eof);
 }
 
+/// Environment strings zeroized on drop.
+struct WipeOnDrop(Vec<(String, String)>);
+
+impl Drop for WipeOnDrop {
+    fn drop(&mut self) {
+        for (_, v) in &mut self.0 {
+            zeroize::Zeroize::zeroize(v);
+        }
+    }
+}
+
 impl Session {
     pub fn spawn(mut spec: Spawn, hub: Arc<Hub>) -> std::io::Result<Session> {
+        // Env-mode key values and placeholders (spec 010) are wiped however
+        // this returns; after the spawn they live only in the program.
+        let env = WipeOnDrop(std::mem::take(&mut spec.env));
         let size = PtySize {
             rows: spec.rows,
             cols: spec.cols,
@@ -476,18 +490,14 @@ impl Session {
             ghostty_vt::build_info::pinned_version(),
         );
         cmd.env("DIVIDER_SESSION", spec.id.to_string());
-        for (k, v) in &spec.env {
+        for (k, v) in &env.0 {
             cmd.env(k, v);
         }
         // The daemon runs with umask 077; programs get the login's umask.
         #[cfg(unix)]
         cmd.umask(SESSION_UMASK.get().copied());
         let child = pty.slave.spawn_command(cmd);
-        // Env-mode key values and placeholders (spec 010) now live only in
-        // the program's environment.
-        for (_, v) in &mut spec.env {
-            zeroize::Zeroize::zeroize(v);
-        }
+        drop(env);
         let child = child.map_err(std::io::Error::other)?;
         drop(pty.slave);
         let pid = child.process_id();

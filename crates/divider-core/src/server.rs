@@ -273,6 +273,14 @@ impl Daemon {
 
     async fn connection(self: Arc<Self>, stream: crate::ipc::Stream) {
         self.live_conns.fetch_add(1, Ordering::AcqRel);
+        // Who is calling: a handover asked for from inside a session is
+        // refused while keys are live (spec 010).
+        #[cfg(unix)]
+        let peer = stream
+            .peer_cred()
+            .ok()
+            .and_then(|c| c.pid())
+            .and_then(|p| u32::try_from(p).ok());
         let (mut rd, mut wr) = crate::ipc::split(stream);
         let (out, mut queue_rx) = mpsc::unbounded_channel::<(Priority, Vec<u8>)>();
         let mut writer = tokio::spawn(async move {
@@ -307,6 +315,8 @@ impl Daemon {
             hello: false,
             protocol: 1,
             caps: HashSet::new(),
+            #[cfg(unix)]
+            peer,
             channels: HashMap::new(),
         };
         let mut phase = self.phase.subscribe();
@@ -689,7 +699,7 @@ impl Daemon {
             },
             #[cfg(unix)]
             method::DAEMON_HANDOVER if conn.caps.contains(capability::HANDOVER) => {
-                match rpc::params(params).and_then(|p| self.handover(&conn.out, id, p)) {
+                match rpc::params(params).and_then(|p| self.handover(&conn.out, id, p, conn.peer)) {
                     Ok(()) => return None,
                     Err(e) => Err(e),
                 }
@@ -1336,6 +1346,9 @@ struct Conn {
     protocol: u32,
     /// Negotiated capabilities.
     caps: HashSet<String>,
+    /// The client process (Unix peer credentials), when known.
+    #[cfg(unix)]
+    peer: Option<u32>,
     channels: HashMap<u32, Route>,
     streams: streams::Table,
 }

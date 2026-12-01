@@ -398,10 +398,35 @@ Spec 009's agent was told about the macOS memory file and the extension points. 
    normalised (spaces/hyphens/case) and the `AGE-SECRET-KEY-1` prefix restored before parsing.
 6. **CA subject** ends with the daemon lineage (stable across handovers), so the successor
    rebuilds the same issuer from the handed-over key; leaves are re-minted.
-7. **CA file cleanup on clean exit** not implemented: the daemon has no clean-exit path; the
-   files are public and harmless (R8).
+7. **CA file cleanup**: the daemon's own `ca-<fp>.pem`/`bundle-<fp>.pem` are removed when
+   `serve` returns (the daemon exits); a handover `exec`s before that point, so the successor
+   keeps them. Killed daemons leave them (public, harmless, R8).
 8. **SC-006** asserted (≤ 50 ms p95) in optimised builds; debug builds measured 52 ms and use a
    250 ms sanity bound.
 9. **SC-003** measured: unlock with scrypt 2^18 takes 0.65 s on the VPS. scrypt/salsa20/pbkdf2/
    sha2 are built with `opt-level = 3` in the dev profile so debug builds stay usable.
 10. `session.create` with `grants` answers parse errors with a fixed message (never the request).
+11. **Idle keep-alive (contracts/proxy.md)**: an inspected client connection with no byte in
+    either direction for 90 s is shut down gracefully. Activity-based, so a response that stays
+    silent for 90 s is cut too (conservative; agents retry).
+12. **Session environment**: the daemon's copies of env values and placeholders are zeroized
+    right after the spawn (portable-pty's own `CommandBuilder` copies are dropped unwiped).
+13. **Recovery key on screen**: `vault init` and `vault recovery-key` need stdout to be a
+    terminal; after the owner presses Enter the screen and scrollback are cleared, then 3 random
+    groups are asked. A wrong group in `init` deletes the just-written file ("init not
+    finished"). `recovery-key --new` replaces first, then asks for the groups up to 3 rounds and
+    otherwise tells the owner to show the key again.
+14. **Client audit, one entry per command**: `project add`/`project rm` record `add`/`delete`
+    with the project name and no key; read-only `list`/`projects` record `unlock`; `status`,
+    `grants` and `audit` record nothing locally (the host logs revocations). `init` also records
+    the optional backup. The TUI records `revoke` per revoked key.
+15. **`--key` folder**: without `--cwd`, local sessions start in the current folder; remote ones
+    in the home folder's project (`vault.resolve("~")`). `vault project add` on a remote host
+    requires `--path`. Host addresses are normalised (`HostAddress`) before the location lookup.
+16. **`vault recover --file`**: the backup is recovered in a sibling temporary file and only then
+    put in place, so a wrong recovery key changes nothing.
+17. **End-to-end TLS service**: the CLI tests use `127.0.0.2` for the allowed domain (loopback,
+    yet not matched by the sessions' `NO_PROXY`; `*.localhost` is matched by curl and requests)
+    and `127.0.0.3` for a tunnelled one; the test daemons trust the test root through
+    `SSL_CERT_FILE` (rustls-native-certs). T036 calls `daemon.handover` directly with a fake
+    newer installed build whose capabilities omit `vault`.

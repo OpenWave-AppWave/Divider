@@ -535,6 +535,9 @@ impl Inspected {
             return text(StatusCode::BAD_GATEWAY, "divider: the session ended".into());
         };
         let method = req.method().as_str().to_owned();
+        // A key only goes to the site the tunnel was opened to: no other
+        // `Host` or absolute-form target on the same front end.
+        let same_site = same_site(&req, &self.host, self.port);
         let mut carried: Vec<Arc<Granted>> = Vec::new();
         for g in vault.hidden_for(self.session) {
             let Some(ph) = g.placeholder.as_ref() else {
@@ -550,10 +553,11 @@ impl Inspected {
             if names.is_empty() {
                 continue;
             }
-            let reason = if !g
-                .hosts
-                .iter()
-                .any(|p| host_matches(p, &self.host, self.port))
+            let reason = if !same_site
+                || !g
+                    .hosts
+                    .iter()
+                    .any(|p| host_matches(p, &self.host, self.port))
             {
                 Some("host")
             } else if g.methods.as_ref().is_some_and(|m| !m.contains(&method)) {
@@ -850,6 +854,26 @@ impl Body for Scrubbed {
     }
 }
 
+/// Whether the request's absolute-form target and `Host` header (where
+/// present) name `host:port`, the CONNECT target (`host` lower case, IPv6
+/// in brackets).
+fn same_site<B>(req: &Request<B>, host: &str, port: u16) -> bool {
+    let names = |authority: &str| {
+        authority
+            .parse::<hyper::http::uri::Authority>()
+            .is_ok_and(|a| {
+                a.host().trim_end_matches('.').eq_ignore_ascii_case(host)
+                    && a.port_u16().unwrap_or(443) == port
+            })
+    };
+    let target_ok = req.uri().authority().is_none_or(|a| names(a.as_str()));
+    let host_ok = req
+        .headers()
+        .get(hyper::header::HOST)
+        .is_none_or(|h| h.to_str().is_ok_and(names));
+    target_ok && host_ok
+}
+
 fn contains(hay: &[u8], needle: &[u8]) -> bool {
     !needle.is_empty() && hay.windows(needle.len()).any(|w| w == needle)
 }
@@ -960,5 +984,41 @@ mod tests {
     fn header_replacement() {
         assert!(contains(b"Bearer sk-PH", b"sk-PH"));
         assert_eq!(replace(b"a PH b PH", b"PH", b"VAL"), b"a VAL b VAL");
+    }
+
+    #[test]
+    fn keys_stay_with_the_connect_target() {
+        let req = |uri: &str, host: Option<&str>| {
+            let mut b = Request::builder().uri(uri);
+            if let Some(h) = host {
+                b = b.header("host", h);
+            }
+            b.body(()).unwrap()
+        };
+        let api = "api.example.com";
+        assert!(same_site(&req("/v1", Some("api.example.com")), api, 443));
+        assert!(same_site(
+            &req("/v1", Some("API.example.com.:443")),
+            api,
+            443
+        ));
+        assert!(same_site(&req("/v1", None), api, 443));
+        assert!(same_site(
+            &req("/v1", Some("api.example.com:8443")),
+            api,
+            8443
+        ));
+        assert!(!same_site(&req("/v1", Some("attacker.example")), api, 443));
+        assert!(!same_site(
+            &req("/v1", Some("api.example.com:8443")),
+            api,
+            443
+        ));
+        assert!(!same_site(
+            &req("https://attacker.example/", Some("api.example.com")),
+            api,
+            443
+        ));
+        assert!(same_site(&req("/", Some("[::1]:8443")), "[::1]", 8443));
     }
 }

@@ -27,6 +27,9 @@ use zeroize::Zeroizing;
 pub const SUBJECT: &str = "Divider session proxy";
 /// Leaves are minted again after this (they are valid 24 h).
 const LEAF_REUSE: Duration = Duration::from_secs(23 * 3600);
+/// Most cached leaves (a `*.domain` pattern lets a session ask for any
+/// number of names).
+const MAX_LEAVES: usize = 512;
 
 /// The TLS implementation every vault connection uses (ring: no C/C++
 /// toolchain for the static build).
@@ -141,6 +144,12 @@ impl Ca {
             .map_err(err)?;
         config.alpn_protocols = vec![b"http/1.1".to_vec()];
         let config = Arc::new(config);
+        if leaves.len() >= MAX_LEAVES {
+            leaves.retain(|_, (made, _)| made.elapsed() < LEAF_REUSE);
+            if leaves.len() >= MAX_LEAVES {
+                leaves.clear();
+            }
+        }
         leaves.insert(host.to_owned(), (Instant::now(), config.clone()));
         Ok(config)
     }

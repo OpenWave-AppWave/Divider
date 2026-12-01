@@ -280,6 +280,53 @@ pub fn may_hand_over(from: &str, to: &str) -> bool {
     }
 }
 
+/// Whether `pid` is this process or one of its descendants (a session's
+/// program or something it started).
+fn descends_from_self(pid: u32) -> bool {
+    let me = std::process::id();
+    let mut cur = pid;
+    for _ in 0..256 {
+        if cur == me {
+            return true;
+        }
+        match parent_of(cur) {
+            Some(p) if p > 1 && p != cur => cur = p,
+            _ => return false,
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn parent_of(pid: u32) -> Option<u32> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let after = &stat[stat.rfind(')')? + 2..];
+    after.split(' ').nth(1)?.parse().ok()
+}
+
+#[cfg(target_os = "macos")]
+fn parent_of(pid: u32) -> Option<u32> {
+    // SAFETY: an all-zero `proc_bsdinfo` is a valid value.
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: `info` is a properly sized, writable `proc_bsdinfo`.
+    let n = unsafe {
+        libc::proc_pidinfo(
+            pid as libc::c_int,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&mut info as *mut libc::proc_bsdinfo).cast(),
+            size,
+        )
+    };
+    (n == size).then_some(info.pbi_ppid)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn parent_of(_pid: u32) -> Option<u32> {
+    None
+}
+
 impl Daemon {
     /// `daemon.handover`: validates, then hands over on a thread of its
     /// own; the answer comes from there.
@@ -288,6 +335,7 @@ impl Daemon {
         out: &Outbox,
         id: u64,
         p: HandoverParams,
+        peer: Option<u32>,
     ) -> Result<(), RpcError> {
         let refuse = |m: String| Err(RpcError::new(code::HANDOVER_REFUSED, m));
         if p.instance == self.paths.instance || !valid_instance(&p.instance) {
@@ -310,6 +358,16 @@ impl Daemon {
                 "keys are in use and build {} cannot take them",
                 p.instance
             ));
+        }
+        // A program in a session could plant a build and ask for the keys
+        // to be handed to it: while keys are live, only a caller outside
+        // this daemon's process tree may trigger a handover.
+        if self.vault.has_live() && peer.is_none_or(descends_from_self) {
+            self.vault
+                .audit_veto("asked for from inside a session".into());
+            return refuse(
+                "keys are in use; a handover cannot be asked for from inside a session".into(),
+            );
         }
         if self.handing_over.swap(true, Ordering::AcqRel) {
             return refuse("a handover is in progress".into());
@@ -588,6 +646,21 @@ pub fn inherited(fd: RawFd) -> File {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn session_processes_descend_from_the_daemon() {
+        assert!(descends_from_self(std::process::id()));
+        let mut child = std::process::Command::new("sleep")
+            .arg("5")
+            .spawn()
+            .unwrap();
+        assert!(descends_from_self(child.id()));
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(!descends_from_self(std::os::unix::process::parent_id()));
+        assert!(!descends_from_self(1));
+    }
 
     #[test]
     fn instances_and_the_version_rule() {

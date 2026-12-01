@@ -10,8 +10,10 @@ cargo test -p divider-proto vault         # Grant/Secret/badge serde, Debug reda
 cargo test -p divider-client vault        # file format, lock/re-read, .bak, dotenv, hints, KDF time
 cargo test -p divider-core vault          # validation, placeholders, project match, scrubber,
                                           # proxy end to end against a local TLS server, audit
-cargo test -p divider-cli --test local vault   # CLI end to end under a private HOME
-cargo test -p divider-core handover_vault -- --ignored   # needs spec 009 merged
+cargo test -p divider-cli --test local vault   # CLI, --key sessions, curl/python/node/git through
+                                               # the proxy, revoke/audit, handover with keys
+cargo test -p divider-cli --bin divider tui    # TUI keys tab, grants view, badges (snapshots)
+cargo test -p divider-desktop --no-default-features vault   # desktop vault flows (headless)
 ```
 
 Expected: all green; the "no value on disk" test greps every file under the private `HOME` and
