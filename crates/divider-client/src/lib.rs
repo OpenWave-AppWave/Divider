@@ -12,6 +12,7 @@ mod hosts;
 mod link;
 mod local;
 mod ssh;
+mod stream;
 mod wsl;
 
 use std::collections::HashMap;
@@ -25,7 +26,7 @@ use std::time::Duration;
 use divider_proto::rpc::{
     AttachParams, AttachResult, DetachParams, ExitedNotice, FocusParams, HelloParams, KeysParams,
     LayoutKey, LayoutParams, LayoutResult, ReadParams, RemovedNotice, RenameParams, ResizeParams,
-    SessionRef, StatusEntry, StatusSnapshot, method,
+    SessionRef, StatusEntry, StatusSnapshot, capability, method,
 };
 use divider_proto::{Frame, PROTOCOL_VERSION, Priority};
 use serde_json::{Value, json};
@@ -44,6 +45,7 @@ pub use divider_proto::skill;
 pub use error::Error;
 pub use hosts::{HostAddress, HostEntry, elevated, hosts};
 use link::{BoxRead, BoxWrite, Link, Sink};
+pub use stream::Stream;
 pub use wsl::wsl_distros;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -223,6 +225,7 @@ impl Client {
             report: Mutex::new(None),
             feeds: Mutex::new(Vec::new()),
             next_feed: AtomicU64::new(1),
+            streams: Default::default(),
         });
         let link = shared.establish().await?;
         tokio::spawn(supervise(shared.clone(), link));
@@ -356,7 +359,36 @@ impl Client {
     /// Types text into a session like a human: a paste, then Enter (spec
     /// 004). The daemon bounds the wait (`timeout_ms`).
     pub async fn send_text(&self, params: SendParams) -> Result<SendResult, Error> {
-        self.shared.link()?.call(method::SESSION_SEND, params).await
+        self.retrying(method::SESSION_SEND, params).await
+    }
+
+    /// A request the daemon may answer `HANDOVER` (spec 009: it is being
+    /// replaced by a new build and nothing was done): sent again once,
+    /// when the client is connected to the new build.
+    async fn retrying<P, T>(&self, name: &str, params: P) -> Result<T, Error>
+    where
+        P: serde::Serialize + Clone,
+        T: serde::de::DeserializeOwned,
+    {
+        let link = self.shared.link()?;
+        match link.call(name, params.clone()).await {
+            Err(Error::Rpc(e)) if e.code == code::HANDOVER => {
+                self.shared.next_link(&link).await?.call(name, params).await
+            }
+            r => r,
+        }
+    }
+
+    /// Opens a byte stream of `kind` (spec 009 contracts/streams.md).
+    pub async fn open_stream(&self, kind: &str, params: Value) -> Result<Stream, Error> {
+        let link = self.shared.link()?;
+        if !self.info().has(capability::STREAMS) {
+            return Err(Error::Rpc(RpcError::new(
+                code::STREAMS_UNSUPPORTED,
+                "the daemon does not offer streams",
+            )));
+        }
+        stream::open(&self.shared.streams, link, kind, params)
     }
 
     /// Presses named keys (`enter`, `ctrl+c`, `interrupt`…).
@@ -384,7 +416,7 @@ impl Client {
     /// Until the session stops working, exits or prints the text; the
     /// daemon answers at the latest after `timeout_ms`.
     pub async fn wait_session(&self, params: WaitParams) -> Result<WaitResult, Error> {
-        self.shared.link()?.call(method::SESSION_WAIT, params).await
+        self.retrying(method::SESSION_WAIT, params).await
     }
 
     /// The layout a client saved under `key` on this host (spec 005);
@@ -921,6 +953,8 @@ struct Shared {
     report: Mutex<Option<ConnectReport>>,
     feeds: Mutex<Vec<Feed>>,
     next_feed: AtomicU64,
+    /// Byte streams of the current link (spec 009).
+    streams: Arc<stream::Streams>,
 }
 
 impl Shared {
@@ -961,15 +995,50 @@ impl Shared {
         }
     }
 
+    /// The link after `old`: a reconnect (a handover replaced the daemon),
+    /// or `old` itself if it is still up after a moment (the handover
+    /// failed and the old daemon serves on).
+    async fn next_link(&self, old: &Arc<Link>) -> Result<Arc<Link>, Error> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        let patience = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            match self.current_link() {
+                Some(l) if !Arc::ptr_eq(&l, old) => return Ok(l),
+                Some(l) if tokio::time::Instant::now() >= patience => return Ok(l),
+                _ if *self.closed.borrow() => return Err(Error::Closed),
+                _ if tokio::time::Instant::now() >= deadline => return Err(Error::Disconnected),
+                _ => tokio::time::sleep(Duration::from_millis(50)).await,
+            }
+        }
+    }
+
+    /// `hello`: protocol 2 with this client's capabilities, or protocol 1
+    /// for a daemon that only speaks it (contracts/protocol-v2.md).
+    async fn hello(link: &Link) -> Result<HelloResult, Error> {
+        let hello = |protocol: u32, capabilities: Vec<String>| HelloParams {
+            protocol,
+            client_version: env!("CARGO_PKG_VERSION").into(),
+            capabilities,
+        };
+        let caps = [
+            capability::STREAMS,
+            capability::HANDOVER,
+            capability::INSTANCES,
+        ];
+        let first = hello(PROTOCOL_VERSION, caps.map(String::from).to_vec());
+        match link.call(method::HELLO, first).await {
+            Err(Error::Rpc(e)) if e.code == code::PROTOCOL_MISMATCH => {
+                link.call(method::HELLO, hello(1, Vec::new())).await
+            }
+            r => r,
+        }
+    }
+
     async fn establish(self: &Arc<Self>) -> Result<Arc<Link>, Error> {
         let (rd, wr, child, report) = self.dialer.dial().await?;
         let sink: Arc<dyn Sink> = self.clone();
         let link = Link::start(rd, wr, child, Arc::downgrade(&sink));
-        let hello = HelloParams {
-            protocol: PROTOCOL_VERSION,
-            client_version: env!("CARGO_PKG_VERSION").into(),
-        };
-        let info: HelloResult = match link.call(method::HELLO, hello).await {
+        let info: HelloResult = match Self::hello(&link).await {
             Ok(info) => info,
             Err(Error::Disconnected) => {
                 let why = link.reason().unwrap_or_default();
@@ -987,9 +1056,10 @@ impl Shared {
             return Err(Error::Closed);
         }
         let previous = self.info.lock().expect("info").replace(info.clone());
-        if previous.is_some_and(|p| p.pid != info.pid || p.instance != info.instance) {
+        if previous.is_some_and(|p| !info.same_sessions_as(&p)) {
             // Another daemon (restarted, rebooted host): its session ids
-            // name different sessions, so nothing is re-attached by id.
+            // name different sessions, so nothing is re-attached by id. A
+            // handover keeps the lineage: same sessions (spec 009).
             for (_, slot) in self.attachments.lock().expect("attachments").drain() {
                 let _ = slot.tx.send(AttachEvent::Detached);
             }
@@ -1100,7 +1170,11 @@ impl Shared {
 }
 
 impl Sink for Shared {
-    fn frame(&self, _link: &Link, frame: Frame) -> Result<(), String> {
+    fn frame(&self, link: &Link, frame: Frame) -> Result<(), String> {
+        if frame.is_v2() {
+            self.streams.frame(link, frame);
+            return Ok(());
+        }
         let mut slots = self.attachments.lock().expect("attachments");
         match frame {
             Frame::Output { channel, seq, data } => {
@@ -1187,8 +1261,13 @@ async fn supervise(shared: Arc<Shared>, mut link: Arc<Link>) {
     loop {
         let mut error = tokio::select! {
             reason = link.closed() => reason,
-            _ = closed.wait_for(|c| *c) => return,
+            _ = closed.wait_for(|c| *c) => {
+                shared.streams.fail_all();
+                return;
+            }
         };
+        // Streams are not resumed across reconnects.
+        shared.streams.fail_all();
         let mut delay = BACKOFF_START;
         let mut attempt = 0;
         link = loop {

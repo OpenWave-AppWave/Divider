@@ -67,6 +67,21 @@ mod imp {
             Ok(Listener(listener))
         }
 
+        /// A listening socket inherited through a handover (spec 009).
+        /// Call inside the runtime.
+        pub fn inherited(fd: std::os::fd::RawFd) -> io::Result<Listener> {
+            use std::os::fd::FromRawFd;
+            // SAFETY: the handover passed this listening socket to us alone.
+            let std = unsafe { std::os::unix::net::UnixListener::from_raw_fd(fd) };
+            std.set_nonblocking(true)?;
+            Ok(Listener(UnixListener::from_std(std)?))
+        }
+
+        /// The listening socket's descriptor (handed on by a handover).
+        pub fn raw_fd(&self) -> std::os::fd::RawFd {
+            std::os::fd::AsRawFd::as_raw_fd(&self.0)
+        }
+
         pub async fn accept(&mut self) -> io::Result<Stream> {
             Ok(self.0.accept().await?.0)
         }
@@ -250,6 +265,40 @@ pub async fn connect(endpoint: &Path) -> io::Result<ClientStream> {
 /// `timeout` bounds each read and write on Unix.
 pub fn connect_blocking(endpoint: &Path, timeout: Option<Duration>) -> io::Result<BlockingStream> {
     imp::connect_blocking(endpoint, timeout)
+}
+
+/// A blocking request/response on a daemon endpoint (hooks, the proxy's
+/// handover): sends request `id` and returns its answer, skipping other
+/// frames.
+pub fn call(
+    s: &mut (impl io::Read + io::Write),
+    id: u64,
+    name: &str,
+    params: impl serde::Serialize,
+) -> Result<serde_json::Value, String> {
+    use divider_proto::Frame;
+    use divider_proto::rpc::{self, Message};
+    let frame =
+        rpc::control_frame(&Message::request(id, name, params)).map_err(|e| e.to_string())?;
+    s.write_all(&frame).map_err(|e| format!("{name}: {e}"))?;
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        while let Some((frame, used)) = Frame::decode(&buf).map_err(|e| e.to_string())? {
+            buf.drain(..used);
+            if let Frame::Control(json) = frame
+                && let Ok(Message::Response { id: got, result }) = Message::decode(&json)
+                && got == id
+            {
+                return result.map_err(|e| format!("{name}: {e}"));
+            }
+        }
+        let n = s.read(&mut chunk).map_err(|e| format!("{name}: {e}"))?;
+        if n == 0 {
+            return Err(format!("{name}: connection closed"));
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
 }
 
 /// Windows tokens, security descriptors and handle inheritance.

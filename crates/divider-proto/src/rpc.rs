@@ -6,8 +6,28 @@ use serde_json::Value;
 
 use crate::frame::{Frame, FrameError};
 
-/// Wire protocol version, exchanged in `hello`. Bump on any breaking change.
-pub const PROTOCOL_VERSION: u32 = 1;
+/// Wire protocol version, exchanged in `hello`. Bump on any change that
+/// cannot be expressed as a capability.
+pub const PROTOCOL_VERSION: u32 = 2;
+/// Oldest protocol a daemon still serves (specs/009 contracts/protocol-v2.md).
+pub const MIN_PROTOCOL: u32 = 1;
+
+/// The version a connection uses when the client speaks up to `client`, or
+/// `None` when the client is too old.
+pub fn negotiate(client: u32) -> Option<u32> {
+    (client >= MIN_PROTOCOL).then(|| client.min(PROTOCOL_VERSION))
+}
+
+/// Optional protocol features, announced in `hello` by both sides; only
+/// common ones are used (protocol 2).
+pub mod capability {
+    /// Byte streams: frame kinds 8–11.
+    pub const STREAMS: &str = "streams";
+    /// `daemon.handover` and `HelloResult.lineage`.
+    pub const HANDOVER: &str = "handover";
+    /// Sessions of other running daemons, `SessionInfo.instance`.
+    pub const INSTANCES: &str = "instances";
+}
 
 /// Method and notification names.
 pub mod method {
@@ -51,6 +71,8 @@ pub mod method {
     /// A client's layout saved on this host (spec 005).
     pub const LAYOUT_GET: &str = "layout.get";
     pub const LAYOUT_SET: &str = "layout.set";
+    /// Hand every session to another installed build (spec 009, Unix).
+    pub const DAEMON_HANDOVER: &str = "daemon.handover";
 }
 
 /// Error codes: JSON-RPC's own, then Divider's (positive).
@@ -73,6 +95,12 @@ pub mod code {
     pub const NOT_READY: i64 = 8;
     /// The owner's unsent draft did not clear in time.
     pub const DRAFT_PENDING: i64 = 9;
+    /// The daemon is handing over to a new build: retry after reconnecting.
+    pub const HANDOVER: i64 = 10;
+    /// `daemon.handover` was refused.
+    pub const HANDOVER_REFUSED: i64 = 11;
+    /// Client side: the daemon did not negotiate `streams`.
+    pub const STREAMS_UNSUPPORTED: i64 = 12;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -238,12 +266,17 @@ pub fn params<T: for<'de> Deserialize<'de>>(value: Value) -> Result<T, RpcError>
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HelloParams {
+    /// The highest protocol the client speaks.
     pub protocol: u32,
     pub client_version: String,
+    /// Capabilities the client understands (protocol 2).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HelloResult {
+    /// The protocol this connection uses.
     pub protocol: u32,
     pub daemon_version: String,
     /// `<version>-<sha16>` of the running binary.
@@ -258,6 +291,39 @@ pub struct HelloResult {
     /// instance only elevated clients reach (spec 007). Absent: `false`.
     #[serde(default)]
     pub elevated: bool,
+    /// Everything the daemon supports (protocol 2; empty from older daemons
+    /// and on protocol-1 connections).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
+    /// Identity of the session set, kept across handovers (spec 009):
+    /// equal lineage means the same sessions behind the same ids.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub lineage: String,
+}
+
+impl HelloResult {
+    /// Whether the daemon offers capability `name`.
+    pub fn has(&self, name: &str) -> bool {
+        self.capabilities.iter().any(|c| c == name)
+    }
+
+    /// Whether a reconnect reached the daemon holding `previous`'s sessions
+    /// (spec 002: same process and build; spec 009: same lineage).
+    pub fn same_sessions_as(&self, previous: &HelloResult) -> bool {
+        if !previous.lineage.is_empty() || !self.lineage.is_empty() {
+            return previous.lineage == self.lineage;
+        }
+        previous.pid == self.pid && previous.instance == self.instance
+    }
+}
+
+/// Params of `daemon.handover` (spec 009 contracts/handover.md).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandoverParams {
+    /// Absolute path of the target build's binary.
+    pub exe: String,
+    /// The target's instance (`<version>-<sha16>`).
+    pub instance: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -299,6 +365,10 @@ pub struct SessionInfo {
     /// directory (spec 005 spaces); empty from an older daemon.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub project: String,
+    /// The instance of the other running daemon that holds this session,
+    /// shown through this one (spec 009); absent for own sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance: Option<String>,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -746,6 +816,86 @@ mod tests {
     }
 
     #[test]
+    fn negotiation_serves_protocol_one_and_caps_newer_clients() {
+        assert_eq!(negotiate(0), None);
+        assert_eq!(negotiate(1), Some(1));
+        assert_eq!(negotiate(2), Some(2));
+        assert_eq!(negotiate(7), Some(PROTOCOL_VERSION));
+    }
+
+    #[test]
+    fn v1_messages_decode_into_v2_types_and_back() {
+        // A protocol-1 client's hello: no capabilities, none written back.
+        let p: HelloParams =
+            serde_json::from_str(r#"{"protocol":1,"client_version":"0.0.1"}"#).unwrap();
+        assert!(p.capabilities.is_empty());
+        assert_eq!(
+            serde_json::to_value(&p).unwrap(),
+            json!({"protocol": 1, "client_version": "0.0.1"})
+        );
+        // A v1 session listing: no instance; written back without it.
+        let v1 = json!({"id": 1, "name": "a", "command": [], "cwd": "", "cols": 80, "rows": 24,
+            "state": "running", "exit_code": null, "created_ms": 0, "last_activity_ms": 0,
+            "attached": 0, "seq": 0});
+        let info: SessionInfo = serde_json::from_value(v1).unwrap();
+        assert_eq!(info.instance, None);
+        assert!(
+            serde_json::to_value(&info)
+                .unwrap()
+                .get("instance")
+                .is_none()
+        );
+        // A v2 answer decoded by a v1 client's type: unknown fields ignored.
+        #[derive(Deserialize)]
+        struct V1Hello {
+            protocol: u32,
+        }
+        let v2 = json!({"protocol": 1, "daemon_version": "0.0.1", "instance": "0.0.1-x",
+            "pid": 1, "lost_sessions": 0, "other_daemons": [], "capabilities": ["streams"],
+            "lineage": "00ff"});
+        assert_eq!(serde_json::from_value::<V1Hello>(v2).unwrap().protocol, 1);
+    }
+
+    #[test]
+    fn same_sessions_by_lineage_else_pid_and_instance() {
+        let base: HelloResult = serde_json::from_str(
+            r#"{"protocol":2,"daemon_version":"0.0.1","instance":"0.0.1-a","pid":7,"lost_sessions":0,"other_daemons":[],"capabilities":["streams"],"lineage":"l1"}"#,
+        )
+        .unwrap();
+        assert!(base.has(capability::STREAMS) && !base.has(capability::HANDOVER));
+        let handed = HelloResult {
+            instance: "0.0.1-b".into(),
+            pid: 9,
+            ..base.clone()
+        };
+        assert!(
+            handed.same_sessions_as(&base),
+            "a handover keeps the lineage"
+        );
+        let restarted = HelloResult {
+            lineage: "l2".into(),
+            ..base.clone()
+        };
+        assert!(!restarted.same_sessions_as(&base));
+        let v1 = HelloResult {
+            lineage: String::new(),
+            ..base.clone()
+        };
+        assert!(v1.same_sessions_as(&v1.clone()));
+        assert!(
+            !HelloResult {
+                pid: 8,
+                ..v1.clone()
+            }
+            .same_sessions_as(&v1)
+        );
+        assert!(
+            !v1.same_sessions_as(&base),
+            "lineage vanished: another daemon"
+        );
+    }
+
+    #[test]
     fn round_trips() {
         let msgs = [
             Message::request(
@@ -754,6 +904,7 @@ mod tests {
                 HelloParams {
                     protocol: PROTOCOL_VERSION,
                     client_version: "0.0.1".into(),
+                    capabilities: vec![capability::STREAMS.into()],
                 },
             ),
             Message::notification(

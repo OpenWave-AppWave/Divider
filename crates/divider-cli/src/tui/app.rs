@@ -1663,7 +1663,8 @@ mod live {
         paths.create().unwrap();
         let listener = divider_core::ipc::Listener::bind(&paths).unwrap();
         let socket = paths.socket.clone();
-        tokio::spawn(Daemon::new(paths, 0).serve(listener));
+        let instance = paths.instance.clone();
+        tokio::spawn(Daemon::new(paths, 0).serve(vec![(instance, listener)]));
         socket
     }
 

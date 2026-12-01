@@ -28,8 +28,10 @@ use crate::status::{self as agent_status, Tracker};
 use crate::{Outbox, log, now_ms, vt};
 
 mod agent;
+pub(crate) mod pty;
 mod terminator;
 pub use agent::{Helper, Reply};
+use pty::Pty;
 use terminator::{Master, Terminator};
 
 /// Unacknowledged output allowed in flight per subscriber.
@@ -157,6 +159,66 @@ pub enum Cmd {
         from: u64,
         text: String,
     },
+    /// Spec 009 handover: stop, answer what cannot move, and hand back the
+    /// session's state (the owner then waits for `Thaw` or `Release`).
+    #[cfg(unix)]
+    Freeze(Sender<Result<Frozen, String>>),
+    /// The handover failed: continue as before.
+    #[cfg(unix)]
+    Thaw,
+    /// The handover commits: drop the attachments, stay frozen until the
+    /// exec (or a `Thaw` if the exec fails).
+    #[cfg(unix)]
+    Release,
+    /// The reader stopped on request; everything it read was sent before.
+    #[cfg(unix)]
+    ReaderStopped,
+    /// The program exited and waits to be reaped by the owner.
+    #[cfg(unix)]
+    Reap,
+}
+
+/// What a frozen owner hands back.
+#[cfg(unix)]
+pub enum Frozen {
+    /// The session was being ended: it is now, nothing moves.
+    Gone,
+    Session(Box<Handed>, Saved),
+}
+
+/// The bytes of a frozen session: its resume ring and terminal snapshot.
+#[cfg(unix)]
+pub struct Saved {
+    pub ring: Vec<u8>,
+    pub snapshot: Vec<u8>,
+}
+
+/// Everything a session needs to continue in another build (spec 009
+/// data-model.md "SessionState"); the ring and snapshot travel beside it.
+#[cfg(unix)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub struct Handed {
+    pub info: SessionInfo,
+    pub ring_start: u64,
+    pub resized_at: u64,
+    /// Absent once the session finished (program gone, output drained).
+    pub master_fd: Option<i32>,
+    pub pid: Option<u32>,
+    /// The exit was seen (with its code); `None` while the program runs.
+    pub exit: Option<Option<u32>>,
+    pub eof: bool,
+    pub finalized: bool,
+    scanner: Scanner,
+    tracker: Tracker,
+    agent: agent::Bookkeeping,
+}
+
+#[cfg(unix)]
+impl Handed {
+    /// The parent of a helper and whether it reports there.
+    pub fn helper(&self) -> Option<(u64, bool)> {
+        self.agent.helper()
+    }
 }
 
 /// The daemon's handle to a session.
@@ -164,6 +226,213 @@ pub struct Session {
     pub id: u64,
     tx: Sender<Cmd>,
     meta: Arc<Mutex<SessionInfo>>,
+}
+
+/// How the program's exit is learned.
+enum Wait {
+    /// portable-pty's child (Windows): `wait` gives the code.
+    #[cfg(windows)]
+    Child(Box<dyn portable_pty::Child + Send + Sync>),
+    /// Unix: wait without reaping; the owner reaps (spec 009 R4).
+    #[cfg(unix)]
+    Pid(u32),
+    /// Nothing to wait for (exited before a handover, or no pid).
+    #[cfg_attr(windows, allow(dead_code))]
+    None,
+}
+
+/// The owner's state that differs between a new and a restored session.
+struct Init {
+    term: Terminal,
+    ring: Ring,
+    scanner: Scanner,
+    tracker: Tracker,
+    agent: agent::AgentIo,
+    resized_at: u64,
+    eof: bool,
+    exit: Option<Option<u32>>,
+    finalized: bool,
+}
+
+/// The I/O threads' handles kept by the owner.
+struct Io {
+    master: Master,
+    input: Sender<Vec<u8>>,
+    /// The writer's answers to flush markers (empty input).
+    flushed: Receiver<()>,
+    gate: Arc<(Mutex<usize>, Condvar)>,
+    #[cfg(unix)]
+    reader: Option<ReaderCtl>,
+}
+
+/// Stops and restarts a Unix reader thread.
+#[cfg(unix)]
+struct ReaderCtl {
+    waker: pty::Waker,
+    resume: Sender<bool>,
+}
+
+impl Io {
+    /// Starts the reader, writer and waiter threads of session `id`.
+    fn start(
+        id: u64,
+        master: Pty,
+        reader: Box<dyn Read + Send>,
+        writer: Box<dyn Write + Send>,
+        wait: Wait,
+        tx: &Sender<Cmd>,
+    ) -> std::io::Result<Io> {
+        let gate = Arc::new((Mutex::new(0usize), Condvar::new()));
+        #[cfg(unix)]
+        let ctl = {
+            let (waker, wake) = pty::waker()?;
+            let (resume, resume_rx) = mpsc::channel();
+            let fd = master.raw_fd();
+            let (out_tx, gate_r) = (tx.clone(), gate.clone());
+            std::thread::Builder::new()
+                .name(format!("pty-read-{id}"))
+                .spawn(move || read_loop(reader, fd, &wake, &resume_rx, &out_tx, &gate_r))?;
+            ReaderCtl { waker, resume }
+        };
+        #[cfg(windows)]
+        {
+            let (out_tx, gate_r) = (tx.clone(), gate.clone());
+            let mut reader = reader;
+            std::thread::Builder::new()
+                .name(format!("pty-read-{id}"))
+                .spawn(move || {
+                    let mut buf = vec![0u8; 64 * 1024];
+                    loop {
+                        let n = match reader.read(&mut buf) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => n,
+                        };
+                        gate_wait(&gate_r, n);
+                        if out_tx.send(Cmd::Output(buf[..n].to_vec())).is_err() {
+                            return;
+                        }
+                    }
+                    let _ = out_tx.send(Cmd::Eof);
+                })?;
+        }
+
+        let (input, input_rx) = mpsc::channel::<Vec<u8>>();
+        let (flushed_tx, flushed) = mpsc::channel();
+        let mut writer = writer;
+        std::thread::Builder::new()
+            .name(format!("pty-write-{id}"))
+            .spawn(move || {
+                for data in input_rx {
+                    if data.is_empty() {
+                        let _ = flushed_tx.send(());
+                        continue;
+                    }
+                    if writer
+                        .write_all(&data)
+                        .and_then(|()| writer.flush())
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })?;
+
+        let exit_tx = tx.clone();
+        match wait {
+            #[cfg(windows)]
+            Wait::Child(mut child) => {
+                std::thread::Builder::new()
+                    .name(format!("pty-wait-{id}"))
+                    .spawn(move || {
+                        let code = child.wait().ok().map(|s| s.exit_code());
+                        let _ = exit_tx.send(Cmd::Exited(code));
+                    })?;
+            }
+            #[cfg(unix)]
+            Wait::Pid(pid) => {
+                std::thread::Builder::new()
+                    .name(format!("pty-wait-{id}"))
+                    .spawn(move || {
+                        let cmd = if pty::wait_exit(pid as i32) {
+                            Cmd::Reap
+                        } else {
+                            Cmd::Exited(None)
+                        };
+                        let _ = exit_tx.send(cmd);
+                    })?;
+            }
+            Wait::None => {}
+        }
+        Ok(Io {
+            master: Some(master),
+            input,
+            flushed,
+            gate,
+            #[cfg(unix)]
+            reader: Some(ctl),
+        })
+    }
+
+    /// No PTY any more (a finished session moved by a handover).
+    #[cfg(unix)]
+    fn none() -> Io {
+        let (input, _) = mpsc::channel();
+        let (_, flushed) = mpsc::channel();
+        Io {
+            master: None,
+            input,
+            flushed,
+            gate: Arc::new((Mutex::new(0), Condvar::new())),
+            reader: None,
+        }
+    }
+}
+
+/// Waits until the owner parsed enough of what was read, then counts `n`.
+fn gate_wait(gate: &(Mutex<usize>, Condvar), n: usize) {
+    let (queued, cv) = gate;
+    let mut q = queued.lock().expect("gate");
+    while *q >= READ_GATE_BYTES {
+        q = cv.wait(q).expect("gate");
+    }
+    *q += n;
+}
+
+/// The Unix reader: waits for output or a stop request; a stop is
+/// acknowledged with `ReaderStopped` after every chunk read before it.
+#[cfg(unix)]
+fn read_loop(
+    mut reader: Box<dyn Read + Send>,
+    fd: std::os::fd::RawFd,
+    wake: &pty::WakeReader,
+    resume: &Receiver<bool>,
+    tx: &Sender<Cmd>,
+    gate: &(Mutex<usize>, Condvar),
+) {
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        match pty::wait_readable(fd, wake) {
+            Ok(pty::Ready::Woken) => {
+                if tx.send(Cmd::ReaderStopped).is_err() {
+                    return;
+                }
+                match resume.recv() {
+                    Ok(true) => continue,
+                    _ => return,
+                }
+            }
+            Ok(pty::Ready::Output) => {}
+            Err(_) => break,
+        }
+        let Some(n) = pty::read_chunk(&mut *reader, &mut buf) else {
+            break;
+        };
+        gate_wait(gate, n);
+        if tx.send(Cmd::Output(buf[..n].to_vec())).is_err() {
+            return;
+        }
+    }
+    let _ = tx.send(Cmd::Eof);
 }
 
 impl Session {
@@ -215,20 +484,27 @@ impl Session {
         // The daemon runs with umask 077; programs get the login's umask.
         #[cfg(unix)]
         cmd.umask(SESSION_UMASK.get().copied());
-        let mut child = pty
+        let child = pty
             .slave
             .spawn_command(cmd)
             .map_err(std::io::Error::other)?;
         drop(pty.slave);
         let pid = child.process_id();
-        let terminator = Terminator::new(pid);
-        let mut reader = pty
+        let reader = pty
             .master
             .try_clone_reader()
             .map_err(std::io::Error::other)?;
-        let mut writer = pty.master.take_writer().map_err(std::io::Error::other)?;
+        let writer = pty.master.take_writer().map_err(std::io::Error::other)?;
+        #[cfg(windows)]
+        let wait = Wait::Child(child);
+        #[cfg(unix)]
+        let wait = {
+            // Our own waiter reaps (spec 009 R4); the handle is not needed.
+            drop(child);
+            pid.map_or(Wait::None, Wait::Pid)
+        };
         let now = now_ms();
-        let meta = Arc::new(Mutex::new(SessionInfo {
+        let meta = SessionInfo {
             id: spec.id,
             name: spec.name.clone(),
             command: spec.command.clone(),
@@ -245,108 +521,125 @@ impl Session {
             parent: spec.helper.as_ref().map(|h| h.parent),
             outlive: spec.helper.as_ref().is_some_and(|h| h.outlive),
             project: start.as_deref().map(project_of).unwrap_or_default(),
-        }));
+            instance: None,
+        };
         let (tx, rx) = mpsc::channel();
-        let gate = Arc::new((Mutex::new(0usize), Condvar::new()));
-
-        let (out_tx, gate_r) = (tx.clone(), gate.clone());
-        std::thread::Builder::new()
-            .name(format!("pty-read-{}", spec.id))
-            .spawn(move || {
-                let mut buf = vec![0u8; 64 * 1024];
-                loop {
-                    let n = match reader.read(&mut buf) {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => n,
-                    };
-                    {
-                        let (queued, cv) = &*gate_r;
-                        let mut q = queued.lock().expect("gate");
-                        while *q >= READ_GATE_BYTES {
-                            q = cv.wait(q).expect("gate");
-                        }
-                        *q += n;
-                    }
-                    if out_tx.send(Cmd::Output(buf[..n].to_vec())).is_err() {
-                        return;
-                    }
-                }
-                let _ = out_tx.send(Cmd::Eof);
-            })?;
-
-        let (input_tx, input_rx) = mpsc::channel::<Vec<u8>>();
-        std::thread::Builder::new()
-            .name(format!("pty-write-{}", spec.id))
-            .spawn(move || {
-                for data in input_rx {
-                    if writer
-                        .write_all(&data)
-                        .and_then(|()| writer.flush())
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-            })?;
-
-        let exit_tx = tx.clone();
-        std::thread::Builder::new()
-            .name(format!("pty-wait-{}", spec.id))
-            .spawn(move || {
-                let code = child.wait().ok().map(|s| s.exit_code());
-                let _ = exit_tx.send(Cmd::Exited(code));
-            })?;
-
-        let owner_meta = meta.clone();
+        let io = Io::start(spec.id, Pty::Native(pty.master), reader, writer, wait, &tx)?;
         let tracker = Tracker::new(&spec.command);
-        let master = Some(pty.master);
-        std::thread::Builder::new()
-            .name(format!("session-{}", spec.id))
-            .spawn(move || match vt::new_terminal(spec.cols, spec.rows) {
-                Ok(term) => Owner {
-                    term,
-                    ring: Ring::new(RING_BYTES),
-                    subs: Vec::new(),
-                    input: input_tx,
-                    master,
-                    terminator,
-                    pid,
-                    meta: owner_meta,
-                    gate,
-                    eof: false,
-                    exit: None,
-                    exited_at: None,
-                    finalized: false,
-                    killing: None,
-                    active: None,
-                    resized_at: 0,
-                    scanner: Scanner::default(),
-                    events: Vec::new(),
-                    tracker,
-                    hub,
-                    flush_at: None,
-                    publish_due: None,
-                    last_publish: None,
-                    infer_due: None,
-                    fg_polled: None,
-                    fg_pgid: None,
-                    agent: agent::AgentIo::new(spec.helper),
-                    ended: spec.ended,
-                }
-                .run(rx),
-                Err(e) => log!("session {}: emulator: {e}", spec.id),
-            })?;
-
+        let (cols, rows, helper) = (spec.cols, spec.rows, spec.helper);
+        let session = launch((tx, rx), meta, io, pid, hub, spec.ended, move || {
+            Ok(Init {
+                term: vt::new_terminal(cols, rows)?,
+                ring: Ring::new(RING_BYTES),
+                scanner: Scanner::default(),
+                tracker,
+                agent: agent::AgentIo::new(helper),
+                resized_at: 0,
+                eof: false,
+                exit: None,
+                finalized: false,
+            })
+        })?;
         log!(
             "session {} started: {:?} pid {:?}",
             spec.id,
             spec.command,
             pid
         );
-        Ok(Session {
-            id: spec.id,
-            tx,
-            meta,
+        Ok(session)
+    }
+
+    /// Continues sessions handed over by the previous build (spec 009):
+    /// adopts each PTY master and program, restores the terminal from its
+    /// snapshot, and rewires helpers to their restored parents.
+    #[cfg(unix)]
+    pub fn restore_all(
+        sessions: Vec<(Handed, Saved)>,
+        hub: &Arc<Hub>,
+        ended: &tokio::sync::mpsc::UnboundedSender<u64>,
+    ) -> std::io::Result<Vec<Session>> {
+        let channels: Vec<(Sender<Cmd>, Receiver<Cmd>)> =
+            sessions.iter().map(|_| mpsc::channel()).collect();
+        let senders: std::collections::HashMap<u64, Sender<Cmd>> = sessions
+            .iter()
+            .zip(&channels)
+            .map(|((s, _), (tx, _))| (s.info.id, tx.clone()))
+            .collect();
+        let mut out = Vec::with_capacity(sessions.len());
+        for ((state, saved), chan) in sessions.into_iter().zip(channels) {
+            let reports = state
+                .helper()
+                .filter(|(_, reports)| *reports)
+                .and_then(|(parent, _)| senders.get(&parent).cloned());
+            out.push(Self::restore(
+                state,
+                saved,
+                reports,
+                chan,
+                hub.clone(),
+                ended.clone(),
+            )?);
+        }
+        Ok(out)
+    }
+
+    #[cfg(unix)]
+    fn restore(
+        state: Handed,
+        saved: Saved,
+        reports: Option<Sender<Cmd>>,
+        (tx, rx): (Sender<Cmd>, Receiver<Cmd>),
+        hub: Arc<Hub>,
+        ended: tokio::sync::mpsc::UnboundedSender<u64>,
+    ) -> std::io::Result<Session> {
+        use std::os::fd::FromRawFd;
+        let id = state.info.id;
+        let io = match state.master_fd {
+            Some(fd) => {
+                pty::set_cloexec(fd, true)?;
+                let reader = Box::new(pty::dup(fd)?);
+                let writer = Box::new(pty::dup(fd)?);
+                // SAFETY: the descriptor was inherited for this session alone.
+                let master = Pty::Adopted(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) });
+                let wait = match (state.exit, state.pid) {
+                    (None, Some(pid)) => Wait::Pid(pid),
+                    _ => Wait::None,
+                };
+                Io::start(id, master, reader, writer, wait, &tx)?
+            }
+            None => Io::none(),
+        };
+        let Handed {
+            mut info,
+            ring_start,
+            resized_at,
+            pid,
+            exit,
+            eof,
+            finalized,
+            scanner,
+            tracker,
+            agent,
+            ..
+        } = state;
+        info.attached = 0;
+        let (cols, rows) = (info.cols, info.rows);
+        launch((tx, rx), info, io, pid, hub, Some(ended), move || {
+            let mut term = vt::new_terminal(cols, rows)?;
+            term.vt_write(&saved.snapshot);
+            // Answers to queries replayed from the snapshot go nowhere.
+            for _ in term.events() {}
+            Ok(Init {
+                term,
+                ring: Ring::from_parts(RING_BYTES, ring_start, &saved.ring),
+                scanner,
+                tracker,
+                agent: agent::AgentIo::restore(agent, reports),
+                resized_at,
+                eof,
+                exit,
+                finalized,
+            })
         })
     }
 
@@ -363,10 +656,74 @@ impl Session {
         let _ = self.tx.send(cmd);
     }
 
+    /// Sends a command; `false` if the owner has ended.
+    pub fn try_send(&self, cmd: Cmd) -> bool {
+        self.tx.send(cmd).is_ok()
+    }
+
     /// The owner's channel, for a helper's reports.
     pub fn sender(&self) -> Sender<Cmd> {
         self.tx.clone()
     }
+}
+
+/// Starts the owner thread; `init` runs on it (the emulator is `!Send`).
+fn launch(
+    (tx, rx): (Sender<Cmd>, Receiver<Cmd>),
+    info: SessionInfo,
+    io: Io,
+    pid: Option<u32>,
+    hub: Arc<Hub>,
+    ended: Option<tokio::sync::mpsc::UnboundedSender<u64>>,
+    init: impl FnOnce() -> Result<Init, ghostty_vt::Error> + Send + 'static,
+) -> std::io::Result<Session> {
+    let id = info.id;
+    let meta = Arc::new(Mutex::new(info));
+    let owner_meta = meta.clone();
+    let terminator = Terminator::new(pid);
+    std::thread::Builder::new()
+        .name(format!("session-{id}"))
+        .spawn(move || match init() {
+            Ok(init) => Owner {
+                term: init.term,
+                ring: init.ring,
+                subs: Vec::new(),
+                input: io.input,
+                flushed: io.flushed,
+                master: io.master,
+                terminator,
+                pid,
+                meta: owner_meta,
+                gate: io.gate,
+                #[cfg(unix)]
+                reader: io.reader,
+                eof: init.eof,
+                exited_at: (init.exit.is_some() && !init.finalized).then(Instant::now),
+                exit: init.exit,
+                finalized: init.finalized,
+                killing: None,
+                active: None,
+                resized_at: init.resized_at,
+                flush_at: init
+                    .scanner
+                    .has_held()
+                    .then(|| Instant::now() + FLUSH_AFTER),
+                scanner: init.scanner,
+                events: Vec::new(),
+                tracker: init.tracker,
+                hub,
+                publish_due: None,
+                last_publish: None,
+                infer_due: None,
+                fg_polled: None,
+                fg_pgid: None,
+                agent: init.agent,
+                ended,
+            }
+            .run(rx),
+            Err(e) => log!("session {id}: emulator: {e}"),
+        })?;
+    Ok(Session { id, tx, meta })
 }
 
 struct Sub {
@@ -388,12 +745,17 @@ struct Owner {
     ring: Ring,
     subs: Vec<Sub>,
     input: Sender<Vec<u8>>,
+    /// Answers to input flush markers (a handover freeze, Unix).
+    #[cfg_attr(windows, allow(dead_code))]
+    flushed: Receiver<()>,
     /// `None` once a Windows hangup closed the pseudo console.
     master: Master,
     terminator: Terminator,
     pid: Option<u32>,
     meta: Arc<Mutex<SessionInfo>>,
     gate: Arc<(Mutex<usize>, Condvar)>,
+    #[cfg(unix)]
+    reader: Option<ReaderCtl>,
     eof: bool,
     exit: Option<Option<u32>>,
     exited_at: Option<Instant>,
@@ -451,6 +813,12 @@ impl Owner {
                 Some(at) => rx.recv_timeout(at.saturating_duration_since(Instant::now())),
             };
             match cmd {
+                #[cfg(unix)]
+                Ok(Cmd::Freeze(reply)) => {
+                    if !self.freeze(&rx, &reply) {
+                        break;
+                    }
+                }
                 Ok(cmd) => self.handle(cmd),
                 Err(RecvTimeoutError::Timeout) => self.tick(),
                 Err(RecvTimeoutError::Disconnected) => break,
@@ -524,7 +892,7 @@ impl Owner {
                     self.meta.lock().expect("meta").last_activity_ms = now_ms();
                     self.agent.draft.input(&data);
                 }
-                if self.exit.is_none() {
+                if self.exit.is_none() && !data.is_empty() {
                     let _ = self.input.send(data);
                 }
             }
@@ -584,7 +952,125 @@ impl Owner {
                 timeout,
             } => self.wait(reply, until, output, timeout),
             Cmd::Report { from, text } => self.take_report(from, text),
+            #[cfg(unix)]
+            Cmd::Reap => {
+                let code = self.pid.and_then(|pid| pty::reap(pid as i32)).flatten();
+                self.handle(Cmd::Exited(code));
+            }
+            // Only meaningful while frozen (`freeze`).
+            #[cfg(unix)]
+            Cmd::Freeze(_) | Cmd::Thaw | Cmd::Release | Cmd::ReaderStopped => {}
         }
+    }
+
+    /// Spec 009 freeze (research R4). Returns `false` when the owner ends
+    /// (a session being killed: it is ended now instead of moving).
+    #[cfg(unix)]
+    fn freeze(&mut self, rx: &Receiver<Cmd>, reply: &Sender<Result<Frozen, String>>) -> bool {
+        if self.killing.is_some() {
+            if !self.finalized {
+                if self.exit.is_none() {
+                    self.terminator.kill();
+                }
+                self.finalize();
+            }
+            let _ = reply.send(Ok(Frozen::Gone));
+            return false;
+        }
+        self.agent_freeze();
+        // Input already accepted reaches the program first.
+        while self.flushed.try_recv().is_ok() {}
+        if self.exit.is_none()
+            && self.input.send(Vec::new()).is_ok()
+            && self.flushed.recv_timeout(Duration::from_secs(1)).is_err()
+        {
+            log!(
+                "session {}: the program did not read its input in time",
+                self.id()
+            );
+        }
+        // Stop the reader; process everything it read before stopping.
+        let mut deferred = Vec::new();
+        let mut stopped = false;
+        if let Some(ctl) = &self.reader
+            && !self.eof
+        {
+            ctl.waker.wake();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                    Ok(Cmd::ReaderStopped) => {
+                        stopped = true;
+                        break;
+                    }
+                    Ok(Cmd::Eof) => {
+                        self.handle(Cmd::Eof);
+                        break;
+                    }
+                    Ok(cmd @ (Cmd::Output(_) | Cmd::Exited(_) | Cmd::Reap)) => self.handle(cmd),
+                    Ok(cmd) => deferred.push(cmd),
+                    Err(_) => {
+                        let _ =
+                            reply.send(Err(format!("session {}: reader did not stop", self.id())));
+                        return self.thaw(deferred, false);
+                    }
+                }
+            }
+        }
+        let snapshot = match vt::vt_snapshot(&self.term) {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = reply.send(Err(format!("session {}: snapshot: {e}", self.id())));
+                return self.thaw(deferred, stopped);
+            }
+        };
+        let info = self.meta.lock().expect("meta").clone();
+        let state = Handed {
+            info,
+            ring_start: self.ring.start(),
+            resized_at: self.resized_at,
+            master_fd: self
+                .master
+                .as_ref()
+                .filter(|_| !(self.finalized && self.eof))
+                .map(Pty::raw_fd),
+            pid: self.pid,
+            exit: self.exit,
+            eof: self.eof,
+            finalized: self.finalized,
+            scanner: self.scanner.clone(),
+            tracker: self.tracker.clone(),
+            agent: self.agent.bookkeeping(),
+        };
+        let saved = Saved {
+            ring: self.ring.bytes(),
+            snapshot,
+        };
+        let _ = reply.send(Ok(Frozen::Session(Box::new(state), saved)));
+        loop {
+            match rx.recv() {
+                Ok(Cmd::Thaw) => return self.thaw(deferred, stopped),
+                Ok(Cmd::Release) => {
+                    // Clients reconnect to the next build.
+                    self.subs.clear();
+                }
+                Ok(cmd) => deferred.push(cmd),
+                Err(_) => return false,
+            }
+        }
+    }
+
+    /// Continues after a failed handover: restart the reader, then handle
+    /// what arrived meanwhile.
+    #[cfg(unix)]
+    fn thaw(&mut self, deferred: Vec<Cmd>, stopped: bool) -> bool {
+        if stopped && let Some(ctl) = &self.reader {
+            let _ = ctl.resume.send(true);
+        }
+        for cmd in deferred {
+            self.handle(cmd);
+        }
+        true
     }
 
     fn tick(&mut self) {
@@ -696,7 +1182,7 @@ impl Owner {
     /// Which agent runs in the foreground (cached per process group).
     fn poll_foreground(&mut self) {
         self.fg_polled = Some(Instant::now());
-        let Some(pgid) = agent_status::fg::leader(self.master.as_deref(), self.pid) else {
+        let Some(pgid) = agent_status::fg::leader(self.master.as_ref(), self.pid) else {
             return;
         };
         if self.fg_pgid == Some(pgid) {
@@ -897,12 +1383,7 @@ impl Owner {
             return;
         }
         if let Some(master) = &self.master {
-            let _ = master.resize(PtySize {
-                rows,
-                cols,
-                pixel_width: 0,
-                pixel_height: 0,
-            });
+            let _ = master.resize(cols, rows);
         }
         self.resized_at = self.ring.end();
         if let Err(e) = self.term.resize(cols, rows, 8, 16) {

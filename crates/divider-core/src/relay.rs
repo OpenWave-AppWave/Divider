@@ -1,0 +1,573 @@
+//! Sessions of another running daemon, shown through this one (spec 009
+//! contracts/instances.md): Windows, where terminals cannot be handed
+//! over, and Unix daemons that cannot hand over (pre-009 builds, a
+//! refused handover, a newer build). One relay is a client connection to
+//! the other daemon; ids and channels are mapped both ways, credit stays
+//! end to end, nothing is buffered here.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use divider_proto::rpc::{
+    self, HelloParams, HelloResult, RemovedNotice, RpcError, SessionInfo, StatusEntry,
+    StatusSnapshot, capability, code, method,
+};
+use divider_proto::{Frame, Message, PROTOCOL_VERSION, Priority, SendQueue};
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::{mpsc, oneshot};
+
+use crate::status::hub::Hub;
+use crate::{Outbox, log};
+
+/// How often the other daemon's list is fetched again (seq, activity).
+const REFRESH_EVERY: Duration = Duration::from_secs(2);
+/// Status events within this time cause one list refresh.
+const REFRESH_DEBOUNCE: Duration = Duration::from_millis(100);
+const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Where a relayed attachment's frames go.
+struct Route {
+    out: Outbox,
+    channel: u32,
+    priority: Priority,
+}
+
+enum Pending {
+    /// A client's request: answer it on `out` with `id`, ids mapped.
+    Forward { out: Outbox, id: u64 },
+    /// The relay's own request.
+    Own(oneshot::Sender<Result<Value, RpcError>>),
+    /// A list refresh.
+    List,
+}
+
+#[derive(Default)]
+struct State {
+    /// Other daemon's id → ours, and back.
+    local_of: HashMap<u64, u64>,
+    foreign_of: HashMap<u64, u64>,
+    /// The other daemon's own sessions, mapped (by our id).
+    sessions: BTreeMap<u64, SessionInfo>,
+    /// Relay channel → the client attachment it feeds.
+    routes: HashMap<u32, Route>,
+}
+
+/// A connection to another daemon whose sessions this daemon shows.
+pub struct Relay {
+    pub instance: String,
+    out: mpsc::UnboundedSender<(Priority, Vec<u8>)>,
+    next_id: AtomicU64,
+    next_channel: AtomicU32,
+    pending: Mutex<HashMap<u64, Pending>>,
+    state: Mutex<State>,
+    hub: Arc<Hub>,
+    /// The daemon's session id counter: relayed sessions get ids from it.
+    ids: Arc<AtomicU64>,
+    dead: AtomicBool,
+    refresh_due: AtomicBool,
+    tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+}
+
+impl Relay {
+    /// Connects to the daemon at `endpoint` (instance `instance`) and
+    /// starts showing its sessions.
+    pub async fn connect(
+        instance: &str,
+        endpoint: &Path,
+        hub: Arc<Hub>,
+        ids: Arc<AtomicU64>,
+    ) -> std::io::Result<Arc<Relay>> {
+        let stream = crate::ipc::connect(endpoint).await?;
+        let (mut rd, mut wr) = tokio::io::split(stream);
+        let (out, mut queue_rx) = mpsc::unbounded_channel::<(Priority, Vec<u8>)>();
+        let relay = Arc::new(Relay {
+            instance: instance.to_owned(),
+            out,
+            next_id: AtomicU64::new(1),
+            next_channel: AtomicU32::new(1),
+            pending: Mutex::new(HashMap::new()),
+            state: Mutex::new(State::default()),
+            hub,
+            ids,
+            dead: AtomicBool::new(false),
+            refresh_due: AtomicBool::new(false),
+            tasks: Mutex::new(Vec::new()),
+        });
+        let writer = tokio::spawn(async move {
+            let mut queue = SendQueue::default();
+            let mut batch = Vec::new();
+            loop {
+                if queue.is_empty() {
+                    match queue_rx.recv().await {
+                        Some((p, f)) => queue.push(p, f),
+                        None => return,
+                    }
+                }
+                while let Ok((p, f)) = queue_rx.try_recv() {
+                    queue.push(p, f);
+                }
+                batch.clear();
+                while batch.len() < 256 * 1024
+                    && let Some(f) = queue.pop()
+                {
+                    batch.extend_from_slice(&f);
+                }
+                if wr.write_all(&batch).await.is_err() {
+                    return;
+                }
+            }
+        });
+        let weak = Arc::downgrade(&relay);
+        let reader = tokio::spawn(async move {
+            let mut buf = Vec::with_capacity(128 * 1024);
+            let mut chunk = vec![0u8; 64 * 1024];
+            'read: loop {
+                let n = match rd.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                };
+                buf.extend_from_slice(&chunk[..n]);
+                let mut used = 0;
+                while let Ok(Some((frame, len))) = Frame::decode(&buf[used..]) {
+                    used += len;
+                    let Some(relay) = weak.upgrade() else {
+                        break 'read;
+                    };
+                    relay.frame(frame);
+                }
+                if Frame::decode(&buf[used..]).is_err() {
+                    break;
+                }
+                buf.drain(..used);
+            }
+            if let Some(relay) = weak.upgrade() {
+                relay.gone();
+            }
+        });
+        relay.tasks.lock().expect("tasks").extend([writer, reader]);
+        relay.hello().await.inspect_err(|_| relay.stop())?;
+        relay.request(method::STATUS_SUBSCRIBE, json!({}), Pending::List);
+        relay.refresh();
+        let weak = Arc::downgrade(&relay);
+        let ticker = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(REFRESH_EVERY).await;
+                match weak.upgrade() {
+                    Some(r) if !r.is_dead() => r.refresh(),
+                    _ => return,
+                }
+            }
+        });
+        relay.tasks.lock().expect("tasks").push(ticker);
+        log!("showing the sessions of daemon {instance}");
+        Ok(relay)
+    }
+
+    /// `hello`, falling back to protocol 1 for a pre-009 daemon.
+    async fn hello(&self) -> std::io::Result<HelloResult> {
+        let mut protocol = PROTOCOL_VERSION;
+        loop {
+            let params = HelloParams {
+                protocol,
+                client_version: env!("CARGO_PKG_VERSION").into(),
+                capabilities: if protocol >= 2 {
+                    vec![capability::INSTANCES.into()]
+                } else {
+                    Vec::new()
+                },
+            };
+            let (tx, rx) = oneshot::channel();
+            self.request(method::HELLO, json!(params), Pending::Own(tx));
+            let answer = tokio::time::timeout(HELLO_TIMEOUT, rx)
+                .await
+                .map_err(|_| std::io::Error::other("no hello answer"))?
+                .map_err(|_| std::io::Error::other("connection closed during hello"))?;
+            match answer {
+                Ok(v) => {
+                    return serde_json::from_value(v).map_err(std::io::Error::other);
+                }
+                Err(e) if e.code == code::PROTOCOL_MISMATCH && protocol > 1 => protocol = 1,
+                Err(e) => return Err(std::io::Error::other(e.to_string())),
+            }
+        }
+    }
+
+    pub fn is_dead(&self) -> bool {
+        self.dead.load(Ordering::Acquire)
+    }
+
+    /// Stops the relay (handover commit, shutdown).
+    pub fn stop(&self) {
+        for t in self.tasks.lock().expect("tasks").drain(..) {
+            t.abort();
+        }
+        self.gone();
+    }
+
+    fn request(&self, name: &str, params: Value, pending: Pending) {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        self.pending.lock().expect("pending").insert(id, pending);
+        self.send_message(&Message::request(id, name, params));
+    }
+
+    fn send_message(&self, msg: &Message) {
+        if let Ok(frame) = rpc::control_frame(msg) {
+            let _ = self.out.send((Priority::Control, frame));
+        }
+    }
+
+    fn refresh(&self) {
+        self.request(method::SESSION_LIST, json!({}), Pending::List);
+    }
+
+    /// The other daemon's sessions, as this daemon lists them.
+    pub fn sessions(&self) -> Vec<SessionInfo> {
+        self.state
+            .lock()
+            .expect("relay")
+            .sessions
+            .values()
+            .cloned()
+            .collect()
+    }
+
+    /// The other daemon's id of the session this daemon calls `r` (id or
+    /// name), if it is one of this relay's.
+    pub fn find(&self, r: &str) -> Option<u64> {
+        let st = self.state.lock().expect("relay");
+        if let Ok(id) = r.parse::<u64>()
+            && st.sessions.contains_key(&id)
+        {
+            return st.foreign_of.get(&id).copied();
+        }
+        st.sessions
+            .values()
+            .find(|s| s.name == r)
+            .and_then(|s| st.foreign_of.get(&s.id).copied())
+    }
+
+    /// Forwards a client's request about session `foreign` (its params'
+    /// `session` is replaced); the answer goes back with ids mapped.
+    pub fn forward(&self, out: &Outbox, id: u64, name: &str, mut params: Value, foreign: u64) {
+        params["session"] = json!(foreign.to_string());
+        self.request(
+            name,
+            params,
+            Pending::Forward {
+                out: out.clone(),
+                id,
+            },
+        );
+    }
+
+    /// Forwards `session.attach`; returns the relay channel the client's
+    /// channel now maps to.
+    pub fn attach(
+        &self,
+        out: &Outbox,
+        id: u64,
+        mut params: Value,
+        foreign: u64,
+        channel: u32,
+        priority: Priority,
+    ) -> u32 {
+        let relay_channel = self.next_channel.fetch_add(1, Ordering::Relaxed);
+        self.state.lock().expect("relay").routes.insert(
+            relay_channel,
+            Route {
+                out: out.clone(),
+                channel,
+                priority,
+            },
+        );
+        params["channel"] = json!(relay_channel);
+        self.forward(out, id, method::SESSION_ATTACH, params, foreign);
+        relay_channel
+    }
+
+    /// Input or an ack of a relayed attachment.
+    pub fn frame_to(&self, frame: Frame) {
+        if let Ok(bytes) = frame.to_bytes() {
+            let priority = if matches!(frame, Frame::Input { .. }) {
+                Priority::Input
+            } else {
+                Priority::Control
+            };
+            let _ = self.out.send((priority, bytes));
+        }
+    }
+
+    /// A channel-scoped request (`session.resize`, `session.focus`,
+    /// `session.detach {channel}`) for relay channel `channel`; nobody
+    /// waits for the answer.
+    pub fn channel_request(&self, name: &str, mut params: Value, channel: u32) {
+        params["channel"] = json!(channel);
+        if name == method::SESSION_DETACH {
+            self.state.lock().expect("relay").routes.remove(&channel);
+        }
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        self.send_message(&Message::request(id, name, params));
+    }
+
+    fn frame(&self, frame: Frame) {
+        match frame {
+            Frame::Control(json) => match Message::decode(&json) {
+                Ok(Message::Response { id, result }) => self.response(id, result),
+                Ok(Message::Notification { method, params }) => self.notification(&method, params),
+                _ => {}
+            },
+            Frame::Output { channel, seq, data } => self.route(channel, |c| Frame::Output {
+                channel: c,
+                seq,
+                data,
+            }),
+            Frame::Snapshot {
+                channel,
+                seq,
+                last,
+                data,
+            } => self.route(channel, |c| Frame::Snapshot {
+                channel: c,
+                seq,
+                last,
+                data,
+            }),
+            _ => {}
+        }
+    }
+
+    fn route(&self, channel: u32, frame: impl FnOnce(u32) -> Frame) {
+        let st = self.state.lock().expect("relay");
+        if let Some(r) = st.routes.get(&channel)
+            && let Ok(bytes) = frame(r.channel).to_bytes()
+        {
+            let _ = r.out.send((r.priority, bytes));
+        }
+    }
+
+    fn response(&self, id: u64, result: Result<Value, RpcError>) {
+        let Some(pending) = self.pending.lock().expect("pending").remove(&id) else {
+            return;
+        };
+        match pending {
+            Pending::Own(tx) => {
+                let _ = tx.send(result);
+            }
+            Pending::List => {
+                if let Ok(list) = result.and_then(rpc::params::<Vec<SessionInfo>>) {
+                    self.listed(list);
+                }
+            }
+            Pending::Forward { out, id } => {
+                let result = result.map(|mut v| {
+                    self.localize(&mut v);
+                    v
+                });
+                if let Ok(frame) = rpc::control_frame(&Message::Response { id, result }) {
+                    let _ = out.send((Priority::Control, frame));
+                }
+            }
+        }
+    }
+
+    fn notification(&self, name: &str, params: Value) {
+        match name {
+            method::STATUS_SNAPSHOT => {
+                if let Ok(s) = serde_json::from_value::<StatusSnapshot>(params) {
+                    for e in s.sessions {
+                        self.status(e);
+                    }
+                }
+                self.schedule_refresh();
+            }
+            method::STATUS_CHANGED => {
+                if let Ok(e) = serde_json::from_value::<StatusEntry>(params) {
+                    self.status(e);
+                }
+                self.schedule_refresh();
+            }
+            method::STATUS_REMOVED => {
+                if let Ok(r) = serde_json::from_value::<RemovedNotice>(params) {
+                    let mut st = self.state.lock().expect("relay");
+                    if let Some(local) = st.local_of.get(&r.session).copied()
+                        && st.sessions.remove(&local).is_some()
+                    {
+                        self.hub.remove(local);
+                    }
+                }
+            }
+            method::SESSION_RESIZED | method::SESSION_EXITED | method::SESSION_DETACHED => {
+                let channel = params["channel"].as_u64().unwrap_or(0) as u32;
+                let mut st = self.state.lock().expect("relay");
+                let route = if name == method::SESSION_DETACHED {
+                    st.routes.remove(&channel)
+                } else {
+                    st.routes.get(&channel).map(|r| Route {
+                        out: r.out.clone(),
+                        channel: r.channel,
+                        priority: r.priority,
+                    })
+                };
+                if let Some(r) = route {
+                    let mut params = params;
+                    params["channel"] = json!(r.channel);
+                    if let Ok(frame) = rpc::control_frame(&Message::Notification {
+                        method: name.to_owned(),
+                        params,
+                    }) {
+                        let _ = r.out.send((r.priority, frame));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// A status change of the other daemon's session `e.session`.
+    fn status(&self, e: StatusEntry) {
+        let mut st = self.state.lock().expect("relay");
+        let Some(local) = st.local_of.get(&e.session).copied() else {
+            return;
+        };
+        if let Some(info) = st.sessions.get_mut(&local) {
+            info.status = e.status.clone();
+            self.hub.publish(local, &e.status);
+        }
+    }
+
+    fn schedule_refresh(&self) {
+        if self.refresh_due.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        // Queued after the debounce; the flag clears when a list arrives.
+        let out = self.out.clone();
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        self.pending
+            .lock()
+            .expect("pending")
+            .insert(id, Pending::List);
+        let frame = rpc::control_frame(&Message::request(id, method::SESSION_LIST, json!({})));
+        tokio::spawn(async move {
+            tokio::time::sleep(REFRESH_DEBOUNCE).await;
+            if let Ok(f) = frame {
+                let _ = out.send((Priority::Control, f));
+            }
+        });
+    }
+
+    /// A fresh list of the other daemon's sessions.
+    fn listed(&self, list: Vec<SessionInfo>) {
+        self.refresh_due.store(false, Ordering::Release);
+        let mut st = self.state.lock().expect("relay");
+        // Only its own sessions: those it relays itself are skipped.
+        let own: Vec<SessionInfo> = list.into_iter().filter(|s| s.instance.is_none()).collect();
+        let present: HashSet<u64> = own.iter().map(|s| s.id).collect();
+        let gone: Vec<u64> = st
+            .sessions
+            .keys()
+            .copied()
+            .filter(|local| {
+                !st.foreign_of
+                    .get(local)
+                    .is_some_and(|f| present.contains(f))
+            })
+            .collect();
+        for local in gone {
+            st.sessions.remove(&local);
+            self.hub.remove(local);
+        }
+        for mut info in own {
+            let fresh = !st.local_of.contains_key(&info.id);
+            let local = self.local_id(&mut st, info.id);
+            info.id = local;
+            info.parent = info.parent.map(|p| self.local_id(&mut st, p));
+            info.instance = Some(self.instance.clone());
+            if fresh || !st.sessions.contains_key(&local) {
+                self.hub.add(local);
+                self.hub.publish(local, &info.status);
+            }
+            st.sessions.insert(local, info);
+        }
+    }
+
+    fn local_id(&self, st: &mut State, foreign: u64) -> u64 {
+        if let Some(&l) = st.local_of.get(&foreign) {
+            return l;
+        }
+        let l = self.ids.fetch_add(1, Ordering::Relaxed);
+        st.local_of.insert(foreign, l);
+        st.foreign_of.insert(l, foreign);
+        l
+    }
+
+    /// Maps the other daemon's session ids in a result to ours.
+    fn localize(&self, v: &mut Value) {
+        let mut st = self.state.lock().expect("relay");
+        let info = |st: &mut State, v: &mut Value| {
+            if let Some(id) = v["id"].as_u64() {
+                v["id"] = json!(self.local_id(st, id));
+            }
+            if let Some(p) = v["parent"].as_u64() {
+                v["parent"] = json!(self.local_id(st, p));
+            }
+            v["instance"] = json!(self.instance);
+        };
+        match &v["session"] {
+            Value::Number(n) => {
+                if let Some(id) = n.as_u64() {
+                    v["session"] = json!(self.local_id(&mut st, id));
+                }
+            }
+            Value::Object(_) => info(&mut st, &mut v["session"]),
+            _ => {
+                if v.get("command").is_some() && v.get("id").is_some() {
+                    info(&mut st, v);
+                }
+            }
+        }
+    }
+
+    /// The connection ended: its sessions disappear, attachments detach.
+    fn gone(&self) {
+        if self.dead.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let mut st = self.state.lock().expect("relay");
+        for local in std::mem::take(&mut st.sessions).into_keys() {
+            self.hub.remove(local);
+        }
+        for (_, r) in st.routes.drain() {
+            let msg = Message::notification(
+                method::SESSION_DETACHED,
+                rpc::DetachedNotice { channel: r.channel },
+            );
+            if let Ok(frame) = rpc::control_frame(&msg) {
+                let _ = r.out.send((r.priority, frame));
+            }
+        }
+        for (_, p) in self.pending.lock().expect("pending").drain() {
+            if let Pending::Forward { out, id } = p {
+                let result = Err(RpcError::new(
+                    code::NO_SUCH_SESSION,
+                    format!("daemon {} stopped", self.instance),
+                ));
+                if let Ok(frame) = rpc::control_frame(&Message::Response { id, result }) {
+                    let _ = out.send((Priority::Control, frame));
+                }
+            }
+        }
+        log!("daemon {} is no longer shown", self.instance);
+    }
+}
+
+impl Drop for Relay {
+    fn drop(&mut self) {
+        for t in self.tasks.lock().expect("tasks").drain(..) {
+            t.abort();
+        }
+    }
+}

@@ -155,6 +155,26 @@ Research: `docs/research-vault.md`. Twarde ograniczenie przyjęte do wiadomości
 
 Zmienia zasadę spec'u 002 „nic z poświadczeń na dysku klienta”: zaszyfrowany vault na komputerze właściciela jest świadomym wyjątkiem.
 
+## Odpowiedzi właściciela (runda 11 — zrzuty, limity, issue, historia, aktualizacje)
+
+Research: `docs/research-extras.md`.
+
+| # | Temat | Decyzja |
+|---|---|---|
+| 1 | Zrzuty: klawisze | Ctrl+V / Alt+V z obrazkiem w schowku przechwytywane (tekst bez zmian), wyłączalne; plus Ctrl+Shift+V, prawy klik, przeciągnięcie pliku. Plik trafia na host (`~/.divider/paste/`, poza repo), agent dostaje ścieżkę. TUI: `divider paste` uruchamiane na PC |
+| 2 | Zrzuty: retencja | 24 h oraz 1 h po końcu sesji, max 512 MB na host |
+| 3 | Limity: koszt | **Zawsze pokazuj też dolary** (przy subskrypcji oznaczone jako szacunek wg cennika API) |
+| 4 | Limity: linia statusu Claude | Divider wpina się przed linią statusu właściciela i ją zachowuje (wyłączalne); nigdy nieoficjalny endpoint Anthropic |
+| 5 | Limity: alerty | **Bez alertów**, tylko licznik |
+| 6 | Zadanie z issue: tracker | Jira, potem GitHub (`gh`), Linear później |
+| 7 | Zadanie z issue: odpisywanie | **Automatycznie** (komentarz / przejście statusu po skończeniu pracy agenta) |
+| 8 | Historia | Tekst sesji Dividera (30 dni / 2 GB, „nie zapisuj” per sesja) + transkrypty Claude/Codex/omp; indeks tylko na hoście |
+| 9 | Aktualizacje: źródło | **Na razie z folderu / ręcznie**; format feedu od razu docelowy (manifest podpisany ed25519), serwer HTTPS później |
+| 10 | Aktualizacje: instalacja | Pobieranie w tle, pytanie o restart, bez wymuszania; kanały stable + preview |
+| 11 | Podpis kodu | Na razie tylko nasz podpis ed25519; certyfikat Windows/Apple przy udostępnieniu innym |
+
+Kolejność spec'ów po 011: **012** wklejanie zrzutów → **013** automatyczne aktualizacje → **014** licznik limitów → **015** pliki (API, eksplorator, Ctrl+P, transfery) → **016** edytor z LSP → **017** zmiany agentów (diffy, checkpointy tur) → **018** porty → **019** wyszukiwanie w historii → **020** zadanie z issue + worktree na zadanie (ADR-008). Ta numeracja zastępuje podział z rundy 9 dla spec'ów od 012 w górę.
+
 ---
 
 ## ADR-001 — Serwer jest właścicielem workspace'u
@@ -263,6 +283,12 @@ Kierunek z rundy 8 zbudowany w desktopie: nocny granat jako cienki tint na Acryl
 
 ## ADR-019 — Natywny host Windows (spec 007)
 `dividerd` i `divider proxy` działają natywnie na Windows 11 (x64, arm64) z tym samym protokołem, instancją per wersja i blokadą (`File::try_lock`). Każda różnica platform ma jedno miejsce w `divider-core`: `ipc` (endpoint: na Windows named pipe `\\.\pipe\divider-<SID>-<instancja>[-admin]` z jawnym SDDL — tylko użytkownik i SYSTEM, `first_pipe_instance`, odrzucanie zdalnych klientów; klient sprawdza, że serwer potoku to ten sam użytkownik i ten sam poziom uprawnień), `daemon` (odpięcie: double fork na Unix; na Windows ponowne uruchomienie z `CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB`, bez dziedziczenia uchwytów stdio), `session::terminator` (drzewo procesów: `killpg` albo job object z kill-on-close), `status::fg` i `conpty`. Dołączamy ConPTY **1.25.261109001** (`conpty.dll` + `OpenConsole.exe`, MIT), sprawdzane SHA-256 obok binarki — brak lub uszkodzenie = odmowa startu sesji zamiast cichego powrotu do `conhost.exe`; pliki nie są w gicie (`scripts/conpty.sh` pobiera przypiętą paczkę). Daemon z uprawnieniami administratora to osobna instancja (własny potok z etykietą High integrity, katalog run, log); niepodniesiony klient go nie widzi, podniesiony widzi host „This computer (administrator)”. `local` na Windows instaluje paczkę (binarka + ConPTY) natywnie w `%USERPROFILE%\.divider\bin\<wersja>-<sha16>\` i uruchamia jej `proxy --stdio`. Host SSH z Windows: klient próbuje `sh -s`, a gdy zdalna powłoka nie umie go uruchomić (cmd/PowerShell, albo Git Bash zgłasza MINGW), ten sam protokół idzie przez `powershell … -EncodedCommand` (działa z cmd i PowerShell jako domyślną powłoką Win32-OpenSSH); paczka leci jednym SEND z polem `files`. Jednorazowy panel PowerShell w desktopie i cały lokalny stos pty usunięte. Hooki Claude Code na Windows: argv (`claude.exe`), eksportowana funkcja basha (Git Bash) i sesyjna funkcja PowerShell. Protokół: addytywne `HelloResult.elevated`, wersja 1. Szczegóły i decyzje podjęte pod nieobecność właściciela: `specs/007-windows-host/research.md`.
+
+## ADR-020 — Protokół v2 i przekazanie sesji między wersjami daemona (spec 009)
+- **Protokół v2** (`PROTOCOL_VERSION = 2`, `MIN_PROTOCOL = 1`): `hello` wymienia `capabilities` (używane tylko wspólne; nieznane ignorowane) i zwraca `lineage`. Daemon obsługuje klientów protokołu 1 bez zmian (nigdy nie wysyła im ramek ≥ 8); nowy klient wobec daemona v1 powtarza `hello` z protokołem 1. Nowa funkcja = nowa nazwa capability; podbicie wersji tylko, gdy capability nie wystarcza.
+- **Strumienie bajtów** (capability `streams`): ramki 8 StreamOpen / 9 StreamData (≤ 64 KiB) / 10 StreamCredit / 11 StreamClose (END, CANCEL, ERROR, REFUSED), okno kredytu na strumień 256 KiB–1 MiB, nowy najniższy priorytet `Bulk` pod wyjściem terminali w tle, anulowanie z obu stron, zerwane połączenie anuluje wszystko. Spec 009 nie dodaje produkcyjnych rodzajów strumieni (pierwszy: `paste.put` w 012 — podzbiór uploadu z 015; potem 015 pliki, 018 porty).
+- **Przekazanie (Linux/macOS)**: zamiast `SCM_RIGHTS` z ADR-003 stary proces daemona robi `execve` nowej, zainstalowanej wersji (`daemon --resume <fd>`). Programy pozostają jego dziećmi (kody wyjścia, `waitpid`, grupy procesów bez zmian); mastery PTY, gniazda i blokady przechodzą przez dziedziczenie, stan sesji (snapshot emulatora, bufor ring, statusy, drzewo pomocników) przez anonimowy plik w pamięci (`memfd`/`shm_open`). Przed `exec` nowa wersja sprawdza stan w procesie potomnym (`--check-handover`); błąd do tej chwili = stary daemon działa dalej. Wyzwala proxy nowej wersji pod blokadą `run/start.lock`, gdy jego daemon nie działa, a działający nie jest nowszy (semver; równe wersje dozwolone). Nowy daemon obsługuje też stare endpointy i trzyma ich blokady, więc stare CLI/hooki w sesjach i stare klienty trafiają do niego; klienci rozpoznają te same sesje po `lineage`. Czekające `send`/`wait` dostają kod `HANDOVER` i biblioteka klienta ponawia je po połączeniu.
+- **Windows i daemony bez przekazania** (pre-009, odmowa, nowszy): daemon pokazuje sesje innych działających daemonów tego samego użytkownika i poziomu uprawnień przez własny protokół (relay; `SessionInfo.instance`, własne id, przekazywanie attach/wejścia/ack/statusów i RPC); nowe sesje zawsze lokalnie. Szczegóły: `specs/009-protocol-v2-handover/`.
 
 ---
 

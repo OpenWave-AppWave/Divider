@@ -43,4 +43,5 @@ divider-core = { path = "../divider-core", features = ["testkit"] }
 insta = "1"
 
 [target.'cfg(unix)'.dev-dependencies]
+libc = "0.2"
 portable-pty = "0.9"
