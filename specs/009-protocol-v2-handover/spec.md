@@ -118,7 +118,7 @@ stream midway; both sides stop and the connection keeps working.
 2. **Given** a receiver that stops reading, **When** the sender has used the receiver's window, **Then** the sender sends nothing more on that stream until the receiver grants credit, and other streams and terminals are unaffected.
 3. **Given** a stream in progress, **When** either side cancels it, **Then** both sides stop within one round trip and release its resources; the connection and other streams continue.
 4. **Given** a client disconnect, **When** it happens, **Then** every stream of that connection is cancelled on the daemon.
-5. **Given** a malformed stream frame (oversized chunk, data beyond the granted window, unknown stream), **When** it arrives, **Then** that stream is closed with an error and the daemon stays up.
+5. **Given** a malformed stream frame (oversized chunk, data beyond the granted window), **When** it arrives, **Then** that stream is closed with an error and the daemon stays up; frames for an unknown or closed stream are ignored.
 
 ---
 
@@ -185,7 +185,7 @@ capability is not used. Connect with the previous protocol version: all existing
 - **FR-016**: Stream data MUST travel in chunks of at most 64 KiB; each receiver MUST grant a window of 256 KiB to 1 MiB and the sender MUST NOT exceed granted credit.
 - **FR-017**: Stream data MUST be sent at a priority below background terminal output; terminal input, control messages and terminal output always go first.
 - **FR-018**: Each direction of a stream MUST end with a close carrying success or an error; either side MUST be able to cancel the whole stream; a lost connection MUST cancel all its streams.
-- **FR-019**: Protocol violations on a stream (oversized chunk, data beyond credit, frames for an unknown stream) MUST close that stream with an error without affecting others.
+- **FR-019**: Protocol violations on a stream (oversized chunk, data beyond credit, data after the sender ended) MUST close that stream with an error without affecting others; frames for a stream that is unknown or already closed MUST be ignored (a cancel may overtake data already sent).
 
 **Negotiation and compatibility**
 
