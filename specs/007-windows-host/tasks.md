@@ -1,5 +1,8 @@
 # Tasks: Native Windows Host
 
+**Status (2026-12-01)**: T001–T029 implemented; T030–T032 (verification, artifacts, decisions)
+per the final report. Checkboxes are left as the plan.
+
 **Input**: `specs/007-windows-host/` — plan.md, spec.md, research.md, data-model.md, contracts/,
 quickstart.md. **Tests**: required (constitution V: protocol, PTY lifecycle, bootstrap, security
 boundary, parsers). Windows-only code: compile + clippy via `scripts/xwin.sh`; behaviour per

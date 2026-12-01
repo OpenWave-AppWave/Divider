@@ -13,7 +13,6 @@
 //!   the selection and the focus; [`Terminal`] is the element that paints it on one canvas
 //!   (merged background quads, one shaped line per row, a row cache keyed by row id,
 //!   revision and selection) and routes keys, the pointer and the input method to it.
-//!   [`LocalPty`] is the byte source for a local shell (ConPTY on Windows).
 //!
 //! Divider changes against gpui-cn: GPUI-free channels (`smol`), the gpui-cn theme replaced
 //! by the Obserwatorium look (`crate::ui::theme`), PuTTY-style mouse clipboard
@@ -58,28 +57,18 @@ mod images;
 mod ime;
 #[cfg(feature = "gui")]
 mod keys;
-#[cfg(all(feature = "gui", unix))]
-mod process;
-#[cfg(all(feature = "gui", windows))]
-mod process_windows;
-#[cfg(feature = "gui")]
-mod pty;
-#[cfg(feature = "gui")]
-mod pty_io;
-#[cfg(feature = "gui")]
-mod shell;
 #[cfg(feature = "gui")]
 mod state;
 
 pub use engine::{
-    ByteHandle, ByteSink, ByteSource, Engine, ExitStatus, ForegroundProcess, InputRejected,
-    TerminalSnapshot, TerminalStatus,
+    ByteHandle, ByteSink, ByteSource, Engine, ExitStatus, InputRejected, TerminalSnapshot,
+    TerminalStatus,
 };
 pub use frame::{
     ImageLayer, ImagePlacement, RowId, TerminalColors, TerminalFrame, TerminalImage, Viewport,
 };
 pub use input::TerminalInput;
-pub use options::{EngineOptions, LocalTerminalOptions, ShellIntegration, WorkingDirectory};
+pub use options::EngineOptions;
 pub use source::{FixtureSource, FrameHandle, FrameSink, FrameSource, StartOptions};
 pub use stream::{StreamEvent, StreamPeer, StreamSource};
 pub use theme::ThemeError;
@@ -90,8 +79,6 @@ pub use appearance::TerminalAppearance;
 pub use element::{KEY_CONTEXT, Terminal};
 #[cfg(feature = "gui")]
 pub use geometry::Geometry;
-#[cfg(feature = "gui")]
-pub use pty::LocalPty;
 #[cfg(feature = "gui")]
 pub use state::{TerminalConfig, TerminalEvent, TerminalState};
 

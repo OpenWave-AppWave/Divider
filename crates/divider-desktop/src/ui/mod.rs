@@ -17,7 +17,6 @@ use gpui_kit::*;
 use crate::cli::Options;
 use crate::glass::Glass;
 use crate::settings::Settings;
-use crate::ui::pane::TerminalPane;
 use crate::ui::theme::Look;
 use crate::ui::workspace::{Kind, Workspace};
 
@@ -82,15 +81,9 @@ pub fn run(options: Options) {
                     let mut workspace = Workspace::new(kind, opaque, level, window, cx);
                     if kind == Kind::Live {
                         if replays.is_empty() && remote.is_none() {
-                            // This computer: its daemon's sessions outlive the app (spec 006);
-                            // on Windows the PowerShell pane until spec 007.
-                            if cfg!(windows) {
-                                let pane = cx.new(|cx| TerminalPane::local(window, cx));
-                                workspace.add_pane(pane, window, cx);
-                            } else {
-                                workspace.reopen("local", true, window, cx);
-                            }
-                        } else if !cfg!(windows) {
+                            // This computer: its daemon's sessions outlive the app (spec 006).
+                            workspace.reopen("local", true, window, cx);
+                        } else {
                             workspace.watch_local(cx);
                         }
                         if let Some(host) = &remote {

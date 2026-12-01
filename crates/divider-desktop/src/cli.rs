@@ -9,7 +9,7 @@ pub struct Options {
     pub opaque: bool,
     /// The demo workspace (spec 008): canned sessions, no host connection.
     pub demo: bool,
-    /// Replay panes to open instead of the local shell.
+    /// Replay panes to open instead of reopening this computer's sessions.
     pub replays: Vec<PathBuf>,
     /// SSH host (config name or `user@host`) of a remote pane opened at start; in `--bench`
     /// it enables the SC-003 echo-latency scenario.

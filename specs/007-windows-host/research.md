@@ -243,3 +243,30 @@ was run on Windows; Windows behaviour marked **[inference]** is checked by the o
 1. ConPTY binaries are not committed to git (R9); `scripts/conpty.sh` reproduces them from the
    pinned NuGet hash. Artifacts carry them next to every Windows `divider.exe`
    (`artifacts/002/`, `divider-hosts/windows-*/`) and next to `divider-desktop.exe`.
+2. `Client::connect_with` takes a connect closure (any `AsyncRead + AsyncWrite` stream) rather
+   than the boxed `Dial` type of the first contract draft: call sites stay one line and the
+   client crate still holds no endpoint code (contracts/client-api.md updated).
+3. `divider-core` gains `sha2` (ConPTY verification; already in the graph through the client) and
+   `windows-sys` for Windows only; tokio's `io-std` feature for the Windows proxy.
+4. The Windows SSH fallback is remembered per `Client` only (R6); a new CLI process pays one
+   failed `sh -s` round trip (~1 SSH handshake) before the PowerShell bootstrap.
+5. The PowerShell script uses aliases and short names so that the whole remote command is 7104
+   characters (cmd's limit is 8191; a test keeps it ≤ 8000). Error text from the script is one
+   UTF-8 line.
+6. `ConnectReport.platform` names the bundle actually sent (an arm64 host given the x64 bundle
+   reports `windows-x86_64`).
+7. An elevated client labels the local host "This computer (administrator)"; an unelevated one
+   never learns that an elevated daemon exists (also not via `other_daemons`).
+8. PowerShell sessions with hooks run `-NoLogo -NoExit -Command <function>`, which hides the
+   PowerShell banner; `--no-hooks` (or `[status] claude_hooks = false`) leaves argv untouched.
+9. On Windows the sessions' `run\<instance>\bin` holds hard links (copies across volumes) to the
+   daemon's binary; an existing file is kept, because a running `divider.exe` cannot be replaced
+   and the directory is per instance (same binary by construction).
+10. A job that forbids breakaway gets a retry without the flag and a log line; no WMI launcher
+    (R4).
+11. `divider keys <s> ctrl+break` is new (Windows only; refused on Unix hosts with
+    `INVALID_PARAMS`).
+12. The core's session tests spawn `sh` and are compiled on Unix only; the Windows session path is
+    lint-checked by `scripts/xwin.sh clippy` and verified by the owner (quickstart §3).
+13. Desktop: if reopening "This computer" fails at start the window shows the notification and
+    the empty state (there is no local pane to fall back to any more).

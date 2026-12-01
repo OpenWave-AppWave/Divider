@@ -16,9 +16,7 @@ use crate::glass::Surface;
 use crate::remote::{RemoteSource, RemoteStatus, SessionLink, Tone};
 use crate::replay::{Recording, ReplaySource};
 use crate::roster::{Group, Row, RowKey};
-use crate::terminal::{
-    Engine, LocalTerminalOptions, Terminal, TerminalConfig, TerminalEvent, TerminalState,
-};
+use crate::terminal::{Engine, Terminal, TerminalConfig, TerminalEvent, TerminalState};
 use crate::ui::marks::status_mark;
 use crate::ui::sidebar::now_ms;
 use crate::ui::theme::{GAP, Look, RADIUS_MD, TEXT_BODY, TEXT_SMALL};
@@ -27,7 +25,6 @@ use crate::workloads::engine_options;
 /// Where a pane's bytes come from (data-model.md `Pane.source kind`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SourceKind {
-    Local,
     Replay(String),
     Remote(String),
     /// A canned demo screen for this row (`--demo`).
@@ -56,15 +53,6 @@ fn config(cx: &App) -> TerminalConfig {
 }
 
 impl TerminalPane {
-    /// A pane with a local shell (pwsh, else Windows PowerShell), not a daemon session: it ends
-    /// with the window (Windows until spec 007; the fallback shell elsewhere).
-    pub fn local(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let options = LocalTerminalOptions::default().with_engine(engine_options());
-        let config = config(cx);
-        let terminal = cx.new(|cx| TerminalState::local(options, config, window, cx));
-        Self::with_terminal(terminal, SourceKind::Local, window, cx)
-    }
-
     /// A pane replaying `recording`, optionally at a fixed grid and looping.
     pub fn replay(
         label: &str,
@@ -203,7 +191,7 @@ impl TerminalPane {
                 id,
             }),
             SourceKind::Demo(key) => Some(key.clone()),
-            SourceKind::Local | SourceKind::Replay(_) => None,
+            SourceKind::Replay(_) => None,
         }
     }
 
@@ -239,16 +227,6 @@ impl TerminalPane {
         }
         let title = self.terminal.read(cx).title();
         match &self.kind {
-            // Always say it: this pane does not survive the window (spec 006 FR-007).
-            SourceKind::Local if title.is_empty() => {
-                let shell = if cfg!(windows) {
-                    "PowerShell"
-                } else {
-                    "Local shell"
-                };
-                format!("{shell} · not persistent").into()
-            }
-            SourceKind::Local => format!("{title} · not persistent").into(),
             _ if !title.is_empty() => title.clone(),
             SourceKind::Replay(name) => format!("Replay · {name}").into(),
             SourceKind::Remote(host) => crate::remote::host_label(host).into(),
@@ -272,7 +250,7 @@ impl TerminalPane {
         let host = match &self.kind {
             SourceKind::Remote(host) => crate::remote::host_label(host),
             SourceKind::Replay(_) => "replay".into(),
-            _ => "This computer".into(),
+            SourceKind::Demo(_) => crate::remote::host_label("local"),
         };
         (self.label(cx), host.into())
     }

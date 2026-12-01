@@ -17,7 +17,7 @@ use gpui_kit::component::{IconName, Sizable as _, TitleBar, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use divider_client::{HostAddress, Prompter};
+use divider_client::Prompter;
 
 use crate::glass::{Glass, Surface};
 use crate::palette::Mode;
@@ -281,7 +281,7 @@ impl Workspace {
         ));
     }
 
-    /// Starts watching this computer (macOS/Linux, where it is a daemon host).
+    /// Starts watching this computer's daemon host.
     pub fn watch_local(&mut self, cx: &mut Context<Self>) {
         self.watch("local", cx);
     }
@@ -342,23 +342,21 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Rows for panes that are not daemon sessions (local shell, replay).
+    /// Rows for panes that are not daemon sessions (replays).
     fn refresh_pane_rows(&mut self, cx: &mut Context<Self>) {
         let rows: Vec<Row> = self
             .panes
             .iter()
             .filter_map(|pane| {
                 let p = pane.read(cx);
-                let note = match p.kind() {
-                    SourceKind::Local => "not persistent",
-                    SourceKind::Replay(_) => "replay",
-                    SourceKind::Remote(_) | SourceKind::Demo(_) => return None,
-                };
+                if !matches!(p.kind(), SourceKind::Replay(_)) {
+                    return None;
+                }
                 let opened = self.opened.get(&pane.entity_id()).copied().unwrap_or(0);
                 Some(Row::for_pane(
                     pane.entity_id().as_u64(),
                     &p.label(cx),
-                    note,
+                    "replay",
                     opened,
                 ))
             })
@@ -449,8 +447,7 @@ impl Workspace {
     }
 
     /// Opens a pane for every session on `host` that no client is attached to (spec 006 US3:
-    /// sessions outlive the app). At start (`at_start`) a host without one gets a new session,
-    /// and a failing host leaves a non-persistent local shell instead of an empty window.
+    /// sessions outlive the app). At start (`at_start`) a host without one gets a new session.
     pub fn reopen(
         &mut self,
         host: &str,
@@ -484,10 +481,6 @@ impl Workspace {
                 ),
                 Err(error) => {
                     window.push_notification(format!("{}: {error}", host_label(&host)), cx);
-                    if at_start {
-                        let pane = cx.new(|cx| TerminalPane::local(window, cx));
-                        ws.add_pane(pane, window, cx);
-                    }
                 }
             });
         })
@@ -622,7 +615,6 @@ impl Workspace {
                 let source = RemoteSource::new(host.clone(), self.prompter(), status);
                 cx.new(|cx| TerminalPane::remote(&host, source, statuses, window, cx))
             }
-            _ if cfg!(windows) => cx.new(|cx| TerminalPane::local(window, cx)),
             _ => {
                 let (status, statuses) = smol::channel::unbounded();
                 let source = RemoteSource::new("local", self.prompter(), status);
@@ -692,15 +684,9 @@ impl Workspace {
         self.sync(cx);
     }
 
-    /// "+": a session on this computer's daemon (macOS/Linux); on Windows, until spec 007,
-    /// the non-persistent PowerShell pane.
+    /// "+": a session on this computer's daemon.
     fn new_shell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if cfg!(windows) {
-            let pane = cx.new(|cx| TerminalPane::local(window, cx));
-            self.add_pane(pane, window, cx);
-        } else {
-            self.add_remote("local", window, cx);
-        }
+        self.add_remote("local", window, cx);
     }
 
     fn open_replay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -812,15 +798,6 @@ impl Workspace {
                         .gap_1()
                         .items_center()
                         .child(div().flex_1().child(entry.label.clone()));
-                    // Until spec 007, this computer on Windows is the non-persistent shell.
-                    if cfg!(windows) && entry.address == HostAddress::Local {
-                        return row.child(host_button(
-                            ("host-shell", i),
-                            "PowerShell (not persistent)",
-                            this.clone(),
-                            |ws, window, cx| ws.new_shell(window, cx),
-                        ));
-                    }
                     let (new, again) = (entry.address.to_string(), entry.address.to_string());
                     row.child(host_button(
                         ("host-new", i),

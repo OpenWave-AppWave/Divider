@@ -7,13 +7,13 @@
 use std::collections::BTreeMap;
 
 use divider_client::{
-    AgentState, BlockedKind, SessionInfo, SessionState, SessionStatus, StatusEvent,
+    AgentState, BlockedKind, HostAddress, SessionInfo, SessionState, SessionStatus, StatusEvent,
 };
 
 use crate::palette::lerp_oklab;
 use crate::terminal::frame::Rgb;
 
-/// Identity of a row: a daemon session, or a pane that is not one (local shell, replay).
+/// Identity of a row: a daemon session, or a pane that is not one (replay, demo).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum RowKey {
     Session { host: String, id: u64 },
@@ -83,7 +83,7 @@ pub struct Row {
     pub changed_ms: u64,
     /// Status `changed_ms`, to drop status that is older than what the row holds.
     status_ms: u64,
-    /// For local panes: "not persistent", "replay".
+    /// For panes that are not sessions: "replay", "demo".
     pub note: Option<&'static str>,
 }
 
@@ -155,7 +155,7 @@ impl Row {
         Self {
             key: RowKey::Pane(id),
             host: "local".into(),
-            host_label: "This computer".into(),
+            host_label: HostAddress::Local.label(),
             agent: label.to_owned(),
             project: String::new(),
             cwd: String::new(),
@@ -736,8 +736,8 @@ mod tests {
         assert_eq!(row.second_line(), "vps · exit 1 · deploy.sh failed");
         let done = Row::from_session("v", "v", &session(4, "/p", AgentState::Done, 0));
         assert_eq!(done.second_line(), "v · Finished");
-        let pane = Row::for_pane(9, "PowerShell", "not persistent", 0);
-        assert_eq!(pane.second_line(), "This computer · not persistent");
+        let pane = Row::for_pane(9, "trace.log", "replay", 0);
+        assert_eq!(pane.second_line(), "This computer · replay");
         assert_eq!(pane.group(), Group::Idle);
     }
 
@@ -815,7 +815,7 @@ mod tests {
         };
         roster.mark_seen(&done);
         assert_eq!(roster.get(&done).unwrap().group(), Group::Idle);
-        roster.set_panes([Row::for_pane(5, "PowerShell", "not persistent", 0)]);
+        roster.set_panes([Row::for_pane(5, "trace.log", "replay", 0)]);
         assert_eq!(roster.counts().sessions, 4);
         roster.set_panes([]);
         assert_eq!(roster.counts().sessions, 3);
