@@ -51,8 +51,10 @@ pub use divider_proto::rpc::{
 };
 pub use divider_proto::skill;
 pub use error::Error;
-pub use hosts::{HostAddress, HostEntry, elevated, hosts};
-use link::{BoxRead, BoxWrite, Link, Sink};
+pub use hosts::{HostAddress, HostEntry, elevated, hosts, resolve, ssh_config_uses_match_exec};
+pub use link::{BoxRead, BoxWrite};
+use link::{Link, Sink};
+pub use problem::problem;
 pub use stream::Stream;
 pub use wsl::wsl_distros;
 
@@ -176,7 +178,9 @@ pub enum ConnectionState {
         problem: Problem,
     },
     /// Closed, or a fatal error stopped the supervisor (until `retry_now`).
-    Disconnected { error: String },
+    Disconnected {
+        error: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1876,5 +1880,289 @@ echo "posix" >> '{log}/attempts'
         );
         assert_eq!(attempts(&dir), "posix\n");
         assert!(!is_windows(&dialer));
+    }
+
+    /// A fake `ssh` that asks `prompt` through the askpass server and
+    /// reaches PROXY (via the Windows bootstrap) only when the answer is
+    /// `pw`; anything else ends like OpenSSH after a failed sign-in.
+    fn prompting_ssh(dir: &Path, prompt: &str) -> PathBuf {
+        let ask = r#"import os,socket,sys
+h,p=os.environ['DIVIDER_ASKPASS'].rsplit(':',1)
+s=socket.create_connection((h,int(p)))
+s.sendall((os.environ['DIVIDER_ASKPASS_TOKEN']+'\n\n'+sys.argv[1]).encode())
+s.shutdown(socket.SHUT_WR)
+r=b''
+while True:
+    d=s.recv(4096)
+    if not d: break
+    r+=d
+r=r.decode()
+sys.stdout.write(r[3:] if r.startswith('OK\n') else '')
+"#;
+        std::fs::write(dir.join("ask.py"), ask).unwrap();
+        fake_ssh(
+            dir,
+            &format!(
+                "a=$(python3 '{}/ask.py' '{}')\n\
+                 if [ \"$a\" = pw ]; then printf 'DIVIDER1 HELLO MINGW64_NT-10.0 x86_64 no no\\n'; exec cat > /dev/null; fi\n\
+                 echo 'u@winpc: Permission denied (publickey,password,keyboard-interactive).' >&2; exit 255",
+                dir.display(),
+                prompt.replace('\'', "'\\''")
+            ),
+        )
+    }
+
+    fn policy_dialer(name: &str, prompt: &str, policy: PromptPolicy) -> (Dialer, Arc<AtomicU32>) {
+        let (dir, _) = setup(name, "exit 1");
+        let mut opts = ConnectOptions::new("winpc");
+        opts.ssh_program = prompting_ssh(&dir, prompt);
+        opts.host_binaries = Some(dir.join("hosts"));
+        // The Windows bootstrap of the fake never asks again.
+        opts.askpass_program = Some(PathBuf::from("/bin/true"));
+        opts.prompts = policy;
+        let asked = Arc::new(AtomicU32::new(0));
+        let counter = asked.clone();
+        let prompter: Prompter = Arc::new(move |_| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Some("pw".to_owned()) })
+        });
+        (Dialer::host(opts, prompter).unwrap(), asked)
+    }
+
+    #[tokio::test]
+    async fn background_attempts_never_prompt_and_need_sign_in() {
+        for (name, prompt, kind) in [
+            ("pol-pw", "u@winpc's password: ", SignInKind::Password),
+            ("pol-code", "Verification code: ", SignInKind::Code),
+            (
+                "pol-hk",
+                "The authenticity of host 'winpc' can't be established. Are you sure you want to continue connecting (yes/no)?",
+                SignInKind::HostKey,
+            ),
+        ] {
+            let (dialer, asked) = policy_dialer(name, prompt, PromptPolicy::Never);
+            let e = dialer.dial(None).await.err().unwrap();
+            assert!(matches!(e, Error::SignIn(k) if k == kind), "{name}: {e}");
+            assert_eq!(asked.load(Ordering::SeqCst), 0, "{name}");
+            let p = problem(&dialer.address(), &e);
+            assert_eq!((p.class, p.fatal), (ProblemClass::SignIn, true));
+        }
+    }
+
+    /// The fake reaches PROXY through the Windows bootstrap; forget that so
+    /// every dial starts with the prompting POSIX attempt.
+    fn forget_windows(d: &Dialer) {
+        if let Dialer::Host { windows, .. } = d {
+            windows.store(false, Ordering::Relaxed);
+        }
+    }
+
+    #[tokio::test]
+    async fn initial_prompts_once_then_reuses_the_password_silently() {
+        let (dialer, asked) =
+            policy_dialer("pol-init", "u@winpc's password: ", PromptPolicy::Initial);
+        let (_, _, child, _) = dialer.dial(None).await.unwrap();
+        drop(child);
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        // Reconnects: `Never`, answered from the cache.
+        assert!(
+            matches!(&dialer, Dialer::Host { policy, .. } if *policy.lock().unwrap() == PromptPolicy::Never)
+        );
+        forget_windows(&dialer);
+        let (_, _, child, _) = dialer.dial(None).await.unwrap();
+        drop(child);
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        // Codes are never cached: a 2FA host needs the owner again.
+        let (dialer, asked) =
+            policy_dialer("pol-init2", "Verification code: ", PromptPolicy::Initial);
+        dialer.dial(None).await.unwrap();
+        forget_windows(&dialer);
+        let e = dialer.dial(None).await.err().unwrap();
+        assert!(matches!(e, Error::SignIn(SignInKind::Code)), "{e}");
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        // "Sign in": one attempt with `Initial` prompts again.
+        dialer.dial(Some(PromptPolicy::Initial)).await.unwrap();
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn unattended_runs_ssh_in_batch_mode_without_agent_or_askpass() {
+        let (dir, _) = setup("unatt", "exit 1");
+        let ssh = fake_ssh(
+            &dir,
+            &format!(
+                "printf '%s\\n' \"$*\" > '{d}/argv'; env > '{d}/env'\n\
+                 echo 'Host key verification failed.' >&2; exit 255",
+                d = dir.display()
+            ),
+        );
+        let mut opts = ConnectOptions::new("winpc");
+        opts.ssh_program = ssh;
+        opts.prompts = PromptPolicy::Unattended;
+        // SAFETY: only this test reads the variable in this process.
+        unsafe { std::env::set_var("SSH_AUTH_SOCK", "/tmp/forwarded-agent") };
+        let e = dial(opts.clone()).await.err().unwrap();
+        let p = problem(&HostAddress::Ssh("winpc".into()), &e);
+        assert_eq!(p.kind, Some(SignInKind::HostKey), "{e}");
+        let argv = std::fs::read_to_string(dir.join("argv")).unwrap();
+        assert!(argv.starts_with("-T -o BatchMode=yes"), "{argv}");
+        let env = std::fs::read_to_string(dir.join("env")).unwrap();
+        assert!(!env.contains("SSH_AUTH_SOCK"), "{env}");
+        assert!(!env.contains("SSH_ASKPASS") && !env.contains("DIVIDER_ASKPASS"));
+        opts.prompts = PromptPolicy::Never;
+        assert!(
+            matches!(dial(opts).await, Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput)
+        );
+    }
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+    use divider_proto::{Message, rpc};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn retries_wait_250ms_then_double_from_one_second_to_two_minutes() {
+        let secs: Vec<f64> = (1..=11).map(|a| retry_delay(a).as_secs_f64()).collect();
+        assert_eq!(
+            secs,
+            [
+                0.25, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 120.0, 120.0, 120.0
+            ]
+        );
+        assert_eq!(retry_delay(100), Duration::from_secs(120));
+    }
+
+    /// A daemon on an in-memory stream answering `hello` with `caps`;
+    /// `notify_one` on the returned handle ends the connection.
+    fn fake_daemon(caps: &[&str]) -> (tokio::io::DuplexStream, Arc<tokio::sync::Notify>) {
+        let caps: Vec<String> = caps.iter().map(|c| (*c).to_owned()).collect();
+        let (ours, mut theirs) = tokio::io::duplex(1 << 16);
+        let end = Arc::new(tokio::sync::Notify::new());
+        let ended = end.clone();
+        tokio::spawn(async move {
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let n = tokio::select! {
+                    r = theirs.read(&mut chunk) => match r { Ok(n) if n > 0 => n, _ => return },
+                    _ = ended.notified() => return,
+                };
+                buf.extend_from_slice(&chunk[..n]);
+                while let Ok(Some((frame, len))) = Frame::decode(&buf) {
+                    buf.drain(..len);
+                    let reply = match frame {
+                        Frame::Ping(t) => Frame::Pong(t).to_bytes().unwrap(),
+                        Frame::Control(json) => {
+                            let Ok(Message::Request { id, method, .. }) = Message::decode(&json)
+                            else {
+                                continue;
+                            };
+                            let result = match method.as_str() {
+                                "hello" => Ok(json!(HelloResult {
+                                    protocol: 2,
+                                    daemon_version: "0.0.1".into(),
+                                    instance: "0.0.1-0000000000000000".into(),
+                                    pid: 1,
+                                    lost_sessions: 0,
+                                    other_daemons: Vec::new(),
+                                    elevated: false,
+                                    capabilities: caps.clone(),
+                                    lineage: "x".into(),
+                                })),
+                                _ => Err(RpcError::new(code::METHOD_NOT_FOUND, "no")),
+                            };
+                            rpc::control_frame(&Message::Response { id, result }).unwrap()
+                        }
+                        _ => continue,
+                    };
+                    if theirs.write_all(&reply).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+        (ours, end)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn host_calls_and_on_need_the_hosts_capability() {
+        let client = Client::connect_with(|| async { Ok(fake_daemon(&["streams"]).0) })
+            .await
+            .unwrap();
+        let unsupported = |r: Result<(), Error>| matches!(r, Err(Error::Rpc(e)) if e.code == code::HOSTS_UNSUPPORTED);
+        assert!(unsupported(client.host_list().await.map(drop)));
+        assert!(unsupported(client.list_sessions_on("b").await.map(drop)));
+        let mut opts = CreateOptions::default();
+        opts.on = Some("b".into());
+        let p = CreateParams {
+            name: None,
+            command: Vec::new(),
+            cwd: None,
+            cols: 80,
+            rows: 24,
+        };
+        assert!(unsupported(
+            client.create_session_with(p, opts).await.map(drop)
+        ));
+        assert_eq!(client.lineage(), "x");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn retry_now_runs_an_attempt_without_waiting_for_the_backoff() {
+        let calls = Arc::new(AtomicU32::new(0));
+        let ends = Arc::new(Mutex::new(Vec::new()));
+        let (c, e) = (calls.clone(), ends.clone());
+        let client = Client::connect_with(move || {
+            let n = c.fetch_add(1, Ordering::SeqCst);
+            let ends = e.clone();
+            async move {
+                // First connection works; then the host is down until the
+                // fourth attempt.
+                if n == 0 || n >= 4 {
+                    let (stream, end) = fake_daemon(&[]);
+                    ends.lock().unwrap().push(end);
+                    Ok(stream)
+                } else {
+                    Err(std::io::Error::other("down"))
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let mut state = client.state();
+        // Drop the connection: attempts after 250 ms, 1 s, 2 s…
+        let end = ends.lock().unwrap().pop().unwrap();
+        end.notify_one();
+        state
+            .wait_for(|s| matches!(s, ConnectionState::Reconnecting { attempt: 3, .. }))
+            .await
+            .unwrap();
+        let ConnectionState::Reconnecting { next_in, .. } = state.borrow().clone() else {
+            unreachable!()
+        };
+        assert_eq!(next_in, Duration::from_secs(2));
+        let t = std::time::Instant::now();
+        // Attempt 3 now instead of in 2 s (still down).
+        let after = client.retry_now(PromptPolicy::Never).await;
+        assert!(
+            t.elapsed() < Duration::from_millis(1500),
+            "{:?}",
+            t.elapsed()
+        );
+        assert!(!matches!(after, ConnectionState::Connected));
+        // Attempt 4 succeeds.
+        let after = client.retry_now(PromptPolicy::Never).await;
+        assert_eq!(after, ConnectionState::Connected);
+        assert!(
+            t.elapsed() < Duration::from_millis(1500),
+            "{:?}",
+            t.elapsed()
+        );
+        assert_eq!(
+            client.retry_now(PromptPolicy::Never).await,
+            ConnectionState::Connected
+        );
     }
 }

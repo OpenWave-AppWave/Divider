@@ -340,4 +340,59 @@ mod tests {
         assert_eq!(list[0].kind(), HostKind::Local);
         assert_eq!(list.last().unwrap().kind(), HostKind::Ssh);
     }
+
+    #[test]
+    fn ssh_g_output_parses_to_a_target() {
+        let out = "user kc\nhostname 203.0.113.7\nport 2222\nproxyjump bastion\n\
+                   proxycommand none\nhostname ignored\n";
+        let t = parse_ssh_g(out).unwrap();
+        assert_eq!(t.to_string(), "kc@203.0.113.7:2222 via bastion");
+        let t = parse_ssh_g("hostname h\nproxyjump none\nproxycommand nc %h %p\n").unwrap();
+        assert_eq!(
+            (t.port, t.user.as_deref(), t.proxy_command),
+            (22, None, true)
+        );
+        assert_eq!(parse_ssh_g("user kc\n"), None);
+    }
+
+    #[cfg(unix)]
+    fn fake_ssh(name: &str, body: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("divider-sshg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ssh_g_runs_with_dashes_and_fails_closed() {
+        let ok = fake_ssh(
+            "ok",
+            r#"[ "$1" = -G ] && [ "$2" = -F ] && [ "$4" = -- ] || exit 9
+printf 'user u\nhostname %s.lan\nport 22\n' "$5""#,
+        );
+        let args = [OsString::from("-F"), OsString::from("cfg")];
+        let t = run_ssh_g("box", &ok, &args).await.unwrap();
+        assert_eq!(t.to_string(), "u@box.lan");
+        let fail = fake_ssh("fail", "echo 'hostname x'; exit 255");
+        assert_eq!(run_ssh_g("box", &fail, &[]).await, None);
+        let slow = fake_ssh("slow", "exec sleep 10");
+        let t = Instant::now();
+        assert_eq!(run_ssh_g("box", &slow, &[]).await, None);
+        assert!(t.elapsed() < Duration::from_secs(5));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn match_exec_configs_are_never_resolved() {
+        let ok = fake_ssh("never", "printf 'hostname x\\n'");
+        let scan = || crate::sshconfig::SshConfigScan {
+            match_exec: true,
+            ..Default::default()
+        };
+        assert_eq!(resolve_in("mx-alias", &ok, &[], scan).await, None);
+    }
 }
