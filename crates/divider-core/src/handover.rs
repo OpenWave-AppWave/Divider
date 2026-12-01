@@ -13,12 +13,11 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use divider_proto::Priority;
-use divider_proto::rpc::{self, HandoverParams, Message, RpcError, code};
+use divider_proto::rpc::{HandoverParams, RpcError, capability, code};
 use serde::{Deserialize, Serialize};
 
 use crate::ring::RING_BYTES;
-use crate::server::{Daemon, Phase};
+use crate::server::{Daemon, Phase, answer};
 use crate::session::{Cmd, Frozen, Handed, Saved, pty};
 use crate::{Outbox, log, vt};
 
@@ -46,6 +45,9 @@ pub struct Header {
     pub umask: Option<u32>,
     pub endpoints: Vec<Endpoint>,
     pub sessions: Vec<Handed>,
+    /// Keys, CA, proxies and tunnels (spec 010 contracts/handover.md).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault: Option<crate::vault::Handed>,
 }
 
 /// An endpoint and lock the new daemon keeps serving and holding.
@@ -65,7 +67,12 @@ impl Header {
             .iter()
             .flat_map(|e| [e.listener, e.lock])
             .flatten();
-        masters.chain(endpoints).collect()
+        let vault = self
+            .vault
+            .iter()
+            .flat_map(|v| v.fds())
+            .map(|fd| fd as RawFd);
+        masters.chain(endpoints).chain(vault).collect()
     }
 }
 
@@ -228,7 +235,13 @@ pub fn read_memory(fd: RawFd) -> io::Result<Vec<u8>> {
 /// `divider daemon --check-handover <fd>`: everything the new build will
 /// do with the state, except taking the descriptors.
 pub fn check(fd: RawFd) -> io::Result<()> {
-    let (header, saved) = decode(&read_memory(fd)?)?;
+    let mut bytes = read_memory(fd)?;
+    let decoded = decode(&bytes);
+    zeroize::Zeroize::zeroize(&mut bytes);
+    let (header, saved) = decoded?;
+    if let Some(v) = &header.vault {
+        v.check(&header.lineage).map_err(io::Error::other)?;
+    }
     for (s, bytes) in header.sessions.iter().zip(&saved) {
         let mut term = vt::new_terminal(s.info.cols, s.info.rows)
             .map_err(|e| io::Error::other(format!("session {}: {e}", s.info.id)))?;
@@ -290,6 +303,14 @@ impl Daemon {
             Ok(exe) => exe,
             Err(e) => return refuse(e),
         };
+        if self.vault.has_live() && !p.capabilities.iter().any(|c| c == capability::VAULT) {
+            self.vault
+                .audit_veto(format!("build {} cannot take keys", p.instance));
+            return refuse(format!(
+                "keys are in use and build {} cannot take them",
+                p.instance
+            ));
+        }
         if self.handing_over.swap(true, Ordering::AcqRel) {
             return refuse("a handover is in progress".into());
         }
@@ -324,9 +345,15 @@ impl Daemon {
         log!("handing over to {target} (start {})", crate::now_ms());
         self.phase.send_replace(Phase::Paused);
         let resume = |d: &Daemon| {
+            d.vault.resume();
             d.thaw_all();
             d.phase.send_replace(Phase::Running);
         };
+        // Key proxies pause first: tunnels park, inspected requests get 2 s.
+        if let Err(e) = rt.block_on(self.vault.drain()) {
+            resume(self);
+            return Err(e);
+        }
         let frozen = match self.freeze_all() {
             Ok(f) => f,
             Err(e) => {
@@ -344,10 +371,15 @@ impl Daemon {
             umask: crate::session::SESSION_UMASK.get().map(|m| *m as u32),
             endpoints: self.endpoint_list(),
             sessions: handed,
+            vault: self.vault.handed(),
         };
         let fds = header.fds();
         let count = header.sessions.len();
-        let memory = match write_memory(&encode(&header, &saved)) {
+        let mut bytes = encode(&header, &saved);
+        drop(header);
+        let memory = write_memory(&bytes);
+        zeroize::Zeroize::zeroize(&mut bytes);
+        let memory = match memory {
             Ok(m) => m,
             Err(e) => {
                 resume(self);
@@ -472,12 +504,6 @@ impl Daemon {
             }
         }
         out
-    }
-}
-
-fn answer(out: &Outbox, id: u64, result: Result<serde_json::Value, RpcError>) {
-    if let Ok(frame) = rpc::control_frame(&Message::Response { id, result }) {
-        let _ = out.send((Priority::Control, frame));
     }
 }
 
@@ -610,6 +636,7 @@ mod tests {
                 lock: Some(8),
             }],
             sessions: Vec::new(),
+            vault: None,
         };
         let good = encode(&header, &[]);
         let (back, saved) = decode(&good).unwrap();

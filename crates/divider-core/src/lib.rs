@@ -21,6 +21,7 @@ pub mod session;
 pub mod settings;
 pub mod status;
 pub mod streams;
+pub mod vault;
 pub mod vt;
 
 #[cfg(any(test, feature = "testkit"))]

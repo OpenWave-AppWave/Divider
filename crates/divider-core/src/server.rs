@@ -9,10 +9,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use divider_proto::rpc::{
-    self, AttachParams, CreateOptions, CreateParams, DetachParams, FocusParams, HelloParams,
-    HelloResult, KeysParams, LayoutKey, LayoutParams, LayoutResult, ReadParams, RenameParams,
-    ReportParams, ResizeParams, RpcError, SendParams, SessionInfo, SessionRef, WaitParams,
-    WaitUntil, capability, code, method,
+    self, AttachParams, CreateOptions, CreateParams, DetachParams, FocusParams, GrantRow,
+    HelloParams, HelloResult, KeysParams, LayoutKey, LayoutParams, LayoutResult, ReadParams,
+    RenameParams, ReportParams, ResizeParams, RpcError, SendParams, SessionInfo, SessionRef,
+    VaultAuditParams, VaultAuditResult, VaultGrantsParams, VaultGrantsResult, VaultResolveParams,
+    VaultRevokeParams, VaultRevokeResult, WaitParams, WaitUntil, capability, code, method,
 };
 use divider_proto::{Frame, Message, Priority, SendQueue};
 use serde_json::{Value, json};
@@ -25,6 +26,7 @@ use crate::session::{Attach, Cmd, Helper, Reply, Session, Spawn};
 use crate::status::hooks::{self, HookFiles};
 use crate::status::hub::Hub;
 use crate::streams::{self, Kinds};
+use crate::vault::Vault;
 use crate::{Outbox, log};
 
 /// Largest terminal accepted from a client.
@@ -49,6 +51,7 @@ pub const CAPABILITIES: &[&str] = &[
     #[cfg(unix)]
     capability::HANDOVER,
     capability::INSTANCES,
+    capability::VAULT,
 ];
 
 /// What connections and accept loops do (a handover pauses, then closes).
@@ -98,6 +101,8 @@ pub struct Daemon {
     /// One handover at a time (Unix).
     #[cfg_attr(windows, allow(dead_code))]
     pub(crate) handing_over: AtomicBool,
+    /// Keys granted to sessions (spec 010).
+    pub(crate) vault: Arc<Vault>,
 }
 
 impl Daemon {
@@ -126,6 +131,7 @@ impl Daemon {
             .inspect_err(|e| log!("divider is not on sessions' PATH: {e}"))
             .ok();
         let (ended, ended_rx) = mpsc::unbounded_channel();
+        let vault = Vault::new(&paths, &lineage);
         Arc::new(Daemon {
             paths,
             lost_sessions,
@@ -149,6 +155,7 @@ impl Daemon {
             live_conns: AtomicUsize::new(0),
             conn_ended: Notify::new(),
             handing_over: AtomicBool::new(false),
+            vault,
         })
     }
 
@@ -180,6 +187,7 @@ impl Daemon {
             let daemon = self.clone();
             tokio::spawn(async move {
                 while let Some(id) = rx.recv().await {
+                    daemon.vault.session_ended(id, true);
                     daemon.end_helpers(id);
                 }
             });
@@ -544,7 +552,18 @@ impl Daemon {
             method::HELLO => self.hello(conn, params),
             method::SESSION_LIST => Ok(json!(self.list())),
             method::SESSION_CREATE => {
-                rpc::params(params.clone()).and_then(|p| self.create(p, rpc::params(params)?))
+                // Grants hold values: parse errors never echo the request.
+                let quiet = params.get("grants").is_some();
+                let parsed = rpc::params::<CreateParams>(params.clone())
+                    .and_then(|p| Ok((p, rpc::params::<CreateOptions>(params)?)));
+                match parsed {
+                    Ok((p, o)) => self.create(p, o),
+                    Err(_) if quiet => Err(RpcError::new(
+                        code::INVALID_PARAMS,
+                        "session.create: malformed parameters",
+                    )),
+                    Err(e) => Err(e),
+                }
             }
             method::SESSION_RENAME => rpc::params(params).and_then(|p| self.rename(p)),
             method::SESSION_KILL => rpc::params(params).and_then(|p| self.kill(p)),
@@ -644,6 +663,30 @@ impl Daemon {
                         RpcError::new(code::INTERNAL, format!("cannot save the layout: {e}"))
                     })
             }),
+            method::VAULT_AUDIT => rpc::params::<VaultAuditParams>(params).map(|p| {
+                json!(VaultAuditResult {
+                    entries: self.vault.audit_log().read(p.limit, p.before),
+                })
+            }),
+            method::VAULT_RESOLVE => rpc::params::<VaultResolveParams>(params).and_then(|p| {
+                crate::vault::project::resolve(&p.path)
+                    .map(|r| json!(r))
+                    .map_err(invalid)
+            }),
+            method::VAULT_GRANTS => match rpc::params::<VaultGrantsParams>(params) {
+                Ok(p) => {
+                    tokio::spawn(self.clone().vault_grants(conn.out.clone(), id, p));
+                    return None;
+                }
+                Err(e) => Err(e),
+            },
+            method::VAULT_REVOKE => match rpc::params::<VaultRevokeParams>(params) {
+                Ok(p) => {
+                    tokio::spawn(self.clone().vault_revoke(conn.out.clone(), id, p));
+                    return None;
+                }
+                Err(e) => Err(e),
+            },
             #[cfg(unix)]
             method::DAEMON_HANDOVER if conn.caps.contains(capability::HANDOVER) => {
                 match rpc::params(params).and_then(|p| self.handover(&conn.out, id, p)) {
@@ -853,6 +896,20 @@ impl Daemon {
             "DIVIDER_SOCKET".into(),
             self.paths.socket.to_string_lossy().into_owned(),
         ));
+        // Keys (spec 010 contracts/rpc.md steps 2-5): nothing is retained
+        // when a step fails.
+        let project = crate::session::start_dir(p.cwd.as_deref())
+            .map(|d| crate::session::project_of(&d))
+            .unwrap_or_default();
+        let attached = self.vault.attach(id, &project, opts.grants, opts.parent)?;
+        let keys = match attached {
+            Some(a) => {
+                env.extend(a.env);
+                a.keys
+            }
+            None => Vec::new(),
+        };
+        let has_keys = !keys.is_empty();
         self.status.add(id);
         let session = Session::spawn(
             Spawn {
@@ -866,17 +923,135 @@ impl Daemon {
                 exec,
                 helper,
                 ended: Some(self.ended.clone()),
+                keys,
             },
             self.status.clone(),
         )
         .map_err(|e| {
             self.status.remove(id);
+            self.vault.session_ended(id, false);
             RpcError::new(code::SPAWN_FAILED, format!("cannot start the program: {e}"))
         })?;
+        if has_keys {
+            self.vault.started(id, &project);
+        }
         let info = session.info();
         sessions.insert(id, session);
         self.save_live(&sessions);
         Ok(json!(info))
+    }
+
+    /// `vault.grants`: this daemon's rows, and those of relayed daemons
+    /// that offer `vault` (spec 009 instances, ids mapped).
+    async fn vault_grants(self: Arc<Self>, out: Outbox, id: u64, p: VaultGrantsParams) {
+        let result = async {
+            let grants: Vec<GrantRow> = match &p.session {
+                Some(r) => {
+                    let local = {
+                        let sessions = self.sessions.lock().expect("sessions");
+                        self.find(&sessions, r).ok()
+                    };
+                    match local {
+                        Some(s) => self.vault.rows(Some(s)),
+                        None => {
+                            let (relay, foreign) = self.foreign(r).ok_or_else(|| {
+                                RpcError::new(code::NO_SUCH_SESSION, format!("no session {r:?}"))
+                            })?;
+                            relay.vault_grants(Some(foreign)).await?
+                        }
+                    }
+                }
+                None => {
+                    let mut grants = self.vault.rows(None);
+                    for relay in self.vault_relays() {
+                        match relay.vault_grants(None).await {
+                            Ok(rows) => grants.extend(rows),
+                            Err(e) => log!("grants of daemon {}: {e}", relay.instance),
+                        }
+                    }
+                    grants
+                }
+            };
+            Ok(json!(VaultGrantsResult { grants }))
+        }
+        .await;
+        answer(&out, id, result);
+    }
+
+    /// `vault.revoke` in its three forms, here and in relayed daemons.
+    async fn vault_revoke(self: Arc<Self>, out: Outbox, id: u64, p: VaultRevokeParams) {
+        let result = async {
+            let local = match &p.session {
+                Some(r) => {
+                    let sessions = self.sessions.lock().expect("sessions");
+                    match self.find(&sessions, r) {
+                        Ok(s) => Some(Some(s)),
+                        Err(_) => None,
+                    }
+                }
+                None => Some(None),
+            };
+            let mut result = VaultRevokeResult::default();
+            let mut found = false;
+            if let Some(session) = local {
+                match self.vault.revoke(session, p.item.as_deref()) {
+                    Ok((r, touched)) => {
+                        found = true;
+                        result = r;
+                        let sessions = self.sessions.lock().expect("sessions");
+                        for s in touched {
+                            if let Some(session) = sessions.get(&s) {
+                                session.set_keys(self.vault.keys_of(s));
+                            }
+                        }
+                    }
+                    Err(e) if e.code == code::NO_SUCH_GRANT => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            let relayed: Vec<(Arc<Relay>, Option<u64>)> = match &p.session {
+                Some(r) if local.is_none() => {
+                    let (relay, foreign) = self.foreign(r).ok_or_else(|| {
+                        RpcError::new(code::NO_SUCH_SESSION, format!("no session {r:?}"))
+                    })?;
+                    vec![(relay, Some(foreign))]
+                }
+                Some(_) => Vec::new(),
+                None => self.vault_relays().into_iter().map(|r| (r, None)).collect(),
+            };
+            for (relay, foreign) in relayed {
+                match relay.vault_revoke(foreign, p.item.as_deref()).await {
+                    Ok(r) => {
+                        found = true;
+                        result.revoked.extend(r.revoked);
+                        for name in r.exposed {
+                            if !result.exposed.contains(&name) {
+                                result.exposed.push(name);
+                            }
+                        }
+                    }
+                    Err(e) if e.code == code::NO_SUCH_GRANT => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            if !found {
+                return Err(RpcError::new(code::NO_SUCH_GRANT, "no live grant matches"));
+            }
+            Ok(json!(result))
+        }
+        .await;
+        answer(&out, id, result);
+    }
+
+    /// Relayed daemons that offer `vault`.
+    fn vault_relays(&self) -> Vec<Arc<Relay>> {
+        self.relays
+            .lock()
+            .expect("relays")
+            .values()
+            .filter(|r| r.has_vault() && !r.is_dead())
+            .cloned()
+            .collect()
     }
 
     /// `status.get`: the session's owner answers (it holds the records).
@@ -946,6 +1121,7 @@ impl Daemon {
     fn retire(&self, session: Session) {
         session.send(Cmd::Kill);
         self.status.remove(session.id);
+        self.vault.session_ended(session.id, true);
         let mut dying = self.dying.lock().expect("dying");
         dying.retain(|s| s.info().state == divider_proto::rpc::SessionState::Running);
         dying.push(session);
@@ -1123,6 +1299,13 @@ fn place(exe: &Path, at: &Path) -> std::io::Result<()> {
         return Ok(());
     }
     std::fs::hard_link(exe, at).or_else(|_| std::fs::copy(exe, at).map(drop))
+}
+
+/// Sends the response to request `id` on a connection.
+pub(crate) fn answer(out: &Outbox, id: u64, result: Result<Value, RpcError>) {
+    if let Ok(frame) = rpc::control_frame(&Message::Response { id, result }) {
+        let _ = out.send((Priority::Control, frame));
+    }
 }
 
 pub(crate) fn invalid(message: impl Into<String>) -> RpcError {

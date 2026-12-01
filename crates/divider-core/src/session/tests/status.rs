@@ -389,6 +389,7 @@ fn claude_gets_session_only_hooks_from_path_bash_and_argv() {
                 exec,
                 helper: None,
                 ended: None,
+                keys: Vec::new(),
             },
             hub,
         )

@@ -77,6 +77,8 @@ pub struct Spawn {
     /// Told this session's id when its program ends (the daemon ends its
     /// helpers).
     pub ended: Option<tokio::sync::mpsc::UnboundedSender<u64>>,
+    /// Keys the session holds (spec 010), listed in `SessionInfo.keys`.
+    pub keys: Vec<divider_proto::rpc::KeyBadge>,
 }
 
 pub struct Attach {
@@ -461,11 +463,7 @@ impl Session {
                 c
             }
         };
-        let start = spec
-            .cwd
-            .as_ref()
-            .map(PathBuf::from)
-            .or_else(crate::paths::home_dir);
+        let start = start_dir(spec.cwd.as_deref());
         if let Some(dir) = &start {
             cmd.cwd(dir);
         }
@@ -522,6 +520,7 @@ impl Session {
             outlive: spec.helper.as_ref().is_some_and(|h| h.outlive),
             project: start.as_deref().map(project_of).unwrap_or_default(),
             instance: None,
+            keys: spec.keys,
         };
         let (tx, rx) = mpsc::channel();
         let io = Io::start(spec.id, Pty::Native(pty.master), reader, writer, wait, &tx)?;
@@ -649,6 +648,11 @@ impl Session {
 
     pub fn rename(&self, name: String) {
         self.meta.lock().expect("meta").name = name;
+    }
+
+    /// The keys the session now holds (after a revoke, spec 010).
+    pub fn set_keys(&self, keys: Vec<divider_proto::rpc::KeyBadge>) {
+        self.meta.lock().expect("meta").keys = keys;
     }
 
     /// Sends a command to the owner; a finished owner ignores it.
@@ -1535,6 +1539,11 @@ pub(crate) fn project_of(dir: &Path) -> String {
         .unwrap_or(dir)
         .to_string_lossy()
         .into_owned()
+}
+
+/// The folder a session starts in: `cwd`, else the home folder.
+pub(crate) fn start_dir(cwd: Option<&str>) -> Option<PathBuf> {
+    cwd.map(PathBuf::from).or_else(crate::paths::home_dir)
 }
 
 /// A session without a command on Windows: the first `pwsh.exe` (a real

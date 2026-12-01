@@ -229,6 +229,10 @@ fn ask_handover(paths: &Paths, name: &str, exe: &Path) -> Result<(), String> {
     let p = HandoverParams {
         exe: exe.to_string_lossy().into_owned(),
         instance: paths.instance.clone(),
+        capabilities: crate::server::CAPABILITIES
+            .iter()
+            .map(|c| (*c).to_owned())
+            .collect(),
     };
     crate::ipc::call(&mut s, 2, method::DAEMON_HANDOVER, p).map(drop)
 }

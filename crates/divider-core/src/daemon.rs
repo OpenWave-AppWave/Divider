@@ -27,6 +27,7 @@ pub fn run(foreground: bool) -> io::Result<()> {
         log!("another daemon holds {}; exiting", paths.lock.display());
         return Ok(());
     };
+    crate::vault::harden::harden();
     let lost = std::fs::read_to_string(&paths.live)
         .ok()
         .and_then(|s| s.trim().parse().ok())
@@ -66,12 +67,21 @@ pub fn resume(fd: i32) -> io::Result<()> {
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::OpenOptionsExt;
     let started = std::time::Instant::now();
-    let bytes = crate::handover::read_memory(fd);
+    crate::vault::harden::harden();
+    let mut bytes = crate::handover::read_memory(fd);
     drop(crate::handover::inherited(fd));
-    let (header, saved) = crate::handover::decode(&bytes?)?;
+    let decoded = bytes
+        .as_ref()
+        .map_err(|e| io::Error::new(e.kind(), e.to_string()))
+        .and_then(|b| crate::handover::decode(b));
+    if let Ok(b) = &mut bytes {
+        zeroize::Zeroize::zeroize(b);
+    }
+    let (mut header, saved) = decoded?;
     for fd in header.fds() {
         crate::session::pty::set_cloexec(fd, true)?;
     }
+    let vault = header.vault.take();
     let paths = Paths::from_env()?;
     paths.create()?;
     // Log to this build's file from now on.
@@ -142,6 +152,9 @@ pub fn resume(fd: i32) -> io::Result<()> {
         let count = pairs.len();
         let restored = crate::session::Session::restore_all(pairs, &daemon.status, &daemon.ended)?;
         daemon.adopt(restored);
+        if let Some(v) = vault {
+            daemon.vault.restore(v)?;
+        }
         // Helpers of a program that ended during the handover end too.
         for id in finished {
             let _ = daemon.ended.send(id);

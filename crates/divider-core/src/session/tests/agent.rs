@@ -56,6 +56,7 @@ fn helper_shell(id: u64, script: &str, helper: Helper) -> Session {
             exec: None,
             helper: Some(helper),
             ended: None,
+            keys: Vec::new(),
         },
         hub,
     )

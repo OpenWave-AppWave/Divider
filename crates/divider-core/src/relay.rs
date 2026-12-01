@@ -12,8 +12,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use divider_proto::rpc::{
-    self, HelloParams, HelloResult, RemovedNotice, RpcError, SessionInfo, StatusEntry,
-    StatusSnapshot, capability, code, method,
+    self, GrantRow, HelloParams, HelloResult, RemovedNotice, RpcError, SessionInfo, StatusEntry,
+    StatusSnapshot, VaultGrantsParams, VaultGrantsResult, VaultRevokeParams, VaultRevokeResult,
+    capability, code, method,
 };
 use divider_proto::{Frame, Message, PROTOCOL_VERSION, Priority, SendQueue};
 use serde_json::{Value, json};
@@ -70,6 +71,9 @@ pub struct Relay {
     dead: AtomicBool,
     refresh_due: AtomicBool,
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    /// The other daemon offers `vault` (spec 010): its grants are listed and
+    /// revoked through this one.
+    vault: AtomicBool,
 }
 
 impl Relay {
@@ -96,6 +100,7 @@ impl Relay {
             dead: AtomicBool::new(false),
             refresh_due: AtomicBool::new(false),
             tasks: Mutex::new(Vec::new()),
+            vault: AtomicBool::new(false),
         });
         let writer = tokio::spawn(async move {
             let mut queue = SendQueue::default();
@@ -149,7 +154,10 @@ impl Relay {
             }
         });
         relay.tasks.lock().expect("tasks").extend([writer, reader]);
-        relay.hello().await.inspect_err(|_| relay.stop())?;
+        let hello = relay.hello().await.inspect_err(|_| relay.stop())?;
+        relay
+            .vault
+            .store(hello.has(capability::VAULT), Ordering::Release);
         relay.request(method::STATUS_SUBSCRIBE, json!({}), Pending::List);
         relay.refresh();
         let weak = Arc::downgrade(&relay);
@@ -175,7 +183,7 @@ impl Relay {
                 protocol,
                 client_version: env!("CARGO_PKG_VERSION").into(),
                 capabilities: if protocol >= 2 {
-                    vec![capability::INSTANCES.into()]
+                    vec![capability::INSTANCES.into(), capability::VAULT.into()]
                 } else {
                     Vec::new()
                 },
@@ -198,6 +206,71 @@ impl Relay {
 
     pub fn is_dead(&self) -> bool {
         self.dead.load(Ordering::Acquire)
+    }
+
+    pub fn has_vault(&self) -> bool {
+        self.vault.load(Ordering::Acquire)
+    }
+
+    /// One request answered to the relay itself.
+    async fn call(&self, name: &str, params: Value) -> Result<Value, RpcError> {
+        let (tx, rx) = oneshot::channel();
+        self.request(name, params, Pending::Own(tx));
+        tokio::time::timeout(HELLO_TIMEOUT, rx)
+            .await
+            .map_err(|_| {
+                RpcError::new(
+                    code::INTERNAL,
+                    format!("daemon {} did not answer", self.instance),
+                )
+            })?
+            .map_err(|_| {
+                RpcError::new(code::INTERNAL, format!("daemon {} is gone", self.instance))
+            })?
+    }
+
+    /// The other daemon's grants (all, or of its session `foreign`), with
+    /// session ids mapped to this daemon's.
+    pub async fn vault_grants(&self, foreign: Option<u64>) -> Result<Vec<GrantRow>, RpcError> {
+        let p = VaultGrantsParams {
+            session: foreign.map(|f| f.to_string()),
+        };
+        let v = self
+            .call(method::VAULT_GRANTS, serde_json::json!(p))
+            .await?;
+        let mut rows = rpc::params::<VaultGrantsResult>(v)?.grants;
+        let mut st = self.state.lock().expect("relay");
+        for r in &mut rows {
+            r.session = self.local_id(&mut st, r.session);
+            r.shared_with = r
+                .shared_with
+                .iter()
+                .map(|s| self.local_id(&mut st, *s))
+                .collect();
+            r.instance = Some(self.instance.clone());
+        }
+        Ok(rows)
+    }
+
+    /// `vault.revoke` in the other daemon, session ids mapped.
+    pub async fn vault_revoke(
+        &self,
+        foreign: Option<u64>,
+        item: Option<&str>,
+    ) -> Result<VaultRevokeResult, RpcError> {
+        let p = VaultRevokeParams {
+            session: foreign.map(|f| f.to_string()),
+            item: item.map(str::to_owned),
+        };
+        let v = self
+            .call(method::VAULT_REVOKE, serde_json::json!(p))
+            .await?;
+        let mut r = rpc::params::<VaultRevokeResult>(v)?;
+        let mut st = self.state.lock().expect("relay");
+        for row in &mut r.revoked {
+            row.session = self.local_id(&mut st, row.session);
+        }
+        Ok(r)
     }
 
     /// Stops the relay (handover commit, shutdown).
