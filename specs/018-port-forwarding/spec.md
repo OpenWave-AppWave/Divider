@@ -69,7 +69,7 @@ was started before the click.
 **Acceptance Scenarios**:
 
 1. **Given** a desktop connected to a host, **When** a process in one of its sessions starts listening on a TCP port, **Then** within 3 seconds the port is forwarded to the same local port and a notification names the port, the process and the session, with an "Open" button.
-2. **Given** the same, **When** the session prints a URL with a local address and an explicit port (`http://localhost:5173/app`, `http://127.0.0.1:8000`, `http://0.0.0.0:3000`, `http://[::1]:4000`, `http://<host name>:8080`), **Then** the port is forwarded within 1 second of the URL appearing, even before the listener is seen.
+2. **Given** the same, **When** the session prints a URL with a local address and an explicit port (`http://localhost:5173/app`, `http://127.0.0.1:8000`, `http://0.0.0.0:3000`, `http://[::1]:4000`, `http://<host name>:8080`), **Then** the port is forwarded within 1 second of the URL appearing, even before the listener is seen, and the notification appears as soon as something listens on it (at once when it already does).
 3. **Given** a notification, **When** the owner clicks "Open", **Then** the browser opens `http://localhost:<local port><path from the printed URL>`; **When** the owner does nothing, **Then** no browser opens, ever.
 4. **Given** a forwarded dev server using a WebSocket for hot reload, **When** the owner edits a file on the host, **Then** the page reloads through the forward.
 5. **Given** a server listening only on `::1` (or only on `127.0.0.1`), **When** the owner opens the forward, **Then** the page loads (the host side tries both).
@@ -195,8 +195,9 @@ session, copy a URL.
 - **Same port on several addresses or by several processes** (`0.0.0.0:3000` and `[::]:3000`; a
   root listener on `172.17.0.1:8080` beside a session's `127.0.0.1:8080`): one entry per port;
   the session's process is preferred for attribution; all addresses are listed.
-- **URL printed for a port that never listens** (a remote service, a typo): shown as "announced"
-  for 60 seconds, forwarded meanwhile (connections are refused cleanly), then removed.
+- **URL printed for a port that never listens** (a remote service, a typo, an agent quoting
+  documentation): shown as "announced" for 60 seconds and forwarded meanwhile (connections are
+  refused cleanly), with no notification, then removed.
 - **URL with escape codes in the middle** (Vite colours the port number): recognised.
 - **URL without an explicit port** (`http://localhost/`): ignored.
 - **Process daemonises** (double fork, `setsid`, reparented to init): attributed through its
@@ -228,11 +229,11 @@ session, copy a URL.
 
 **Detection (daemon)**
 
-- **FR-001**: The daemon MUST detect TCP listening sockets on its host (IPv4 and IPv6) on Linux, macOS and Windows, checking at least every 2 seconds while at least one client watches ports, and not at all while none does.
+- **FR-001**: The daemon MUST detect TCP listening sockets on its host (IPv4 and IPv6) on Linux, macOS and Windows, checking every 1–2 seconds while at least one client watches ports (backing off to at most 5 seconds only when a check itself becomes slow), and not at all while none does.
 - **FR-002**: The daemon MUST attribute each listener to the Divider session whose program started the listening process (directly or through descendants, helpers included), including processes that left the session's process group but kept its environment; it MUST do the costly process lookup only for listeners not seen before.
-- **FR-003**: Listeners of other users, of processes the daemon may not inspect, and of the owner's processes outside Divider sessions MUST be listed without a session and with the reason.
+- **FR-003**: Listeners of other users, of processes the daemon may not inspect, and of the owner's processes outside Divider sessions MUST be listed without a session and with the reason. Sockets of the daemon itself (such as spec 010's per-session key proxies) MUST NOT be listed or forwarded.
 - **FR-004**: The daemon MUST recognise URLs printed in a session's output whose host is local (`localhost`, `*.localhost`, `127.0.0.0/8`, `0.0.0.0`, `[::1]`, `[::]`, the machine's host name) and whose port is explicit, ignoring terminal escape sequences inside the URL, and MUST record the URL (scheme, port, path) for the session.
-- **FR-005**: A recognised URL MUST make its port appear at once, attributed to the printing session, before a listener is seen; an announced port without a listener MUST disappear after 60 seconds; a URL claim MUST attribute a listener that has no session of its own.
+- **FR-005**: A recognised URL MUST make its port appear at once (the daemon checks listeners immediately), attributed to the printing session, before a listener is seen; an announced port without a listener MUST disappear after 60 seconds; a URL claim MUST attribute a listener that has no session of its own.
 - **FR-006**: The daemon MUST mark each port as eligible for automatic forwarding or give the reason it is not: another user or uninspectable (`foreign`), outside sessions (`outside`), in the ephemeral port range without a URL claim (`ephemeral`), listening for under 2 seconds without a URL claim (`new`).
 - **FR-007**: The daemon MUST report the port list on request and as a live feed (full list, then changes and removals) to watching clients.
 
@@ -247,7 +248,7 @@ session, copy a URL.
 **Automatic forwarding policy (client)**
 
 - **FR-013**: The desktop MUST automatically forward eligible ports while the setting is on (default on) and stop automatic forwards when their port disappears.
-- **FR-014**: The client MUST NOT notify for ports already present when it first connects to a host; it MUST notify for each newly forwarded port, grouping ports forwarded within one second on one host into one notification.
+- **FR-014**: The client MUST NOT notify for ports already present when it first connects to a host, for ports forwarded because the owner turned automatic forwarding on, or for announced ports nothing listens on; it MUST notify once for each other newly forwarded port when it is listening, grouping ports notified within one second on one host into one notification.
 - **FR-015**: A port the owner stopped MUST NOT be forwarded automatically again while the same process listens on it.
 - **FR-016**: At most 20 automatic forwards per host per client; beyond that, ports are listed, not forwarded, with one notification per host until the count drops.
 - **FR-017**: Manual forwards MUST stay until the owner stops them (also while nothing listens); the desktop MUST store them on the host and restore them when it connects.
