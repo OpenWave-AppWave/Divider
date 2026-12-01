@@ -387,3 +387,21 @@ Spec 009's agent was told about the macOS memory file and the extension points. 
    cannot check descriptors; the vault check validates the field and fd numbers, and B `fstat`s
    every vault fd at restore. P8: relayed `vault.grants`/`vault.revoke` are answered by querying
    each relay that announced `vault` and merging (ids mapped through the relay's id table).
+2. **Windows C toolchain.** ring (rustls, rcgen) needs a C compiler for `*-pc-windows-msvc`;
+   the VPS has no clang-cl. `scripts/zig-cc-msvc` + `scripts/zig-ar` make `zig cc`/`zig lib` the
+   compiler/archiver under `scripts/xwin.sh` (dashed `CC_<triple>` vars, `-fno-sanitize=undefined`);
+   the divider-core test binary links for x86_64 and aarch64. ring kept (no pure-Rust provider).
+3. **IDNA.** No IDNA crate: non-ASCII domain patterns are refused with "enter the xn-- form".
+4. **`vault status` key counts** would need the password (counts live inside the encrypted
+   blobs); status shows the project count only, leaking nothing more than the envelope.
+5. **Recovery key groups**: the identity string without its hyphens in groups of 6; input is
+   normalised (spaces/hyphens/case) and the `AGE-SECRET-KEY-1` prefix restored before parsing.
+6. **CA subject** ends with the daemon lineage (stable across handovers), so the successor
+   rebuilds the same issuer from the handed-over key; leaves are re-minted.
+7. **CA file cleanup on clean exit** not implemented: the daemon has no clean-exit path; the
+   files are public and harmless (R8).
+8. **SC-006** asserted (≤ 50 ms p95) in optimised builds; debug builds measured 52 ms and use a
+   250 ms sanity bound.
+9. **SC-003** measured: unlock with scrypt 2^18 takes 0.65 s on the VPS. scrypt/salsa20/pbkdf2/
+   sha2 are built with `opt-level = 3` in the dev profile so debug builds stay usable.
+10. `session.create` with `grants` answers parse errors with a fixed message (never the request).

@@ -13,6 +13,7 @@ mod link;
 mod local;
 mod ssh;
 mod stream;
+pub mod vault;
 mod wsl;
 
 use std::collections::HashMap;
@@ -1361,6 +1362,107 @@ async fn supervise(shared: Arc<Shared>, mut link: Arc<Link>) {
         };
         shared.reattach_all(&link).await;
         shared.resubscribe(&link);
+    }
+}
+
+#[cfg(test)]
+mod vault_gate_tests {
+    //! Spec 010 T010: grants are never sent to a daemon without `vault`.
+    use super::*;
+    use divider_proto::{Message, rpc};
+    use std::sync::Mutex as StdMutex;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn grants_are_refused_before_sending_to_an_old_daemon() {
+        let seen: Arc<StdMutex<Vec<String>>> = Arc::default();
+        let seen2 = seen.clone();
+        let client = Client::connect_with(move || {
+            let seen = seen2.clone();
+            async move {
+                let (ours, mut theirs) = tokio::io::duplex(1 << 16);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    loop {
+                        let Ok(n) = theirs.read(&mut chunk).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        while let Ok(Some((frame, len))) = Frame::decode(&buf) {
+                            buf.drain(..len);
+                            let Frame::Control(json) = frame else {
+                                continue;
+                            };
+                            let Ok(Message::Request { id, method, .. }) = Message::decode(&json)
+                            else {
+                                continue;
+                            };
+                            seen.lock().unwrap().push(method.clone());
+                            let result = (method == "hello").then(|| {
+                                json!(HelloResult {
+                                    protocol: 2,
+                                    daemon_version: "0.0.1".into(),
+                                    instance: "0.0.1-0000000000000000".into(),
+                                    pid: 1,
+                                    lost_sessions: 0,
+                                    other_daemons: Vec::new(),
+                                    elevated: false,
+                                    capabilities: vec!["streams".into()],
+                                    lineage: "x".into(),
+                                })
+                            });
+                            let result = result.ok_or_else(|| RpcError::new(code::INTERNAL, "no"));
+                            let frame =
+                                rpc::control_frame(&Message::Response { id, result }).unwrap();
+                            if theirs.write_all(&frame).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                });
+                Ok(ours)
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!client.capabilities().iter().any(|c| c == "vault"));
+        let mut opts = CreateOptions::default();
+        opts.grants.push(Grant {
+            item: "i".into(),
+            version: 1,
+            name: "n".into(),
+            env: "K".into(),
+            mode: GrantMode::Env,
+            value: Secret::new("v".into()),
+            project: "/p".into(),
+            hosts: Vec::new(),
+            methods: None,
+            header: None,
+        });
+        let params = CreateParams {
+            name: None,
+            command: Vec::new(),
+            cwd: None,
+            cols: 80,
+            rows: 24,
+        };
+        let err = client.create_session_with(params, opts).await.unwrap_err();
+        assert!(matches!(err, Error::NoVault));
+        assert!(err.to_string().contains("too old for keys"));
+        assert!(matches!(
+            client.vault_grants(None).await,
+            Err(Error::NoVault)
+        ));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            seen.lock().unwrap().iter().all(|m| m == "hello"),
+            "{:?}",
+            seen.lock().unwrap()
+        );
     }
 }
 
