@@ -55,7 +55,12 @@ fn spawn(id: u64, command: &str) -> Session {
     .unwrap()
 }
 
-fn freeze(s: &Session) -> (Box<divider_core::session::Handed>, divider_core::session::Saved) {
+fn freeze(
+    s: &Session,
+) -> (
+    Box<divider_core::session::Handed>,
+    divider_core::session::Saved,
+) {
     let (tx, rx) = std::sync::mpsc::channel();
     assert!(s.try_send(Cmd::Freeze(tx)));
     match rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap() {
@@ -78,7 +83,10 @@ async fn seq_after(s: &Session, past: u64) -> u64 {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn freeze_thaw_and_restore_keep_the_stream_whole() {
-    let s = spawn(1, "i=0; while :; do i=$((i+1)); echo line $i; sleep 0.01; done");
+    let s = spawn(
+        1,
+        "i=0; while :; do i=$((i+1)); echo line $i; sleep 0.01; done",
+    );
     seq_after(&s, 2000).await;
     // Freeze: the state ends exactly where the output stream ends.
     let (state, saved) = freeze(&s);
@@ -188,7 +196,11 @@ async fn echo_ms(att: &mut divider_client::Attachment, n: usize) -> f64 {
 async fn wait_live_zero() {
     let deadline = Instant::now() + Duration::from_secs(10);
     while LIVE.load(Ordering::SeqCst) != 0 {
-        assert!(Instant::now() < deadline, "{} handlers left", LIVE.load(Ordering::SeqCst));
+        assert!(
+            Instant::now() < deadline,
+            "{} handlers left",
+            LIVE.load(Ordering::SeqCst)
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
@@ -202,14 +214,20 @@ async fn streams_flow_yield_to_terminals_and_cancel() {
     assert!(client.info().has("streams"));
 
     // Echo round trip, both directions ending.
-    let mut s = client.open_stream("test.echo", serde_json::json!({})).await.unwrap();
+    let mut s = client
+        .open_stream("test.echo", serde_json::json!({}))
+        .await
+        .unwrap();
     s.send(b"hello").await.unwrap();
     assert_eq!(s.recv().await.unwrap().unwrap(), b"hello");
     s.finish();
     assert!(s.recv().await.is_none(), "END after ours");
     drop(s);
     // Unknown kinds are refused.
-    let mut bad = client.open_stream("nope", serde_json::json!({})).await.unwrap();
+    let mut bad = client
+        .open_stream("nope", serde_json::json!({}))
+        .await
+        .unwrap();
     assert!(matches!(
         bad.recv().await,
         Some(Err(divider_client::Error::Stream { code: 3, .. }))
@@ -242,7 +260,10 @@ async fn streams_flow_yield_to_terminals_and_cancel() {
          (stream finished {:?} after the echo samples)",
         started.elapsed()
     );
-    assert!(busy <= (quiet * 2.0).max(quiet + 5.0), "{busy:.2} vs {quiet:.2} ms");
+    assert!(
+        busy <= (quiet * 2.0).max(quiet + 5.0),
+        "{busy:.2} vs {quiet:.2} ms"
+    );
 
     // SC-005: 1,000 open/cancel cycles leave no handler behind.
     for _ in 0..1000 {
@@ -298,7 +319,10 @@ async fn relayed_session_works(a: &Client, b: &Client, instance: &str, a_id: u64
         if let Some(s) = list.iter().find(|s| s.name == "old") {
             break s.clone();
         }
-        assert!(Instant::now() < deadline, "the other daemon's session is not shown");
+        assert!(
+            Instant::now() < deadline,
+            "the other daemon's session is not shown"
+        );
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
     assert_eq!(shown.instance.as_deref(), Some(instance));
@@ -335,11 +359,26 @@ async fn relayed_session_works(a: &Client, b: &Client, instance: &str, a_id: u64
     // Ending it there removes it here.
     b.kill_session(&shown.id.to_string()).await.unwrap();
     let deadline = Instant::now() + Duration::from_secs(15);
-    while b.list_sessions().await.unwrap().iter().any(|s| s.name == "old") {
-        assert!(Instant::now() < deadline, "the ended session is still shown");
+    while b
+        .list_sessions()
+        .await
+        .unwrap()
+        .iter()
+        .any(|s| s.name == "old")
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the ended session is still shown"
+        );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert!(!a.list_sessions().await.unwrap().iter().any(|s| s.id == a_id));
+    assert!(
+        !a.list_sessions()
+            .await
+            .unwrap()
+            .iter()
+            .any(|s| s.id == a_id)
+    );
 }
 
 /// A real protocol-1 daemon (the previous build: `DIVIDER_V1_BIN`, e.g.
@@ -365,7 +404,13 @@ async fn a_protocol_one_daemon_is_shown() {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     };
-    let v1_instance = v1_socket.parent().unwrap().file_name().unwrap().to_string_lossy().into_owned();
+    let v1_instance = v1_socket
+        .parent()
+        .unwrap()
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
     // The new client falls back to protocol 1.
     let a = common::endpoint_client(&v1_socket).await.unwrap();
     assert_eq!(a.info().protocol, 1);

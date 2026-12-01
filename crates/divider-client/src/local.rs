@@ -175,10 +175,8 @@ mod tests {
     /// A fake Windows bundle in a directory of its own: the two tests run
     /// in parallel, and a shared directory let one delete the other's.
     fn bundle(name: &str) -> HostBinary {
-        let dir = std::env::temp_dir().join(format!(
-            "divider-local-src-{name}-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("divider-local-src-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let hosts = dir.join("divider-hosts").join("windows-x86_64");
         std::fs::create_dir_all(&hosts).unwrap();
