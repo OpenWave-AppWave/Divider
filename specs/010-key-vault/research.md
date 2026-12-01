@@ -303,7 +303,17 @@ output); on a server, recovery of the host vault is `divider vault recover`.
 | `zeroize` | `divider-proto` | already in the lockfile; wiping secret buffers |
 
 `ring` (not `aws-lc-rs`) keeps the static musl build free of a C++/CMake toolchain. Binary growth
-of the musl `divider` is expected at 2–4 MB [UNVERIFIED]; T043 measures it.
+of the musl `divider` was expected at 2–4 MB; T043 measured it (stripped release, `cargo zigbuild`,
+baseline = artifacts/002 before 010):
+
+| Target | Before | After | Growth |
+|---|---:|---:|---:|
+| `x86_64-unknown-linux-musl` | 7,159,352 B | 11,054,424 B | +3,895,072 B (+3.71 MiB, +54 %) |
+| `aarch64-unknown-linux-musl` | 6,249,480 B | 9,549,528 B | +3,300,048 B (+3.15 MiB, +53 %) |
+
+Inside the 4 MB bound, so no owner decision is needed. Cause: the TLS/HTTP stack linked into the
+daemon for the first time (rustls + ring, hyper/hyper-util, tokio-rustls, rustls-native-certs),
+rcgen for the CA, and age (x25519, scrypt, armor) for the client vault.
 
 ## Decisions taken while the owner was away
 
@@ -402,7 +412,12 @@ Spec 009's agent was told about the macOS memory file and the extension points. 
    `serve` returns (the daemon exits); a handover `exec`s before that point, so the successor
    keeps them. Killed daemons leave them (public, harmless, R8).
 8. **SC-006** asserted (≤ 50 ms p95) in optimised builds; debug builds measured 52 ms and use a
-   250 ms sanity bound.
+   250 ms sanity bound. Release run on the VPS (aarch64, `cargo test --release`): p95 added
+   connect latency **3.3 ms** over 100 connections. A first release run gave a steady 43.5 ms:
+   the test TLS service had Nagle on, so the first proxied request waited ~40 ms for a delayed
+   ACK (direct requests did not). The test service now sets `TCP_NODELAY` as production HTTPS
+   servers (nginx, CDNs) do; an upstream with Nagle on may still add ~40 ms to the first
+   request of a proxied connection (residual, still inside SC-006).
 9. **SC-003** measured: unlock with scrypt 2^18 takes 0.65 s on the VPS. scrypt/salsa20/pbkdf2/
    sha2 are built with `opt-level = 3` in the dev profile so debug builds stay usable.
 10. `session.create` with `grants` answers parse errors with a fixed message (never the request).
@@ -430,3 +445,31 @@ Spec 009's agent was told about the macOS memory file and the extension points. 
     and `127.0.0.3` for a tunnelled one; the test daemons trust the test root through
     `SSL_CERT_FILE` (rustls-native-certs). T036 calls `daemon.handover` directly with a fake
     newer installed build whose capabilities omit `vault`.
+18. **Security fix — Host pinning (T046).** A request that carries a placeholder must name the
+    CONNECT host in its `Host` header (or absolute target); anything else is refused with 403
+    `host` and audited. Without it, a client could open an inspected tunnel to an allowed domain
+    and steer the request elsewhere by Host routing at a shared front end.
+19. **Security fix — in-session handover (T046).** `daemon.handover` asked for by a process in the
+    daemon's own tree (peer credentials of the socket) is refused while keys are live, whatever
+    capabilities it declares: an agent inside a session could otherwise exec a build of its
+    choosing that takes the keys over. Handover from outside (the installer, the owner's
+    terminal) works as before.
+20. **Desktop choices.** `Print…` on the recovery sheet switches the sheet to a printable layout
+    (dark on white, numbered groups, the "never saved to a file" note) for a screen print or
+    copying by hand; GPUI has no print API and the key is never written to a file for a print
+    spooler. In `New session in project…`, a project location on a host that is not connected counts
+    as offline (shown, not pickable) rather than being connected on demand. Closing the create
+    dialog before `Create vault` deletes the just-written file when it is still empty
+    (generation 1, no projects), so the next start offers creation again.
+21. **macOS cross-build.** rustls-native-certs links Security and CoreFoundation on macOS, which
+    `cargo zigbuild` on Linux cannot find (no Apple SDK). `scripts/macos-sdk-stubs.sh` writes
+    text stubs (`.tbd`) of both frameworks from the extern items of the locked
+    security-framework-sys/core-foundation-sys sources; build with
+    `SDKROOT="$(scripts/macos-sdk-stubs.sh)" MACOSX_DEPLOYMENT_TARGET=13.0 cargo zigbuild …`.
+    The binaries load the real frameworks by their system install names; like every macOS host
+    binary since spec 002, they are cross-built but not run here.
+22. **Artifacts** rebuilt for 010: `artifacts/002` (Linux musl x86_64/aarch64, macOS
+    x86_64/aarch64, `divider.exe` x64 and, for the first time, `arm64/divider.exe` with the arm64
+    ConPTY pair; `divider-hosts/` incl. `windows-x86_64` and `windows-aarch64`; `SHA256SUMS`) and
+    `artifacts/001` (`divider-desktop.exe` x64 + ConPTY + `divider-hosts/`). Both Windows targets
+    now link the C runtime statically (`.cargo/config.toml`; x64 already did).

@@ -303,13 +303,13 @@ and are tested; clients can detect vault support.
 
 - [X] T042 Run the automated part of `specs/010-key-vault/quickstart.md`; fix gaps; record results
   in `specs/010-key-vault/research.md` ("Implementation notes").
-- [ ] T043 Measure the static musl `divider` size before/after (research R17); record in
+- [X] T043 Measure the static musl `divider` size before/after (research R17); record in
   research.md; if growth > 4 MB, record the cause and the owner decision needed.
 - [X] T044 [P] Docs: ADR-021 in `docs/decisions.md` (vault, hidden mode, recovery key, the
   client-held vault as the owner-accepted round 10 exception to spec 002 / constitution I, honest
   limits; spec 009 holds ADR-020), status line in the plan section; pointer in
   `specs/002-daemon-ssh-reattach/plan.md` principle IV row to ADR-021.
-- [ ] T045 Verification: `cargo fmt --check`; clippy `-D warnings` for proto/core/client/cli and the
+- [X] T045 Verification: `cargo fmt --check`; clippy `-D warnings` for proto/core/client/cli and the
   desktop (host `--no-default-features`, `scripts/xwin.sh` for Windows); `cargo test` for the four
   crates; the ignored handover tests once 009 is merged.
 - [X] T046 Security review of the diff (reviewer agent with the `security-review` skill): secrets
