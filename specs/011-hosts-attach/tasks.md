@@ -10,9 +10,10 @@ unfinished task. Field rules are cited as `data-model.md Entity.field`.
 
 ## Phase 1: Setup
 
-- [ ] T001 Confirm preconditions: spec 009 merged (relay, `HelloResult.{capabilities,lineage}`,
+- [X] T001 Confirm preconditions: spec 009 merged (relay, `HelloResult.{capabilities,lineage}`,
   handover header with optional fields); note any drift against plan.md "Dependencies" in
-  research.md R14; no new dependency needed — `Cargo.toml` (workspace, read only).
+  research.md R14 ("R14 check against the merged code"); no new dependency needed — `Cargo.toml`
+  (workspace, read only).
 - [ ] T002 [P] Capture stderr fixtures, one file per row of contracts/hosts.md "Failure classes",
   from OpenSSH 9.x on Linux (dev VPS, throwaway sshd and unroutable/invalid aliases) and from
   Win32-OpenSSH 9.x texts (documented upstream messages), named `<row>-<platform>.txt` —
@@ -32,10 +33,12 @@ unfinished task. Field rules are cited as `data-model.md Entity.field`.
   `SessionInfo.remote`, `SessionInfo.origin` (`data-model.md SessionInfo.origin` ≤ 128);
   `CreateOptions.on` (`data-model.md CreateOptions.on` ≤ 255 bytes) and `CreateOptions.origin`;
   `ListParams.host` (`data-model.md ListParams.host`); `session.detached` `reason`; codes 30–32;
+  wire types `Problem`/`ProblemClass`/`SignInKind` (re-exported by the client, R14 check);
   tests: 009/v1 JSON decodes unchanged, new fields omitted when unset — `crates/divider-proto/src/rpc.rs`.
-- [ ] T005 [P] Relay over any stream: `Relay::over(read, write, hello)` constructor used by the
-  instance discovery and by host links (only if 009's relay is bound to `ipc::connect`); test with
-  an in-memory duplex — `crates/divider-core/src/relay.rs`.
+- [ ] T005 [P] Relay over any stream: `Relay::over(read, write, …)` constructor used by the
+  instance discovery (`Relay::connect` dials `ipc::connect` then calls it) and a *link mode* for
+  host links (ids from a per-host table, no automatic listing, `reason: "link"` on loss — R14
+  check); test with an in-memory duplex — `crates/divider-core/src/relay.rs`.
 - [ ] T006 [P] Failure classifier per contracts/hosts.md (rows evaluated in order) producing
   `data-model.md Problem.class`, `Problem.kind`, `Problem.fatal`, `Problem.message` (sanitised,
   ≤ 300 chars), `Problem.fix` (non-empty); tests over every T002 fixture (SC-007) —

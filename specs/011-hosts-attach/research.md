@@ -336,6 +336,24 @@ Assumptions on 009 (its documents are published but not implemented yet; noted i
 7. Numbering: 009's text says files are spec "011" and ports "014"; under round 9's split files are
    012 and ports 015. No contract depends on it.
 
+### R14 check against the merged code (T001, after 009 and 010 merged)
+
+| Assumption | Merged code | 011 adjustment |
+|---|---|---|
+| Relay over any stream | `Relay::connect(instance, endpoint, …)` calls `ipc::connect` itself and maps **every** session of the other daemon into `session.list` and the status hub (instance mode) | T005 splits it: `Relay::over(read, write, …)` for any stream, plus a *link mode* used by host links — ids from a per-host table owned by `hostlink.rs` (stable across reconnects), no list ticker unless helpers exist, nothing added to `session.list` except cross-host helpers, `session.detached {reason: "link"}` and `HOST_UNREACHABLE` when the stream ends |
+| `HelloResult.{capabilities, lineage}` | present (`rpc.rs`), `has()` and `same_sessions_as()` helpers | none; `Client::capabilities()` already exists (010, returns `Vec<String>`), 011 adds `lineage()` |
+| Handover header optional fields, prepare step | `Header` takes `#[serde(default)]` fields (010 `vault`); there is no separate prepare hook: relays are stopped after the commit, just before the exec | `hosts` field added the same way; links are closed at the same point as relays (after the commit, before the exec): their `ssh` children are killed and reaped there. A failed exec continues serving and links redial on demand |
+| Error codes | 009 uses 10–12, 010 uses 20–22 | 30–32 unchanged |
+| `HANDOVER` (10) to send/wait | present (client `retrying`) | the link retries far `HANDOVER` answers once after redialling |
+| Relayed `parent` refused | `create` looks the parent up in its own sessions only | unchanged |
+| Vault over relays | 010 forwards `vault.grants`/`vault.revoke` to *instance* relays | host links never forward any `vault.*` method nor a `grants` field (R13) |
+| Same-platform install source | `bootstrap::find_host_binary` already falls back to the running executable when the host's platform is the client's (spec 007) | T008's bootstrap part needs no code; a Unix test is added |
+
+Problem types (`Problem`, `ProblemClass`, `SignInKind`) are wire types (`LinkInfo.problem`), so they
+are defined once in `divider-proto` and re-exported by `divider-client` (the classifier `problem()`
+stays in the client). The daemon's dial closure returns a classified `Problem` on failure, so the
+daemon crate never sees SSH errors.
+
 ## R15 — TUI attach through its own daemon
 
 **Decision**: the TUI calls `host.list` (the daemon machine's hosts, R1/R2, with link states and
@@ -408,3 +426,12 @@ last mark. The status line adds host problems: "5 hosts · 1 offline · 1 sign-i
 10. No "add host" wizard and no edits to the owner's ssh config in this spec (Tern has one; the
     owner keeps ssh config by hand today).
 11. Only the user ssh config contributes aliases (R1).
+
+## Decisions taken during implementation
+
+1. Problem types live in `divider-proto` (wire format of `LinkInfo.problem`), re-exported by
+   `divider-client`; the daemon's dial closure returns an already classified `Problem` (R14 check).
+2. Host links reuse the relay in a *link mode* rather than a second relay: same forwarding, routes
+   and credit; ids come from a per-host table that outlives each connection (R14 check).
+3. Links are closed together with instance relays after the handover commit (009 has no separate
+   prepare hook); a failed exec keeps serving and links redial on demand.
