@@ -35,7 +35,7 @@ unfinished task. Field rules are cited as `data-model.md Entity.field`.
   `ListParams.host` (`data-model.md ListParams.host`); `session.detached` `reason`; codes 30–32;
   wire types `Problem`/`ProblemClass`/`SignInKind` (re-exported by the client, R14 check);
   tests: 009/v1 JSON decodes unchanged, new fields omitted when unset — `crates/divider-proto/src/rpc.rs`.
-- [ ] T005 [P] Relay over any stream: `Relay::over(read, write, …)` constructor used by the
+- [X] T005 [P] Relay over any stream: `Relay::over(read, write, …)` constructor used by the
   instance discovery (`Relay::connect` dials `ipc::connect` then calls it) and a *link mode* for
   host links (ids from a per-host table, no automatic listing, `reason: "link"` on loss — R14
   check); test with an in-memory duplex — `crates/divider-core/src/relay.rs`.
@@ -116,7 +116,7 @@ Goal: quiet startup, badges, sign in, backoff, pinning. Independent test: spec U
   prompts exactly once and connects; offline host shows cached rows dimmed; unpin affects only the
   next start; contrast of new labels via the `glass.rs` test helpers —
   `crates/divider-desktop/src/ui/hosts_view.rs` (tests module).
-- [ ] T019 [P] [US2] TUI own connection: policy `Initial`; `^B R` → `retry_now(Initial)`; chip
+- [X] T019 [P] [US2] TUI own connection: policy `Initial`; `^B R` → `retry_now(Initial)`; chip
   texts `sign in needed (^B R)` and `reconnecting (n) · 40s`; key map/hint updates; `insta`
   snapshots — `crates/divider-cli/src/tui/app.rs`, `crates/divider-cli/src/tui/keys.rs`,
   `crates/divider-cli/src/tui/view.rs`.
@@ -125,7 +125,7 @@ Goal: quiet startup, badges, sign in, backoff, pinning. Independent test: spec U
 
 Goal: one-click attach (desktop) and the TUI picker through the daemon. Independent test: spec US3.
 
-- [ ] T020 [US3] Daemon host links: `data-model.md HostLink.host` (one per host), `HostLink.state`
+- [X] T020 [US3] Daemon host links: `data-model.md HostLink.host` (one per host), `HostLink.state`
   (on demand, backoff, fatal stop until a new request), `HostLink.lineage`, `HostLink.last_used`
   (10 min idle close), hello `divider-link/<version>`; mapped ids per `data-model.md Mapped id`
   (stable for the daemon's life; lineage change → fresh ids),
@@ -135,11 +135,11 @@ Goal: one-click attach (desktop) and the TUI picker through the daemon. Independ
   `KEYS_NOT_FORWARDED`, 10 s reconnect → `HOST_UNREACHABLE`, far `HANDOVER` retried after redial),
   `session.detached {reason: "link"}` on link loss, self-lineage link closed —
   `crates/divider-core/src/hostlink.rs`, `crates/divider-core/src/server.rs`.
-- [ ] T021 [US3] Dial injection: `daemon::run` takes `Option<Dial>`; `divider daemon` passes a
+- [X] T021 [US3] Dial injection: `daemon::run` takes `Option<Dial>`; `divider daemon` passes a
   closure over `divider_client::dial` with `PromptPolicy::Unattended`, the daemon machine's
   `ssh` and `HostAddress` parsing (no leading `-`) — `crates/divider-core/src/daemon.rs`,
   `crates/divider-cli/src/main.rs`.
-- [ ] T022 [US3] Core tests with two in-process daemons and an in-memory dial: `session.list
+- [X] T022 [US3] Core tests with two in-process daemons and an in-memory dial: `session.list
   {host}` mapping, attach + input through the link, link dropped → `session.detached {reason}` →
   reattach by the same id with exact resume (FR-014), redial to a far daemon with the same lineage
   keeps every mapped id (FR-024, the 009 handover case), `host.list` states for a failing dial per
@@ -150,7 +150,7 @@ Goal: one-click attach (desktop) and the TUI picker through the daemon. Independ
   Hosts Enter and cached rows (connect `Initial`, preselect, "has ended" notification) —
   `crates/divider-desktop/src/ui/hosts_view.rs`, `crates/divider-desktop/src/ui/palette_view.rs`,
   `crates/divider-desktop/src/ui/workspace.rs`.
-- [ ] T024 [P] [US3] TUI attach picker (`^B a`, two steps per contracts/tui.md, 2 s refresh,
+- [X] T024 [P] [US3] TUI attach picker (`^B a`, two steps per contracts/tui.md, 2 s refresh,
   `host.connect`, fix line for sign-in, `HOST:` space prefix, pane title ` · on HOST`,
   link-detached phrase and reattach); `insta` snapshots of both steps and every host state —
   `crates/divider-cli/src/tui/app.rs`, `crates/divider-cli/src/tui/view.rs`,
@@ -163,14 +163,14 @@ Goal: one-click attach (desktop) and the TUI picker through the daemon. Independ
 
 Goal: `run --on` with spec 004 semantics. Independent test: spec US4.
 
-- [ ] T026 [US4] `session.create {on}` in the order of contracts/rpc.md (local short-cut, grants →
+- [X] T026 [US4] `session.create {on}` in the order of contracts/rpc.md (local short-cut, grants →
   `KEYS_NOT_FORWARDED`, `RemoteHelper.parent` must be local, name unused on this daemon, link
   deadline 60 s → `HOST_UNREACHABLE` with `LinkInfo`, forward without parent/grants, `origin` per
   `data-model.md SessionInfo.origin` only to `hosts` daemons); record `data-model.md
   RemoteHelper.local`, `RemoteHelper.parent`, `RemoteHelper.outlive`, `RemoteHelper.report`; far
   side: accept `data-model.md CreateOptions.origin` only from `divider-link/` connections, sanitised —
   `crates/divider-core/src/hostlink.rs`, `crates/divider-core/src/server.rs`.
-- [ ] T027 [US4] Helper life: link-level `status.subscribe`; `data-model.md RemoteHelper.info`
+- [X] T027 [US4] Helper life: link-level `status.subscribe`; `data-model.md RemoteHelper.info`
   refreshed from far events (`RemoteHelper.host`, `RemoteHelper.lineage`, `RemoteHelper.remote`
   locate it); reports through the spec 004 builder with `host` attribute (screen via forwarded
   `session.read`), `data-model.md RemoteHelper.last_reported`; parent end → forwarded kills,
@@ -179,16 +179,16 @@ Goal: `run --on` with spec 004 semantics. Independent test: spec US4.
   → at most one report per helper; `wait --children` support —
   `crates/divider-core/src/hostlink.rs`, `crates/divider-core/src/session/agent.rs`,
   `crates/divider-core/src/server.rs`.
-- [ ] T028 [US4] Core tests (two in-process daemons): helper listed under parent with `remote`;
+- [X] T028 [US4] Core tests (two in-process daemons): helper listed under parent with `remote`;
   far `origin` set; report text with `host` and local reply hints (sanitised far text); parent end
   kills within 5 s; outlive survives; link down at parent end → killed after restore; link down
   while the helper finishes → exactly one report after restore (SC-006); name taken on either
   side — `crates/divider-core/src/hostlink/tests.rs`.
-- [ ] T029 [US4] Handover: optional `hosts` field (`data-model.md` "Handover state") written and
+- [X] T029 [US4] Handover: optional `hosts` field (`data-model.md` "Handover state") written and
   read; prepare closes links (kill + reap `ssh`); after resume links redial on demand and helpers
   keep ids; round-trip test and an in-process freeze/resume test —
   `crates/divider-core/src/handover.rs`, `crates/divider-core/src/hostlink.rs`.
-- [ ] T030 [US4] CLI: `--on` for `run`/`new` (serving daemon rule, no cwd unless `--cwd`, `--bg`
+- [X] T030 [US4] CLI: `--on` for `run`/`new` (serving daemon rule, no cwd unless `--cwd`, `--bg`
   output, JSON `remote`), `--key` + `--on` → exit 2 before sending, exit 12 `unreachable` with
   state and fix, foreground reattach on link detach, `wait` retry every 5 s on
   `HOST_UNREACHABLE`, `list` suffixes (`· on HOST`, `· from ORIGIN` from `data-model.md SessionInfo.origin`); tests of argument handling and output formatting —
@@ -204,14 +204,14 @@ Goal: `run --on` with spec 004 semantics. Independent test: spec US4.
   through A when B is not connected; "from ORIGIN" on rows, pane header and picker rows
   (`data-model.md SessionInfo.origin`); tests — `crates/divider-desktop/src/roster.rs`,
   `crates/divider-desktop/src/ui/pane.rs`.
-- [ ] T034 [P] [US4] TUI: cross-host helpers under their parent with ` @HOST`, `◌` +
+- [X] T034 [P] [US4] TUI: cross-host helpers under their parent with ` @HOST`, `◌` +
   `unreachable` when `data-model.md RemoteRef.reachable` is false; ` ← ORIGIN` for sessions with
   `SessionInfo.origin` in sidebar, pickers and pane title; snapshots —
   `crates/divider-cli/src/tui/view.rs`.
 
 ## Phase 7: US5 — Host details for scripts and agents (P3)
 
-- [ ] T035 [US5] `divider hosts`: TARGET column, `--json` items with `target`, `--no-resolve`,
+- [X] T035 [US5] `divider hosts`: TARGET column, `--json` items with `target`, `--no-resolve`,
   Match exec line (contracts/hosts.md); tests of table and JSON with a fake `ssh -G` —
   `crates/divider-cli/src/main.rs`.
 

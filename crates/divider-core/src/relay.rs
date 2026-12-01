@@ -4,21 +4,26 @@
 //! refused handover, a newer build). One relay is a client connection to
 //! the other daemon; ids and channels are mapped both ways, credit stays
 //! end to end, nothing is buffered here.
+//!
+//! The same relay carries a daemon's host links (spec 011, `hostlink.rs`)
+//! in *link mode*: over any byte stream, ids from the link's table (stable
+//! across reconnects), nothing listed automatically, and a lost stream
+//! detaches with `reason: "link"`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use divider_proto::rpc::{
-    self, GrantRow, HelloParams, HelloResult, RemovedNotice, RpcError, SessionInfo, StatusEntry,
-    StatusSnapshot, VaultGrantsParams, VaultGrantsResult, VaultRevokeParams, VaultRevokeResult,
-    capability, code, method,
+    self, DetachReason, GrantRow, HelloParams, HelloResult, RemovedNotice, RpcError, SessionInfo,
+    StatusEntry, StatusSnapshot, VaultGrantsParams, VaultGrantsResult, VaultRevokeParams,
+    VaultRevokeResult, capability, code, method,
 };
 use divider_proto::{Frame, Message, PROTOCOL_VERSION, Priority, SendQueue};
 use serde_json::{Value, json};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::status::hub::Hub;
@@ -29,29 +34,64 @@ const REFRESH_EVERY: Duration = Duration::from_secs(2);
 /// Status events within this time cause one list refresh.
 const REFRESH_DEBOUNCE: Duration = Duration::from_millis(100);
 const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
+/// `client_version` prefix of a daemon's host link (spec 011 data-model).
+pub const LINK_CLIENT: &str = "divider-link/";
+
+/// What a host link does with the far daemon's sessions and events.
+pub(crate) trait LinkHooks: Send + Sync {
+    /// This daemon's id for the far session `far` (of the current lineage).
+    fn local_id(&self, far: u64) -> u64;
+    /// A far session as this daemon shows it (ids mapped, `remote` set).
+    fn localize(&self, info: &mut SessionInfo);
+    fn status(&self, entry: StatusEntry);
+    fn removed(&self, far: u64);
+    fn listed(&self, list: Vec<SessionInfo>);
+    /// The far list is wanted every few seconds (cross-host helpers).
+    fn wants_list(&self) -> bool;
+    /// The answer for requests pending when the stream ends.
+    fn unreachable(&self) -> RpcError;
+    /// A forwarded request answered with `HANDOVER`: retry after redialling.
+    fn retry(&self, out: Outbox, id: u64, name: String, params: Value);
+    fn gone(&self);
+}
+
+/// Instance relay (spec 009) or host link (spec 011).
+pub(crate) enum Mode {
+    Instance,
+    Link(Weak<dyn LinkHooks>),
+}
 
 /// Where a relayed attachment's frames go.
 struct Route {
     out: Outbox,
     channel: u32,
     priority: Priority,
+    /// The client negotiated `hosts`: told why when the link drops.
+    hosts: bool,
 }
 
 enum Pending {
-    /// A client's request: answer it on `out` with `id`, ids mapped.
-    Forward { out: Outbox, id: u64 },
+    /// A client's request: answer it on `out` with `id`, ids mapped; host
+    /// links keep the request to retry it after a far handover.
+    Forward {
+        out: Outbox,
+        id: u64,
+        retry: Option<(String, Value)>,
+    },
     /// The relay's own request.
     Own(oneshot::Sender<Result<Value, RpcError>>),
     /// A list refresh.
     List,
+    /// Nobody waits for the answer.
+    Ignore,
 }
 
 #[derive(Default)]
 struct State {
-    /// Other daemon's id → ours, and back.
+    /// Other daemon's id → ours, and back (instance mode).
     local_of: HashMap<u64, u64>,
     foreign_of: HashMap<u64, u64>,
-    /// The other daemon's own sessions, mapped (by our id).
+    /// The other daemon's own sessions, mapped (by our id; instance mode).
     sessions: BTreeMap<u64, SessionInfo>,
     /// Relay channel → the client attachment it feeds.
     routes: HashMap<u32, Route>,
@@ -74,6 +114,7 @@ pub struct Relay {
     /// The other daemon offers `vault` (spec 010): its grants are listed and
     /// revoked through this one.
     vault: AtomicBool,
+    mode: Mode,
 }
 
 impl Relay {
@@ -86,7 +127,20 @@ impl Relay {
         ids: Arc<AtomicU64>,
     ) -> std::io::Result<Arc<Relay>> {
         let stream = crate::ipc::connect(endpoint).await?;
-        let (mut rd, mut wr) = tokio::io::split(stream);
+        let (rd, wr) = tokio::io::split(stream);
+        let (relay, _) = Relay::over(instance, rd, wr, hub, ids, Mode::Instance).await?;
+        Ok(relay)
+    }
+
+    /// A relay over any byte stream to a daemon, after `hello`.
+    pub(crate) async fn over(
+        instance: &str,
+        mut rd: impl AsyncRead + Send + Unpin + 'static,
+        mut wr: impl AsyncWrite + Send + Unpin + 'static,
+        hub: Arc<Hub>,
+        ids: Arc<AtomicU64>,
+        mode: Mode,
+    ) -> std::io::Result<(Arc<Relay>, HelloResult)> {
         let (out, mut queue_rx) = mpsc::unbounded_channel::<(Priority, Vec<u8>)>();
         let relay = Arc::new(Relay {
             instance: instance.to_owned(),
@@ -101,6 +155,7 @@ impl Relay {
             refresh_due: AtomicBool::new(false),
             tasks: Mutex::new(Vec::new()),
             vault: AtomicBool::new(false),
+            mode,
         });
         let writer = tokio::spawn(async move {
             let mut queue = SendQueue::default();
@@ -121,7 +176,7 @@ impl Relay {
                 {
                     batch.extend_from_slice(&f);
                 }
-                if wr.write_all(&batch).await.is_err() {
+                if wr.write_all(&batch).await.is_err() || wr.flush().await.is_err() {
                     return;
                 }
             }
@@ -158,34 +213,61 @@ impl Relay {
         relay
             .vault
             .store(hello.has(capability::VAULT), Ordering::Release);
-        relay.request(method::STATUS_SUBSCRIBE, json!({}), Pending::List);
-        relay.refresh();
+        relay.request(method::STATUS_SUBSCRIBE, json!({}), Pending::Ignore);
+        if matches!(relay.mode, Mode::Instance) {
+            relay.refresh();
+        }
         let weak = Arc::downgrade(&relay);
         let ticker = tokio::spawn(async move {
             loop {
                 tokio::time::sleep(REFRESH_EVERY).await;
                 match weak.upgrade() {
-                    Some(r) if !r.is_dead() => r.refresh(),
+                    Some(r) if !r.is_dead() => {
+                        if r.wants_list() {
+                            r.refresh();
+                        }
+                    }
                     _ => return,
                 }
             }
         });
         relay.tasks.lock().expect("tasks").push(ticker);
-        log!("showing the sessions of daemon {instance}");
-        Ok(relay)
+        if matches!(relay.mode, Mode::Instance) {
+            log!("showing the sessions of daemon {instance}");
+        }
+        Ok((relay, hello))
+    }
+
+    fn link(&self) -> Option<Arc<dyn LinkHooks>> {
+        match &self.mode {
+            Mode::Instance => None,
+            Mode::Link(w) => w.upgrade(),
+        }
+    }
+
+    fn wants_list(&self) -> bool {
+        match &self.mode {
+            Mode::Instance => true,
+            Mode::Link(w) => w.upgrade().is_some_and(|l| l.wants_list()),
+        }
     }
 
     /// `hello`, falling back to protocol 1 for a pre-009 daemon.
     async fn hello(&self) -> std::io::Result<HelloResult> {
         let mut protocol = PROTOCOL_VERSION;
+        let link = matches!(self.mode, Mode::Link(_));
         loop {
             let params = HelloParams {
                 protocol,
-                client_version: env!("CARGO_PKG_VERSION").into(),
-                capabilities: if protocol >= 2 {
-                    vec![capability::INSTANCES.into(), capability::VAULT.into()]
+                client_version: if link {
+                    format!("{LINK_CLIENT}{}", env!("CARGO_PKG_VERSION"))
                 } else {
-                    Vec::new()
+                    env!("CARGO_PKG_VERSION").into()
+                },
+                capabilities: match (protocol >= 2, link) {
+                    (false, _) => Vec::new(),
+                    (true, false) => vec![capability::INSTANCES.into(), capability::VAULT.into()],
+                    (true, true) => vec![capability::INSTANCES.into(), capability::HOSTS.into()],
                 },
             };
             let (tx, rx) = oneshot::channel();
@@ -212,8 +294,13 @@ impl Relay {
         self.vault.load(Ordering::Acquire)
     }
 
+    /// Attachments currently routed through this relay.
+    pub(crate) fn routes(&self) -> usize {
+        self.state.lock().expect("relay").routes.len()
+    }
+
     /// One request answered to the relay itself.
-    async fn call(&self, name: &str, params: Value) -> Result<Value, RpcError> {
+    pub(crate) async fn call(&self, name: &str, params: Value) -> Result<Value, RpcError> {
         let (tx, rx) = oneshot::channel();
         self.request(name, params, Pending::Own(tx));
         tokio::time::timeout(HELLO_TIMEOUT, rx)
@@ -224,8 +311,9 @@ impl Relay {
                     format!("daemon {} did not answer", self.instance),
                 )
             })?
-            .map_err(|_| {
-                RpcError::new(code::INTERNAL, format!("daemon {} is gone", self.instance))
+            .map_err(|_| match self.link() {
+                Some(l) => l.unreachable(),
+                None => RpcError::new(code::INTERNAL, format!("daemon {} is gone", self.instance)),
             })?
     }
 
@@ -327,18 +415,21 @@ impl Relay {
     /// `session` is replaced); the answer goes back with ids mapped.
     pub fn forward(&self, out: &Outbox, id: u64, name: &str, mut params: Value, foreign: u64) {
         params["session"] = json!(foreign.to_string());
+        let retry = matches!(self.mode, Mode::Link(_)).then(|| (name.to_owned(), params.clone()));
         self.request(
             name,
             params,
             Pending::Forward {
                 out: out.clone(),
                 id,
+                retry,
             },
         );
     }
 
     /// Forwards `session.attach`; returns the relay channel the client's
     /// channel now maps to.
+    #[allow(clippy::too_many_arguments)]
     pub fn attach(
         &self,
         out: &Outbox,
@@ -347,6 +438,7 @@ impl Relay {
         foreign: u64,
         channel: u32,
         priority: Priority,
+        hosts: bool,
     ) -> u32 {
         let relay_channel = self.next_channel.fetch_add(1, Ordering::Relaxed);
         self.state.lock().expect("relay").routes.insert(
@@ -355,10 +447,20 @@ impl Relay {
                 out: out.clone(),
                 channel,
                 priority,
+                hosts,
             },
         );
         params["channel"] = json!(relay_channel);
-        self.forward(out, id, method::SESSION_ATTACH, params, foreign);
+        params["session"] = json!(foreign.to_string());
+        self.request(
+            method::SESSION_ATTACH,
+            params,
+            Pending::Forward {
+                out: out.clone(),
+                id,
+                retry: None,
+            },
+        );
         relay_channel
     }
 
@@ -409,6 +511,11 @@ impl Relay {
                 last,
                 data,
             }),
+            Frame::Ping(token) => {
+                if let Ok(bytes) = Frame::Pong(token).to_bytes() {
+                    let _ = self.out.send((Priority::Control, bytes));
+                }
+            }
             _ => {}
         }
     }
@@ -435,7 +542,14 @@ impl Relay {
                     self.listed(list);
                 }
             }
-            Pending::Forward { out, id } => {
+            Pending::Ignore => {}
+            Pending::Forward { out, id, retry } => {
+                if let (Err(e), Some((name, params)), Some(link)) = (&result, retry, self.link())
+                    && e.code == code::HANDOVER
+                {
+                    link.retry(out, id, name, params);
+                    return;
+                }
                 let result = result.map(|mut v| {
                     self.localize(&mut v);
                     v
@@ -448,23 +562,28 @@ impl Relay {
     }
 
     fn notification(&self, name: &str, params: Value) {
+        let link = self.link();
         match name {
             method::STATUS_SNAPSHOT => {
                 if let Ok(s) = serde_json::from_value::<StatusSnapshot>(params) {
                     for e in s.sessions {
-                        self.status(e);
+                        self.status(link.as_deref(), e);
                     }
                 }
                 self.schedule_refresh();
             }
             method::STATUS_CHANGED => {
                 if let Ok(e) = serde_json::from_value::<StatusEntry>(params) {
-                    self.status(e);
+                    self.status(link.as_deref(), e);
                 }
                 self.schedule_refresh();
             }
             method::STATUS_REMOVED => {
                 if let Ok(r) = serde_json::from_value::<RemovedNotice>(params) {
+                    if let Some(link) = &link {
+                        link.removed(r.session);
+                        return;
+                    }
                     let mut st = self.state.lock().expect("relay");
                     if let Some(local) = st.local_of.get(&r.session).copied()
                         && st.sessions.remove(&local).is_some()
@@ -483,11 +602,17 @@ impl Relay {
                         out: r.out.clone(),
                         channel: r.channel,
                         priority: r.priority,
+                        hosts: r.hosts,
                     })
                 };
                 if let Some(r) = route {
                     let mut params = params;
                     params["channel"] = json!(r.channel);
+                    if !r.hosts
+                        && let Some(o) = params.as_object_mut()
+                    {
+                        o.remove("reason");
+                    }
                     if let Ok(frame) = rpc::control_frame(&Message::Notification {
                         method: name.to_owned(),
                         params,
@@ -501,7 +626,11 @@ impl Relay {
     }
 
     /// A status change of the other daemon's session `e.session`.
-    fn status(&self, e: StatusEntry) {
+    fn status(&self, link: Option<&dyn LinkHooks>, e: StatusEntry) {
+        if let Some(link) = link {
+            link.status(e);
+            return;
+        }
         let mut st = self.state.lock().expect("relay");
         let Some(local) = st.local_of.get(&e.session).copied() else {
             return;
@@ -513,7 +642,7 @@ impl Relay {
     }
 
     fn schedule_refresh(&self) {
-        if self.refresh_due.swap(true, Ordering::AcqRel) {
+        if !self.wants_list() || self.refresh_due.swap(true, Ordering::AcqRel) {
             return;
         }
         // Queued after the debounce; the flag clears when a list arrives.
@@ -535,6 +664,10 @@ impl Relay {
     /// A fresh list of the other daemon's sessions.
     fn listed(&self, list: Vec<SessionInfo>) {
         self.refresh_due.store(false, Ordering::Release);
+        if let Some(link) = self.link() {
+            link.listed(list);
+            return;
+        }
         let mut st = self.state.lock().expect("relay");
         // Only its own sessions: those it relays itself are skipped.
         let own: Vec<SessionInfo> = list.into_iter().filter(|s| s.instance.is_none()).collect();
@@ -568,6 +701,9 @@ impl Relay {
     }
 
     fn local_id(&self, st: &mut State, foreign: u64) -> u64 {
+        if let Some(link) = self.link() {
+            return link.local_id(foreign);
+        }
         if let Some(&l) = st.local_of.get(&foreign) {
             return l;
         }
@@ -579,8 +715,16 @@ impl Relay {
 
     /// Maps the other daemon's session ids in a result to ours.
     fn localize(&self, v: &mut Value) {
+        let link = self.link();
         let mut st = self.state.lock().expect("relay");
         let info = |st: &mut State, v: &mut Value| {
+            if let Some(link) = &link {
+                if let Ok(mut i) = serde_json::from_value::<SessionInfo>(v.clone()) {
+                    link.localize(&mut i);
+                    *v = json!(i);
+                }
+                return;
+            }
             if let Some(id) = v["id"].as_u64() {
                 v["id"] = json!(self.local_id(st, id));
             }
@@ -609,6 +753,7 @@ impl Relay {
         if self.dead.swap(true, Ordering::AcqRel) {
             return;
         }
+        let link = self.link();
         let mut st = self.state.lock().expect("relay");
         for local in std::mem::take(&mut st.sessions).into_keys() {
             self.hub.remove(local);
@@ -618,25 +763,32 @@ impl Relay {
                 method::SESSION_DETACHED,
                 rpc::DetachedNotice {
                     channel: r.channel,
-                    reason: None,
+                    reason: (link.is_some() && r.hosts).then_some(DetachReason::Link),
                 },
             );
             if let Ok(frame) = rpc::control_frame(&msg) {
                 let _ = r.out.send((r.priority, frame));
             }
         }
+        drop(st);
         for (_, p) in self.pending.lock().expect("pending").drain() {
-            if let Pending::Forward { out, id } = p {
-                let result = Err(RpcError::new(
-                    code::NO_SUCH_SESSION,
-                    format!("daemon {} stopped", self.instance),
-                ));
+            if let Pending::Forward { out, id, .. } = p {
+                let result = Err(match &link {
+                    Some(l) => l.unreachable(),
+                    None => RpcError::new(
+                        code::NO_SUCH_SESSION,
+                        format!("daemon {} stopped", self.instance),
+                    ),
+                });
                 if let Ok(frame) = rpc::control_frame(&Message::Response { id, result }) {
                     let _ = out.send((Priority::Control, frame));
                 }
             }
         }
-        log!("daemon {} is no longer shown", self.instance);
+        match link {
+            Some(l) => l.gone(),
+            None => log!("daemon {} is no longer shown", self.instance),
+        }
     }
 }
 
@@ -645,5 +797,83 @@ impl Drop for Relay {
         for t in self.tasks.lock().expect("tasks").drain(..) {
             t.abort();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A daemon on the far end of an in-memory stream: answers `hello`
+    /// and `session.list` with one session.
+    fn far_daemon(stream: tokio::io::DuplexStream) {
+        tokio::spawn(async move {
+            let (mut rd, mut wr) = tokio::io::split(stream);
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let Ok(n) = rd.read(&mut chunk).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                while let Ok(Some((frame, len))) = Frame::decode(&buf) {
+                    buf.drain(..len);
+                    let Frame::Control(json) = frame else {
+                        continue;
+                    };
+                    let Ok(Message::Request { id, method, params }) = Message::decode(&json) else {
+                        continue;
+                    };
+                    let result = match method.as_str() {
+                        "hello" => Ok(json!({"protocol": 2, "daemon_version": "x",
+                            "instance": "0.0.1-far", "pid": 1, "lost_sessions": 0,
+                            "other_daemons": [], "capabilities": ["hosts"], "lineage": "far",
+                            "client": params["client_version"]})),
+                        "session.list" => Ok(json!([{"id": 7, "name": "a", "command": [],
+                            "cwd": "/", "cols": 80, "rows": 24, "state": "running",
+                            "exit_code": null, "created_ms": 1, "last_activity_ms": 1,
+                            "attached": 0, "seq": 0}])),
+                        _ => Ok(json!({})),
+                    };
+                    let frame = rpc::control_frame(&Message::Response { id, result }).unwrap();
+                    if wr.write_all(&frame).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+    }
+
+    #[tokio::test]
+    async fn an_instance_relay_runs_over_any_stream() {
+        let (ours, theirs) = tokio::io::duplex(1 << 16);
+        far_daemon(theirs);
+        let (rd, wr) = tokio::io::split(ours);
+        let hub = Arc::new(Hub::default());
+        let ids = Arc::new(AtomicU64::new(100));
+        let (relay, hello) = Relay::over("far", rd, wr, hub, ids, Mode::Instance)
+            .await
+            .unwrap();
+        assert_eq!(hello.lineage, "far");
+        // The first list arrives shortly; the session gets an id of ours.
+        for _ in 0..100 {
+            if !relay.sessions().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let s = relay.sessions();
+        assert_eq!(
+            (s.len(), s[0].id, s[0].instance.as_deref()),
+            (1, 100, Some("far"))
+        );
+        assert_eq!(relay.find("100"), Some(7));
+        let v = relay.call(method::SESSION_LIST, json!({})).await.unwrap();
+        assert_eq!(v[0]["id"], 7);
+        relay.stop();
+        assert!(relay.is_dead());
     }
 }

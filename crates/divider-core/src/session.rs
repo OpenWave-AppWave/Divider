@@ -30,6 +30,7 @@ use crate::{Outbox, log, now_ms, vt};
 mod agent;
 pub(crate) mod pty;
 mod terminator;
+pub(crate) use agent::report_text;
 pub use agent::{Helper, Reply};
 use pty::Pty;
 use terminator::{Master, Terminator};

@@ -2,7 +2,7 @@
 //! overlays. Every clickable thing records its rectangle in `App::hits`.
 //! Nothing here sets a background colour.
 
-use divider_client::{GrantMode, SessionInfo, SessionState};
+use divider_client::{GrantMode, HostInfo, LinkState, SessionInfo, SessionState};
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -12,7 +12,7 @@ use ratatui::widgets::{Block, BorderType, Clear, Widget};
 use unicode_width::UnicodeWidthStr;
 
 use super::app::{
-    App, Click, Filter, Mode, PromptKind, agent_name, changed, display_name, project_of,
+    App, AttachPicker, Click, Filter, Mode, PromptKind, agent_name, changed, display_name,
 };
 use super::keys::{self, Action, Dir};
 use super::layout::PaneId;
@@ -144,6 +144,7 @@ impl App {
         let mut cursor = None;
         match &self.mode {
             Mode::Picker(_) => cursor = self.draw_picker(buf),
+            Mode::Attach(_) => cursor = self.draw_attach(buf),
             Mode::Help => self.draw_help(buf),
             Mode::Keys(_) => self.draw_checklist(buf),
             Mode::Grants(_) => self.draw_grants(buf),
@@ -319,7 +320,7 @@ impl App {
             let members: Vec<&SessionInfo> = self
                 .sessions
                 .values()
-                .filter(|s| project_of(s) == space.project)
+                .filter(|s| self.space_of(s) == space.project)
                 .collect();
             let roll = members.iter().map(|s| Mark::of(s)).min();
             let head_style = if si == self.layout.active {
@@ -347,13 +348,31 @@ impl App {
                     name_style = name_style.add_modifier(Modifier::UNDERLINED);
                 }
                 let agent = agent_name(s);
+                // A helper on another host whose link is down: last known info.
+                let unreachable = s.remote.as_ref().is_some_and(|r| !r.reachable);
+                let (glyph, glyph_style) = if unreachable {
+                    ("◌", t.faint())
+                } else {
+                    (mark.glyph(), t.mark(mark))
+                };
                 let mut left = vec![
                     seg(indent, t.muted()),
-                    seg(format!("{} ", mark.glyph()), t.mark(mark)),
+                    seg(format!("{glyph} "), glyph_style),
                     seg(display_name(s), name_style),
                 ];
+                if let Some(origin) = &s.origin {
+                    left.push(seg(format!(" ← {origin}"), t.muted()));
+                }
                 if !agent.is_empty() {
                     left.push(seg(format!(" {agent}"), t.muted()));
+                }
+                if let Some(r) = &s.remote {
+                    let at = if unreachable {
+                        format!(" @{} unreachable", r.host)
+                    } else {
+                        format!(" @{}", r.host)
+                    };
+                    left.push(seg(at, t.muted()));
                 }
                 if !s.keys.is_empty() {
                     let n = s.keys.len();
@@ -491,9 +510,15 @@ impl App {
                 let mark = Mark::of(s);
                 spans.push(Span::styled(format!("{} ", mark.glyph()), t.mark(mark)));
                 spans.push(Span::styled(display_name(s), t.strong()));
+                if let Some(origin) = &s.origin {
+                    spans.push(Span::styled(format!(" ← {origin}"), t.muted()));
+                }
                 let agent = agent_name(s);
                 if !agent.is_empty() {
                     spans.push(Span::styled(format!(" · {agent}"), t.muted()));
+                }
+                if let Some(r) = &s.remote {
+                    spans.push(Span::styled(format!(" · on {}", r.host), t.muted()));
                 }
                 let when = age(self.now_ms, changed(s));
                 let phrase = match mark {
@@ -525,6 +550,9 @@ impl App {
             )),
             Some(PaneState::Detached) => {
                 Some(("detached — click to reattach".to_owned(), t.muted()))
+            }
+            Some(PaneState::Unreachable) => {
+                Some(("host unreachable — click to reattach".to_owned(), t.text()))
             }
             Some(PaneState::Failed(e)) => Some((format!("cannot attach: {e}"), t.error())),
             Some(PaneState::Exited(code))
@@ -620,6 +648,7 @@ impl App {
                     Action::Zoom,
                     Action::Goto,
                     Action::Inbox,
+                    Action::Attach,
                     Action::Sidebar,
                     Action::Copy,
                     Action::Help,
@@ -643,6 +672,13 @@ impl App {
             Mode::Picker(_) => vec![
                 item("↑↓".into(), "move", None),
                 item("enter".into(), "open", None),
+                item("tab".into(), "filter", None),
+                item("esc".into(), "close", cancel.clone()),
+            ],
+            Mode::Attach(_) => vec![
+                item("↑↓".into(), "move", None),
+                item("enter".into(), "open", None),
+                item("⌫".into(), "back", None),
                 item("tab".into(), "filter", None),
                 item("esc".into(), "close", cancel.clone()),
             ],
@@ -724,6 +760,54 @@ impl App {
         None
     }
 
+    /// The picker frame (spec 005): a centred box titled `title` with room
+    /// for `lines` list lines; returns its inside.
+    fn picker_box(&mut self, buf: &mut Buffer, title: &str, lines: u16) -> Rect {
+        let t = self.theme;
+        let body = self.geo.body;
+        let w = 72.min(body.width.saturating_sub(4)).max(20.min(body.width));
+        let h = (lines + 4).clamp(6, body.height.saturating_sub(2).max(3));
+        let area = centred(body, w, h);
+        Clear.render(area, buf);
+        let block = Block::bordered()
+            .border_type(BorderType::Rounded)
+            .border_style(t.faint())
+            .title(Span::styled(title.to_owned(), t.strong()));
+        let inner = block.inner(area);
+        block.render(area, buf);
+        inner
+    }
+
+    /// The filter chips on the first line of a picker.
+    fn filter_chips(&mut self, buf: &mut Buffer, inner: Rect, filter: Filter) {
+        let t = self.theme;
+        let mut chips = Vec::new();
+        for f in Filter::CYCLE {
+            let style = if f == filter { t.strong() } else { t.muted() };
+            chips.push(button(f.label(), style, Click::Filter(f)));
+            chips.push(seg("  ", t.text()));
+        }
+        self.segs(buf, inner.x, inner.y, inner.right(), chips);
+    }
+
+    /// `/ query` on row `y`; returns where the query cursor is.
+    fn picker_query(&mut self, buf: &mut Buffer, inner: Rect, y: u16, query: &str) -> u16 {
+        let t = self.theme;
+        let typed = if query.is_empty() {
+            seg("type to filter", t.faint())
+        } else {
+            seg(query, t.text())
+        };
+        let qx = self.segs(
+            buf,
+            inner.x,
+            y,
+            inner.right(),
+            vec![seg("/ ", t.muted()), typed],
+        );
+        if query.is_empty() { inner.x + 2 } else { qx }
+    }
+
     /// The goto/inbox overlay; returns where the query cursor is.
     fn draw_picker(&mut self, buf: &mut Buffer) -> Option<(u16, u16)> {
         let t = self.theme;
@@ -736,46 +820,17 @@ impl App {
             .into_iter()
             .cloned()
             .collect();
-        let body = self.geo.body;
-        let w = 72.min(body.width.saturating_sub(4)).max(20.min(body.width));
-        let h = (rows.len() as u16 * 2 + 4).clamp(6, body.height.saturating_sub(2).max(3));
-        let area = centred(body, w, h);
-        Clear.render(area, buf);
         let title = if filter == Filter::Inbox {
             " Inbox "
         } else {
             " Goto "
         };
-        let block = Block::bordered()
-            .border_type(BorderType::Rounded)
-            .border_style(t.faint())
-            .title(Span::styled(title, t.strong()));
-        let inner = block.inner(area);
-        block.render(area, buf);
+        let inner = self.picker_box(buf, title, rows.len() as u16 * 2);
         if inner.height < 3 {
             return None;
         }
-        let mut chips = Vec::new();
-        for f in Filter::CYCLE {
-            let style = if f == filter { t.strong() } else { t.muted() };
-            chips.push(button(f.label(), style, Click::Filter(f)));
-            chips.push(seg("  ", t.text()));
-        }
-        self.segs(buf, inner.x, inner.y, inner.right(), chips);
-        let empty = query.is_empty();
-        let typed = if empty {
-            seg("type to filter", t.faint())
-        } else {
-            seg(query, t.text())
-        };
-        let qx = self.segs(
-            buf,
-            inner.x,
-            inner.y + 1,
-            inner.right(),
-            vec![seg("/ ", t.muted()), typed],
-        );
-        let qx = if empty { inner.x + 2 } else { qx };
+        self.filter_chips(buf, inner, filter);
+        let qx = self.picker_query(buf, inner, inner.y + 1, &query);
         let list = Rect {
             y: inner.y + 2,
             height: inner.height - 2,
@@ -789,8 +844,24 @@ impl App {
                 usize::from(list.width),
                 t.muted(),
             );
-            return Some((qx, inner.y + 1));
+        } else {
+            self.session_rows(buf, list, &rows, cursor, |_, id| Click::Session(id));
         }
+        Some((qx, inner.y + 1))
+    }
+
+    /// Picker rows of sessions: mark, name, origin, agent, space, age; a
+    /// blocked row adds its message. `click` makes row `i` (session `id`)
+    /// clickable.
+    fn session_rows(
+        &mut self,
+        buf: &mut Buffer,
+        list: Rect,
+        rows: &[SessionInfo],
+        cursor: usize,
+        click: impl Fn(usize, u64) -> Click,
+    ) {
+        let t = self.theme;
         let cursor = cursor.min(rows.len() - 1);
         // Two lines per blocked row: keep the cursor's row in view.
         let lines = |s: &SessionInfo| if Mark::of(s) == Mark::Blocked { 2 } else { 1 };
@@ -818,6 +889,9 @@ impl App {
                 seg(format!("{} ", mark.glyph()), t.mark(mark)),
                 seg(display_name(s), name_style),
             ];
+            if let Some(origin) = &s.origin {
+                left.push(seg(format!(" ← {origin}"), t.muted()));
+            }
             let agent = agent_name(s);
             if !agent.is_empty() {
                 left.push(seg(format!(" · {agent}"), t.muted()));
@@ -825,7 +899,7 @@ impl App {
             left.push(seg(format!(" · {}", self.space_label(s)), t.muted()));
             self.segs(buf, list.x, y, list.right() - ww - 1, left);
             self.hits
-                .push((Rect::new(list.x, y, list.width, 1), Click::Session(s.id)));
+                .push((Rect::new(list.x, y, list.width, 1), click(i, s.id)));
             y += 1;
             if mark == Mark::Blocked && y < list.bottom() {
                 let msg = s
@@ -844,11 +918,187 @@ impl App {
                     t.text(),
                 );
                 self.hits
-                    .push((Rect::new(list.x, y, list.width, 1), Click::Session(s.id)));
+                    .push((Rect::new(list.x, y, list.width, 1), click(i, s.id)));
                 y += 1;
             }
         }
-        Some((qx, inner.y + 1))
+    }
+
+    /// The attach picker (contracts/tui.md "Attach picker"); returns where
+    /// the query cursor is.
+    fn draw_attach(&mut self, buf: &mut Buffer) -> Option<(u16, u16)> {
+        let t = self.theme;
+        let Mode::Attach(p) = &self.mode else {
+            return None;
+        };
+        if let Some(step) = &p.on {
+            let title = format!(" Attach · {} ", step.label);
+            let (filter, query, cursor) = (step.filter, p.query.clone(), p.cursor);
+            let rows: Vec<SessionInfo> = self
+                .host_session_rows(step, &query)
+                .into_iter()
+                .cloned()
+                .collect();
+            let instead = match &step.sessions {
+                None if !step.own => Some(("loading…".to_owned(), t.muted())),
+                Some(Err(e)) => Some((format!("cannot list sessions: {e}"), t.error())),
+                _ if rows.is_empty() => Some(("nothing here".to_owned(), t.muted())),
+                _ => None,
+            };
+            let inner = self.picker_box(buf, &title, rows.len() as u16 * 2);
+            if inner.height < 3 {
+                return None;
+            }
+            self.filter_chips(buf, inner, filter);
+            let qx = self.picker_query(buf, inner, inner.y + 1, &query);
+            let list = Rect {
+                y: inner.y + 2,
+                height: inner.height - 2,
+                ..inner
+            };
+            match instead {
+                Some((text, style)) => {
+                    let w = usize::from(list.width);
+                    buf.set_stringn(list.x, list.y, fit(&text, w), w, style);
+                }
+                None => self.session_rows(buf, list, &rows, cursor, |i, _| Click::AttachRow(i)),
+            }
+            return Some((qx, inner.y + 1));
+        }
+        let rows: Vec<HostInfo> = p.host_rows().into_iter().cloned().collect();
+        let AttachPicker {
+            query,
+            cursor,
+            connecting,
+            expanded,
+            problem,
+            loading,
+            ..
+        } = p;
+        let (query, cursor, connecting, expanded, problem, loading) = (
+            query.clone(),
+            *cursor,
+            connecting.clone(),
+            expanded.clone(),
+            problem.clone(),
+            *loading,
+        );
+        // The sign-in row that shows its fix (one more line).
+        let fix_of = |h: &HostInfo| {
+            h.link
+                .problem
+                .as_ref()
+                .filter(|_| h.link.state == LinkState::SignIn)
+                .filter(|_| expanded.as_deref() == Some(h.host.as_str()))
+                .map(|pr| pr.fix.clone())
+        };
+        let lines = |h: &HostInfo| 1 + u16::from(fix_of(h).is_some());
+        let inner = self.picker_box(buf, " Attach ", rows.iter().map(lines).sum());
+        if inner.height < 2 {
+            return None;
+        }
+        let qx = self.picker_query(buf, inner, inner.y, &query);
+        let list = Rect {
+            y: inner.y + 1,
+            height: inner.height - 1,
+            ..inner
+        };
+        let w = usize::from(list.width);
+        let instead = match problem {
+            Some(text) => Some((text, t.error())),
+            None if rows.is_empty() && loading => Some(("loading…".to_owned(), t.muted())),
+            None if rows.is_empty() => Some(("nothing here".to_owned(), t.muted())),
+            None => None,
+        };
+        if let Some((text, style)) = instead {
+            buf.set_stringn(list.x, list.y, fit(&text, w), w, style);
+            return Some((qx, inner.y));
+        }
+        let label_w = rows
+            .iter()
+            .map(|h| h.label.width())
+            .max()
+            .unwrap_or(0)
+            .min(20)
+            + 2;
+        let cursor = cursor.min(rows.len() - 1);
+        let mut start = 0;
+        while rows[start..=cursor].iter().map(lines).sum::<u16>() > list.height {
+            start += 1;
+        }
+        let mut y = list.y;
+        for (i, h) in rows.iter().enumerate().skip(start) {
+            if y >= list.bottom() {
+                break;
+            }
+            let selected = i == cursor;
+            let (state, text) = if connecting.as_deref() == Some(h.host.as_str()) {
+                (LinkState::Connecting, "connecting…".to_owned())
+            } else {
+                (h.link.state, h.link.text())
+            };
+            // Shape first, colour second (DESIGN.md TUI); no red-light.
+            let mark = match state {
+                LinkState::Connecting | LinkState::Reconnecting => Some(Mark::Working),
+                LinkState::Offline => Some(Mark::Exited),
+                LinkState::SignIn => Some(Mark::Idle),
+                LinkState::Error => Some(Mark::Error),
+                LinkState::Connected | LinkState::Idle => None,
+            };
+            let state_style = match state {
+                LinkState::Error => t.error(),
+                LinkState::Connected | LinkState::Idle => t.muted(),
+                _ => t.text(),
+            };
+            let target = h
+                .target
+                .as_ref()
+                .map_or_else(String::new, |x| x.to_string());
+            let tw = target.width().min(w / 3) as u16;
+            if tw > 0 {
+                let x = list.right() - tw;
+                buf.set_stringn(
+                    x,
+                    y,
+                    fit(&target, usize::from(tw)),
+                    usize::from(tw),
+                    t.muted(),
+                );
+            }
+            let mut name_style = t.strong();
+            if selected {
+                name_style = name_style.add_modifier(Modifier::UNDERLINED);
+            }
+            let left = vec![
+                seg(if selected { "› " } else { "  " }, t.text()),
+                match mark {
+                    Some(m) => seg(format!("{} ", m.glyph()), t.mark(m)),
+                    None => seg("  ", t.text()),
+                },
+                seg(pad(&h.label, label_w), name_style),
+                seg(text, state_style),
+            ];
+            let end = if tw > 0 {
+                list.right() - tw - 1
+            } else {
+                list.right()
+            };
+            self.segs(buf, list.x, y, end, left);
+            self.hits
+                .push((Rect::new(list.x, y, list.width, 1), Click::AttachRow(i)));
+            y += 1;
+            if let Some(fix) = fix_of(h)
+                && y < list.bottom()
+            {
+                let line = format!("on {} run: {fix}", self.host);
+                let room = usize::from(list.width.saturating_sub(4));
+                buf.set_stringn(list.x + 4, y, fit(&line, room), room, t.text());
+                self.hits
+                    .push((Rect::new(list.x, y, list.width, 1), Click::AttachRow(i)));
+                y += 1;
+            }
+        }
+        Some((qx, inner.y))
     }
 
     fn draw_help(&mut self, buf: &mut Buffer) {

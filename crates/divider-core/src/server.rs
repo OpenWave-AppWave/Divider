@@ -10,16 +10,18 @@ use std::time::Duration;
 
 use divider_proto::rpc::{
     self, AttachParams, CreateOptions, CreateParams, DetachParams, FocusParams, GrantRow,
-    HelloParams, HelloResult, KeysParams, LayoutKey, LayoutParams, LayoutResult, ReadParams,
-    RenameParams, ReportParams, ResizeParams, RpcError, SendParams, SessionInfo, SessionRef,
-    VaultAuditParams, VaultAuditResult, VaultGrantsParams, VaultGrantsResult, VaultResolveParams,
-    VaultRevokeParams, VaultRevokeResult, WaitParams, WaitUntil, capability, code, method,
+    HelloParams, HelloResult, HostConnectParams, KeysParams, LayoutKey, LayoutParams, LayoutResult,
+    ListParams, ReadParams, RenameParams, ReportParams, ResizeParams, RpcError, SendParams,
+    SessionInfo, SessionRef, VaultAuditParams, VaultAuditResult, VaultGrantsParams,
+    VaultGrantsResult, VaultResolveParams, VaultRevokeParams, VaultRevokeResult, WaitParams,
+    WaitUntil, capability, code, method,
 };
 use divider_proto::{Frame, Message, Priority, SendQueue};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Notify, mpsc, watch};
 
+use crate::hostlink::{HostAccess, HostLinks};
 use crate::paths::Paths;
 use crate::relay::Relay;
 use crate::session::{Attach, Cmd, Helper, Reply, Session, Spawn};
@@ -52,6 +54,7 @@ pub const CAPABILITIES: &[&str] = &[
     capability::HANDOVER,
     capability::INSTANCES,
     capability::VAULT,
+    capability::HOSTS,
 ];
 
 /// What connections and accept loops do (a handover pauses, then closes).
@@ -103,6 +106,8 @@ pub struct Daemon {
     pub(crate) handing_over: AtomicBool,
     /// Keys granted to sessions (spec 010).
     pub(crate) vault: Arc<Vault>,
+    /// Links to other hosts' daemons and cross-host helpers (spec 011).
+    pub(crate) links: HostLinks,
 }
 
 impl Daemon {
@@ -132,7 +137,7 @@ impl Daemon {
             .ok();
         let (ended, ended_rx) = mpsc::unbounded_channel();
         let vault = Vault::new(&paths, &lineage);
-        Arc::new(Daemon {
+        Arc::new_cyclic(|me| Daemon {
             paths,
             lost_sessions,
             lineage,
@@ -156,7 +161,14 @@ impl Daemon {
             conn_ended: Notify::new(),
             handing_over: AtomicBool::new(false),
             vault,
+            links: HostLinks::new(me.clone()),
         })
+    }
+
+    /// Lets the daemon reach other hosts (spec 011): the `divider` binary
+    /// passes its SSH/WSL dialer; without it `on`/`host` requests fail.
+    pub fn set_hosts(&self, access: HostAccess) {
+        self.links.set_access(access);
     }
 
     /// Keeps instance `instance`'s lock for the daemon's lifetime (and
@@ -315,6 +327,7 @@ impl Daemon {
             hello: false,
             protocol: 1,
             caps: HashSet::new(),
+            link: false,
             #[cfg(unix)]
             peer,
             channels: HashMap::new(),
@@ -527,47 +540,121 @@ impl Daemon {
                 "send hello first",
             )));
         }
+        // Requests about a session of another host (spec 011): over the link.
+        let own = FORWARDED.contains(&name)
+            && params["session"].as_str().is_some_and(|r| {
+                self.find(&self.sessions.lock().expect("sessions"), r)
+                    .is_ok()
+            });
+        if FORWARDED.contains(&name)
+            && !own
+            && let Some(r) = params["session"].as_str()
+            && let Some((link, local)) = self.links.find(r)
+        {
+            if name != method::SESSION_ATTACH {
+                self.links.forward(link, local, &conn.out, id, name, params);
+                return None;
+            }
+            if params.get("grants").is_some() {
+                return Some(Err(RpcError::new(
+                    code::KEYS_NOT_FORWARDED,
+                    "keys cannot travel over a host link",
+                )));
+            }
+            return match link
+                .relay_now(local)
+                .and_then(|(relay, far)| self.attach_relayed(conn, id, params, relay, far))
+            {
+                Ok(()) => None,
+                Err(e) => Some(Err(e)),
+            };
+        }
         // Requests about another daemon's session go to that daemon.
         if FORWARDED.contains(&name)
             && let Some(r) = params["session"].as_str()
             && let Some((relay, foreign)) = self.foreign(r)
         {
             if name == method::SESSION_ATTACH {
-                return match rpc::params::<AttachParams>(params.clone()) {
-                    Ok(p) if p.channel == 0 || conn.channels.contains_key(&p.channel) => {
-                        Some(Err(RpcError::new(
-                            code::CHANNEL_IN_USE,
-                            format!("channel {} is in use", p.channel),
-                        )))
-                    }
-                    Ok(p) => {
-                        let priority = if p.visible {
-                            Priority::Visible
-                        } else {
-                            Priority::Background
-                        };
-                        let channel =
-                            relay.attach(&conn.out, id, params, foreign, p.channel, priority);
-                        conn.channels
-                            .insert(p.channel, Route::Relayed { relay, channel });
-                        None
-                    }
-                    Err(e) => Some(Err(e)),
-                };
+                return self
+                    .attach_relayed(conn, id, params, relay, foreign)
+                    .err()
+                    .map(Err);
             }
             relay.forward(&conn.out, id, name, params, foreign);
             return None;
         }
         Some(match name {
             method::HELLO => self.hello(conn, params),
-            method::SESSION_LIST => Ok(json!(self.list())),
+            method::SESSION_LIST => match rpc::params::<ListParams>(params) {
+                Ok(ListParams { host: Some(host) }) => {
+                    let (daemon, out) = (self.clone(), conn.out.clone());
+                    tokio::spawn(async move {
+                        let r = match daemon.links.list_on(&host).await {
+                            Ok(Some(list)) => Ok(json!(list)),
+                            Ok(None) => Ok(json!(daemon.own_list())),
+                            Err(e) => Err(e),
+                        };
+                        answer(&out, id, r);
+                    });
+                    return None;
+                }
+                Ok(ListParams { host: None }) => Ok(json!(self.list())),
+                Err(e) => Err(e),
+            },
+            method::HOST_LIST => {
+                let (daemon, out) = (self.clone(), conn.out.clone());
+                tokio::spawn(async move {
+                    let list = daemon.links.host_list().await;
+                    answer(&out, id, Ok(json!(list)));
+                });
+                return None;
+            }
+            method::HOST_CONNECT => match rpc::params::<HostConnectParams>(params) {
+                Ok(p) => match self.links.canonical(&p.host) {
+                    Ok(host) if host == "local" => Ok(json!(rpc::LinkInfo::connected())),
+                    Ok(host) => {
+                        let link = self.links.link(&host);
+                        let out = conn.out.clone();
+                        tokio::spawn(async move {
+                            let info = link.connect_once().await;
+                            answer(&out, id, Ok(json!(info)));
+                        });
+                        return None;
+                    }
+                    Err(e) => Err(e),
+                },
+                Err(e) => Err(e),
+            },
             method::SESSION_CREATE => {
                 // Grants hold values: parse errors never echo the request.
                 let quiet = params.get("grants").is_some();
                 let parsed = rpc::params::<CreateParams>(params.clone())
                     .and_then(|p| Ok((p, rpc::params::<CreateOptions>(params)?)));
                 match parsed {
-                    Ok((p, o)) => self.create(p, o),
+                    Ok((p, mut o)) => {
+                        // `origin` is a host link's label (spec 011).
+                        if !conn.link {
+                            o.origin = None;
+                        }
+                        match o.on.take() {
+                            Some(on) => {
+                                let (daemon, out) = (self.clone(), conn.out.clone());
+                                tokio::spawn(async move {
+                                    let r = match daemon
+                                        .links
+                                        .create(p.clone(), o.clone(), quiet, &on)
+                                        .await
+                                    {
+                                        Some(r) => r,
+                                        None => daemon.create(p, o),
+                                    };
+                                    answer(&out, id, r);
+                                });
+                                return None;
+                            }
+                            None => self.create(p, o),
+                        }
+                    }
                     Err(_) if quiet => Err(RpcError::new(
                         code::INVALID_PARAMS,
                         "session.create: malformed parameters",
@@ -810,6 +897,7 @@ impl Daemon {
         };
         conn.hello = true;
         conn.protocol = protocol;
+        conn.link = p.client_version.starts_with(crate::relay::LINK_CLIENT);
         conn.caps = if protocol >= 2 {
             p.capabilities
                 .into_iter()
@@ -840,17 +928,50 @@ impl Daemon {
     }
 
     fn list(&self) -> Vec<SessionInfo> {
-        let mut list: Vec<SessionInfo> = self
-            .sessions
+        let mut list = self.own_list();
+        for relay in self.relays.lock().expect("relays").values() {
+            list.extend(relay.sessions());
+        }
+        list.extend(self.links.helper_infos());
+        list
+    }
+
+    /// This daemon's own sessions.
+    fn own_list(&self) -> Vec<SessionInfo> {
+        self.sessions
             .lock()
             .expect("sessions")
             .values()
             .map(Session::info)
-            .collect();
-        for relay in self.relays.lock().expect("relays").values() {
-            list.extend(relay.sessions());
+            .collect()
+    }
+
+    /// `session.attach` of a session behind `relay` (its id `foreign`).
+    fn attach_relayed(
+        &self,
+        conn: &mut Conn,
+        id: u64,
+        params: Value,
+        relay: Arc<Relay>,
+        foreign: u64,
+    ) -> Result<(), RpcError> {
+        let p = rpc::params::<AttachParams>(params.clone())?;
+        if p.channel == 0 || conn.channels.contains_key(&p.channel) {
+            return Err(RpcError::new(
+                code::CHANNEL_IN_USE,
+                format!("channel {} is in use", p.channel),
+            ));
         }
-        list
+        let priority = if p.visible {
+            Priority::Visible
+        } else {
+            Priority::Background
+        };
+        let hosts = conn.caps.contains(capability::HOSTS);
+        let channel = relay.attach(&conn.out, id, params, foreign, p.channel, priority, hosts);
+        conn.channels
+            .insert(p.channel, Route::Relayed { relay, channel });
+        Ok(())
     }
 
     pub(crate) fn find(&self, sessions: &BTreeMap<u64, Session>, r: &str) -> Result<u64, RpcError> {
@@ -872,6 +993,12 @@ impl Daemon {
         let mut sessions = self.sessions.lock().expect("sessions");
         if let Some(name) = &p.name {
             check_name(&sessions, name)?;
+            if self.links.name_taken(name) {
+                return Err(RpcError::new(
+                    code::NAME_TAKEN,
+                    format!("a session named {name:?} exists"),
+                ));
+            }
         }
         let settings = crate::settings::load();
         let helper = match opts.parent {
@@ -946,6 +1073,13 @@ impl Daemon {
             self.vault.started(id, &project);
         }
         let info = session.info();
+        if let Some(origin) = &opts.origin {
+            session.set_origin(origin);
+        }
+        let info = SessionInfo {
+            origin: opts.origin.as_deref().map(rpc::clean_origin),
+            ..info
+        };
         sessions.insert(id, session);
         self.save_live(&sessions);
         Ok(json!(info))
@@ -1123,6 +1257,8 @@ impl Daemon {
         log!("session {id} killed");
         self.end_helpers_locked(&mut sessions, id);
         self.save_live(&sessions);
+        drop(sessions);
+        self.links.parent_ended(id);
         Ok(json!({}))
     }
 
@@ -1144,6 +1280,8 @@ impl Daemon {
         if self.end_helpers_locked(&mut sessions, root) {
             self.save_live(&sessions);
         }
+        drop(sessions);
+        self.links.parent_ended(root);
     }
 
     fn end_helpers_locked(&self, sessions: &mut BTreeMap<u64, Session>, root: u64) -> bool {
@@ -1154,6 +1292,8 @@ impl Daemon {
                 self.retire(s);
                 log!("session {id} ended with its parent");
             }
+            // Local helpers of ours may have helpers on other hosts.
+            self.links.parent_ended(*id);
         }
         !doomed.is_empty()
     }
@@ -1346,7 +1486,8 @@ struct Conn {
     protocol: u32,
     /// Negotiated capabilities.
     caps: HashSet<String>,
-    /// The client process (Unix peer credentials), when known.
+    /// The peer is another daemon's host link (`hello.client_version`).
+    link: bool,
     #[cfg(unix)]
     peer: Option<u32>,
     channels: HashMap<u32, Route>,

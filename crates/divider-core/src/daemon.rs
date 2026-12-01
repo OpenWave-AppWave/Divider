@@ -12,8 +12,9 @@ use crate::paths::Paths;
 use crate::server::Daemon;
 
 /// `divider daemon`: detaches (unless `foreground`) and serves until killed.
-/// Returns at once in the launching process.
-pub fn run(foreground: bool) -> io::Result<()> {
+/// Returns at once in the launching process. `hosts`: how to reach other
+/// hosts (spec 011; the `divider` binary's SSH/WSL dialer).
+pub fn run(foreground: bool, hosts: Option<crate::hostlink::HostAccess>) -> io::Result<()> {
     let paths = Paths::from_env()?;
     paths.check_socket_len()?;
     paths.create()?;
@@ -48,6 +49,9 @@ pub fn run(foreground: bool) -> io::Result<()> {
         log!("listening on {}", paths.socket.display());
         let instance = paths.instance.clone();
         let daemon = Daemon::new(paths, lost);
+        if let Some(h) = hosts {
+            daemon.set_hosts(h);
+        }
         daemon.hold_lock(&instance, lock);
         let served = daemon.clone().serve(vec![(instance, listener)]).await;
         daemon.vault.remove_files();
@@ -65,7 +69,7 @@ pub fn check_handover(fd: i32) -> io::Result<()> {
 /// `divider daemon --resume <fd>` (spec 009): this process was the
 /// previous build's daemon; continue its sessions.
 #[cfg(unix)]
-pub fn resume(fd: i32) -> io::Result<()> {
+pub fn resume(fd: i32, hosts: Option<crate::hostlink::HostAccess>) -> io::Result<()> {
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::OpenOptionsExt;
     let started = std::time::Instant::now();
@@ -136,6 +140,9 @@ pub fn resume(fd: i32) -> io::Result<()> {
             header.lineage.clone(),
             header.next_session,
         );
+        if let Some(h) = hosts {
+            daemon.set_hosts(h);
+        }
         for e in &header.endpoints {
             if let Some(fd) = e.lock {
                 daemon.hold_lock(&e.instance, crate::handover::inherited(fd));
@@ -156,6 +163,9 @@ pub fn resume(fd: i32) -> io::Result<()> {
         daemon.adopt(restored);
         if let Some(v) = vault {
             daemon.vault.restore(v)?;
+        }
+        if let Some(h) = header.hosts.take() {
+            daemon.links.restore(h);
         }
         // Helpers of a program that ended during the handover end too.
         for id in finished {

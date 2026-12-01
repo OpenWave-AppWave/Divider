@@ -48,6 +48,9 @@ pub struct Header {
     /// Keys, CA, proxies and tunnels (spec 010 contracts/handover.md).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vault: Option<crate::vault::Handed>,
+    /// Host link ids and cross-host helpers (spec 011 data-model.md).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hosts: Option<crate::hostlink::Handed>,
 }
 
 /// An endpoint and lock the new daemon keeps serving and holding.
@@ -430,6 +433,7 @@ impl Daemon {
             endpoints: self.endpoint_list(),
             sessions: handed,
             vault: self.vault.handed(),
+            hosts: self.links.handed(),
         };
         let fds = header.fds();
         let count = header.sessions.len();
@@ -458,6 +462,8 @@ impl Daemon {
         for (_, relay) in std::mem::take(&mut *self.relays.lock().expect("relays")) {
             relay.stop();
         }
+        // Host links: their transports (`ssh`) end before the exec.
+        self.links.stop_all();
         self.phase.send_replace(Phase::Closing);
         rt.block_on(async {
             let deadline = tokio::time::Instant::now() + DRAIN_TIMEOUT;
@@ -710,6 +716,7 @@ mod tests {
             }],
             sessions: Vec::new(),
             vault: None,
+            hosts: None,
         };
         let good = encode(&header, &[]);
         let (back, saved) = decode(&good).unwrap();

@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use clap::{Args, ValueEnum};
 use divider_client::{
-    AttachEvent, Client, CreateOptions, CreateParams, Error, Grant, SendParams, SessionState,
-    WaitParams, WaitReason, WaitResult, WaitUntil,
+    AgentState, AttachEvent, Client, CreateOptions, CreateParams, Error, Grant, SendParams,
+    SessionState, WaitParams, WaitReason, WaitResult, WaitUntil,
 };
 use serde_json::json;
 
@@ -52,6 +52,9 @@ pub struct RunArgs {
     /// Give the session this vault key (repeatable; the password is asked on the terminal)
     #[arg(long = "key", value_name = "NAME")]
     pub keys: Vec<String>,
+    /// Start it on this host, as seen by the serving daemon (spec 011)
+    #[arg(long, value_name = "HOST")]
+    pub on: Option<String>,
     #[command(flatten)]
     pub host: HostArg,
     /// Program and arguments, or one shell string (default: your login shell)
@@ -144,6 +147,8 @@ pub mod exit {
     pub const BLOCKED: u8 = 9;
     pub const AGENT_ERROR: u8 = 10;
     pub const EXITED: u8 = 11;
+    /// `--on`: the host cannot be reached (spec 011).
+    pub const UNREACHABLE: u8 = 12;
     pub const TIMEOUT: u8 = 124;
 
     pub fn name(code: u8) -> &'static str {
@@ -156,6 +161,7 @@ pub mod exit {
             BLOCKED => "blocked",
             AGENT_ERROR => "agent_error",
             EXITED => "exited",
+            UNREACHABLE => "unreachable",
             TIMEOUT => "timeout",
             _ => "error",
         }
@@ -178,6 +184,7 @@ pub fn error_code(e: &Error) -> u8 {
             code::DRAFT_PENDING => exit::DRAFT,
             code::BLOCKED => exit::BLOCKED,
             code::EXITED => exit::EXITED,
+            code::HOST_UNREACHABLE => exit::UNREACHABLE,
             _ => exit::ERROR,
         },
         _ => exit::ERROR,
@@ -190,8 +197,39 @@ pub fn error_message(e: &Error) -> String {
         Error::Rpc(r) if r.code == divider_client::code::METHOD_NOT_FOUND => {
             "the host's daemon is older than this client (upgrade it with `divider connect`)".into()
         }
+        Error::Rpc(r) if r.code == divider_client::code::HOST_UNREACHABLE => {
+            unreachable_message(r, "the serving daemon's host")
+        }
         Error::Rpc(r) => r.message.clone(),
         other => other.to_string(),
+    }
+}
+
+/// `cannot reach HOST: <state>: <message>` and the fix line (contracts/cli.md).
+pub fn unreachable_message(r: &divider_client::RpcError, serving: &str) -> String {
+    let data = r.data.clone().unwrap_or_default();
+    let host = data["host"].as_str().unwrap_or("the host").to_owned();
+    let link: divider_client::LinkInfo =
+        serde_json::from_value(data["link"].clone()).unwrap_or_default();
+    let state = match link.state {
+        divider_client::LinkState::SignIn => link
+            .problem
+            .as_ref()
+            .and_then(|p| p.kind)
+            .map_or("sign in needed".to_owned(), |k| {
+                format!("sign in needed ({})", k.label())
+            }),
+        divider_client::LinkState::Error => "error".into(),
+        divider_client::LinkState::Offline => "offline".into(),
+        divider_client::LinkState::Reconnecting => "reconnecting".into(),
+        _ => "not connected".into(),
+    };
+    match &link.problem {
+        Some(p) => format!(
+            "cannot reach {host}: {state}: {}\nfix (run on {serving}): {}",
+            p.message, p.fix
+        ),
+        None => format!("cannot reach {host}: {state}"),
     }
 }
 
@@ -259,6 +297,7 @@ pub async fn run(
     options.parent = parent;
     options.outlive = a.outlive_parent;
     options.report = !a.no_report;
+    options.on = a.on.clone();
     let mut cwd = a.cwd.clone();
     if let Some((dir, grants)) = keys {
         cwd = Some(dir);
@@ -295,10 +334,14 @@ pub async fn run(
         _ => None,
     };
     if a.bg {
+        let on = info.remote.as_ref();
         if json_out() {
             let mut v = json!({"session": info.id, "name": info.name});
             if let Some(p) = info.parent {
                 v["parent"] = json!(p);
+            }
+            if let Some(r) = on {
+                v["remote"] = json!({"host": r.host, "id": r.id});
             }
             if task.is_some() {
                 v["task"] = match &task_failure {
@@ -310,7 +353,10 @@ pub async fn run(
             }
             println!("{v}");
         } else {
-            println!("{} (id {})", info.name, info.id);
+            match on {
+                Some(r) => println!("{} (id {}) on {}", info.name, info.id, r.host),
+                None => println!("{} (id {})", info.name, info.id),
+            }
             match (&task, &task_failure) {
                 (Some(_), None) => println!("task delivered"),
                 (_, Some((_, message))) => println!("task not delivered: {message}"),
@@ -460,6 +506,46 @@ pub async fn keys(client: &Client, session: &str, keys: Vec<String>) -> Result<E
     Ok(ExitCode::SUCCESS)
 }
 
+/// `session.wait`, retried every 5 s while the session's host is
+/// unreachable, until the wait's own timeout (spec 011 contracts/cli.md).
+async fn wait_retrying(client: &Client, mut p: WaitParams) -> Result<WaitResult, Error> {
+    let limit = Duration::from_millis(p.timeout_ms.unwrap_or(180_000));
+    let end = tokio::time::Instant::now() + limit;
+    let mut noted = false;
+    loop {
+        match client.wait_session(p.clone()).await {
+            Err(Error::Rpc(e)) if e.code == divider_client::code::HOST_UNREACHABLE => {
+                if !noted {
+                    noted = true;
+                    let host = e
+                        .data
+                        .as_ref()
+                        .and_then(|d| d["host"].as_str())
+                        .unwrap_or("the host")
+                        .to_owned();
+                    term::note(&format!("[divider] {host} unreachable; still waiting"));
+                }
+                let left = end.saturating_duration_since(tokio::time::Instant::now());
+                if left.is_zero() {
+                    return Ok(WaitResult {
+                        session: p.session.parse().unwrap_or(0),
+                        name: p.session.clone(),
+                        reason: WaitReason::Timeout,
+                        state: AgentState::Unknown,
+                        turn: 0,
+                        message: Some("host unreachable".into()),
+                        exit_code: None,
+                    });
+                }
+                tokio::time::sleep(left.min(Duration::from_secs(5))).await;
+                let left = end.saturating_duration_since(tokio::time::Instant::now());
+                p.timeout_ms = Some((left.as_millis() as u64).max(1));
+            }
+            r => return r,
+        }
+    }
+}
+
 pub async fn wait(client: &Client, a: &WaitArgs, own: Option<u64>) -> Result<ExitCode, Error> {
     let params = |session: String| WaitParams {
         session,
@@ -480,7 +566,7 @@ pub async fn wait(client: &Client, a: &WaitArgs, own: Option<u64>) -> Result<Exi
                 "give a SESSION (or --children inside a session)",
             ));
         };
-        let r = client.wait_session(params(session.clone())).await?;
+        let r = wait_retrying(client, params(session.clone())).await?;
         print_wait(&r);
         return Ok(ExitCode::from(wait_code(r.reason)));
     };
@@ -503,7 +589,7 @@ pub async fn wait(client: &Client, a: &WaitArgs, own: Option<u64>) -> Result<Exi
     let mut tasks = tokio::task::JoinSet::new();
     for id in helpers {
         let (client, p) = (client.clone(), params(id.to_string()));
-        tasks.spawn(async move { client.wait_session(p).await });
+        tasks.spawn(async move { wait_retrying(&client, p).await });
     }
     if children == Children::Any {
         let r = tasks

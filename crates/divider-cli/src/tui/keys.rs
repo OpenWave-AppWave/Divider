@@ -106,6 +106,10 @@ pub enum Action {
     RenameSpace,
     Goto,
     Inbox,
+    /// Sessions of any host the daemon reaches (spec 011).
+    Attach,
+    /// Reconnect the TUI's own connection now, prompts allowed (spec 011).
+    Reconnect,
     /// New tab with keys from the vault (spec 010).
     KeysTab,
     /// Grants on this host, revoke, audit, lock (spec 010).
@@ -223,6 +227,20 @@ pub const BINDINGS: &[Binding] = &[
         key_label: "i",
         hint: "inbox",
         help: "inbox: blocked and done sessions",
+    },
+    Binding {
+        keys: &[c('a')],
+        action: Action::Attach,
+        key_label: "a",
+        hint: "attach",
+        help: "attach: sessions of any host",
+    },
+    Binding {
+        keys: &[c('R')],
+        action: Action::Reconnect,
+        key_label: "R",
+        hint: "reconnect",
+        help: "reconnect now (may ask for a password)",
     },
     Binding {
         keys: &[c('b')],
@@ -413,6 +431,8 @@ mod tests {
             Action::Help,
             Action::Goto,
             Action::Inbox,
+            Action::Attach,
+            Action::Reconnect,
             Action::KeysTab,
             Action::KeysView,
         ] {

@@ -445,3 +445,21 @@ last mark. The status line adds host problems: "5 hosts · 1 offline · 1 sign-i
    was asked" condition); under `Always` (CLI) ssh's own text is kept.
 6. `AttachEvent::Unreachable` (new) tells clients an attachment ended with `reason: "link"`;
    `Client::attach_at(…, last_seq)` and `Attachment::position()` give exact resume (FR-014).
+7. An attach on a mapped id whose link is down answers `HOST_UNREACHABLE` at once and starts a
+   redial; other forwarded requests wait up to 10 s. Clients retry the attach (CLI every 5 s; TUI
+   and desktop on click).
+8. A fatal link problem stops automatic redials, including the redials helpers would ask for,
+   until a new request arrives. Non-fatal problems keep retrying while a request waits (up to its
+   deadline) or while helpers exist.
+9. After a reconnect, the helper's report is decided from the first list: the exit report wins,
+   otherwise the current reportable state if it differs from the last report (at most one).
+10. The far daemon restarting without a handover (new lineage) drops that host's helper records
+    (their sessions are gone); mapped non-helper ids answer `NO_SUCH_SESSION`.
+11. `origin` is set through `Session::set_origin` after spawning, so the session `Spawn` struct
+    (and its test literals) stays unchanged. The daemon's own label is the machine's `hostname`
+    (`%COMPUTERNAME%` on Windows).
+12. TUI (T019/T024/T034): space key `HOST:project` for other hosts' sessions (helpers stay in
+    their parent's space); sessions opened from another host are kept in a `foreign` map while
+    shown and are not restored after a TUI restart; the step-2 list loads once on entry; typed
+    keys in an unreachable pane are dropped (Enter or a click reattaches); hosts never use the
+    red-light colour.

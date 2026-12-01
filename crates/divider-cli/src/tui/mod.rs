@@ -29,7 +29,7 @@ use crossterm::event::{
     PushKeyboardEnhancementFlags,
 };
 use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen};
-use divider_client::{Client, ConnectOptions, Error, Prompt, Prompter};
+use divider_client::{Client, ConnectOptions, Error, Prompt, PromptPolicy, Prompter};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use tokio::sync::{mpsc, oneshot};
@@ -196,6 +196,9 @@ async fn connect(
                 o.ssh_args = vec![OsString::from("-F"), cfg.into_os_string()];
             }
             o.host_binaries = host_binaries;
+            // Prompts on the first attempt only; reconnects never prompt
+            // (`^B R` allows them again, spec 011 R4).
+            o.prompts = PromptPolicy::Initial;
             Client::connect(o, prompter).await
         }
         Target::Session(socket) => crate::target::session_client(socket).await,

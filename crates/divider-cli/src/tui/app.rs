@@ -11,8 +11,9 @@ use crossterm::event::{
     MouseEventKind,
 };
 use divider_client::{
-    AttachEvent, Client, ConnectionState, CreateParams, Error, Prompt as SshPrompt, Secret,
-    SessionInfo, SessionState, StatusEvent, VaultResolveResult, code,
+    AttachEvent, Client, ConnectionState, CreateParams, Error, HostInfo, HostKind, LinkInfo,
+    LinkState, Prompt as SshPrompt, PromptPolicy, Secret, SessionInfo, SessionState, StatusEvent,
+    VaultResolveResult, code,
 };
 use ratatui::layout::Rect;
 use serde_json::Value;
@@ -65,6 +66,25 @@ pub enum Msg {
     Prompt(SshPrompt, oneshot::Sender<Option<String>>),
     Note(String),
     Vault(VaultMsg),
+    /// `host.list` for the attach picker.
+    Hosts(Result<Vec<HostInfo>, Error>),
+    /// `host.connect` from the attach picker.
+    HostLink {
+        host: String,
+        result: Result<LinkInfo, Error>,
+    },
+    /// `session.list {host}` for the attach picker.
+    HostSessions {
+        host: String,
+        result: Result<Vec<SessionInfo>, Error>,
+    },
+    /// The attachment ended: the serving daemon lost its link to the
+    /// session's host. `position` is where to resume.
+    Unreachable {
+        pane: PaneId,
+        generation: u64,
+        position: Option<u64>,
+    },
 }
 
 /// Where a new session goes.
@@ -85,6 +105,8 @@ pub enum Mode {
     Keys(Checklist),
     /// `V`: grants on the host, or its audit log.
     Grants(GrantsView),
+    /// `a`: a host, then one of its sessions (spec 011).
+    Attach(AttachPicker),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -128,12 +150,62 @@ impl Filter {
             Filter::Idle => matches!(mark, Mark::Idle | Mark::Error | Mark::Exited),
         }
     }
+
+    /// The next filter (`Tab`) or the previous one (`Shift+Tab`).
+    fn cycle(self, back: bool) -> Filter {
+        let n = Filter::CYCLE.len();
+        let i = Filter::CYCLE.iter().position(|f| *f == self).unwrap_or(0);
+        Filter::CYCLE[if back { i + n - 1 } else { i + 1 } % n]
+    }
 }
 
 pub struct Picker {
     pub filter: Filter,
     pub query: String,
     pub cursor: usize,
+}
+
+/// The attach picker (contracts/tui.md "Attach picker"): step 1 lists the
+/// daemon's hosts, step 2 (`on`) one host's sessions.
+pub struct AttachPicker {
+    pub hosts: Vec<HostInfo>,
+    /// Shown instead of the hosts: an older daemon, a failed `host.list`.
+    pub problem: Option<String>,
+    /// The first `host.list` is on its way.
+    pub loading: bool,
+    /// `host.connect` is running for this host.
+    pub connecting: Option<String>,
+    /// The sign-in row that shows its fix.
+    pub expanded: Option<String>,
+    pub on: Option<HostStep>,
+    pub query: String,
+    pub cursor: usize,
+}
+
+/// Step 2 of the attach picker.
+pub struct HostStep {
+    pub host: String,
+    pub label: String,
+    /// The daemon's own host: its normal session list.
+    pub own: bool,
+    pub filter: Filter,
+    /// Another host's sessions: `None` while loading.
+    pub sessions: Option<Result<Vec<SessionInfo>, String>>,
+}
+
+impl AttachPicker {
+    /// Step 1 rows: hosts whose label or address contains the query.
+    pub fn host_rows(&self) -> Vec<&HostInfo> {
+        let q = self.query.to_lowercase();
+        self.hosts
+            .iter()
+            .filter(|h| {
+                q.is_empty()
+                    || h.label.to_lowercase().contains(&q)
+                    || h.host.to_lowercase().contains(&q)
+            })
+            .collect()
+    }
 }
 
 pub struct PromptLine {
@@ -167,6 +239,8 @@ pub enum Click {
     KeyRow(usize),
     /// A grants or audit row (selects it).
     GrantRow(usize),
+    /// An attach picker row (opens it, as Enter).
+    AttachRow(usize),
 }
 
 /// Where things are on screen (from the last `arrange`).
@@ -232,6 +306,10 @@ pub struct App {
     layout_ok: bool,
     ready: bool,
     next_generation: u64,
+    /// Sessions opened from another host's list (not in the daemon's own
+    /// list), kept while a pane shows them.
+    foreign: BTreeMap<u64, SessionInfo>,
+    listing_hosts: bool,
 }
 
 pub fn now_ms() -> u64 {
@@ -302,6 +380,8 @@ impl App {
             save_at: None,
             refresh_at: Instant::now() + REFRESH_EVERY,
             listing: false,
+            foreign: BTreeMap::new(),
+            listing_hosts: false,
             layout_ok: false,
             ready: false,
             next_generation: 0,
@@ -342,6 +422,7 @@ impl App {
         if now >= self.refresh_at {
             self.refresh_at = now + REFRESH_EVERY;
             self.refresh();
+            self.refresh_hosts();
             // Ages in the sidebar move on.
             self.needs_draw = true;
         }
@@ -399,6 +480,35 @@ impl App {
                 });
             }
             Msg::Note(text) => self.note(text),
+            Msg::Hosts(result) => {
+                self.listing_hosts = false;
+                self.on_hosts(result);
+            }
+            Msg::HostLink { host, result } => self.on_host_link(host, result),
+            Msg::HostSessions { host, result } => {
+                if let Mode::Attach(AttachPicker { on: Some(step), .. }) = &mut self.mode
+                    && step.host == host
+                    && !step.own
+                {
+                    step.sessions = Some(result.map_err(|e| e.to_string()));
+                }
+            }
+            Msg::Unreachable {
+                pane,
+                generation,
+                position,
+            } => {
+                if let Some(p) = self
+                    .panes
+                    .get_mut(&pane)
+                    .filter(|p| p.generation == generation)
+                {
+                    p.cmd = None;
+                    p.state = PaneState::Unreachable;
+                    p.resume = position;
+                    p.mark_dirty();
+                }
+            }
             Msg::Vault(m) => self.on_vault(m),
         }
     }
@@ -476,14 +586,15 @@ impl App {
 
     fn set_sessions(&mut self, list: Vec<SessionInfo>) {
         self.sessions = list.into_iter().map(|s| (s.id, s)).collect();
+        let layout = &self.layout;
+        self.foreign.retain(|id, _| layout.find(*id).is_some());
+        for (id, s) in &self.foreign {
+            self.sessions.entry(*id).or_insert_with(|| s.clone());
+        }
         if !self.ready {
             return;
         }
-        let projects: Vec<String> = self
-            .sessions
-            .values()
-            .map(|s| project_of(s).to_owned())
-            .collect();
+        let projects: Vec<String> = self.sessions.values().map(|s| self.space_of(s)).collect();
         let refs: Vec<&str> = projects.iter().map(String::as_str).collect();
         self.layout.sync(&refs);
         for p in self.panes.values_mut() {
@@ -671,8 +782,12 @@ impl App {
         pane.focused_sent = None;
         pane.state = PaneState::Attaching;
         let (tx, generation, session) = (self.tx.clone(), pane.generation, pane.session);
+        let resume = pane.resume;
         tokio::spawn(async move {
-            let mut att = match client.attach(&session.to_string(), cols, rows).await {
+            let mut att = match client
+                .attach_at(&session.to_string(), cols, rows, resume)
+                .await
+            {
                 Ok(a) => a,
                 Err(e) => {
                     let _ = tx.send(Msg::Attached {
@@ -692,6 +807,11 @@ impl App {
                 tokio::select! {
                     event = att.next() => {
                         let Some(event) = event else { return };
+                        if event == AttachEvent::Unreachable {
+                            let position = att.position();
+                            let _ = tx.send(Msg::Unreachable { pane: id, generation, position });
+                            return;
+                        }
                         let end = event == AttachEvent::Detached;
                         if tx.send(Msg::Attach { pane: id, generation, event }).is_err() || end {
                             return;
@@ -724,10 +844,22 @@ impl App {
         match result {
             Ok(info) => {
                 p.resize(info.cols, info.rows);
+                // Resumed after a lost link: the screen is already right.
+                if p.resume.take().is_some() {
+                    p.state = PaneState::Live;
+                }
+                if let Some(f) = self.foreign.get_mut(&info.id) {
+                    *f = info.clone();
+                }
                 self.sessions.insert(info.id, info);
             }
             Err(Error::Rpc(e)) if e.code == code::NO_SUCH_SESSION => {
                 p.state = PaneState::Ended;
+                p.cmd = None;
+            }
+            // Still unreachable: try again later from the same position.
+            Err(Error::Rpc(e)) if e.code == code::HOST_UNREACHABLE => {
+                p.state = PaneState::Unreachable;
                 p.cmd = None;
             }
             Err(e) => {
@@ -768,10 +900,11 @@ impl App {
         }
     }
 
-    /// Reattaches a pane detached by another client.
+    /// Reattaches a pane detached by another client, or one whose host was
+    /// unreachable (at its last position).
     fn reattach(&mut self, id: PaneId) {
         if let Some(mut p) = self.panes.remove(&id) {
-            if p.state == PaneState::Detached {
+            if matches!(p.state, PaneState::Detached | PaneState::Unreachable) {
                 self.next_generation += 1;
                 p.generation = self.next_generation;
                 self.start_attach(id, &mut p);
@@ -786,12 +919,11 @@ impl App {
         let Some(id) = self.focus() else {
             return;
         };
-        if self
-            .panes
-            .get(&id)
-            .is_some_and(|p| p.state == PaneState::Detached)
-        {
-            self.reattach(id);
+        match self.panes.get(&id).map(|p| &p.state) {
+            Some(PaneState::Detached) => self.reattach(id),
+            // Nowhere to type into until Enter or a click reattaches.
+            Some(PaneState::Unreachable) => return,
+            _ => {}
         }
         let inner = self
             .geo
@@ -883,7 +1015,7 @@ impl App {
             Err(e) => return self.note(format!("cannot start a session: {e}")),
         };
         let leaf = self.layout.leaf(info.id, info.created_ms);
-        let project = project_of(&info).to_owned();
+        let project = self.space_of(&info);
         self.sessions.insert(info.id, info);
         match target {
             Target::Split { pane, axis } => {
@@ -930,7 +1062,7 @@ impl App {
         let Some(info) = self.sessions.get(&session) else {
             return;
         };
-        let (project, created) = (project_of(info).to_owned(), info.created_ms);
+        let (project, created) = (self.space_of(info), info.created_ms);
         let leaf = self.layout.leaf(session, created);
         let si = self.layout.space_index(&project);
         self.layout.active = si;
@@ -1063,6 +1195,17 @@ impl App {
             }
             Action::Goto => self.picker(Filter::All),
             Action::Inbox => self.picker(Filter::Inbox),
+            Action::Attach => self.open_attach(),
+            Action::Reconnect => match self.client.clone() {
+                // The new state arrives through `Msg::Conn`, prompts as
+                // `Msg::Prompt`.
+                Some(client) => {
+                    tokio::spawn(async move {
+                        client.retry_now(PromptPolicy::Initial).await;
+                    });
+                }
+                None => self.note("not connected yet"),
+            },
             Action::KeysTab => self.keys_tab(),
             Action::KeysView => self.keys_view(),
             Action::Sidebar => {
@@ -1128,10 +1271,17 @@ impl App {
 
     /// The picker's rows: filtered, needs-you first, most recent first.
     pub fn picker_rows(&self, filter: Filter, query: &str) -> Vec<&SessionInfo> {
+        self.filter_rows(self.sessions.values(), filter, query)
+    }
+
+    fn filter_rows<'a>(
+        &self,
+        list: impl Iterator<Item = &'a SessionInfo>,
+        filter: Filter,
+        query: &str,
+    ) -> Vec<&'a SessionInfo> {
         let q = query.to_lowercase();
-        let mut rows: Vec<&SessionInfo> = self
-            .sessions
-            .values()
+        let mut rows: Vec<&SessionInfo> = list
             .filter(|s| filter.accepts(Mark::of(s)))
             .filter(|s| {
                 q.is_empty()
@@ -1144,13 +1294,252 @@ impl App {
         rows
     }
 
+    /// A session's space key: its project. A session of another host
+    /// (`remote`) gets `HOST:` before it, unless it is a cross-host helper of
+    /// a session here: then it goes in its parent's space, under it.
+    pub fn space_of(&self, s: &SessionInfo) -> String {
+        let Some(r) = &s.remote else {
+            return project_of(s).to_owned();
+        };
+        match s.parent.and_then(|p| self.sessions.get(&p)) {
+            Some(parent) if parent.remote.is_none() => project_of(parent).to_owned(),
+            _ => format!("{}:{}", r.host, project_of(s)),
+        }
+    }
+
     pub fn space_label(&self, s: &SessionInfo) -> String {
-        let p = project_of(s);
+        let p = self.space_of(s);
         self.layout
             .spaces
             .iter()
             .find(|x| x.project == p)
-            .map_or_else(|| super::layout::project_label(p), |x| x.label())
+            .map_or_else(|| super::layout::project_label(&p), |x| x.label())
+    }
+
+    // ----- attach picker (spec 011) ------------------------------------------
+
+    fn open_attach(&mut self) {
+        let connected = self.client.is_some();
+        self.mode = Mode::Attach(AttachPicker {
+            hosts: Vec::new(),
+            problem: (!connected).then(|| "not connected yet".to_owned()),
+            loading: connected,
+            connecting: None,
+            expanded: None,
+            on: None,
+            query: String::new(),
+            cursor: 0,
+        });
+        self.refresh_hosts();
+    }
+
+    /// `host.list` again while step 1 is open (every 2 s).
+    fn refresh_hosts(&mut self) {
+        let Mode::Attach(AttachPicker { on: None, .. }) = &self.mode else {
+            return;
+        };
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        if self.listing_hosts {
+            return;
+        }
+        self.listing_hosts = true;
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let _ = tx.send(Msg::Hosts(client.host_list().await));
+        });
+    }
+
+    fn on_hosts(&mut self, result: Result<Vec<HostInfo>, Error>) {
+        let host = self.host.clone();
+        let Mode::Attach(p) = &mut self.mode else {
+            return;
+        };
+        p.loading = false;
+        match result {
+            Ok(mut hosts) => {
+                // The daemon's own host first.
+                hosts.sort_by_key(|h| h.kind != HostKind::Local);
+                p.hosts = hosts;
+                p.problem = None;
+            }
+            Err(Error::Rpc(e)) if e.code == code::HOSTS_UNSUPPORTED => {
+                p.problem = Some(format!(
+                    "the Divider daemon on {host} is older than this client and cannot attach to other hosts"
+                ));
+            }
+            Err(e) => p.problem = Some(format!("cannot list hosts: {e}")),
+        }
+    }
+
+    fn on_host_link(&mut self, host: String, result: Result<LinkInfo, Error>) {
+        let Mode::Attach(p) = &mut self.mode else {
+            return;
+        };
+        let current = p.connecting.as_deref() == Some(host.as_str());
+        if current {
+            p.connecting = None;
+        }
+        let link = match result {
+            Ok(link) => link,
+            Err(e) => {
+                if current {
+                    self.note(format!("cannot connect to {host}: {e}"));
+                }
+                return;
+            }
+        };
+        let Some(h) = p.hosts.iter_mut().find(|h| h.host == host) else {
+            return;
+        };
+        h.link = link;
+        if !current || p.on.is_some() {
+            return;
+        }
+        match h.link.state {
+            LinkState::Connected => {
+                let (label, own) = (h.label.clone(), h.kind == HostKind::Local);
+                self.enter_host(host, label, own);
+            }
+            LinkState::SignIn => p.expanded = Some(host),
+            _ => {}
+        }
+    }
+
+    /// Step 2 for `host`: its sessions (the daemon's own list for its host).
+    fn enter_host(&mut self, host: String, label: String, own: bool) {
+        let Mode::Attach(p) = &mut self.mode else {
+            return;
+        };
+        p.on = Some(HostStep {
+            host: host.clone(),
+            label,
+            own,
+            filter: Filter::All,
+            sessions: None,
+        });
+        p.query.clear();
+        p.cursor = 0;
+        p.expanded = None;
+        let (false, Some(client)) = (own, self.client.clone()) else {
+            return;
+        };
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let result = client.list_sessions_on(&host).await;
+            let _ = tx.send(Msg::HostSessions { host, result });
+        });
+    }
+
+    /// Step 2 rows, as the goto picker's.
+    pub fn host_session_rows<'a>(
+        &'a self,
+        step: &'a HostStep,
+        query: &str,
+    ) -> Vec<&'a SessionInfo> {
+        if step.own {
+            return self.picker_rows(step.filter, query);
+        }
+        match &step.sessions {
+            Some(Ok(list)) => self.filter_rows(list.iter(), step.filter, query),
+            _ => Vec::new(),
+        }
+    }
+
+    fn attach_len(&self, p: &AttachPicker) -> usize {
+        match &p.on {
+            Some(step) => self.host_session_rows(step, &p.query).len(),
+            None => p.host_rows().len(),
+        }
+    }
+
+    /// Enter (or a click) on the row under the cursor.
+    fn attach_enter(&mut self, mut p: AttachPicker) {
+        if let Some(step) = &p.on {
+            let row = self
+                .host_session_rows(step, &p.query)
+                .get(p.cursor)
+                .map(|s| (*s).clone());
+            let Some(s) = row else {
+                self.mode = Mode::Attach(p);
+                return;
+            };
+            let id = s.id;
+            if !step.own && !self.sessions.contains_key(&id) {
+                self.foreign.insert(id, s.clone());
+                self.sessions.insert(id, s);
+            }
+            return self.open(id);
+        }
+        let Some(h) = p.host_rows().get(p.cursor).map(|h| (*h).clone()) else {
+            self.mode = Mode::Attach(p);
+            return;
+        };
+        let own = h.kind == HostKind::Local;
+        if own || h.link.state == LinkState::Connected {
+            self.mode = Mode::Attach(p);
+            return self.enter_host(h.host, h.label, own);
+        }
+        if h.link.state == LinkState::SignIn {
+            p.expanded = Some(h.host);
+        } else if let Some(client) = self.client.clone() {
+            p.connecting = Some(h.host.clone());
+            p.expanded = None;
+            let tx = self.tx.clone();
+            tokio::spawn(async move {
+                let result = client.host_connect(&h.host).await;
+                let _ = tx.send(Msg::HostLink {
+                    host: h.host,
+                    result,
+                });
+            });
+        } else {
+            self.note("not connected yet");
+        }
+        self.mode = Mode::Attach(p);
+    }
+
+    fn attach_key(&mut self, mut p: AttachPicker, ev: &KeyEvent) {
+        let rows = self.attach_len(&p);
+        match ev.code {
+            KeyCode::Esc => return,
+            KeyCode::Enter => return self.attach_enter(p),
+            KeyCode::Up => p.cursor = p.cursor.saturating_sub(1),
+            KeyCode::Down => p.cursor = (p.cursor + 1).min(rows.saturating_sub(1)),
+            KeyCode::Tab | KeyCode::BackTab => {
+                if let Some(step) = &mut p.on {
+                    step.filter = step.filter.cycle(ev.code == KeyCode::BackTab);
+                    p.cursor = 0;
+                }
+            }
+            // Back to the hosts on an empty filter.
+            KeyCode::Backspace if p.query.is_empty() => {
+                if p.on.take().is_some() {
+                    p.cursor = 0;
+                    self.mode = Mode::Attach(p);
+                    return self.refresh_hosts();
+                }
+            }
+            KeyCode::Backspace => {
+                p.query.pop();
+                p.cursor = 0;
+            }
+            KeyCode::Char(c)
+                if !ev
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                p.query.push(c);
+                p.cursor = 0;
+            }
+            _ if self.prefix.matches(ev) => {
+                self.mode = Mode::Prefix;
+                return;
+            }
+            _ => {}
+        }
+        self.mode = Mode::Attach(p);
     }
 
     fn enter_copy(&mut self) {
@@ -1206,6 +1595,7 @@ impl App {
         match &mut self.mode {
             Mode::Prompt(p) => p.text.push_str(&text.replace(['\r', '\n'], " ")),
             Mode::Picker(p) => p.query.push_str(text.lines().next().unwrap_or("")),
+            Mode::Attach(p) => p.query.push_str(text.lines().next().unwrap_or("")),
             _ => {
                 let bytes = self
                     .focus()
@@ -1253,10 +1643,22 @@ impl App {
             Mode::Prompt(p) => self.prompt_key(p, &ev),
             Mode::Keys(c) => self.checklist_key(c, &ev),
             Mode::Grants(g) => self.grants_key(g, &ev),
+            Mode::Attach(p) => self.attach_key(p, &ev),
         }
     }
 
     fn key_to_pane(&mut self, ev: &KeyEvent) {
+        if let Some(id) = self.focus()
+            && self
+                .panes
+                .get(&id)
+                .is_some_and(|p| p.state == PaneState::Unreachable)
+        {
+            if ev.code == KeyCode::Enter {
+                self.reattach(id);
+            }
+            return;
+        }
         let bytes = self
             .focus()
             .and_then(|id| self.panes.get_mut(&id))
@@ -1338,17 +1740,7 @@ impl App {
             KeyCode::Up => p.cursor = p.cursor.saturating_sub(1),
             KeyCode::Down => p.cursor = (p.cursor + 1).min(rows.saturating_sub(1)),
             KeyCode::Tab | KeyCode::BackTab => {
-                let i = Filter::CYCLE
-                    .iter()
-                    .position(|f| *f == p.filter)
-                    .unwrap_or(0);
-                let n = Filter::CYCLE.len();
-                let j = if ev.code == KeyCode::Tab {
-                    i + 1
-                } else {
-                    i + n - 1
-                } % n;
-                p.filter = Filter::CYCLE[j];
+                p.filter = p.filter.cycle(ev.code == KeyCode::BackTab);
                 p.cursor = 0;
             }
             KeyCode::Backspace => {
@@ -1475,12 +1867,21 @@ impl App {
                 }
                 self.open(id);
             }
-            Click::Filter(f) => {
-                if let Mode::Picker(p) = &mut self.mode {
+            Click::Filter(f) => match &mut self.mode {
+                Mode::Picker(p) => {
                     p.filter = f;
                     p.cursor = 0;
                 }
-            }
+                Mode::Attach(AttachPicker {
+                    on: Some(step),
+                    cursor,
+                    ..
+                }) => {
+                    step.filter = f;
+                    *cursor = 0;
+                }
+                _ => {}
+            },
             Click::KeyRow(i) => {
                 if let Mode::Keys(c) = &mut self.mode {
                     c.cursor = i;
@@ -1490,6 +1891,12 @@ impl App {
             Click::GrantRow(i) => {
                 if let Mode::Grants(g) = &mut self.mode {
                     g.cursor = i;
+                }
+            }
+            Click::AttachRow(i) => {
+                if let Mode::Attach(mut p) = std::mem::replace(&mut self.mode, Mode::Normal) {
+                    p.cursor = i;
+                    self.attach_enter(p);
                 }
             }
         }
@@ -1517,7 +1924,11 @@ impl App {
                 }
                 if matches!(
                     self.mode,
-                    Mode::Picker(_) | Mode::Help | Mode::Keys(_) | Mode::Grants(_)
+                    Mode::Picker(_)
+                        | Mode::Help
+                        | Mode::Keys(_)
+                        | Mode::Grants(_)
+                        | Mode::Attach(_)
                 ) {
                     self.mode = Mode::Normal;
                     return;
@@ -1538,11 +1949,9 @@ impl App {
                     }
                     self.layout_changed();
                 }
-                if self
-                    .panes
-                    .get(&id)
-                    .is_some_and(|p| p.state == PaneState::Detached)
-                {
+                if self.panes.get(&id).is_some_and(|p| {
+                    matches!(p.state, PaneState::Detached | PaneState::Unreachable)
+                }) {
                     self.reattach(id);
                 }
                 if contains(inner, x, y) {
@@ -1617,6 +2026,16 @@ impl App {
                     } else {
                         p.cursor + 1
                     };
+                    return;
+                }
+                if let Mode::Attach(mut p) = std::mem::replace(&mut self.mode, Mode::Normal) {
+                    let last = self.attach_len(&p).saturating_sub(1);
+                    p.cursor = if up {
+                        p.cursor.saturating_sub(1)
+                    } else {
+                        (p.cursor + 1).min(last)
+                    };
+                    self.mode = Mode::Attach(p);
                     return;
                 }
                 let Some((id, _, inner)) = self.pane_at(x, y) else {

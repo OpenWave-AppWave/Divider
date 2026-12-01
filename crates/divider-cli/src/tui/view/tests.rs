@@ -4,8 +4,8 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use divider_client::vault::{Inject, Item, Project};
 use divider_client::{
-    AttachEvent, AuditEntry, AuditEvent, GrantMode, GrantRow, KeySource, Secret, SessionInfo,
-    VaultResolveResult,
+    AttachEvent, AuditEntry, AuditEvent, ConnectionState, Error, GrantMode, GrantRow, HostInfo,
+    KeySource, LinkInfo, RpcError, Secret, SessionInfo, SignInKind, VaultResolveResult, code,
 };
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -13,7 +13,7 @@ use ratatui::style::Color;
 use serde_json::json;
 use tokio::sync::mpsc;
 
-use crate::tui::app::{App, Click, Mode, Msg, Target};
+use crate::tui::app::{App, AttachPicker, Click, Mode, Msg, Target};
 use crate::tui::keys::{Action, Chord};
 use crate::tui::layout::Axis;
 use crate::tui::pane::{Effects, PaneCmd};
@@ -638,4 +638,252 @@ fn sidebar_key_badges() {
         assert!(!text.contains(&format!("{web} env")), "{text}");
         insta::assert_snapshot!(name, term.backend());
     }
+}
+
+// ----- spec 011: hosts, attach, cross-host helpers ---------------------------
+
+fn host(host: &str, kind: &str, link: serde_json::Value) -> HostInfo {
+    let mut v = json!({"host": host, "label": host, "kind": kind, "link": link});
+    if kind == "ssh" {
+        v["target"] = json!({"user": "ana", "hostname": format!("{host}.example.net"), "port": 22});
+    }
+    serde_json::from_value(v).unwrap()
+}
+
+/// One host in every link state, the daemon's own host listed last (the
+/// picker puts it first).
+fn hosts() -> Vec<HostInfo> {
+    let problem = |class: &str, kind: Option<&str>, message: &str, fix: &str| json!({"class": class, "kind": kind, "fatal": true, "message": message, "fix": fix});
+    vec![
+        host("build", "ssh", json!({"state": "connected"})),
+        host("ci", "ssh", json!({"state": "connecting"})),
+        host(
+            "gpu",
+            "ssh",
+            json!({"state": "reconnecting", "attempt": 3, "next_in_ms": 40_000}),
+        ),
+        host(
+            "laptop",
+            "ssh",
+            json!({"state": "offline", "next_in_ms": 80_000,
+                "problem": problem("offline", None, "no route to host", "ping laptop")}),
+        ),
+        host(
+            "nas",
+            "ssh",
+            json!({"state": "sign_in",
+                "problem": problem("sign_in", Some("password"), "a password is needed", "ssh nas")}),
+        ),
+        host(
+            "old",
+            "ssh",
+            json!({"state": "error",
+                "problem": problem("error", None, "divider not installed", "ssh old divider --version")}),
+        ),
+        host("spare", "ssh", json!({"state": "idle"})),
+        host("local", "local", json!({"state": "connected"})),
+    ]
+}
+
+/// Sessions of host `build` as `session.list {host}` returns them.
+fn build_sessions() -> Vec<SessionInfo> {
+    let remote = |id: u64| json!({"host": "build", "id": id, "lineage": "b1", "reachable": true});
+    let mut agent = status("working", "claude", 30);
+    agent["remote"] = remote(3);
+    let mut shell = json!({"remote": remote(7)});
+    shell["origin"] = json!("vps/1 api");
+    vec![
+        session(101, "deploy", "/srv/app", agent),
+        session(102, "logs", "/srv/app", shell),
+    ]
+}
+
+fn attach_mode(app: &App) -> &AttachPicker {
+    let Mode::Attach(p) = &app.mode else {
+        panic!("not in the attach picker")
+    };
+    p
+}
+
+#[test]
+fn attach_picker_hosts_and_sign_in() {
+    let (mut app, mut term) = workspace(120, 24, Depth::TrueColor);
+    app.on_key(key(KeyCode::Char('b'), KeyModifiers::CONTROL));
+    app.on_key(key(KeyCode::Char('a'), KeyModifiers::NONE));
+    assert!(matches!(app.mode, Mode::Attach(_)));
+    app.handle(Msg::Hosts(Ok(hosts())));
+    draw(&mut app, &mut term);
+    assert_eq!(attach_mode(&app).hosts[0].host, "local", "own host first");
+    let hint = line(&term, 23);
+    assert!(
+        hint.starts_with(" ↑↓ move   enter open   ⌫ back   tab filter"),
+        "{hint}"
+    );
+    assert!(hint.trim_end().ends_with("esc close"), "{hint}");
+    insta::assert_snapshot!("attach_hosts", term.backend());
+
+    // Sign-in needed: the row shows where to sign in, and stays.
+    for c in "nas".chars() {
+        app.on_key(key(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+    app.on_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    draw(&mut app, &mut term);
+    assert_eq!(attach_mode(&app).expanded.as_deref(), Some("nas"));
+    assert!(screen(&term).contains("on vps run: ssh nas"));
+    insta::assert_snapshot!("attach_sign_in", term.backend());
+
+    // An older daemon: one line instead of the hosts.
+    app.handle(Msg::Hosts(Err(Error::Rpc(RpcError::new(
+        code::HOSTS_UNSUPPORTED,
+        "older",
+    )))));
+    draw(&mut app, &mut term);
+    let text = screen(&term);
+    assert!(
+        text.contains("the Divider daemon on vps is older than this client"),
+        "{text}"
+    );
+}
+
+#[test]
+fn attach_picker_sessions_of_another_host() {
+    let (mut app, mut term) = workspace(120, 24, Depth::TrueColor);
+    app.act(Action::Attach);
+    app.handle(Msg::Hosts(Ok(hosts())));
+    // `host.connect` running for the idle host: its row says so.
+    if let Mode::Attach(p) = &mut app.mode {
+        p.connecting = Some("spare".into());
+        p.cursor = 7;
+    }
+    draw(&mut app, &mut term);
+    let text = screen(&term);
+    let row = text.lines().find(|l| l.contains(" spare ")).unwrap();
+    assert!(row.contains("◔ spare   connecting…"), "{text}");
+    app.handle(Msg::HostLink {
+        host: "spare".into(),
+        result: Ok(LinkInfo::connected()),
+    });
+    assert_eq!(attach_mode(&app).on.as_ref().unwrap().host, "spare");
+    draw(&mut app, &mut term);
+    assert!(screen(&term).contains("loading…"));
+    // Back to the hosts, then the connected `build`.
+    app.on_key(key(KeyCode::Backspace, KeyModifiers::NONE));
+    assert!(attach_mode(&app).on.is_none());
+    for c in "build".chars() {
+        app.on_key(key(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+    app.on_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    app.handle(Msg::HostSessions {
+        host: "build".into(),
+        result: Ok(build_sessions()),
+    });
+    draw(&mut app, &mut term);
+    insta::assert_snapshot!("attach_sessions", term.backend());
+
+    // Enter opens it in a space of that host; the pane says where it runs.
+    app.on_key(key(KeyCode::Down, KeyModifiers::NONE));
+    app.on_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(matches!(app.mode, Mode::Normal));
+    assert_eq!(app.layout.tab().unwrap().focused().session, 102);
+    assert_eq!(app.layout.space().unwrap().project, "build:/srv/app");
+    assert_eq!(app.layout.space().unwrap().label(), "build:app");
+    // The daemon's own list does not have it: it stays while shown.
+    app.handle(Msg::Sessions(sessions()));
+    assert!(app.sessions.contains_key(&102));
+    draw(&mut app, &mut term);
+    let title = line(&term, 1);
+    assert!(title.contains("logs ← vps/1 api · on build"), "{title}");
+
+    // The link drops: the pane says so and keeps where to resume.
+    let id = app.focus().unwrap();
+    let generation = app.panes[&id].generation;
+    app.handle(Msg::Unreachable {
+        pane: id,
+        generation,
+        position: Some(42),
+    });
+    draw(&mut app, &mut term);
+    assert_eq!(app.panes[&id].resume, Some(42));
+    let title = line(&term, 1);
+    assert!(
+        title.contains("host unreachable — click to reattach"),
+        "{title}"
+    );
+    insta::assert_snapshot!("pane_unreachable", term.backend());
+}
+
+#[test]
+fn attach_picker_own_host_lists_own_sessions() {
+    let (mut app, mut term) = workspace(120, 24, Depth::TrueColor);
+    app.act(Action::Attach);
+    app.handle(Msg::Hosts(Ok(hosts())));
+    app.on_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    let p = attach_mode(&app);
+    let step = p.on.as_ref().unwrap();
+    assert!(step.own);
+    assert_eq!(app.host_session_rows(step, &p.query).len(), 5);
+    draw(&mut app, &mut term);
+    assert!(screen(&term).contains("Attach · local"));
+}
+
+#[test]
+fn sidebar_remote_helpers_and_origin() {
+    let remote = |id: u64, reachable: bool| json!({"host": "gpu", "id": id, "lineage": "g1", "reachable": reachable});
+    let mut train = status("working", "claude", 30);
+    train["parent"] = json!(1);
+    train["remote"] = remote(5, true);
+    train["project"] = json!("/data/train");
+    let mut eval = json!({"parent": 1, "remote": remote(6, false), "project": "/data/eval"});
+    eval["name"] = json!("eval");
+    let mut fix = status("idle", "codex", 600);
+    fix["origin"] = json!("laptop/4 review");
+    let list = vec![
+        session(1, "api", "/src/divider", status("working", "claude", 60)),
+        session(8, "train", "/data/train", train),
+        session(9, "eval", "/data/eval", eval),
+        session(10, "fix", "/src/divider", fix),
+    ];
+    let (mut app, _rx) = app(Depth::TrueColor);
+    app.load(None, list);
+    let mut term = Terminal::new(TestBackend::new(110, 12)).unwrap();
+    draw(&mut app, &mut term);
+    let text = screen(&term);
+    assert!(text.contains("└ ◔ train claude @gpu"), "{text}");
+    assert!(text.contains("└ ◌ eval @gpu unreachable"), "{text}");
+    assert!(text.contains("fix ← laptop/4 review"), "{text}");
+    assert_eq!(
+        app.layout.spaces.len(),
+        1,
+        "helpers live in their parent's space"
+    );
+    insta::assert_snapshot!("sidebar_remote", term.backend());
+}
+
+#[test]
+fn connection_chip_texts() {
+    let (mut app, mut term) = workspace(120, 24, Depth::TrueColor);
+    app.handle(Msg::Conn(ConnectionState::SignIn {
+        kind: SignInKind::Password,
+        problem: serde_json::from_value(json!({"class": "sign_in", "kind": "password",
+            "fatal": true, "message": "a password is needed", "fix": "ssh vps"}))
+        .unwrap(),
+    }));
+    draw(&mut app, &mut term);
+    insta::assert_snapshot!("chip_sign_in", line(&term, 0));
+    app.handle(Msg::Conn(ConnectionState::Reconnecting {
+        attempt: 3,
+        error: "connection reset".into(),
+        next_in: std::time::Duration::from_secs(40),
+    }));
+    draw(&mut app, &mut term);
+    insta::assert_snapshot!("chip_reconnecting", line(&term, 0));
+    // `^B R` is in the key map.
+    app.on_key(key(KeyCode::Char('b'), KeyModifiers::CONTROL));
+    app.on_key(key(KeyCode::Char('R'), KeyModifiers::SHIFT));
+    draw(&mut app, &mut term);
+    assert!(
+        line(&term, 23).contains("not connected yet"),
+        "{}",
+        line(&term, 23)
+    );
 }

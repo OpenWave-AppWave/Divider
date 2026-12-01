@@ -161,9 +161,9 @@ fn expand(arg: &str, home: &Path, user: &str) -> Option<String> {
             let end = var.find('}')?;
             out.push_str(&std::env::var(&var[..end]).ok()?);
             rest = &var[end + 1..];
-        } else if tail.starts_with('$') {
+        } else if let Some(after) = tail.strip_prefix('$') {
             out.push('$');
-            rest = &tail[1..];
+            rest = after;
         } else {
             match tail.as_bytes().get(1) {
                 Some(b'd') => out.push_str(&home.to_string_lossy()),

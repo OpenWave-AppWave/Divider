@@ -10,6 +10,7 @@ pub mod conpty;
 pub mod daemon;
 #[cfg(unix)]
 pub mod handover;
+pub mod hostlink;
 pub mod ipc;
 pub mod layout;
 pub mod paths;

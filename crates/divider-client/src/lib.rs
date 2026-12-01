@@ -327,8 +327,7 @@ impl Client {
         *self.shared.retry.lock().expect("retry") = Some(policy);
         self.shared.retry_wake.notify_one();
         let _ = attempts.changed().await;
-        let now = state.borrow().clone();
-        now
+        state.borrow().clone()
     }
 
     /// Lineage of the connected daemon (spec 009); empty from protocol 1.
