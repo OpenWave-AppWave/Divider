@@ -13,7 +13,7 @@ use crate::ui::theme::{MONO_FALLBACKS, MONO_FAMILY, MONO_SIZE, TERMINAL_PADDING}
 /// Font, padding and behavior settings for a terminal's grid.
 ///
 /// The font family, the font size and the padding follow `DESIGN.md` until a builder sets
-/// them: Monaspace Neon at 13 px with ligatures off, and the Pryzmat terminal padding.
+/// them: Geist Mono at 13.5 px with ligatures off, and the Obserwatorium terminal padding.
 /// Selections are copied when the drag ends (PuTTY style, FR-005).
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]

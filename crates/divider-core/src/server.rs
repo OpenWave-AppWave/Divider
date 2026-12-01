@@ -2,12 +2,16 @@
 //! queue, and JSON-RPC dispatch to sessions.
 
 use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use divider_proto::rpc::{
-    self, AttachParams, CreateParams, DetachParams, HelloParams, HelloResult, RenameParams,
-    ResizeParams, RpcError, SessionInfo, SessionRef, code, method,
+    self, AttachParams, CreateOptions, CreateParams, DetachParams, FocusParams, HelloParams,
+    HelloResult, KeysParams, LayoutKey, LayoutParams, LayoutResult, ReadParams, RenameParams,
+    ReportParams, ResizeParams, RpcError, SendParams, SessionInfo, SessionRef, WaitParams,
+    WaitUntil, code, method,
 };
 use divider_proto::{Frame, Message, PROTOCOL_VERSION, Priority, SendQueue};
 use serde_json::{Value, json};
@@ -16,13 +20,24 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::mpsc;
 
 use crate::paths::Paths;
-use crate::session::{Attach, Cmd, Session, Spawn};
+use crate::session::{Attach, Cmd, Helper, Reply, Session, Spawn};
+use crate::status::hooks::{self, HookFiles};
+use crate::status::hub::Hub;
 use crate::{Outbox, log};
 
 /// Largest terminal accepted from a client.
 const MAX_DIM: u16 = 1000;
 /// Bytes written per socket write when frames are queued back to back.
 const WRITE_BATCH: usize = 256 * 1024;
+/// Spec 004 limits (contracts/rpc.md).
+const MAX_SEND_TEXT: usize = 64 * 1024;
+const SEND_TIMEOUT_MS: u64 = 60_000;
+const MAX_SEND_TIMEOUT_MS: u64 = 600_000;
+const MAX_KEYS: usize = 64;
+const MAX_READ_LINES: u32 = 20_000;
+const MAX_WAIT_OUTPUT: usize = 1024;
+const WAIT_TIMEOUT_MS: u64 = 180_000;
+const MAX_WAIT_TIMEOUT_MS: u64 = 86_400_000;
 
 pub struct Daemon {
     paths: Paths,
@@ -30,20 +45,58 @@ pub struct Daemon {
     sessions: Mutex<BTreeMap<u64, Session>>,
     next_session: AtomicU64,
     next_sub: AtomicU64,
+    next_conn: AtomicU64,
+    /// Status subscriptions (spec 003).
+    status: Arc<Hub>,
+    /// Claude Code hook files, when they could be written.
+    hooks: Option<HookFiles>,
+    /// `divider`/`dv` for sessions' PATH (spec 004), when it could be made.
+    bin: Option<PathBuf>,
+    /// Sessions whose program ended: their helpers end too.
+    ended: mpsc::UnboundedSender<u64>,
+    ended_rx: Mutex<Option<mpsc::UnboundedReceiver<u64>>>,
 }
 
 impl Daemon {
     pub fn new(paths: Paths, lost_sessions: u32) -> Arc<Daemon> {
+        let exe = std::env::current_exe();
+        let hooks = exe
+            .as_ref()
+            .map_err(|e| std::io::Error::new(e.kind(), e.to_string()))
+            .and_then(|exe| hooks::install(&paths, exe))
+            .inspect_err(|e| log!("Claude Code hooks unavailable: {e}"))
+            .ok();
+        let bin = exe
+            .as_ref()
+            .map_err(|e| std::io::Error::new(e.kind(), e.to_string()))
+            .and_then(|exe| install_bin(&paths, exe))
+            .inspect_err(|e| log!("divider is not on sessions' PATH: {e}"))
+            .ok();
+        let (ended, ended_rx) = mpsc::unbounded_channel();
         Arc::new(Daemon {
             paths,
             lost_sessions,
             sessions: Mutex::new(BTreeMap::new()),
             next_session: AtomicU64::new(1),
             next_sub: AtomicU64::new(1),
+            next_conn: AtomicU64::new(1),
+            status: Arc::new(Hub::default()),
+            hooks,
+            bin,
+            ended,
+            ended_rx: Mutex::new(Some(ended_rx)),
         })
     }
 
     pub async fn serve(self: Arc<Self>, listener: UnixListener) -> std::io::Result<()> {
+        if let Some(mut rx) = self.ended_rx.lock().expect("ended").take() {
+            let daemon = self.clone();
+            tokio::spawn(async move {
+                while let Some(id) = rx.recv().await {
+                    daemon.end_helpers(id);
+                }
+            });
+        }
         loop {
             let (stream, _) = listener.accept().await?;
             tokio::spawn(self.clone().connection(stream));
@@ -79,6 +132,7 @@ impl Daemon {
         });
 
         let mut conn = Conn {
+            id: self.next_conn.fetch_add(1, Ordering::Relaxed),
             out,
             hello: false,
             channels: HashMap::new(),
@@ -109,6 +163,7 @@ impl Daemon {
             }
             buf.drain(..used);
         }
+        self.status.unsubscribe(conn.id);
         for (session, sub) in conn.channels.into_values() {
             if let Some(s) = self.sessions.lock().expect("sessions").get(&session) {
                 s.send(Cmd::Detach { sub });
@@ -183,7 +238,9 @@ impl Daemon {
         Some(match name {
             method::HELLO => self.hello(conn, params),
             method::SESSION_LIST => Ok(json!(self.list())),
-            method::SESSION_CREATE => rpc::params(params).and_then(|p| self.create(p)),
+            method::SESSION_CREATE => {
+                rpc::params(params.clone()).and_then(|p| self.create(p, rpc::params(params)?))
+            }
             method::SESSION_RENAME => rpc::params(params).and_then(|p| self.rename(p)),
             method::SESSION_KILL => rpc::params(params).and_then(|p| self.kill(p)),
             method::SESSION_ATTACH => {
@@ -202,11 +259,159 @@ impl Daemon {
                 });
                 Ok(json!({}))
             }),
+            method::SESSION_FOCUS => rpc::params::<FocusParams>(params).map(|p| {
+                self.route(conn, p.channel, |sub| Cmd::Focus {
+                    sub,
+                    focused: p.focused,
+                });
+                json!({})
+            }),
+            method::STATUS_SUBSCRIBE => {
+                self.status.subscribe(conn.id, &conn.out);
+                Ok(json!({}))
+            }
+            method::STATUS_UNSUBSCRIBE => {
+                self.status.unsubscribe(conn.id);
+                Ok(json!({}))
+            }
+            method::STATUS_GET => match rpc::params::<SessionRef>(params)
+                .and_then(|p| self.status_get(conn, id, &p.session))
+            {
+                Ok(()) => return None,
+                Err(e) => Err(e),
+            },
+            method::STATUS_REPORT => rpc::params(params).and_then(|p| self.report(p)),
+            method::SESSION_SEND => {
+                match rpc::params::<SendParams>(params).and_then(|p| self.send_text(conn, id, p)) {
+                    Ok(()) => return None,
+                    Err(e) => Err(e),
+                }
+            }
+            method::SESSION_KEYS => {
+                match rpc::params::<KeysParams>(params).and_then(|p| self.keys(conn, id, p)) {
+                    Ok(()) => return None,
+                    Err(e) => Err(e),
+                }
+            }
+            method::SESSION_READ => {
+                match rpc::params::<ReadParams>(params).and_then(|p| self.read(conn, id, p)) {
+                    Ok(()) => return None,
+                    Err(e) => Err(e),
+                }
+            }
+            method::SESSION_WAIT => {
+                match rpc::params::<WaitParams>(params).and_then(|p| self.wait(conn, id, p)) {
+                    Ok(()) => return None,
+                    Err(e) => Err(e),
+                }
+            }
+            method::LAYOUT_GET => rpc::params::<LayoutKey>(params).and_then(|p| {
+                check_layout_key(&p.key)?;
+                let layout = crate::layout::load(&self.paths.state, &p.key);
+                Ok(json!(LayoutResult { key: p.key, layout }))
+            }),
+            method::LAYOUT_SET => rpc::params::<LayoutParams>(params).and_then(|p| {
+                check_layout_key(&p.key)?;
+                let bytes = serde_json::to_vec(&p.layout).expect("json value serializes");
+                if bytes.len() > crate::layout::MAX_BYTES {
+                    return Err(invalid(format!(
+                        "layout is larger than {} bytes",
+                        crate::layout::MAX_BYTES
+                    )));
+                }
+                crate::layout::save(&self.paths.state, &p.key, &bytes)
+                    .map(|()| json!({}))
+                    .map_err(|e| {
+                        RpcError::new(code::INTERNAL, format!("cannot save the layout: {e}"))
+                    })
+            }),
             _ => Err(RpcError::new(
                 code::METHOD_NOT_FOUND,
                 format!("unknown method {name}"),
             )),
         })
+    }
+
+    fn send_text(&self, conn: &Conn, id: u64, p: SendParams) -> Result<(), RpcError> {
+        if p.text.len() > MAX_SEND_TEXT {
+            return Err(invalid(format!(
+                "text is longer than {MAX_SEND_TEXT} bytes"
+            )));
+        }
+        let timeout = p.timeout_ms.unwrap_or(SEND_TIMEOUT_MS);
+        if timeout > MAX_SEND_TIMEOUT_MS {
+            return Err(invalid(format!(
+                "timeout_ms is above {MAX_SEND_TIMEOUT_MS}"
+            )));
+        }
+        self.to_owner(conn, id, &p.session, |reply| Cmd::Send {
+            reply,
+            text: p.text,
+            force: p.force,
+            timeout: Duration::from_millis(timeout),
+        })
+    }
+
+    fn keys(&self, conn: &Conn, id: u64, p: KeysParams) -> Result<(), RpcError> {
+        if p.keys.is_empty() || p.keys.len() > MAX_KEYS || p.keys.iter().any(|k| k.len() > 32) {
+            return Err(invalid(format!(
+                "give 1-{MAX_KEYS} keys of at most 32 bytes each"
+            )));
+        }
+        self.to_owner(conn, id, &p.session, |reply| Cmd::Keys {
+            reply,
+            keys: p.keys,
+        })
+    }
+
+    fn read(&self, conn: &Conn, id: u64, p: ReadParams) -> Result<(), RpcError> {
+        if p.lines.is_some_and(|n| n > MAX_READ_LINES) {
+            return Err(invalid(format!("lines is above {MAX_READ_LINES}")));
+        }
+        self.to_owner(conn, id, &p.session, |reply| Cmd::Read {
+            reply,
+            lines: p.lines,
+        })
+    }
+
+    fn wait(&self, conn: &Conn, id: u64, p: WaitParams) -> Result<(), RpcError> {
+        let timeout = p.timeout_ms.unwrap_or(WAIT_TIMEOUT_MS);
+        if !(1..=MAX_WAIT_TIMEOUT_MS).contains(&timeout) {
+            return Err(invalid(format!("timeout_ms is 1-{MAX_WAIT_TIMEOUT_MS}")));
+        }
+        match (p.until, &p.output) {
+            (WaitUntil::Output, Some(o)) if (1..=MAX_WAIT_OUTPUT).contains(&o.len()) => {}
+            (WaitUntil::Output, _) => {
+                return Err(invalid(format!(
+                    "until output needs output of 1-{MAX_WAIT_OUTPUT} bytes"
+                )));
+            }
+            (_, Some(_)) => return Err(invalid("output is only for until output")),
+            (_, None) => {}
+        }
+        self.to_owner(conn, id, &p.session, |reply| Cmd::Wait {
+            reply,
+            until: p.until,
+            output: p.output,
+            timeout: Duration::from_millis(timeout),
+        })
+    }
+
+    /// A request the session's owner answers.
+    fn to_owner(
+        &self,
+        conn: &Conn,
+        request_id: u64,
+        session: &str,
+        cmd: impl FnOnce(Reply) -> Cmd,
+    ) -> Result<(), RpcError> {
+        let sessions = self.sessions.lock().expect("sessions");
+        let id = self.find(&sessions, session)?;
+        sessions[&id].send(cmd(Reply {
+            request_id,
+            out: conn.out.clone(),
+        }));
+        Ok(())
     }
 
     fn hello(&self, conn: &mut Conn, params: Value) -> Result<Value, RpcError> {
@@ -254,27 +459,107 @@ impl Daemon {
             .ok_or_else(|| RpcError::new(code::NO_SUCH_SESSION, format!("no session {r:?}")))
     }
 
-    fn create(&self, p: CreateParams) -> Result<Value, RpcError> {
+    fn create(&self, p: CreateParams, opts: CreateOptions) -> Result<Value, RpcError> {
         check_size(p.cols, p.rows)?;
         check_create_limits(&p)?;
         let mut sessions = self.sessions.lock().expect("sessions");
         if let Some(name) = &p.name {
             check_name(&sessions, name)?;
         }
+        let settings = crate::settings::load();
+        let helper = match opts.parent {
+            None => None,
+            Some(parent) => {
+                let Some(p) = sessions.get(&parent) else {
+                    return Err(invalid(format!("parent session {parent} does not exist")));
+                };
+                Some(Helper {
+                    parent,
+                    outlive: opts.outlive,
+                    reports: (opts.report && settings.helpers.reports).then(|| p.sender()),
+                })
+            }
+        };
         let id = self.next_session.fetch_add(1, Ordering::Relaxed);
-        let session = Session::spawn(Spawn {
-            id,
-            name: p.name.unwrap_or_else(|| id.to_string()),
-            command: p.command,
-            cwd: p.cwd,
-            cols: p.cols,
-            rows: p.rows,
-        })
-        .map_err(|e| RpcError::new(code::SPAWN_FAILED, format!("cannot start the program: {e}")))?;
+        let hooks_on = opts.hooks && settings.status.claude_hooks;
+        let (mut env, exec) = hooks::session_setup(self.hooks.as_ref(), hooks_on, &p.command);
+        if let Some(bin) = &self.bin {
+            // `divider` and `dv` first on PATH, hooks or not.
+            let bin = bin.to_string_lossy();
+            match env.iter_mut().find(|(k, _)| k == "PATH") {
+                Some((_, path)) => *path = format!("{bin}:{path}"),
+                None => env.push(("PATH".into(), format!("{bin}:{}", hooks::daemon_path()))),
+            }
+        }
+        env.push((
+            "DIVIDER_SOCKET".into(),
+            self.paths.socket.to_string_lossy().into_owned(),
+        ));
+        self.status.add(id);
+        let session = Session::spawn(
+            Spawn {
+                id,
+                name: p.name.unwrap_or_else(|| id.to_string()),
+                command: p.command,
+                cwd: p.cwd,
+                cols: p.cols,
+                rows: p.rows,
+                env,
+                exec,
+                helper,
+                ended: Some(self.ended.clone()),
+            },
+            self.status.clone(),
+        )
+        .map_err(|e| {
+            self.status.remove(id);
+            RpcError::new(code::SPAWN_FAILED, format!("cannot start the program: {e}"))
+        })?;
         let info = session.info();
         sessions.insert(id, session);
         self.save_live(&sessions);
         Ok(json!(info))
+    }
+
+    /// `status.get`: the session's owner answers (it holds the records).
+    fn status_get(&self, conn: &Conn, request_id: u64, r: &str) -> Result<(), RpcError> {
+        let sessions = self.sessions.lock().expect("sessions");
+        let id = self.find(&sessions, r)?;
+        sessions[&id].send(Cmd::StatusGet {
+            request_id,
+            out: conn.out.clone(),
+        });
+        Ok(())
+    }
+
+    /// `status.report`: a hook event, checked at the trust boundary.
+    fn report(&self, mut p: ReportParams) -> Result<Value, RpcError> {
+        if let Some(m) = &p.message {
+            let m: String = m.chars().filter(|c| !c.is_control()).collect();
+            if m.len() > hooks::MAX_MESSAGE {
+                return Err(RpcError::new(
+                    code::INVALID_PARAMS,
+                    format!("message is longer than {} bytes", hooks::MAX_MESSAGE),
+                ));
+            }
+            p.message = Some(m).filter(|m| !m.is_empty());
+        }
+        if let Some(a) = &p.agent
+            && (a.is_empty()
+                || a.len() > 32
+                || !a
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_.+-".contains(&b)))
+        {
+            return Err(RpcError::new(
+                code::INVALID_PARAMS,
+                "agent has 1-32 characters of [A-Za-z0-9_.+-]",
+            ));
+        }
+        let sessions = self.sessions.lock().expect("sessions");
+        let id = self.find(&sessions, &p.session)?;
+        sessions[&id].send(Cmd::Hook(p));
+        Ok(json!({}))
     }
 
     fn rename(&self, p: RenameParams) -> Result<Value, RpcError> {
@@ -292,9 +577,33 @@ impl Daemon {
         let id = self.find(&sessions, &p.session)?;
         let session = sessions.remove(&id).expect("found");
         session.send(Cmd::Kill);
-        self.save_live(&sessions);
+        self.status.remove(id);
         log!("session {id} killed");
+        self.end_helpers_locked(&mut sessions, id);
+        self.save_live(&sessions);
         Ok(json!({}))
+    }
+
+    /// Session `root` ended: kill and remove its helpers, recursively,
+    /// except those started to outlive their parent (spec 004 R8).
+    fn end_helpers(&self, root: u64) {
+        let mut sessions = self.sessions.lock().expect("sessions");
+        if self.end_helpers_locked(&mut sessions, root) {
+            self.save_live(&sessions);
+        }
+    }
+
+    fn end_helpers_locked(&self, sessions: &mut BTreeMap<u64, Session>, root: u64) -> bool {
+        let infos: Vec<SessionInfo> = sessions.values().map(Session::info).collect();
+        let doomed = subtree(infos.iter().map(|i| (i.id, i.parent, i.outlive)), root);
+        for id in &doomed {
+            if let Some(s) = sessions.remove(id) {
+                s.send(Cmd::Kill);
+                self.status.remove(*id);
+                log!("session {id} ended with its parent");
+            }
+        }
+        !doomed.is_empty()
     }
 
     fn attach(&self, conn: &mut Conn, request_id: u64, p: AttachParams) -> Result<(), RpcError> {
@@ -355,7 +664,58 @@ impl Daemon {
     }
 }
 
+/// The helpers below `root` that end with it: `(id, parent, outlive)` of
+/// every session; stops at helpers that outlive their parent.
+fn subtree(sessions: impl Iterator<Item = (u64, Option<u64>, bool)>, root: u64) -> Vec<u64> {
+    let all: Vec<_> = sessions.collect();
+    let mut out = Vec::new();
+    let mut parents = vec![root];
+    while let Some(p) = parents.pop() {
+        for &(id, parent, outlive) in &all {
+            if parent == Some(p) && !outlive && !out.contains(&id) {
+                out.push(id);
+                parents.push(id);
+            }
+        }
+    }
+    out
+}
+
+/// `run/<instance>/bin` with `divider` and, when no other `dv` is on PATH,
+/// `dv`: put first on every session's PATH (spec 004 R11).
+fn install_bin(paths: &Paths, exe: &Path) -> std::io::Result<PathBuf> {
+    let bin = paths.run.join("bin");
+    std::fs::create_dir_all(&bin)?;
+    let link = |name: &str| {
+        let at = bin.join(name);
+        let _ = std::fs::remove_file(&at);
+        std::os::unix::fs::symlink(exe, &at)
+    };
+    link("divider")?;
+    if crate::paths::on_path(&std::env::var_os("PATH").unwrap_or_default(), "dv", &[&bin]) {
+        let _ = std::fs::remove_file(bin.join("dv"));
+    } else {
+        link("dv")?;
+    }
+    Ok(bin)
+}
+
+fn invalid(message: impl Into<String>) -> RpcError {
+    RpcError::new(code::INVALID_PARAMS, message)
+}
+
+fn check_layout_key(key: &str) -> Result<(), RpcError> {
+    if crate::layout::valid_key(key) {
+        Ok(())
+    } else {
+        Err(invalid(format!(
+            "bad layout key {key:?} (want [a-z0-9_-]{{1,32}})"
+        )))
+    }
+}
+
 struct Conn {
+    id: u64,
     out: Outbox,
     hello: bool,
     /// channel → (session id, subscriber id)
@@ -424,4 +784,31 @@ fn check_name(sessions: &BTreeMap<u64, Session>, name: &str) -> Result<(), RpcEr
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn helpers_end_with_their_parent_except_outliving_ones() {
+        // 1 ─ 2 ─ 3
+        //   └ 4 (outlives) ─ 5
+        // 6 (unrelated)
+        let all = [
+            (1, None, false),
+            (2, Some(1), false),
+            (3, Some(2), false),
+            (4, Some(1), true),
+            (5, Some(4), false),
+            (6, None, false),
+        ];
+        let mut doomed = subtree(all.into_iter(), 1);
+        doomed.sort();
+        assert_eq!(doomed, [2, 3]);
+        assert_eq!(subtree(all.into_iter(), 4), [5]);
+        assert!(subtree(all.into_iter(), 6).is_empty());
+        // The root may already be gone (killed): its helpers still end.
+        assert_eq!(subtree(all[1..].iter().copied(), 1).len(), 2);
+    }
 }

@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use divider_proto::rpc::{Message, Resume, SessionState};
@@ -14,14 +15,26 @@ const COLS: u16 = 80;
 const ROWS: u16 = 24;
 
 fn spawn(id: u64, command: &[&str]) -> Session {
-    Session::spawn(Spawn {
-        id,
-        name: id.to_string(),
-        command: command.iter().map(|s| s.to_string()).collect(),
-        cwd: None,
-        cols: COLS,
-        rows: ROWS,
-    })
+    spawn_with(id, command, Vec::new(), Arc::new(Hub::default()))
+}
+
+fn spawn_with(id: u64, command: &[&str], env: Vec<(String, String)>, hub: Arc<Hub>) -> Session {
+    hub.add(id);
+    Session::spawn(
+        Spawn {
+            id,
+            name: id.to_string(),
+            command: command.iter().map(|s| s.to_string()).collect(),
+            cwd: None,
+            cols: COLS,
+            rows: ROWS,
+            env,
+            exec: None,
+            helper: None,
+            ended: None,
+        },
+        hub,
+    )
     .expect("spawn")
 }
 
@@ -542,3 +555,42 @@ fn sessions_get_the_login_umask() {
     assert!(c.text().contains(&want), "{}", c.text());
     s.send(Cmd::Kill);
 }
+
+#[test]
+fn project_is_the_repository_root_of_the_start_directory() {
+    let root = std::env::temp_dir().join(format!("divider-project-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let repo = root.join("repo");
+    let deep = repo.join("src/bin");
+    let worktree = root.join("wt/sub");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::create_dir_all(&deep).unwrap();
+    std::fs::create_dir_all(&worktree).unwrap();
+    std::fs::write(root.join("wt/.git"), "gitdir: /elsewhere\n").unwrap();
+    // The temp dir may sit inside a checkout: give the tree its own outer repo.
+    std::fs::create_dir_all(root.join(".git")).unwrap();
+    let plain = root.join("plain");
+    std::fs::create_dir_all(&plain).unwrap();
+    let s = |p: &std::path::Path| p.to_string_lossy().into_owned();
+    assert_eq!(project_of(&repo), s(&repo));
+    assert_eq!(project_of(&deep), s(&repo));
+    assert_eq!(project_of(&worktree), s(&root.join("wt")));
+    assert_eq!(project_of(&plain), s(&root));
+    let nowhere = std::path::Path::new("/nonexistent-divider/a");
+    assert_eq!(project_of(nowhere), s(nowhere));
+    // A nested repository wins over the outer one.
+    std::fs::create_dir_all(deep.join(".git")).unwrap();
+    assert_eq!(project_of(&deep), s(&deep));
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn session_info_carries_the_project() {
+    let s = spawn(1, &["sh", "-c", "sleep 5"]);
+    let home = std::env::var("HOME").unwrap();
+    assert_eq!(s.info().project, project_of(std::path::Path::new(&home)));
+    s.send(Cmd::Kill);
+}
+
+mod agent;
+mod status;

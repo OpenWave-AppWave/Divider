@@ -1,0 +1,845 @@
+//! Drawing (contracts/tui.md "Regions"): tab bar, sidebar, panes, hint bar,
+//! overlays. Every clickable thing records its rectangle in `App::hits`.
+//! Nothing here sets a background colour.
+
+use divider_client::{SessionInfo, SessionState};
+use ratatui::Frame;
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, BorderType, Clear, Widget};
+use unicode_width::UnicodeWidthStr;
+
+use super::app::{
+    App, Click, Filter, Mode, PromptKind, agent_name, changed, display_name, project_of,
+};
+use super::keys::{self, Action, Dir};
+use super::layout::PaneId;
+use super::pane::PaneState;
+use super::theme::Mark;
+
+/// One piece of a row: text, style, and what clicking it does.
+struct Seg {
+    text: String,
+    style: Style,
+    click: Option<Click>,
+}
+
+fn seg(text: impl Into<String>, style: Style) -> Seg {
+    Seg {
+        text: text.into(),
+        style,
+        click: None,
+    }
+}
+
+fn button(text: impl Into<String>, style: Style, click: Click) -> Seg {
+    Seg {
+        text: text.into(),
+        style,
+        click: Some(click),
+    }
+}
+
+/// `s` cut to `w` columns with an ellipsis.
+pub fn fit(s: &str, w: usize) -> String {
+    if s.width() <= w {
+        return s.to_owned();
+    }
+    let mut out = String::new();
+    let mut used = 0;
+    for c in s.chars() {
+        let cw = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+        if used + cw + 1 > w {
+            break;
+        }
+        out.push(c);
+        used += cw;
+    }
+    if w > 0 {
+        out.push('…');
+    }
+    out
+}
+
+/// `now`, `5m`, `3h`, `2d`.
+pub fn age(now_ms: u64, then_ms: u64) -> String {
+    let s = now_ms.saturating_sub(then_ms) / 1000;
+    match s {
+        0..60 => "now".into(),
+        60..3600 => format!("{}m", s / 60),
+        3600..86400 => format!("{}h", s / 3600),
+        _ => format!("{}d", s / 86400),
+    }
+}
+
+/// A rectangle of `w`×`h` centred in `r`.
+fn centred(r: Rect, w: u16, h: u16) -> Rect {
+    let (w, h) = (w.min(r.width), h.min(r.height));
+    Rect {
+        x: r.x + (r.width - w) / 2,
+        y: r.y + (r.height - h) / 2,
+        width: w,
+        height: h,
+    }
+}
+
+impl App {
+    pub fn draw(&mut self, f: &mut Frame) {
+        let area = f.area();
+        // What the pointer was over in the last frame (for on-demand rows).
+        let hovered = self.hover.and_then(|(x, y)| {
+            self.hits.iter().rev().find_map(|(r, c)| match c {
+                Click::Session(id) if super::app::contains(*r, x, y) => Some(*id),
+                _ => None,
+            })
+        });
+        self.arrange(area);
+        self.hits.clear();
+        let buf = f.buffer_mut();
+        self.draw_main(buf);
+        if let Some(s) = self.geo.sidebar {
+            self.draw_sidebar(s, buf, hovered);
+        }
+        self.draw_tabbar(buf);
+        let mut cursor = None;
+        match &self.mode {
+            Mode::Picker(_) => cursor = self.draw_picker(buf),
+            Mode::Help => self.draw_help(buf),
+            _ => {}
+        }
+        if let Some(c) = self.draw_hint(buf) {
+            cursor = Some(c);
+        }
+        if cursor.is_none() && matches!(self.mode, Mode::Normal | Mode::Prefix) {
+            cursor = self.pane_cursor();
+        }
+        if let Some(c) = cursor {
+            f.set_cursor_position(c);
+        }
+    }
+
+    fn pane_cursor(&self) -> Option<(u16, u16)> {
+        let id = self.focus()?;
+        let (_, _, inner) = self.geo.panes.iter().find(|(p, _, _)| *p == id)?;
+        let p = self.panes.get(&id)?;
+        if p.state != PaneState::Live || p.scrolled() > 0 {
+            return None;
+        }
+        let (x, y) = p.cursor()?;
+        Some((inner.x + x, inner.y + y))
+    }
+
+    /// Writes segments from `x` on row `y` up to `end`; returns the next x.
+    fn segs(&mut self, buf: &mut Buffer, mut x: u16, y: u16, end: u16, segs: Vec<Seg>) -> u16 {
+        for s in segs {
+            if x >= end {
+                break;
+            }
+            let room = usize::from(end - x);
+            let text = fit(&s.text, room);
+            let (nx, _) = buf.set_stringn(x, y, &text, room, s.style);
+            if let Some(c) = s.click {
+                self.hits.push((Rect::new(x, y, nx - x, 1), c));
+            }
+            x = nx;
+        }
+        x
+    }
+
+    fn mark_of(&self, session: u64) -> Mark {
+        self.sessions.get(&session).map_or(Mark::Exited, Mark::of)
+    }
+
+    fn draw_tabbar(&mut self, buf: &mut Buffer) {
+        let r = self.geo.tabbar;
+        if r.height == 0 {
+            return;
+        }
+        let t = self.theme;
+        // Right side first: it is never dropped.
+        let mut right = Vec::new();
+        let count = |m: Mark| self.sessions.values().filter(|s| Mark::of(s) == m).count();
+        let (blocked, done) = (count(Mark::Blocked), count(Mark::Done));
+        if blocked > 0 {
+            right.push(button(
+                format!("◆ {blocked}"),
+                t.red_light(),
+                Click::Action(Action::Inbox),
+            ));
+            right.push(seg("  ", t.text()));
+        }
+        if done > 0 {
+            right.push(button(
+                format!("✓ {done}"),
+                t.mark(Mark::Done),
+                Click::Action(Action::Inbox),
+            ));
+            right.push(seg("  ", t.text()));
+        }
+        if let Some(tab) = self.layout.tab()
+            && self.geo.narrow
+        {
+            let leaves = tab.root.leaves();
+            if leaves.len() > 1 {
+                let i = leaves.iter().position(|l| l.id == tab.focus).unwrap_or(0);
+                right.push(button(
+                    format!("{}/{}", i + 1, leaves.len()),
+                    t.strong(),
+                    Click::Action(Action::NextPane),
+                ));
+                right.push(seg("  ", t.text()));
+            }
+        }
+        let (state, style) = match &self.conn {
+            None if self.failed.is_some() => ("disconnected".to_owned(), t.error()),
+            None => ("connecting…".to_owned(), t.muted()),
+            Some(divider_client::ConnectionState::Connected) => ("connected".to_owned(), t.muted()),
+            Some(divider_client::ConnectionState::Connecting) => {
+                ("connecting…".to_owned(), t.muted())
+            }
+            Some(divider_client::ConnectionState::Reconnecting { attempt, .. }) => {
+                (format!("reconnecting ({attempt})"), t.error())
+            }
+            Some(divider_client::ConnectionState::Disconnected { .. }) => {
+                ("disconnected".to_owned(), t.error())
+            }
+        };
+        right.push(seg(state, style));
+        right.push(seg(" ", t.text()));
+        let right_w: u16 = right.iter().map(|s| s.text.width() as u16).sum();
+        let right_x = r.right().saturating_sub(right_w).max(r.x);
+        self.segs(buf, right_x, r.y, r.right(), right);
+
+        let mut left = vec![
+            button(" ≡ ", t.strong(), Click::Action(Action::Sidebar)),
+            seg(format!("{} · ", self.host), t.muted()),
+        ];
+        if let Some(space) = self.layout.space() {
+            left.push(seg(format!("{}  ", space.label()), t.strong()));
+            for (i, tab) in space.tabs.iter().enumerate() {
+                let leaves = tab.root.leaves();
+                let mark = leaves
+                    .iter()
+                    .map(|l| self.mark_of(l.session))
+                    .min()
+                    .unwrap_or(Mark::Idle);
+                let name = self
+                    .sessions
+                    .get(&tab.focused().session)
+                    .map_or_else(|| "ended".into(), display_name);
+                let active = i == space.active;
+                let name_style = if active { t.strong() } else { t.muted() };
+                left.push(button(
+                    format!("{} ", mark.glyph()),
+                    t.mark(mark),
+                    Click::Tab(i),
+                ));
+                left.push(button(fit(&name, 20), name_style, Click::Tab(i)));
+                left.push(seg("  ", t.text()));
+            }
+        }
+        left.push(button("+", t.strong(), Click::Action(Action::NewTab)));
+        let end = right_x.saturating_sub(1);
+        self.segs(buf, r.x, r.y, end, left);
+    }
+
+    fn draw_sidebar(&mut self, area: Rect, buf: &mut Buffer, hovered: Option<u64>) {
+        let t = self.theme;
+        if self.geo.narrow {
+            Clear.render(area, buf);
+        }
+        let block = Block::bordered()
+            .border_type(BorderType::Rounded)
+            .border_style(t.faint())
+            .title(Span::styled(" Sessions ", t.muted()));
+        let inner = block.inner(area);
+        block.render(area, buf);
+        if inner.width == 0 || inner.height == 0 {
+            return;
+        }
+        let w = usize::from(inner.width);
+        let shown = self
+            .focus()
+            .and_then(|id| self.layout.tab()?.root.leaf(id).map(|l| l.session));
+        // (left segments, right text + style, click)
+        type Row = (Vec<Seg>, Option<(String, Style)>, Option<Click>);
+        let mut rows: Vec<Row> = Vec::new();
+        for (si, space) in self.layout.spaces.iter().enumerate() {
+            let members: Vec<&SessionInfo> = self
+                .sessions
+                .values()
+                .filter(|s| project_of(s) == space.project)
+                .collect();
+            let roll = members.iter().map(|s| Mark::of(s)).min();
+            let head_style = if si == self.layout.active {
+                t.strong()
+            } else {
+                t.muted().add_modifier(Modifier::BOLD)
+            };
+            rows.push((
+                vec![seg(space.label(), head_style)],
+                roll.map(|m| (m.glyph().to_owned(), t.mark(m))),
+                Some(Click::Space(si)),
+            ));
+            for (depth, s) in tree(&members) {
+                let mark = Mark::of(s);
+                let indent = match depth {
+                    0 => String::new(),
+                    d => format!("{}└ ", "  ".repeat(d - 1)),
+                };
+                let mut name_style = if mark == Mark::Exited {
+                    t.faint()
+                } else {
+                    t.strong()
+                };
+                if shown == Some(s.id) {
+                    name_style = name_style.add_modifier(Modifier::UNDERLINED);
+                }
+                let agent = agent_name(s);
+                let mut left = vec![
+                    seg(indent, t.muted()),
+                    seg(format!("{} ", mark.glyph()), t.mark(mark)),
+                    seg(display_name(s), name_style),
+                ];
+                if !agent.is_empty() {
+                    left.push(seg(format!(" {agent}"), t.muted()));
+                }
+                rows.push((
+                    left,
+                    Some((age(self.now_ms, changed(s)), t.muted())),
+                    Some(Click::Session(s.id)),
+                ));
+                let on_demand = hovered == Some(s.id) || shown == Some(s.id);
+                if mark == Mark::Blocked
+                    && on_demand
+                    && let Some(msg) = s.status.message.as_deref().filter(|m| !m.is_empty())
+                {
+                    rows.push((
+                        vec![seg(format!("  {}", msg.replace('\n', " ")), t.text())],
+                        None,
+                        Some(Click::Session(s.id)),
+                    ));
+                }
+            }
+        }
+        let max_scroll = rows.len().saturating_sub(usize::from(inner.height));
+        self.sidebar_scroll = self
+            .sidebar_scroll
+            .min(u16::try_from(max_scroll).unwrap_or(u16::MAX));
+        for (i, (left, right, click)) in rows
+            .into_iter()
+            .skip(usize::from(self.sidebar_scroll))
+            .take(usize::from(inner.height))
+            .enumerate()
+        {
+            let y = inner.y + i as u16;
+            let mut end = inner.right();
+            if let Some((text, style)) = &right {
+                let rw = text.width().min(w) as u16;
+                end = inner.right() - rw;
+                buf.set_stringn(end, y, text, usize::from(rw), *style);
+                end = end.saturating_sub(1);
+            }
+            self.segs(buf, inner.x, y, end.max(inner.x), left);
+            if let Some(c) = click {
+                self.hits.push((Rect::new(inner.x, y, inner.width, 1), c));
+            }
+        }
+    }
+
+    fn draw_main(&mut self, buf: &mut Buffer) {
+        let t = self.theme;
+        let main = self.geo.main;
+        if self.geo.panes.is_empty() {
+            let prefix = self.prefix.label();
+            let (title, line) = if !self.is_ready() {
+                let what = match &self.failed {
+                    Some(e) => format!("cannot connect: {e}"),
+                    None => "this can take a moment the first time (installing Divider)".into(),
+                };
+                (format!("Connecting to {}…", self.host), what)
+            } else if self.sessions.is_empty() {
+                (
+                    "No sessions yet".to_owned(),
+                    format!("Press {prefix} c or click + for a shell"),
+                )
+            } else {
+                let space = self.layout.space().map_or_else(String::new, |s| s.label());
+                (
+                    format!("No open panes in {space}"),
+                    format!(
+                        "Click a session on the left, {prefix} g to find one, or {prefix} c for a shell"
+                    ),
+                )
+            };
+            let r = centred(main, main.width, 2);
+            buf.set_stringn(
+                r.x + r.width.saturating_sub(title.width() as u16) / 2,
+                r.y,
+                &title,
+                usize::from(r.width),
+                t.strong(),
+            );
+            if r.height > 1 {
+                let line = fit(&line, usize::from(r.width));
+                buf.set_stringn(
+                    r.x + r.width.saturating_sub(line.width() as u16) / 2,
+                    r.y + 1,
+                    &line,
+                    usize::from(r.width),
+                    t.muted(),
+                );
+            }
+            return;
+        }
+        let focus = self.focus();
+        let panes = self.geo.panes.clone();
+        for (id, outer, inner) in panes {
+            let focused = Some(id) == focus;
+            let title = self.pane_title(id);
+            let block = Block::bordered()
+                .border_type(BorderType::Rounded)
+                .border_style(t.faint())
+                .title(title);
+            block.render(outer, buf);
+            if focused {
+                for i in 0..outer.width {
+                    if let Some(c) = buf.cell_mut((outer.x + i, outer.y))
+                        && matches!(c.symbol(), "─" | "╭" | "╮")
+                    {
+                        c.set_style(t.catch_light(i, outer.width));
+                    }
+                }
+            }
+            if let Some(p) = self.panes.get_mut(&id) {
+                p.render(inner, buf, &t);
+            }
+        }
+    }
+
+    fn pane_title(&self, id: PaneId) -> Line<'static> {
+        let t = self.theme;
+        let Some(leaf) = self.layout.tab().and_then(|tab| tab.root.leaf(id)) else {
+            return Line::default();
+        };
+        let pane = self.panes.get(&id);
+        let mut spans = vec![Span::raw(" ")];
+        match self.sessions.get(&leaf.session) {
+            Some(s) => {
+                let mark = Mark::of(s);
+                spans.push(Span::styled(format!("{} ", mark.glyph()), t.mark(mark)));
+                spans.push(Span::styled(display_name(s), t.strong()));
+                let agent = agent_name(s);
+                if !agent.is_empty() {
+                    spans.push(Span::styled(format!(" · {agent}"), t.muted()));
+                }
+                let when = age(self.now_ms, changed(s));
+                let phrase = match mark {
+                    Mark::Blocked => Some((format!("Waiting for you · {when}"), t.red_light())),
+                    Mark::Working => Some((format!("Working · {when}"), t.text())),
+                    Mark::Done => Some((format!("Done · {when}"), t.mark(Mark::Done))),
+                    Mark::Error => Some((format!("Error · {when}"), t.error())),
+                    Mark::Exited if s.state == SessionState::Exited => Some((
+                        format!(
+                            "exited {}",
+                            s.exit_code.map_or("?".into(), |c| c.to_string())
+                        ),
+                        t.faint(),
+                    )),
+                    _ => None,
+                };
+                if let Some((text, style)) = phrase {
+                    spans.push(Span::styled(" · ", t.muted()));
+                    spans.push(Span::styled(text, style));
+                }
+            }
+            None => spans.push(Span::styled("◌ ", t.faint())),
+        }
+        let state = match pane.map(|p| &p.state) {
+            Some(PaneState::Attaching) => Some(("attaching…".to_owned(), t.muted())),
+            Some(PaneState::Ended) => Some((
+                format!("ended — {} x closes", self.prefix.label()),
+                t.faint(),
+            )),
+            Some(PaneState::Detached) => {
+                Some(("detached — click to reattach".to_owned(), t.muted()))
+            }
+            Some(PaneState::Failed(e)) => Some((format!("cannot attach: {e}"), t.error())),
+            Some(PaneState::Exited(code))
+                if self
+                    .sessions
+                    .get(&leaf.session)
+                    .is_none_or(|s| s.state != SessionState::Exited) =>
+            {
+                Some((
+                    format!("exited {}", code.map_or("?".into(), |c| c.to_string())),
+                    t.faint(),
+                ))
+            }
+            _ => None,
+        };
+        if let Some((text, style)) = state {
+            spans.push(Span::styled(" · ", t.muted()));
+            spans.push(Span::styled(text, style));
+        }
+        if matches!(
+            &self.conn,
+            Some(divider_client::ConnectionState::Reconnecting { .. })
+        ) {
+            spans.push(Span::styled(" · reconnecting…", t.error()));
+        }
+        if let Some(n) = pane.map(|p| p.scrolled()).filter(|n| *n > 0) {
+            spans.push(Span::styled(format!(" · scrolled ↑{n}"), t.muted()));
+        }
+        spans.push(Span::raw(" "));
+        Line::from(spans)
+    }
+
+    /// The hint bar, or the prompt line in its place (returns the cursor).
+    fn draw_hint(&mut self, buf: &mut Buffer) -> Option<(u16, u16)> {
+        let r = self.geo.hint;
+        if r.height == 0 || r.y == self.geo.tabbar.y {
+            return None;
+        }
+        let t = self.theme;
+        if let Mode::Prompt(p) = &self.mode {
+            let shown = if p.secret {
+                "•".repeat(p.text.chars().count())
+            } else {
+                p.text.clone()
+            };
+            let label = format!(" {}: ", p.label);
+            let hint = if matches!(p.kind, PromptKind::Ssh(_)) {
+                "enter answer · esc cancel"
+            } else {
+                "enter ok · esc cancel"
+            };
+            let segs = vec![seg(label, t.muted()), seg(shown, t.text())];
+            let hw = hint.width() as u16 + 1;
+            let end = r.right().saturating_sub(hw);
+            let x = self.segs(buf, r.x, r.y, end, segs);
+            self.segs(
+                buf,
+                end,
+                r.y,
+                r.right(),
+                vec![button(hint, t.muted(), Click::Cancel)],
+            );
+            return Some((x.min(end.saturating_sub(1)), r.y));
+        }
+        let pre = self.prefix.label();
+        let item = |key: String, label: &str, click: Option<Click>| (key, label.to_owned(), click);
+        let act = |a: Action| Some(Click::Action(a));
+        let cancel = Some(Click::Cancel);
+        let items: Vec<(String, String, Option<Click>)> = match &self.mode {
+            Mode::Normal => vec![
+                item(pre.clone(), "prefix", Some(Click::Prefix)),
+                item(format!("{pre} v"), "split", act(Action::SplitRight)),
+                item(format!("{pre} ←→"), "move", act(Action::Focus(Dir::Right))),
+                item(format!("{pre} c"), "new tab", act(Action::NewTab)),
+                item(format!("{pre} g"), "goto", act(Action::Goto)),
+                item(format!("{pre} i"), "inbox", act(Action::Inbox)),
+                item(format!("{pre} ["), "scroll", act(Action::Copy)),
+                item(format!("{pre} ?"), "keys", act(Action::Help)),
+                item(format!("{pre} q"), "quit", act(Action::Quit)),
+            ],
+            Mode::Prefix => {
+                let mut v = vec![item("PREFIX".into(), "", cancel.clone())];
+                for a in [
+                    Action::SplitRight,
+                    Action::SplitDown,
+                    Action::Focus(Dir::Left),
+                    Action::NewTab,
+                    Action::Close,
+                    Action::Zoom,
+                    Action::Goto,
+                    Action::Inbox,
+                    Action::Sidebar,
+                    Action::Copy,
+                    Action::Help,
+                ] {
+                    if let Some(b) = keys::binding(a) {
+                        v.push(item(b.key_label.into(), b.hint, act(a)));
+                    }
+                }
+                v.push(item(pre.clone(), "send it", None));
+                v.push(item("esc".into(), "cancel", cancel.clone()));
+                v.push(item("q".into(), "quit", act(Action::Quit)));
+                v
+            }
+            Mode::Copy => vec![
+                item("COPY".into(), "", None),
+                item("←↓↑→".into(), "move", None),
+                item("v".into(), "select", None),
+                item("y".into(), "copy", None),
+                item("q".into(), "leave", cancel.clone()),
+            ],
+            Mode::Picker(_) => vec![
+                item("↑↓".into(), "move", None),
+                item("enter".into(), "open", None),
+                item("tab".into(), "filter", None),
+                item("esc".into(), "close", cancel.clone()),
+            ],
+            Mode::Help => vec![
+                item("esc".into(), "close", cancel.clone()),
+                item(format!("{pre} q"), "quit", act(Action::Quit)),
+            ],
+            Mode::Prompt(_) => unreachable!("drawn above"),
+        };
+        let width = |(k, l, _): &(String, String, Option<Click>)| {
+            k.width() + if l.is_empty() { 0 } else { 1 + l.width() }
+        };
+        let note = self.note.as_ref().map(|(n, _)| n.clone());
+        let room = usize::from(r.width).saturating_sub(1);
+        let (first, last) = (&items[0], &items[items.len() - 1]);
+        let mut used = width(first) + 3 + width(last) + note.as_ref().map_or(0, |n| n.width() + 3);
+        let mut keep = vec![first.clone()];
+        if note.is_none() {
+            for it in &items[1..items.len() - 1] {
+                if used + width(it) + 3 > room {
+                    break;
+                }
+                used += width(it) + 3;
+                keep.push(it.clone());
+            }
+        }
+        let piece = |text: String, style: Style, click: &Option<Click>| Seg {
+            text,
+            style,
+            click: click.clone(),
+        };
+        let mut segs = vec![seg(" ", t.text())];
+        for (i, (k, l, c)) in keep.iter().enumerate() {
+            if i > 0 {
+                segs.push(seg("   ", t.text()));
+            }
+            segs.push(piece(k.clone(), t.strong(), c));
+            if !l.is_empty() {
+                segs.push(piece(format!(" {l}"), t.muted(), c));
+            }
+        }
+        if let Some(n) = note {
+            segs.push(seg("   ", t.text()));
+            segs.push(seg(n, t.error()));
+        }
+        // "quit" (or its mode's way out) is always shown, at the right.
+        let (k, l, c) = last.clone();
+        let tail_w = width(last) as u16 + 1;
+        let end = r.right().saturating_sub(tail_w);
+        self.segs(buf, r.x, r.y, end.saturating_sub(1), segs);
+        self.segs(
+            buf,
+            end,
+            r.y,
+            r.right(),
+            vec![
+                piece(k, t.strong(), &c),
+                piece(format!(" {l}"), t.muted(), &c),
+            ],
+        );
+        None
+    }
+
+    /// The goto/inbox overlay; returns where the query cursor is.
+    fn draw_picker(&mut self, buf: &mut Buffer) -> Option<(u16, u16)> {
+        let t = self.theme;
+        let Mode::Picker(p) = &self.mode else {
+            return None;
+        };
+        let (filter, query, cursor) = (p.filter, p.query.clone(), p.cursor);
+        let rows: Vec<SessionInfo> = self
+            .picker_rows(filter, &query)
+            .into_iter()
+            .cloned()
+            .collect();
+        let body = self.geo.body;
+        let w = 72.min(body.width.saturating_sub(4)).max(20.min(body.width));
+        let h = (rows.len() as u16 * 2 + 4).clamp(6, body.height.saturating_sub(2).max(3));
+        let area = centred(body, w, h);
+        Clear.render(area, buf);
+        let title = if filter == Filter::Inbox {
+            " Inbox "
+        } else {
+            " Goto "
+        };
+        let block = Block::bordered()
+            .border_type(BorderType::Rounded)
+            .border_style(t.faint())
+            .title(Span::styled(title, t.strong()));
+        let inner = block.inner(area);
+        block.render(area, buf);
+        if inner.height < 3 {
+            return None;
+        }
+        let mut chips = Vec::new();
+        for f in Filter::CYCLE {
+            let style = if f == filter { t.strong() } else { t.muted() };
+            chips.push(button(f.label(), style, Click::Filter(f)));
+            chips.push(seg("  ", t.text()));
+        }
+        self.segs(buf, inner.x, inner.y, inner.right(), chips);
+        let empty = query.is_empty();
+        let typed = if empty {
+            seg("type to filter", t.faint())
+        } else {
+            seg(query, t.text())
+        };
+        let qx = self.segs(
+            buf,
+            inner.x,
+            inner.y + 1,
+            inner.right(),
+            vec![seg("/ ", t.muted()), typed],
+        );
+        let qx = if empty { inner.x + 2 } else { qx };
+        let list = Rect {
+            y: inner.y + 2,
+            height: inner.height - 2,
+            ..inner
+        };
+        if rows.is_empty() {
+            buf.set_stringn(
+                list.x,
+                list.y,
+                "nothing here",
+                usize::from(list.width),
+                t.muted(),
+            );
+            return Some((qx, inner.y + 1));
+        }
+        let cursor = cursor.min(rows.len() - 1);
+        // Two lines per blocked row: keep the cursor's row in view.
+        let lines = |s: &SessionInfo| if Mark::of(s) == Mark::Blocked { 2 } else { 1 };
+        let mut start = 0;
+        while rows[start..=cursor].iter().map(lines).sum::<u16>() > list.height {
+            start += 1;
+        }
+        let mut y = list.y;
+        for (i, s) in rows.iter().enumerate().skip(start) {
+            if y >= list.bottom() {
+                break;
+            }
+            let mark = Mark::of(s);
+            let selected = i == cursor;
+            let name_style = if selected {
+                t.strong().add_modifier(Modifier::UNDERLINED)
+            } else {
+                t.strong()
+            };
+            let when = age(self.now_ms, changed(s));
+            let ww = when.width() as u16;
+            buf.set_stringn(list.right() - ww, y, &when, usize::from(ww), t.muted());
+            let mut left = vec![
+                seg(if selected { "› " } else { "  " }, t.text()),
+                seg(format!("{} ", mark.glyph()), t.mark(mark)),
+                seg(display_name(s), name_style),
+            ];
+            let agent = agent_name(s);
+            if !agent.is_empty() {
+                left.push(seg(format!(" · {agent}"), t.muted()));
+            }
+            left.push(seg(format!(" · {}", self.space_label(s)), t.muted()));
+            self.segs(buf, list.x, y, list.right() - ww - 1, left);
+            self.hits
+                .push((Rect::new(list.x, y, list.width, 1), Click::Session(s.id)));
+            y += 1;
+            if mark == Mark::Blocked && y < list.bottom() {
+                let msg = s
+                    .status
+                    .message
+                    .clone()
+                    .unwrap_or_else(|| "waiting for you".into());
+                buf.set_stringn(
+                    list.x + 4,
+                    y,
+                    fit(
+                        &msg.replace('\n', " "),
+                        usize::from(list.width.saturating_sub(4)),
+                    ),
+                    usize::from(list.width.saturating_sub(4)),
+                    t.text(),
+                );
+                self.hits
+                    .push((Rect::new(list.x, y, list.width, 1), Click::Session(s.id)));
+                y += 1;
+            }
+        }
+        Some((qx, inner.y + 1))
+    }
+
+    fn draw_help(&mut self, buf: &mut Buffer) {
+        let t = self.theme;
+        let pre = self.prefix.label();
+        let mut lines: Vec<(String, String)> =
+            vec![(format!("{pre} then"), "one of the keys below".into())];
+        for b in keys::BINDINGS.iter().filter(|b| !b.key_label.is_empty()) {
+            lines.push((b.key_label.into(), b.help.into()));
+        }
+        lines.push((format!("{pre} {pre}"), format!("send {pre} to the program")));
+        lines.push(("esc".into(), "cancel the prefix".into()));
+        lines.push((
+            "mouse".into(),
+            "click tabs, + and sessions; drag borders to resize".into(),
+        ));
+        lines.push((
+            "".into(),
+            "drag in a pane to copy; wheel scrolls its history".into(),
+        ));
+        // One column, or two side by side when the screen is short and wide.
+        let body = self.geo.body;
+        let rows = body.height.saturating_sub(2).max(1);
+        let columns: u16 = if lines.len() as u16 > rows && body.width >= 110 {
+            2
+        } else {
+            1
+        };
+        let per = (lines.len() as u16).div_ceil(columns);
+        let width = (64 * columns).min(body.width);
+        let area = centred(body, width, (per + 2).min(body.height));
+        Clear.render(area, buf);
+        let block = Block::bordered()
+            .border_type(BorderType::Rounded)
+            .border_style(t.faint())
+            .title(Span::styled(" Keys ", t.strong()));
+        let inner = block.inner(area);
+        block.render(area, buf);
+        let col_w = inner.width / columns;
+        for (i, (k, h)) in lines.iter().enumerate() {
+            let (col, row) = (i as u16 / per, i as u16 % per);
+            if row >= inner.height {
+                continue;
+            }
+            let (x, y) = (inner.x + col * col_w, inner.y + row);
+            let room = usize::from(col_w.saturating_sub(15));
+            buf.set_stringn(x + 1, y, k, 12, t.strong());
+            buf.set_stringn(x + 14, y, fit(h, room), room, t.muted());
+        }
+    }
+}
+
+/// Sessions with each helper right under its parent: (depth, session).
+/// Roots: needs you first, then most recent.
+fn tree<'a>(sessions: &[&'a SessionInfo]) -> Vec<(usize, &'a SessionInfo)> {
+    let known = |id: u64| sessions.iter().any(|s| s.id == id);
+    let order = |s: &&&SessionInfo| (Mark::of(s).group(), std::cmp::Reverse(changed(s)), s.id);
+    let mut roots: Vec<&&SessionInfo> = sessions
+        .iter()
+        .filter(|s| !s.parent.is_some_and(known))
+        .collect();
+    roots.sort_by_key(order);
+    let mut out = Vec::new();
+    let mut stack: Vec<(usize, &SessionInfo)> = roots.into_iter().rev().map(|s| (0, *s)).collect();
+    while let Some((depth, s)) = stack.pop() {
+        out.push((depth, s));
+        let mut kids: Vec<&&SessionInfo> =
+            sessions.iter().filter(|c| c.parent == Some(s.id)).collect();
+        kids.sort_by_key(order);
+        stack.extend(kids.into_iter().rev().map(|c| (depth + 1, *c)));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests;

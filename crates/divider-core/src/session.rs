@@ -8,20 +8,27 @@
 //! stalled client never slows the program.
 
 use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use divider_proto::rpc::{
-    self, AttachResult, DetachedNotice, ExitedNotice, ResizedNotice, Resume, SessionInfo,
-    SessionState, method,
+    self, AttachResult, DetachedNotice, ExitedNotice, ReportParams, ResizedNotice, Resume,
+    SessionInfo, SessionState, StatusDetail, WaitUntil, method,
 };
 use divider_proto::{CHUNK, Frame, Message, Priority};
 use ghostty_vt::{Event, Terminal};
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 
 use crate::ring::{RING_BYTES, Ring};
+use crate::status::hub::Hub;
+use crate::status::scan::{self, Scanner};
+use crate::status::{self as agent_status, Tracker};
 use crate::{Outbox, log, now_ms, vt};
+
+mod agent;
+pub use agent::{Helper, Reply};
 
 /// Unacknowledged output allowed in flight per subscriber.
 pub const CREDIT_WINDOW: u64 = 512 * 1024;
@@ -31,6 +38,16 @@ const READ_GATE_BYTES: usize = 1024 * 1024;
 const EXIT_GRACE: Duration = Duration::from_millis(500);
 /// SIGHUP first; SIGKILL if the program is still there after this.
 const KILL_GRACE: Duration = Duration::from_secs(2);
+/// A held-back possible probe prefix waits at most this long for the rest.
+const FLUSH_AFTER: Duration = Duration::from_millis(20);
+/// Status changes go to subscribers at most this often per session.
+const PUBLISH_EVERY: Duration = Duration::from_millis(50);
+/// Screen rules run this long after output (debounce).
+const INFER_AFTER: Duration = Duration::from_millis(250);
+/// The foreground process is checked on output at most this often…
+const FG_ON_OUTPUT: Duration = Duration::from_millis(250);
+/// …and at least this often while the program runs.
+const FG_EVERY: Duration = Duration::from_secs(1);
 
 /// The umask the daemon found at start (before tightening its own), given
 /// to every session's program. Unset (tests, `--foreground`): inherited.
@@ -45,6 +62,16 @@ pub struct Spawn {
     pub cwd: Option<String>,
     pub cols: u16,
     pub rows: u16,
+    /// Extra environment (daemon socket, hook injection).
+    pub env: Vec<(String, String)>,
+    /// What to run instead of `command` (hook injection); `command` is
+    /// what the session shows.
+    pub exec: Option<Vec<String>>,
+    /// Started from inside another session (spec 004).
+    pub helper: Option<Helper>,
+    /// Told this session's id when its program ends (the daemon ends its
+    /// helpers).
+    pub ended: Option<tokio::sync::mpsc::UnboundedSender<u64>>,
 }
 
 pub struct Attach {
@@ -86,6 +113,47 @@ pub enum Cmd {
     Output(Vec<u8>),
     Eof,
     Exited(Option<u32>),
+    /// An attachment is (not) what the owner is looking at.
+    Focus {
+        sub: u64,
+        focused: bool,
+    },
+    /// `status.get`, answered by the owner on `out`.
+    StatusGet {
+        request_id: u64,
+        out: Outbox,
+    },
+    /// `status.report` (a hook event), validated by the server.
+    Hook(ReportParams),
+    /// `session.send` (spec 004), validated by the server.
+    Send {
+        reply: Reply,
+        text: String,
+        force: bool,
+        timeout: Duration,
+    },
+    /// `session.keys`.
+    Keys {
+        reply: Reply,
+        keys: Vec<String>,
+    },
+    /// `session.read`.
+    Read {
+        reply: Reply,
+        lines: Option<u32>,
+    },
+    /// `session.wait`.
+    Wait {
+        reply: Reply,
+        until: WaitUntil,
+        output: Option<String>,
+        timeout: Duration,
+    },
+    /// A helper's report for this session's agent.
+    Report {
+        from: u64,
+        text: String,
+    },
 }
 
 /// The daemon's handle to a session.
@@ -96,7 +164,7 @@ pub struct Session {
 }
 
 impl Session {
-    pub fn spawn(spec: Spawn) -> std::io::Result<Session> {
+    pub fn spawn(spec: Spawn, hub: Arc<Hub>) -> std::io::Result<Session> {
         let size = PtySize {
             rows: spec.rows,
             cols: spec.cols,
@@ -106,7 +174,8 @@ impl Session {
         let pty = native_pty_system()
             .openpty(size)
             .map_err(std::io::Error::other)?;
-        let mut cmd = match spec.command.split_first() {
+        let argv = spec.exec.as_ref().unwrap_or(&spec.command);
+        let mut cmd = match argv.split_first() {
             None => CommandBuilder::new_default_prog(),
             Some((prog, args)) => {
                 let mut c = CommandBuilder::new(prog);
@@ -114,13 +183,26 @@ impl Session {
                 c
             }
         };
-        if let Some(cwd) = &spec.cwd {
-            cmd.cwd(cwd);
-        } else if let Some(home) = std::env::var_os("HOME") {
-            cmd.cwd(home);
+        let start = spec
+            .cwd
+            .as_ref()
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(PathBuf::from));
+        if let Some(dir) = &start {
+            cmd.cwd(dir);
         }
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
+        // The daemon's emulator is Ghostty's (spec 003 FR-013).
+        cmd.env("TERM_PROGRAM", "ghostty");
+        cmd.env(
+            "TERM_PROGRAM_VERSION",
+            ghostty_vt::build_info::pinned_version(),
+        );
+        cmd.env("DIVIDER_SESSION", spec.id.to_string());
+        for (k, v) in &spec.env {
+            cmd.env(k, v);
+        }
         // The daemon runs with umask 077; programs get the login's umask.
         cmd.umask(SESSION_UMASK.get().copied());
         let mut child = pty
@@ -148,6 +230,10 @@ impl Session {
             last_activity_ms: now,
             attached: 0,
             seq: 0,
+            status: Default::default(),
+            parent: spec.helper.as_ref().map(|h| h.parent),
+            outlive: spec.helper.as_ref().is_some_and(|h| h.outlive),
+            project: start.as_deref().map(project_of).unwrap_or_default(),
         }));
         let (tx, rx) = mpsc::channel();
         let gate = Arc::new((Mutex::new(0usize), Condvar::new()));
@@ -201,6 +287,7 @@ impl Session {
             })?;
 
         let owner_meta = meta.clone();
+        let tracker = Tracker::new(&spec.command);
         let master = pty.master;
         std::thread::Builder::new()
             .name(format!("session-{}", spec.id))
@@ -221,6 +308,18 @@ impl Session {
                     killing: None,
                     active: None,
                     resized_at: 0,
+                    scanner: Scanner::default(),
+                    events: Vec::new(),
+                    tracker,
+                    hub,
+                    flush_at: None,
+                    publish_due: None,
+                    last_publish: None,
+                    infer_due: None,
+                    fg_polled: None,
+                    fg_pgid: None,
+                    agent: agent::AgentIo::new(spec.helper),
+                    ended: spec.ended,
                 }
                 .run(rx),
                 Err(e) => log!("session {}: emulator: {e}", spec.id),
@@ -251,6 +350,11 @@ impl Session {
     pub fn send(&self, cmd: Cmd) {
         let _ = self.tx.send(cmd);
     }
+
+    /// The owner's channel, for a helper's reports.
+    pub fn sender(&self) -> Sender<Cmd> {
+        self.tx.clone()
+    }
 }
 
 struct Sub {
@@ -263,6 +367,8 @@ struct Sub {
     /// Position the client has consumed up to.
     acked: u64,
     size: (u16, u16),
+    /// The owner is looking at this attachment (spec 003 "viewed").
+    focused: bool,
 }
 
 struct Owner {
@@ -285,16 +391,43 @@ struct Owner {
     /// Output position of the last resize: bytes before it were produced
     /// for another size, so a replay from before it is not exact.
     resized_at: u64,
+    scanner: Scanner,
+    /// Scanner events of the chunk being processed (reused buffer).
+    events: Vec<scan::Event>,
+    tracker: Tracker,
+    hub: Arc<Hub>,
+    /// When held-back output is released.
+    flush_at: Option<Instant>,
+    /// When a coalesced status change is published.
+    publish_due: Option<Instant>,
+    last_publish: Option<Instant>,
+    /// When the screen rules run next.
+    infer_due: Option<Instant>,
+    fg_polled: Option<Instant>,
+    /// Foreground process group last looked at.
+    fg_pgid: Option<i32>,
+    /// Spec 004: sends, draft, waits, reports.
+    agent: agent::AgentIo,
+    ended: Option<tokio::sync::mpsc::UnboundedSender<u64>>,
 }
 
 impl Owner {
     fn run(mut self, rx: Receiver<Cmd>) {
+        // Subscribers learn about the new session.
+        self.publish_now();
         loop {
+            let fg_due = (!self.finalized)
+                .then(|| self.fg_polled.map_or_else(Instant::now, |t| t + FG_EVERY));
             let deadline = [
                 self.exited_at
                     .filter(|_| !self.finalized)
                     .map(|t| t + EXIT_GRACE),
                 self.killing,
+                self.flush_at,
+                self.publish_due,
+                self.infer_due,
+                fg_due,
+                self.agent_deadline(),
             ]
             .into_iter()
             .flatten()
@@ -308,10 +441,13 @@ impl Owner {
                 Err(RecvTimeoutError::Timeout) => self.tick(),
                 Err(RecvTimeoutError::Disconnected) => break,
             }
+            self.sync_status();
+            self.pump_agent();
             if self.finalized && self.killing.is_some() {
                 break;
             }
         }
+        self.agent_end();
         if self.killing.is_some() {
             // Killed: the session is gone, so every attachment is detached.
             for s in self.subs.drain(..) {
@@ -331,8 +467,12 @@ impl Owner {
 
     fn handle(&mut self, cmd: Cmd) {
         match cmd {
-            Cmd::Output(data) => self.output(&data),
+            Cmd::Output(data) => self.output(data),
             Cmd::Eof => {
+                // Nothing follows: release held-back bytes as they are.
+                let data = self.scanner.flush(&mut self.events);
+                self.flush_at = None;
+                self.feed(data);
                 self.eof = true;
                 self.maybe_finalize();
             }
@@ -368,6 +508,7 @@ impl Owner {
                 } else {
                     self.activate(sub, None);
                     self.meta.lock().expect("meta").last_activity_ms = now_ms();
+                    self.agent.draft.input(&data);
                 }
                 if self.exit.is_none() {
                     let _ = self.input.send(data);
@@ -389,11 +530,69 @@ impl Owner {
                     self.killing = Some(Instant::now());
                 }
             }
+            Cmd::Focus { sub, focused } => {
+                if let Some(s) = self.subs.iter_mut().find(|s| s.id == sub) {
+                    s.focused = focused;
+                }
+                self.update_attached();
+            }
+            Cmd::StatusGet { request_id, out } => {
+                let detail = StatusDetail {
+                    session: self.id(),
+                    status: self.tracker.status().clone(),
+                    records: self.tracker.records(),
+                };
+                let response = Message::Response {
+                    id: request_id,
+                    result: Ok(serde_json::to_value(detail).expect("serialize")),
+                };
+                if let Ok(frame) = rpc::control_frame(&response) {
+                    let _ = out.send((Priority::Control, frame));
+                }
+            }
+            Cmd::Hook(p) => self
+                .tracker
+                .hook(p.state, p.kind, p.message, p.agent, now_ms()),
+            Cmd::Send {
+                reply,
+                text,
+                force,
+                timeout,
+            } => self.send_text(reply, text, force, timeout),
+            Cmd::Keys { reply, keys } => self.press_keys(reply, keys),
+            Cmd::Read { reply, lines } => self.read(reply, lines),
+            Cmd::Wait {
+                reply,
+                until,
+                output,
+                timeout,
+            } => self.wait(reply, until, output, timeout),
+            Cmd::Report { from, text } => self.take_report(from, text),
         }
     }
 
     fn tick(&mut self) {
-        if self.exited_at.is_some() && !self.finalized {
+        let now = Instant::now();
+        if self.flush_at.is_some_and(|t| now >= t) {
+            self.flush_at = None;
+            let data = self.scanner.flush(&mut self.events);
+            self.feed(data);
+        }
+        if self.infer_due.is_some_and(|t| now >= t) {
+            self.infer_due = None;
+            self.infer();
+        }
+        if !self.finalized && self.fg_polled.is_none_or(|t| now >= t + FG_EVERY) {
+            self.poll_foreground();
+        }
+        if self.publish_due.is_some_and(|t| now >= t) {
+            self.publish_due = None;
+            self.publish_now();
+        }
+        if self
+            .exited_at
+            .is_some_and(|t| now >= t + EXIT_GRACE && !self.finalized)
+        {
             // The program is gone but something still holds the PTY open.
             self.finalize();
         }
@@ -420,33 +619,126 @@ impl Owner {
         }
     }
 
-    fn output(&mut self, data: &[u8]) {
+    fn output(&mut self, mut data: Vec<u8>) {
         {
             let (queued, cv) = &*self.gate;
             *queued.lock().expect("gate") -= data.len();
             cv.notify_one();
         }
-        self.ring.push(data);
-        self.term.vt_write(data);
-        let answer = self.subs.is_empty();
-        for ev in self.term.events() {
-            // Without a client terminal, the daemon answers the program's
-            // queries (DA, cursor position, colours) so it does not hang.
-            if let Event::PtyWrite(reply) = ev
-                && answer
+        self.scanner.feed(&mut data, true, &mut self.events);
+        self.flush_at = self
+            .scanner
+            .has_held()
+            .then(|| Instant::now() + FLUSH_AFTER);
+        self.feed(data);
+        if self.fg_polled.is_none_or(|t| t.elapsed() >= FG_ON_OUTPUT) {
+            self.poll_foreground();
+        }
+    }
+
+    /// Processes scanned output: probe answers first (so they precede the
+    /// emulator's answer to a following DA1, and any client's), then the
+    /// output stream, then the status events.
+    fn feed(&mut self, data: Vec<u8>) {
+        let mut events = std::mem::take(&mut self.events);
+        for _ in events.iter().filter(|e| **e == scan::Event::Probe) {
+            let _ = self.input.send(scan::PROBE_ANSWER.to_vec());
+        }
+        if !data.is_empty() {
+            self.ring.push(&data);
+            self.term.vt_write(&data);
+            self.agent.output(&data);
+            let answer = self.subs.is_empty();
+            for ev in self.term.events() {
+                // Without a client terminal, the daemon answers the program's
+                // queries (DA, cursor position, colours) so it does not hang.
+                if let Event::PtyWrite(reply) = ev
+                    && answer
+                {
+                    let _ = self.input.send(reply);
+                }
+            }
             {
-                let _ = self.input.send(reply);
+                let mut m = self.meta.lock().expect("meta");
+                m.seq = self.ring.end();
+                m.last_activity_ms = now_ms();
+            }
+            for i in 0..self.subs.len() {
+                self.pump(i);
+            }
+            let before = self.subs.len();
+            self.subs.retain(|s| !s.out.is_closed());
+            if self.subs.len() != before {
+                self.update_attached();
+            }
+            if self.infer_due.is_none() && self.tracker.inference_agent().is_some() {
+                self.infer_due = Some(Instant::now() + INFER_AFTER);
             }
         }
-        {
-            let mut m = self.meta.lock().expect("meta");
-            m.seq = self.ring.end();
-            m.last_activity_ms = now_ms();
+        let now = now_ms();
+        for ev in events.drain(..) {
+            match ev {
+                scan::Event::Report(body) => self.tracker.report(&body, now),
+                scan::Event::Prompt => self.tracker.drop_live(),
+                scan::Event::Reset => self.tracker.reset(),
+                scan::Event::Probe => {}
+            }
         }
-        for i in 0..self.subs.len() {
-            self.pump(i);
+        self.events = events;
+    }
+
+    /// Which agent runs in the foreground (cached per process group).
+    fn poll_foreground(&mut self) {
+        self.fg_polled = Some(Instant::now());
+        let Some(pgid) = self.master.process_group_leader() else {
+            return;
+        };
+        if self.fg_pgid == Some(pgid) {
+            return;
         }
-        self.subs.retain(|s| !s.out.is_closed());
+        self.fg_pgid = Some(pgid);
+        let names = agent_status::fg::names(pgid);
+        let agent = agent_status::agent_of(names.iter().map(String::as_str));
+        self.tracker.set_process_agent(agent);
+    }
+
+    /// Screen rules for an identified agent that does not report.
+    fn infer(&mut self) {
+        let Some(rules) = self
+            .tracker
+            .inference_agent()
+            .and_then(agent_status::rules::lookup)
+        else {
+            return;
+        };
+        let Ok(screen) = vt::screen_text(&self.term) else {
+            return;
+        };
+        let title = self.term.title().unwrap_or_default().to_owned();
+        let result = rules.evaluate(&screen, &title);
+        self.tracker.infer(&rules.agent, result, now_ms());
+    }
+
+    /// Records a status change in the listing and publishes it, at most
+    /// once per [`PUBLISH_EVERY`] (the latest state always goes out).
+    fn sync_status(&mut self) {
+        let Some(status) = self.tracker.changed(now_ms()) else {
+            return;
+        };
+        self.meta.lock().expect("meta").status = status.clone();
+        match self.last_publish {
+            Some(t) if t.elapsed() < PUBLISH_EVERY => {
+                self.publish_due.get_or_insert(t + PUBLISH_EVERY);
+            }
+            _ => self.publish_now(),
+        }
+    }
+
+    fn publish_now(&mut self) {
+        self.last_publish = Some(Instant::now());
+        self.publish_due = None;
+        let id = self.id();
+        self.hub.publish(id, self.tracker.status());
     }
 
     /// Sends what subscriber `i` is missing, within its credit window.
@@ -537,6 +829,7 @@ impl Owner {
             sent: start,
             acked: start,
             size: (a.cols, a.rows),
+            focused: false,
         });
         // The attaching client is the most recently active one.
         self.active = Some(a.sub);
@@ -643,6 +936,8 @@ impl Owner {
             m.exit_code = code;
         }
         log!("session {} exited with {code:?}", self.id());
+        // Working and blocked end with the program.
+        self.tracker.drop_live();
         for s in &self.subs {
             notify(
                 s,
@@ -653,10 +948,17 @@ impl Owner {
                 },
             );
         }
+        // Spec 004: the parent hears about it; the daemon ends our helpers.
+        self.report_exit();
+        if let Some(ended) = &self.ended {
+            let _ = ended.send(self.id());
+        }
     }
 
-    fn update_attached(&self) {
+    fn update_attached(&mut self) {
         self.meta.lock().expect("meta").attached = self.subs.len() as u32;
+        self.tracker
+            .set_focused(self.subs.iter().any(|s| s.focused));
     }
 }
 
@@ -734,6 +1036,16 @@ pub(crate) fn is_terminal_reply(data: &[u8]) -> bool {
         rest = &after[len..];
     }
     !data.is_empty()
+}
+
+/// The repository root of `dir` (nearest ancestor holding `.git`, a
+/// directory or a worktree's file), else `dir` itself (spec 005 spaces).
+pub(crate) fn project_of(dir: &Path) -> String {
+    dir.ancestors()
+        .find(|a| !a.as_os_str().is_empty() && a.join(".git").exists())
+        .unwrap_or(dir)
+        .to_string_lossy()
+        .into_owned()
 }
 
 #[cfg(test)]

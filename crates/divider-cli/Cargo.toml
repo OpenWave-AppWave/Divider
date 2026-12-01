@@ -9,11 +9,26 @@ license.workspace = true
 name = "divider"
 path = "src/main.rs"
 
+# Spec 006 end to end on this computer: sets HOME before any thread, so it
+# runs its tests itself (see the file's header).
+[[test]]
+name = "local"
+harness = false
+
 [dependencies]
 clap = { version = "4", features = ["derive"] }
 crossterm = "0.29"
 divider-client = { path = "../divider-client" }
+# The TUI's panes (spec 005): the daemon's terminal engine, one per visible pane.
+ghostty-vt = "=0.9.0"
+# The TUI (spec 005); crossterm backend only.
+ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
+# `tui.toml` (same features as divider-core's settings).
+toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] }
+unicode-width = "0.2"
 
 [target.'cfg(unix)'.dependencies]
 divider-core = { path = "../divider-core" }
@@ -22,7 +37,9 @@ divider-core = { path = "../divider-core" }
 crossterm_winapi = "0.9"
 windows-sys = { version = "0.61", features = ["Win32_System_Console"] }
 
+[dev-dependencies]
+insta = "1"
+
 [target.'cfg(unix)'.dev-dependencies]
 divider-core = { path = "../divider-core", features = ["testkit"] }
-ghostty-vt = "=0.9.0"
 portable-pty = "0.9"

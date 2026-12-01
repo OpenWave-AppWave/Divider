@@ -105,3 +105,31 @@ fn snapshot_random_cuts_long() {
         random_cuts(1000 + seed, 30);
     }
 }
+
+#[test]
+fn plain_text_reads_screen_or_history() {
+    let mut t = new_terminal(COLS, ROWS).unwrap();
+    for i in 0..100 {
+        t.vt_write(format!("\x1b[1;32mline {i}\x1b[0m\r\n").as_bytes());
+    }
+    let (screen, incomplete) = plain_text(&t, None).unwrap();
+    assert!(!incomplete);
+    assert_eq!(screen.lines().count(), usize::from(ROWS) - 1);
+    assert!(screen.ends_with("line 99") && !screen.contains('\x1b'));
+    let (last, incomplete) = plain_text(&t, Some(3)).unwrap();
+    assert_eq!(
+        (last.as_str(), incomplete),
+        ("line 97\nline 98\nline 99", false)
+    );
+    let (all, incomplete) = plain_text(&t, Some(1000)).unwrap();
+    assert!(!incomplete, "short history is all there");
+    assert!(all.starts_with("line 0\n") && all.lines().count() == 100);
+    // A long line wrapped over rows reads as one line.
+    t.vt_write(format!("{}\r\n", "x".repeat(200)).as_bytes());
+    let (last, _) = plain_text(&t, Some(1)).unwrap();
+    assert_eq!(last, "x".repeat(200));
+    // The alternate screen: only the screen, marked incomplete.
+    t.vt_write(b"\x1b[?1049h\x1b[Hfull screen");
+    let (alt, incomplete) = plain_text(&t, Some(50)).unwrap();
+    assert_eq!((alt.as_str(), incomplete), ("full screen", true));
+}

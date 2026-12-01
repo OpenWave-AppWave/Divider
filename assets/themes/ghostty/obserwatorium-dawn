@@ -1,0 +1,22 @@
+# Obserwatorium Dawn — Divider (DESIGN.md); generated from palette.rs
+palette = 0=#141A2C
+palette = 1=#99415A
+palette = 2=#21763C
+palette = 3=#796100
+palette = 4=#2E64A6
+palette = 5=#814A8D
+palette = 6=#007866
+palette = 7=#464D5F
+palette = 8=#5E657A
+palette = 9=#86304A
+palette = 10=#03642B
+palette = 11=#685000
+palette = 12=#1C5293
+palette = 13=#6F397B
+palette = 14=#006655
+palette = 15=#555C70
+background = #F4F7FB
+foreground = #1F2740
+cursor-color = #141A2C
+selection-background = #BCC1C9
+selection-foreground = #141A2C
