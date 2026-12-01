@@ -20,6 +20,10 @@ const KIND_ACK: u8 = 4;
 const KIND_PING: u8 = 5;
 const KIND_PONG: u8 = 6;
 const KIND_SNAPSHOT: u8 = 7;
+const KIND_STREAM_OPEN: u8 = 8;
+const KIND_STREAM_DATA: u8 = 9;
+const KIND_STREAM_CREDIT: u8 = 10;
+const KIND_STREAM_CLOSE: u8 = 11;
 
 /// One protocol frame. `channel` identifies an attachment; control and
 /// ping frames use channel 0.
@@ -49,6 +53,24 @@ pub enum Frame {
         last: bool,
         data: Vec<u8>,
     },
+    /// Opens byte stream `stream` (protocol 2, capability `streams`):
+    /// `window` is the opener's receive window, `header` the JSON
+    /// `{"kind", "params"}`.
+    StreamOpen {
+        stream: u32,
+        window: u32,
+        header: Vec<u8>,
+    },
+    /// Stream bytes (1–64 KiB), within the credit the receiver granted.
+    StreamData { stream: u32, data: Vec<u8> },
+    /// The receiver grants `grant` more bytes of stream data.
+    StreamCredit { stream: u32, grant: u32 },
+    /// Ends one direction (`code` END) or aborts the whole stream.
+    StreamClose {
+        stream: u32,
+        code: u8,
+        message: Vec<u8>,
+    },
 }
 
 /// A malformed frame. The connection cannot be resynchronised after one.
@@ -75,26 +97,58 @@ impl Frame {
     /// Appends the encoded frame to `out`; a payload over [`MAX_PAYLOAD`] is
     /// an error and leaves `out` unchanged (data senders chunk first).
     pub fn encode(&self, out: &mut Vec<u8>) -> Result<(), FrameError> {
-        // After the header: an optional u64 (position or token) and, for
-        // snapshots, a flag byte.
-        let (kind, channel, num, flag, data): (u8, u32, Option<u64>, Option<bool>, &[u8]) =
-            match self {
-                Self::Control(json) => (KIND_CONTROL, 0, None, None, json),
-                Self::Output { channel, seq, data } => {
-                    (KIND_OUTPUT, *channel, Some(*seq), None, data)
-                }
-                Self::Input { channel, data } => (KIND_INPUT, *channel, None, None, data),
-                Self::Ack { channel, seq } => (KIND_ACK, *channel, Some(*seq), None, &[]),
-                Self::Ping(token) => (KIND_PING, 0, Some(*token), None, &[]),
-                Self::Pong(token) => (KIND_PONG, 0, Some(*token), None, &[]),
-                Self::Snapshot {
-                    channel,
-                    seq,
-                    last,
-                    data,
-                } => (KIND_SNAPSHOT, *channel, Some(*seq), Some(*last), data),
-            };
-        let len = 8 * usize::from(num.is_some()) + usize::from(flag.is_some()) + data.len();
+        // After the header: an optional u64 (position or token), an
+        // optional u32 (window or grant), an optional flag/code byte.
+        let (kind, channel, num, num32, flag, data): (
+            u8,
+            u32,
+            Option<u64>,
+            Option<u32>,
+            Option<u8>,
+            &[u8],
+        ) = match self {
+            Self::Control(json) => (KIND_CONTROL, 0, None, None, None, json),
+            Self::Output { channel, seq, data } => {
+                (KIND_OUTPUT, *channel, Some(*seq), None, None, data)
+            }
+            Self::Input { channel, data } => (KIND_INPUT, *channel, None, None, None, data),
+            Self::Ack { channel, seq } => (KIND_ACK, *channel, Some(*seq), None, None, &[]),
+            Self::Ping(token) => (KIND_PING, 0, Some(*token), None, None, &[]),
+            Self::Pong(token) => (KIND_PONG, 0, Some(*token), None, None, &[]),
+            Self::Snapshot {
+                channel,
+                seq,
+                last,
+                data,
+            } => (
+                KIND_SNAPSHOT,
+                *channel,
+                Some(*seq),
+                None,
+                Some(u8::from(*last)),
+                data,
+            ),
+            Self::StreamOpen {
+                stream,
+                window,
+                header,
+            } => (KIND_STREAM_OPEN, *stream, None, Some(*window), None, header),
+            Self::StreamData { stream, data } => {
+                (KIND_STREAM_DATA, *stream, None, None, None, data)
+            }
+            Self::StreamCredit { stream, grant } => {
+                (KIND_STREAM_CREDIT, *stream, None, Some(*grant), None, &[])
+            }
+            Self::StreamClose {
+                stream,
+                code,
+                message,
+            } => (KIND_STREAM_CLOSE, *stream, None, None, Some(*code), message),
+        };
+        let len = 8 * usize::from(num.is_some())
+            + 4 * usize::from(num32.is_some())
+            + usize::from(flag.is_some())
+            + data.len();
         if len > MAX_PAYLOAD {
             return Err(FrameError::TooLarge(len));
         }
@@ -104,11 +158,26 @@ impl Frame {
         if let Some(n) = num {
             out.extend_from_slice(&n.to_be_bytes());
         }
+        if let Some(n) = num32 {
+            out.extend_from_slice(&n.to_be_bytes());
+        }
         if let Some(f) = flag {
-            out.push(u8::from(f));
+            out.push(f);
         }
         out.extend_from_slice(data);
         Ok(())
+    }
+
+    /// Frame kinds protocol 1 does not define (never sent to protocol-1
+    /// peers).
+    pub fn is_v2(&self) -> bool {
+        matches!(
+            self,
+            Self::StreamOpen { .. }
+                | Self::StreamData { .. }
+                | Self::StreamCredit { .. }
+                | Self::StreamClose { .. }
+        )
     }
 
     /// The frame encoded into a new buffer.
@@ -129,7 +198,7 @@ impl Frame {
             return Err(FrameError::TooLarge(len));
         }
         let kind = buf[4];
-        if !(KIND_CONTROL..=KIND_SNAPSHOT).contains(&kind) {
+        if !(KIND_CONTROL..=KIND_STREAM_CLOSE).contains(&kind) {
             return Err(FrameError::UnknownKind(kind));
         }
         if buf.len() < HEADER_LEN + len {
@@ -140,6 +209,11 @@ impl Frame {
         let u64_at = |at: usize| -> Result<u64, FrameError> {
             p.get(at..at + 8)
                 .map(|b| u64::from_be_bytes(b.try_into().expect("8 bytes")))
+                .ok_or(FrameError::Truncated(kind))
+        };
+        let u32_at = |at: usize| -> Result<u32, FrameError> {
+            p.get(at..at + 4)
+                .map(|b| u32::from_be_bytes(b.try_into().expect("4 bytes")))
                 .ok_or(FrameError::Truncated(kind))
         };
         let frame = match kind {
@@ -159,6 +233,24 @@ impl Frame {
             },
             KIND_PING => Frame::Ping(u64_at(0)?),
             KIND_PONG => Frame::Pong(u64_at(0)?),
+            KIND_STREAM_OPEN => Frame::StreamOpen {
+                stream: channel,
+                window: u32_at(0)?,
+                header: p[4..].to_vec(),
+            },
+            KIND_STREAM_DATA => Frame::StreamData {
+                stream: channel,
+                data: p.to_vec(),
+            },
+            KIND_STREAM_CREDIT => Frame::StreamCredit {
+                stream: channel,
+                grant: u32_at(0)?,
+            },
+            KIND_STREAM_CLOSE => Frame::StreamClose {
+                stream: channel,
+                code: *p.first().ok_or(FrameError::Truncated(kind))?,
+                message: p[1..].to_vec(),
+            },
             _ => {
                 let seq = u64_at(0)?;
                 let last = *p.get(8).ok_or(FrameError::Truncated(kind))? != 0;
@@ -185,13 +277,15 @@ pub enum Priority {
     Visible = 2,
     /// Output of terminals the client keeps but does not show.
     Background = 3,
+    /// Stream data (protocol 2): below every terminal frame.
+    Bulk = 4,
 }
 
 /// Encoded frames waiting to be written, drained by [`Priority`] and FIFO
 /// within one priority (so one attachment's frames never reorder).
 #[derive(Debug, Default)]
 pub struct SendQueue {
-    queues: [VecDeque<Vec<u8>>; 4],
+    queues: [VecDeque<Vec<u8>>; 5],
     bytes: usize,
 }
 
@@ -256,6 +350,29 @@ mod tests {
                 last: false,
                 data: vec![],
             },
+            Frame::StreamOpen {
+                stream: 1 << 31,
+                window: 256 * 1024,
+                header: br#"{"kind":"test.echo","params":null}"#.to_vec(),
+            },
+            Frame::StreamData {
+                stream: 5,
+                data: vec![0xff; 3],
+            },
+            Frame::StreamCredit {
+                stream: 5,
+                grant: u32::MAX,
+            },
+            Frame::StreamClose {
+                stream: 5,
+                code: 2,
+                message: b"credit exceeded".to_vec(),
+            },
+            Frame::StreamClose {
+                stream: 6,
+                code: 0,
+                message: vec![],
+            },
         ]
     }
 
@@ -310,6 +427,15 @@ mod tests {
 
         let unknown = [0, 0, 0, 0, 42, 0, 0, 0, 0];
         assert_eq!(Frame::decode(&unknown), Err(FrameError::UnknownKind(42)));
+        let next = [0, 0, 0, 0, KIND_STREAM_CLOSE + 1, 0, 0, 0, 0];
+        assert_eq!(
+            Frame::decode(&next),
+            Err(FrameError::UnknownKind(KIND_STREAM_CLOSE + 1))
+        );
+        for kind in [KIND_STREAM_OPEN, KIND_STREAM_CREDIT, KIND_STREAM_CLOSE] {
+            let short = [0, 0, 0, 0, kind, 0, 0, 0, 1];
+            assert_eq!(Frame::decode(&short), Err(FrameError::Truncated(kind)));
+        }
         let zero = [0, 0, 0, 0, 0, 0, 0, 0, 0];
         assert_eq!(Frame::decode(&zero), Err(FrameError::UnknownKind(0)));
 
@@ -359,14 +485,18 @@ mod tests {
     #[test]
     fn queue_drains_by_priority_then_fifo() {
         let mut q = SendQueue::default();
+        q.push(Priority::Bulk, vec![5]);
         q.push(Priority::Background, vec![4]);
         q.push(Priority::Visible, vec![3]);
         q.push(Priority::Visible, vec![33]);
         q.push(Priority::Input, vec![2]);
         q.push(Priority::Control, vec![1]);
-        assert_eq!(q.bytes(), 5);
+        assert_eq!(q.bytes(), 6);
         let order: Vec<_> = std::iter::from_fn(|| q.pop()).collect();
-        assert_eq!(order, vec![vec![1], vec![2], vec![3], vec![33], vec![4]]);
+        assert_eq!(
+            order,
+            vec![vec![1], vec![2], vec![3], vec![33], vec![4], vec![5]]
+        );
         assert!(q.is_empty());
         assert_eq!(q.bytes(), 0);
     }

@@ -1,9 +1,10 @@
-//! Client connections on the daemon's unix socket: frame I/O, the send
-//! queue, and JSON-RPC dispatch to sessions.
+//! Client connections on the daemon's endpoints: frame I/O, the send
+//! queue, protocol negotiation, JSON-RPC dispatch to sessions, streams
+//! (spec 009) and the sessions of other running daemons (`relay`).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -11,17 +12,19 @@ use divider_proto::rpc::{
     self, AttachParams, CreateOptions, CreateParams, DetachParams, FocusParams, HelloParams,
     HelloResult, KeysParams, LayoutKey, LayoutParams, LayoutResult, ReadParams, RenameParams,
     ReportParams, ResizeParams, RpcError, SendParams, SessionInfo, SessionRef, WaitParams,
-    WaitUntil, code, method,
+    WaitUntil, capability, code, method,
 };
-use divider_proto::{Frame, Message, PROTOCOL_VERSION, Priority, SendQueue};
+use divider_proto::{Frame, Message, Priority, SendQueue};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc, watch};
 
 use crate::paths::Paths;
+use crate::relay::Relay;
 use crate::session::{Attach, Cmd, Helper, Reply, Session, Spawn};
 use crate::status::hooks::{self, HookFiles};
 use crate::status::hub::Hub;
+use crate::streams::{self, Kinds};
 use crate::{Outbox, log};
 
 /// Largest terminal accepted from a client.
@@ -37,27 +40,76 @@ const MAX_READ_LINES: u32 = 20_000;
 const MAX_WAIT_OUTPUT: usize = 1024;
 const WAIT_TIMEOUT_MS: u64 = 180_000;
 const MAX_WAIT_TIMEOUT_MS: u64 = 86_400_000;
+/// Other running daemons are looked for this often (instances.md).
+const DISCOVER_EVERY: Duration = Duration::from_secs(5);
+
+/// Capabilities this daemon offers (contracts/protocol-v2.md).
+pub const CAPABILITIES: &[&str] = &[
+    capability::STREAMS,
+    #[cfg(unix)]
+    capability::HANDOVER,
+    capability::INSTANCES,
+];
+
+/// What connections and accept loops do (a handover pauses, then closes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Phase {
+    Running,
+    /// Accept nothing, process no frame (connections stay open).
+    Paused,
+    /// End every connection once its queued frames are written.
+    Closing,
+}
 
 pub struct Daemon {
-    paths: Paths,
-    lost_sessions: u32,
-    sessions: Mutex<BTreeMap<u64, Session>>,
-    next_session: AtomicU64,
+    pub(crate) paths: Paths,
+    pub(crate) lost_sessions: u32,
+    /// Identity of this set of sessions, kept across handovers.
+    pub(crate) lineage: String,
+    pub(crate) sessions: Mutex<BTreeMap<u64, Session>>,
+    /// Sessions being ended (killed at a handover instead of moving).
+    pub(crate) dying: Mutex<Vec<Session>>,
+    /// Session ids, shared with relays (their sessions get ids from it).
+    pub(crate) next_session: Arc<AtomicU64>,
     next_sub: AtomicU64,
     next_conn: AtomicU64,
     /// Status subscriptions (spec 003).
-    status: Arc<Hub>,
+    pub(crate) status: Arc<Hub>,
     /// Claude Code hook files, when they could be written.
     hooks: Option<HookFiles>,
     /// `divider`/`dv` for sessions' PATH (spec 004), when it could be made.
     bin: Option<PathBuf>,
     /// Sessions whose program ended: their helpers end too.
-    ended: mpsc::UnboundedSender<u64>,
+    pub(crate) ended: mpsc::UnboundedSender<u64>,
     ended_rx: Mutex<Option<mpsc::UnboundedReceiver<u64>>>,
+    /// Stream kinds offered (none in production in spec 009).
+    stream_kinds: Mutex<Kinds>,
+    /// Other daemons shown through this one, by instance.
+    pub(crate) relays: Mutex<BTreeMap<String, Arc<Relay>>>,
+    /// Instance locks held: this daemon's and those inherited by handovers.
+    pub(crate) locks: Mutex<Vec<(String, std::fs::File)>>,
+    /// Endpoints served: (instance, listener descriptor).
+    #[cfg(unix)]
+    pub(crate) endpoints: Mutex<Vec<(String, std::os::fd::RawFd)>>,
+    pub(crate) phase: watch::Sender<Phase>,
+    /// Open connections, and a wake-up when one ends.
+    pub(crate) live_conns: AtomicUsize,
+    pub(crate) conn_ended: Notify,
+    pub(crate) handing_over: AtomicBool,
 }
 
 impl Daemon {
     pub fn new(paths: Paths, lost_sessions: u32) -> Arc<Daemon> {
+        let lineage = new_lineage(&paths.instance);
+        Self::build(paths, lost_sessions, lineage, 1)
+    }
+
+    pub(crate) fn build(
+        paths: Paths,
+        lost_sessions: u32,
+        lineage: String,
+        next_session: u64,
+    ) -> Arc<Daemon> {
         let exe = std::env::current_exe();
         let hooks = exe
             .as_ref()
@@ -75,8 +127,10 @@ impl Daemon {
         Arc::new(Daemon {
             paths,
             lost_sessions,
+            lineage,
             sessions: Mutex::new(BTreeMap::new()),
-            next_session: AtomicU64::new(1),
+            dying: Mutex::new(Vec::new()),
+            next_session: Arc::new(AtomicU64::new(next_session)),
             next_sub: AtomicU64::new(1),
             next_conn: AtomicU64::new(1),
             status: Arc::new(Hub::default()),
@@ -84,10 +138,42 @@ impl Daemon {
             bin,
             ended,
             ended_rx: Mutex::new(Some(ended_rx)),
+            stream_kinds: Mutex::new(Kinds::new()),
+            relays: Mutex::new(BTreeMap::new()),
+            locks: Mutex::new(Vec::new()),
+            #[cfg(unix)]
+            endpoints: Mutex::new(Vec::new()),
+            phase: watch::channel(Phase::Running).0,
+            live_conns: AtomicUsize::new(0),
+            conn_ended: Notify::new(),
+            handing_over: AtomicBool::new(false),
         })
     }
 
-    pub async fn serve(self: Arc<Self>, mut listener: crate::ipc::Listener) -> std::io::Result<()> {
+    /// Keeps instance `instance`'s lock for the daemon's lifetime (and
+    /// hands it on with a handover).
+    pub fn hold_lock(&self, instance: &str, lock: std::fs::File) {
+        self.locks
+            .lock()
+            .expect("locks")
+            .push((instance.to_owned(), lock));
+    }
+
+    /// Offers stream kind `kind` (tests; production kinds come with 011).
+    #[cfg(any(test, feature = "testkit"))]
+    pub fn register_stream_kind(&self, kind: &str, opener: streams::Opener) {
+        self.stream_kinds
+            .lock()
+            .expect("kinds")
+            .insert(kind.to_owned(), opener);
+    }
+
+    /// Serves every endpoint (this daemon's and inherited ones) until the
+    /// process ends.
+    pub async fn serve(
+        self: Arc<Self>,
+        listeners: Vec<(String, crate::ipc::Listener)>,
+    ) -> std::io::Result<()> {
         if let Some(mut rx) = self.ended_rx.lock().expect("ended").take() {
             let daemon = self.clone();
             tokio::spawn(async move {
@@ -96,16 +182,82 @@ impl Daemon {
                 }
             });
         }
+        tokio::spawn(self.clone().discover());
+        let mut accepts = tokio::task::JoinSet::new();
+        for (instance, listener) in listeners {
+            #[cfg(unix)]
+            self.endpoints
+                .lock()
+                .expect("endpoints")
+                .push((instance.clone(), listener.raw_fd()));
+            #[cfg(windows)]
+            let _ = &instance;
+            accepts.spawn(self.clone().accept_loop(listener));
+        }
+        match accepts.join_next().await {
+            Some(Ok(r)) => r,
+            Some(Err(e)) => Err(std::io::Error::other(e)),
+            None => std::future::pending().await,
+        }
+    }
+
+    async fn accept_loop(self: Arc<Self>, mut listener: crate::ipc::Listener) -> std::io::Result<()> {
+        let mut phase = self.phase.subscribe();
         loop {
-            let stream = listener.accept().await?;
-            tokio::spawn(self.clone().connection(stream));
+            if *phase.borrow() != Phase::Running {
+                // Pending connections wait in the backlog (a handover hands
+                // the listener on).
+                let _ = phase.wait_for(|p| *p == Phase::Running).await;
+            }
+            tokio::select! {
+                stream = listener.accept() => {
+                    tokio::spawn(self.clone().connection(stream?));
+                }
+                _ = phase.changed() => {}
+            }
+        }
+    }
+
+    /// Shows the sessions of other running daemons of this user and
+    /// elevation level (contracts/instances.md).
+    async fn discover(self: Arc<Self>) {
+        loop {
+            for name in crate::daemon::other_daemons(&self.paths) {
+                if name.ends_with("-admin") != self.paths.elevated {
+                    continue;
+                }
+                let known = self
+                    .relays
+                    .lock()
+                    .expect("relays")
+                    .get(&name)
+                    .is_some_and(|r| !r.is_dead());
+                if known || *self.phase.borrow() != Phase::Running {
+                    continue;
+                }
+                let endpoint = self.paths.endpoint_of(&name);
+                match Relay::connect(&name, &endpoint, self.status.clone(), self.next_session.clone())
+                    .await
+                {
+                    Ok(relay) => {
+                        self.relays.lock().expect("relays").insert(name, relay);
+                    }
+                    Err(e) => log!("cannot show the sessions of daemon {name}: {e}"),
+                }
+            }
+            self.relays
+                .lock()
+                .expect("relays")
+                .retain(|_, r| !r.is_dead());
+            tokio::time::sleep(DISCOVER_EVERY).await;
         }
     }
 
     async fn connection(self: Arc<Self>, stream: crate::ipc::Stream) {
+        self.live_conns.fetch_add(1, Ordering::AcqRel);
         let (mut rd, mut wr) = crate::ipc::split(stream);
         let (out, mut queue_rx) = mpsc::unbounded_channel::<(Priority, Vec<u8>)>();
-        let writer = tokio::spawn(async move {
+        let mut writer = tokio::spawn(async move {
             let mut queue = SendQueue::default();
             let mut batch = Vec::with_capacity(WRITE_BATCH);
             loop {
@@ -132,16 +284,23 @@ impl Daemon {
 
         let mut conn = Conn {
             id: self.next_conn.fetch_add(1, Ordering::Relaxed),
+            streams: streams::Table::new(out.clone()),
             out,
             hello: false,
+            protocol: 1,
+            caps: HashSet::new(),
             channels: HashMap::new(),
         };
+        let mut phase = self.phase.subscribe();
         let mut buf = Vec::with_capacity(128 * 1024);
         let mut chunk = vec![0u8; 64 * 1024];
         'read: loop {
-            let n = match rd.read(&mut chunk).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => n,
+            let n = tokio::select! {
+                r = rd.read(&mut chunk) => match r {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                },
+                _ = phase.wait_for(|p| *p == Phase::Closing) => break,
             };
             buf.extend_from_slice(&chunk[..n]);
             let mut used = 0;
@@ -149,6 +308,12 @@ impl Daemon {
                 match Frame::decode(&buf[used..]) {
                     Ok(Some((frame, len))) => {
                         used += len;
+                        if *phase.borrow() != Phase::Running {
+                            let p = phase.wait_for(|p| *p != Phase::Paused).await.map(|p| *p);
+                            if !matches!(p, Ok(Phase::Running)) {
+                                break 'read;
+                            }
+                        }
                         if !self.frame(&mut conn, frame) {
                             break 'read;
                         }
@@ -163,18 +328,43 @@ impl Daemon {
             buf.drain(..used);
         }
         self.status.unsubscribe(conn.id);
-        for (session, sub) in conn.channels.into_values() {
-            if let Some(s) = self.sessions.lock().expect("sessions").get(&session) {
-                s.send(Cmd::Detach { sub });
+        conn.streams.cancel_all();
+        let closing = *self.phase.borrow() == Phase::Closing;
+        for (_, route) in conn.channels.drain() {
+            match route {
+                Route::Local { session, sub } => {
+                    if let Some(s) = self.sessions.lock().expect("sessions").get(&session) {
+                        s.send(Cmd::Detach { sub });
+                    }
+                }
+                Route::Relayed { relay, channel } => {
+                    relay.channel_request(method::SESSION_DETACH, json!({}), channel);
+                }
             }
         }
-        drop(conn.out);
-        // Pending output for a gone peer is useless; stop writing.
-        writer.abort();
+        drop(conn);
+        if closing {
+            // A handover: what is queued (answers, last output) goes out.
+            if tokio::time::timeout(Duration::from_secs(1), &mut writer)
+                .await
+                .is_err()
+            {
+                writer.abort();
+            }
+        } else {
+            // Pending output for a gone peer is useless; stop writing.
+            writer.abort();
+        }
+        self.live_conns.fetch_sub(1, Ordering::AcqRel);
+        self.conn_ended.notify_waiters();
     }
 
     /// Handles one frame; `false` closes the connection.
-    fn frame(&self, conn: &mut Conn, frame: Frame) -> bool {
+    fn frame(self: &Arc<Self>, conn: &mut Conn, frame: Frame) -> bool {
+        if frame.is_v2() && !conn.caps.contains(capability::STREAMS) {
+            log!("client sent a stream frame without negotiating streams");
+            return false;
+        }
         match frame {
             Frame::Control(json) => match Message::decode(&json) {
                 Ok(Message::Request { id, method, params }) => {
@@ -190,11 +380,25 @@ impl Daemon {
                 }
             },
             Frame::Input { channel, data } => {
-                self.route(conn, channel, |sub| Cmd::Input { sub, data });
+                match conn.channels.get(&channel) {
+                    Some(Route::Local { session, sub }) => {
+                        if let Some(s) = self.sessions.lock().expect("sessions").get(session) {
+                            s.send(Cmd::Input { sub: *sub, data });
+                        }
+                    }
+                    Some(Route::Relayed { relay, channel }) => relay.frame_to(Frame::Input {
+                        channel: *channel,
+                        data,
+                    }),
+                    None => {}
+                }
                 true
             }
             Frame::Ack { channel, seq } => {
-                self.route(conn, channel, |sub| Cmd::Ack { sub, seq });
+                self.route(conn, channel, |sub| Cmd::Ack { sub, seq }, |c| Frame::Ack {
+                    channel: c,
+                    seq,
+                });
                 true
             }
             Frame::Ping(token) => {
@@ -205,6 +409,27 @@ impl Daemon {
                 true
             }
             Frame::Pong(_) => true,
+            Frame::StreamOpen {
+                stream,
+                window,
+                header,
+            } => {
+                let kinds = self.stream_kinds.lock().expect("kinds");
+                conn.streams.open(&kinds, stream, window, &header);
+                true
+            }
+            Frame::StreamData { stream, data } => {
+                conn.streams.data(stream, data);
+                true
+            }
+            Frame::StreamCredit { stream, grant } => {
+                conn.streams.credit(stream, grant);
+                true
+            }
+            Frame::StreamClose { stream, code, .. } => {
+                conn.streams.close(stream, code);
+                true
+            }
             Frame::Output { .. } | Frame::Snapshot { .. } => {
                 log!("client sent a daemon-only frame");
                 false
@@ -212,17 +437,52 @@ impl Daemon {
         }
     }
 
-    fn route(&self, conn: &Conn, channel: u32, cmd: impl FnOnce(u64) -> Cmd) {
-        if let Some(&(session, sub)) = conn.channels.get(&channel)
-            && let Some(s) = self.sessions.lock().expect("sessions").get(&session)
-        {
-            s.send(cmd(sub));
+    /// Delivers a channel's frame: to the session's owner, or through the
+    /// relay of another daemon.
+    fn route(
+        &self,
+        conn: &Conn,
+        channel: u32,
+        local: impl FnOnce(u64) -> Cmd,
+        relayed: impl FnOnce(u32) -> Frame,
+    ) {
+        match conn.channels.get(&channel) {
+            Some(Route::Local { session, sub }) => {
+                if let Some(s) = self.sessions.lock().expect("sessions").get(session) {
+                    s.send(local(*sub));
+                }
+            }
+            Some(Route::Relayed { relay, channel }) => relay.frame_to(relayed(*channel)),
+            None => {}
         }
     }
 
-    /// Answers a request, or `None` when the session answers it (attach).
+    /// A channel-scoped request (resize, focus) on a relayed channel.
+    fn route_request(&self, conn: &Conn, channel: u32, name: &str, params: Value) -> bool {
+        if let Some(Route::Relayed { relay, channel }) = conn.channels.get(&channel) {
+            relay.channel_request(name, params, *channel);
+            return true;
+        }
+        false
+    }
+
+    /// The relay and its daemon's id for session `r`, when `r` is not one
+    /// of this daemon's own sessions.
+    fn foreign(&self, r: &str) -> Option<(Arc<Relay>, u64)> {
+        if self.find(&self.sessions.lock().expect("sessions"), r).is_ok() {
+            return None;
+        }
+        self.relays
+            .lock()
+            .expect("relays")
+            .values()
+            .find_map(|relay| relay.find(r).map(|id| (relay.clone(), id)))
+    }
+
+    /// Answers a request, or `None` when the answer comes later (from a
+    /// session's owner, another daemon, or the handover).
     fn request(
-        &self,
+        self: &Arc<Self>,
         conn: &mut Conn,
         id: u64,
         name: &str,
@@ -233,6 +493,37 @@ impl Daemon {
                 code::INVALID_REQUEST,
                 "send hello first",
             )));
+        }
+        // Requests about another daemon's session go to that daemon.
+        if FORWARDED.contains(&name)
+            && let Some(r) = params["session"].as_str()
+            && let Some((relay, foreign)) = self.foreign(r)
+        {
+            if name == method::SESSION_ATTACH {
+                return match rpc::params::<AttachParams>(params.clone()) {
+                    Ok(p) if p.channel == 0 || conn.channels.contains_key(&p.channel) => {
+                        Some(Err(RpcError::new(
+                            code::CHANNEL_IN_USE,
+                            format!("channel {} is in use", p.channel),
+                        )))
+                    }
+                    Ok(p) => {
+                        let priority = if p.visible {
+                            Priority::Visible
+                        } else {
+                            Priority::Background
+                        };
+                        let channel =
+                            relay.attach(&conn.out, id, params, foreign, p.channel, priority);
+                        conn.channels
+                            .insert(p.channel, Route::Relayed { relay, channel });
+                        None
+                    }
+                    Err(e) => Some(Err(e)),
+                };
+            }
+            relay.forward(&conn.out, id, name, params, foreign);
+            return None;
         }
         Some(match name {
             method::HELLO => self.hello(conn, params),
@@ -249,20 +540,34 @@ impl Daemon {
                 }
             }
             method::SESSION_DETACH => rpc::params(params).and_then(|p| self.detach(conn, p)),
-            method::SESSION_RESIZE => rpc::params::<ResizeParams>(params).and_then(|p| {
+            method::SESSION_RESIZE => rpc::params::<ResizeParams>(params.clone()).and_then(|p| {
                 check_size(p.cols, p.rows)?;
-                self.route(conn, p.channel, |sub| Cmd::Resize {
-                    sub,
-                    cols: p.cols,
-                    rows: p.rows,
-                });
+                if !self.route_request(conn, p.channel, name, params) {
+                    self.route(
+                        conn,
+                        p.channel,
+                        |sub| Cmd::Resize {
+                            sub,
+                            cols: p.cols,
+                            rows: p.rows,
+                        },
+                        |_| unreachable!("relayed above"),
+                    );
+                }
                 Ok(json!({}))
             }),
-            method::SESSION_FOCUS => rpc::params::<FocusParams>(params).map(|p| {
-                self.route(conn, p.channel, |sub| Cmd::Focus {
-                    sub,
-                    focused: p.focused,
-                });
+            method::SESSION_FOCUS => rpc::params::<FocusParams>(params.clone()).map(|p| {
+                if !self.route_request(conn, p.channel, name, params) {
+                    self.route(
+                        conn,
+                        p.channel,
+                        |sub| Cmd::Focus {
+                            sub,
+                            focused: p.focused,
+                        },
+                        |_| unreachable!("relayed above"),
+                    );
+                }
                 json!({})
             }),
             method::STATUS_SUBSCRIBE => {
@@ -324,6 +629,13 @@ impl Daemon {
                         RpcError::new(code::INTERNAL, format!("cannot save the layout: {e}"))
                     })
             }),
+            #[cfg(unix)]
+            method::DAEMON_HANDOVER if conn.caps.contains(capability::HANDOVER) => {
+                match rpc::params(params).and_then(|p| self.handover(&conn.out, id, p)) {
+                    Ok(()) => return None,
+                    Err(e) => Err(e),
+                }
+            }
             _ => Err(RpcError::new(
                 code::METHOD_NOT_FOUND,
                 format!("unknown method {name}"),
@@ -415,38 +727,62 @@ impl Daemon {
 
     fn hello(&self, conn: &mut Conn, params: Value) -> Result<Value, RpcError> {
         let p: HelloParams = rpc::params(params)?;
-        if p.protocol != PROTOCOL_VERSION {
+        let Some(protocol) = rpc::negotiate(p.protocol) else {
             return Err(RpcError::new(
                 code::PROTOCOL_MISMATCH,
                 format!(
-                    "daemon {} speaks protocol {PROTOCOL_VERSION}, client {} speaks {}",
-                    self.paths.instance, p.client_version, p.protocol
+                    "daemon {} speaks protocols {}-{}, client {} speaks {}",
+                    self.paths.instance,
+                    divider_proto::MIN_PROTOCOL,
+                    divider_proto::PROTOCOL_VERSION,
+                    p.client_version,
+                    p.protocol
                 ),
             ));
-        }
+        };
         conn.hello = true;
-        log!("client {} connected", p.client_version);
+        conn.protocol = protocol;
+        conn.caps = if protocol >= 2 {
+            p.capabilities
+                .into_iter()
+                .filter(|c| CAPABILITIES.contains(&c.as_str()))
+                .collect()
+        } else {
+            HashSet::new()
+        };
+        log!("client {} connected (protocol {protocol})", p.client_version);
         Ok(json!(HelloResult {
-            protocol: PROTOCOL_VERSION,
+            protocol,
             daemon_version: env!("CARGO_PKG_VERSION").into(),
             instance: self.paths.instance.clone(),
             pid: std::process::id(),
             lost_sessions: self.lost_sessions,
             other_daemons: crate::daemon::other_daemons(&self.paths),
             elevated: self.paths.elevated,
+            capabilities: if protocol >= 2 {
+                CAPABILITIES.iter().map(|c| (*c).to_owned()).collect()
+            } else {
+                Vec::new()
+            },
+            lineage: self.lineage.clone(),
         }))
     }
 
     fn list(&self) -> Vec<SessionInfo> {
-        self.sessions
+        let mut list: Vec<SessionInfo> = self
+            .sessions
             .lock()
             .expect("sessions")
             .values()
             .map(Session::info)
-            .collect()
+            .collect();
+        for relay in self.relays.lock().expect("relays").values() {
+            list.extend(relay.sessions());
+        }
+        list
     }
 
-    fn find(&self, sessions: &BTreeMap<u64, Session>, r: &str) -> Result<u64, RpcError> {
+    pub(crate) fn find(&self, sessions: &BTreeMap<u64, Session>, r: &str) -> Result<u64, RpcError> {
         if let Ok(id) = r.parse::<u64>()
             && sessions.contains_key(&id)
         {
@@ -471,7 +807,9 @@ impl Daemon {
             None => None,
             Some(parent) => {
                 let Some(p) = sessions.get(&parent) else {
-                    return Err(invalid(format!("parent session {parent} does not exist")));
+                    return Err(invalid(format!(
+                        "parent session {parent} does not exist in this daemon"
+                    )));
                 };
                 Some(Helper {
                     parent,
@@ -578,12 +916,21 @@ impl Daemon {
         let mut sessions = self.sessions.lock().expect("sessions");
         let id = self.find(&sessions, &p.session)?;
         let session = sessions.remove(&id).expect("found");
-        session.send(Cmd::Kill);
-        self.status.remove(id);
+        self.retire(session);
         log!("session {id} killed");
         self.end_helpers_locked(&mut sessions, id);
         self.save_live(&sessions);
         Ok(json!({}))
+    }
+
+    /// Ends a session removed from the map; it stays reachable for a
+    /// handover until its owner is gone.
+    fn retire(&self, session: Session) {
+        session.send(Cmd::Kill);
+        self.status.remove(session.id);
+        let mut dying = self.dying.lock().expect("dying");
+        dying.retain(|s| s.info().state == divider_proto::rpc::SessionState::Running);
+        dying.push(session);
     }
 
     /// Session `root` ended: kill and remove its helpers, recursively,
@@ -600,8 +947,7 @@ impl Daemon {
         let doomed = subtree(infos.iter().map(|i| (i.id, i.parent, i.outlive)), root);
         for id in &doomed {
             if let Some(s) = sessions.remove(id) {
-                s.send(Cmd::Kill);
-                self.status.remove(*id);
+                self.retire(s);
                 log!("session {id} ended with its parent");
             }
         }
@@ -619,7 +965,8 @@ impl Daemon {
         let sessions = self.sessions.lock().expect("sessions");
         let id = self.find(&sessions, &p.session)?;
         let sub = self.next_sub.fetch_add(1, Ordering::Relaxed);
-        conn.channels.insert(p.channel, (id, sub));
+        conn.channels
+            .insert(p.channel, Route::Local { session: id, sub });
         sessions[&id].send(Cmd::Attach(Attach {
             sub,
             request_id,
@@ -634,16 +981,20 @@ impl Daemon {
     }
 
     fn detach(&self, conn: &mut Conn, p: DetachParams) -> Result<Value, RpcError> {
-        let sessions = self.sessions.lock().expect("sessions");
         match (p.channel, p.session) {
-            (Some(channel), _) => {
-                if let Some((session, sub)) = conn.channels.remove(&channel)
-                    && let Some(s) = sessions.get(&session)
-                {
-                    s.send(Cmd::Detach { sub });
+            (Some(channel), _) => match conn.channels.remove(&channel) {
+                Some(Route::Local { session, sub }) => {
+                    if let Some(s) = self.sessions.lock().expect("sessions").get(&session) {
+                        s.send(Cmd::Detach { sub });
+                    }
                 }
-            }
+                Some(Route::Relayed { relay, channel }) => {
+                    relay.channel_request(method::SESSION_DETACH, json!({}), channel);
+                }
+                None => {}
+            },
             (None, Some(r)) => {
+                let sessions = self.sessions.lock().expect("sessions");
                 let id = self.find(&sessions, &r)?;
                 sessions[&id].send(Cmd::DetachAll);
             }
@@ -659,11 +1010,48 @@ impl Daemon {
 
     /// Records how many sessions exist, so a daemon started after a crash
     /// or reboot can report them as lost.
-    fn save_live(&self, sessions: &BTreeMap<u64, Session>) {
+    pub(crate) fn save_live(&self, sessions: &BTreeMap<u64, Session>) {
         if let Err(e) = std::fs::write(&self.paths.live, sessions.len().to_string()) {
             log!("cannot write {}: {e}", self.paths.live.display());
         }
     }
+
+    /// Adds sessions restored from a handover.
+    #[cfg(unix)]
+    pub(crate) fn adopt(&self, restored: Vec<Session>) {
+        let mut sessions = self.sessions.lock().expect("sessions");
+        for s in restored {
+            self.status.add(s.id);
+            self.status.publish(s.id, &s.info().status);
+            sessions.insert(s.id, s);
+        }
+        self.save_live(&sessions);
+    }
+}
+
+/// Requests whose `session` may name another daemon's session.
+const FORWARDED: &[&str] = &[
+    method::SESSION_RENAME,
+    method::SESSION_KILL,
+    method::SESSION_ATTACH,
+    method::SESSION_DETACH,
+    method::STATUS_GET,
+    method::STATUS_REPORT,
+    method::SESSION_SEND,
+    method::SESSION_KEYS,
+    method::SESSION_READ,
+    method::SESSION_WAIT,
+];
+
+/// A new lineage: 16 hex digits from the time, pid and instance.
+fn new_lineage(instance: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let digest = Sha256::digest(format!("{nanos}/{}/{instance}", std::process::id()));
+    digest[..8].iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// The helpers below `root` that end with it: `(id, parent, outlive)` of
@@ -719,7 +1107,7 @@ fn place(exe: &Path, at: &Path) -> std::io::Result<()> {
     std::fs::hard_link(exe, at).or_else(|_| std::fs::copy(exe, at).map(drop))
 }
 
-fn invalid(message: impl Into<String>) -> RpcError {
+pub(crate) fn invalid(message: impl Into<String>) -> RpcError {
     RpcError::new(code::INVALID_PARAMS, message)
 }
 
@@ -733,12 +1121,22 @@ fn check_layout_key(key: &str) -> Result<(), RpcError> {
     }
 }
 
+/// Where a client's attachment channel leads.
+enum Route {
+    Local { session: u64, sub: u64 },
+    Relayed { relay: Arc<Relay>, channel: u32 },
+}
+
 struct Conn {
     id: u64,
     out: Outbox,
     hello: bool,
-    /// channel → (session id, subscriber id)
-    channels: HashMap<u32, (u64, u64)>,
+    /// The negotiated protocol.
+    protocol: u32,
+    /// Negotiated capabilities.
+    caps: HashSet<String>,
+    channels: HashMap<u32, Route>,
+    streams: streams::Table,
 }
 
 impl Conn {
@@ -829,5 +1227,13 @@ mod tests {
         assert!(subtree(all.into_iter(), 6).is_empty());
         // The root may already be gone (killed): its helpers still end.
         assert_eq!(subtree(all[1..].iter().copied(), 1).len(), 2);
+    }
+
+    #[test]
+    fn lineage_is_sixteen_hex_digits_and_new_each_time() {
+        let a = new_lineage("0.0.1-x");
+        assert_eq!(a.len(), 16);
+        assert!(a.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_ne!(a, new_lineage("0.0.1-x"));
     }
 }

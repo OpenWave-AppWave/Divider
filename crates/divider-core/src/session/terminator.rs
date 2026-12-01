@@ -5,9 +5,8 @@
 //! from the desktop's local terminals; herdr ends a pane's tree the same
 //! way).
 
-use portable_pty::MasterPty;
-
-pub type Master = Option<Box<dyn MasterPty + Send>>;
+/// The session's PTY master; `None` once a Windows hangup closed it.
+pub type Master = Option<super::pty::Pty>;
 
 pub struct Terminator {
     #[cfg(unix)]

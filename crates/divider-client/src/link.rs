@@ -238,7 +238,12 @@ fn dispatch(link: &Link, sink: &Weak<dyn Sink>, frame: Frame) -> Result<(), Stri
             Err(e) => return Err(format!("bad control message: {e}")),
         },
         Frame::Pong(token) => link.pong.store(token, Ordering::Relaxed),
-        f @ (Frame::Output { .. } | Frame::Snapshot { .. }) => sink.frame(link, f)?,
+        f @ (Frame::Output { .. }
+        | Frame::Snapshot { .. }
+        | Frame::StreamOpen { .. }
+        | Frame::StreamData { .. }
+        | Frame::StreamCredit { .. }
+        | Frame::StreamClose { .. }) => sink.frame(link, f)?,
         Frame::Input { .. } | Frame::Ack { .. } | Frame::Ping(_) => {}
     }
     Ok(())
