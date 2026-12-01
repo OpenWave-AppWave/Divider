@@ -25,6 +25,24 @@ one SSH connection without slowing terminals (risk #2), and to add capabilities 
 the clients already in use. Owner decisions: round 9, item 7 ("hand sessions to the new daemon
 without interruption on Linux/macOS; on Windows the new client shows the old version's sessions").
 
+## Clarifications
+
+### Session 2026-12-01
+
+Owner reachable only through the integrator: answers come from docs/decisions.md (round 9, item 7;
+ADR-003; ADR-019) and conservative defaults.
+
+- Q: Which build takes over when several are involved? → A: The build of the client that connects, when no daemon of that build runs yet and the running one is not newer (semantic version; equal versions allowed, so the owner's 0.0.1 test artifacts hand over). A newer running daemon is never downgraded.
+- Q: Should the old daemon process survive as a helper (e.g. to collect exit codes)? → A: No daemon of the old build may remain (brief); the programs must keep their parent so exit statuses stay exact — the plan must satisfy both.
+- Q: What happens to clients attached during the switch? → A: They reconnect through their normal reconnect path and resume from their last received position; no new user-visible state. Clients over SSH re-run SSH (keys + agent, ADR-002).
+- Q: Agent operations in flight (`send`, `wait`)? → A: Never typed twice, never lost silently: a started paste completes; queued sends and pending waits fail with a "handover, retry" error that the client library retries after reconnecting.
+- Q: Pre-009 daemons on Linux (the owner's VPS today)? → A: Same as Windows: shown and usable through the new daemon until their sessions end (Story 2); no attempt to move them.
+- Q: Do relayed (older) daemons get stopped when empty? → A: No; they are left running (they never stop themselves today). Recorded as a risk.
+- Q: Stream kinds in this spec? → A: None in production; the layer is verified with test kinds. Files (011) and ports (014) add kinds.
+- Q: Which side opens streams? → A: Either side; ids are split (client below 2^31, daemon from 2^31) so they never collide.
+- Q: Compatibility rule for protocol 1 clients? → A: The daemon accepts protocol 1 and 2 and never sends protocol-1 connections frames or fields they do not know; new clients fall back to protocol 1 for a protocol-1 daemon.
+- Q: Handover on Windows? → A: Never (ConPTY handles cannot move); Story 2 covers it.
+
 ## User Scenarios & Testing *(mandatory)*
 
 ### User Story 1 - Updating Divider never hides or stops agents (Priority: P1)
