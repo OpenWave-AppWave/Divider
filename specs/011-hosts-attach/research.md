@@ -435,3 +435,13 @@ last mark. The status line adds host problems: "5 hosts · 1 offline · 1 sign-i
    and credit; ids come from a per-host table that outlives each connection (R14 check).
 3. Links are closed together with instance relays after the handover commit (009 has no separate
    prepare hook); a failed exec keeps serving and links redial on demand.
+4. Stderr fixtures (T002) exist for the rows that match `ssh` output (2–7), each from OpenSSH 9.6
+   on the dev VPS (throwaway sshd: changed and unknown host key, refused key, bad option, DNS,
+   refused port, unroutable address) and as Win32-OpenSSH text (same OpenSSH messages, CRLF,
+   Windows paths, `No such host is known.`); rows 1 and 8–11 match error variants, not text, and
+   are tested with constructed errors.
+5. A password or code typed during an owner action that ssh then rejects ("Permission denied")
+   ends the attempt as sign-in needed of that kind under `Initial`/`Never` (row 4's "no prompt
+   was asked" condition); under `Always` (CLI) ssh's own text is kept.
+6. `AttachEvent::Unreachable` (new) tells clients an attachment ended with `reason: "link"`;
+   `Client::attach_at(…, last_seq)` and `Attachment::position()` give exact resume (FR-014).

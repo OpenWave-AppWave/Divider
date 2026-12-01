@@ -616,7 +616,10 @@ impl Relay {
         for (_, r) in st.routes.drain() {
             let msg = Message::notification(
                 method::SESSION_DETACHED,
-                rpc::DetachedNotice { channel: r.channel },
+                rpc::DetachedNotice {
+                    channel: r.channel,
+                    reason: None,
+                },
             );
             if let Ok(frame) = rpc::control_frame(&msg) {
                 let _ = r.out.send((r.priority, frame));

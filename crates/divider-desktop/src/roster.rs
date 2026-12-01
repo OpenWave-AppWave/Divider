@@ -600,6 +600,8 @@ mod tests {
             project: String::new(),
             instance: None,
             keys: Vec::new(),
+            remote: None,
+            origin: None,
         }
     }
 

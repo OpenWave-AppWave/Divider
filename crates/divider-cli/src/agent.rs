@@ -352,6 +352,7 @@ async fn stream(
     let mut attachment = client.attach(session, cols, rows).await?;
     let sleep = tokio::time::sleep(limit.unwrap_or(Duration::MAX / 4));
     tokio::pin!(sleep);
+    let mut noted = false;
     let ended = loop {
         tokio::select! {
             event = attachment.next() => match event {
@@ -361,6 +362,38 @@ async fn stream(
                 Some(AttachEvent::Resized { .. }) => {}
                 Some(AttachEvent::Exited { exit_code }) => break Some(exit_code.unwrap_or(1)),
                 Some(AttachEvent::Detached) | None => break Some(1),
+                Some(AttachEvent::Unreachable) => {
+                    // Spec 011: the helper runs on; resume exactly where the
+                    // stream stopped, every 5 s, until it exits or the limit.
+                    if !noted {
+                        noted = true;
+                        let host = attachment
+                            .session()
+                            .remote
+                            .as_ref()
+                            .map_or("the host".to_owned(), |r| r.host.clone());
+                        term::note(&format!("[divider] {host} unreachable; still running there"));
+                    }
+                    let id = attachment.session().id.to_string();
+                    let at = attachment.position();
+                    let back = loop {
+                        tokio::select! {
+                            _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                            _ = &mut sleep => break None,
+                        }
+                        match client.attach_at(&id, cols, rows, at).await {
+                            Ok(a) => break Some(a),
+                            Err(Error::Rpc(e)) if e.code == divider_client::code::NO_SUCH_SESSION => {
+                                return Ok(Some(1));
+                            }
+                            Err(_) => {}
+                        }
+                    };
+                    match back {
+                        Some(a) => attachment = a,
+                        None => break None,
+                    }
+                }
             },
             _ = &mut sleep => break None,
         }

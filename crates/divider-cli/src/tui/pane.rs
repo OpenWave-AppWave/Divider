@@ -184,7 +184,7 @@ impl Pane {
             }
             AttachEvent::Resized { cols, rows } => self.resize(*cols, *rows),
             AttachEvent::Exited { exit_code } => self.state = PaneState::Exited(*exit_code),
-            AttachEvent::Detached => {}
+            AttachEvent::Detached | AttachEvent::Unreachable => {}
         }
         self.dirty = true;
     }

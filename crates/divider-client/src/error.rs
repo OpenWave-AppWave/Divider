@@ -1,4 +1,5 @@
 use divider_proto::RpcError;
+use divider_proto::rpc::SignInKind;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -29,6 +30,10 @@ pub enum Error {
         "the host's Divider is too old for keys; update it (reconnect installs the current version)"
     )]
     NoVault,
+    /// An attempt needed a prompt the connection's policy refused, or the
+    /// server refused every key (spec 011).
+    #[error("sign-in needed ({})", .0.label())]
+    SignIn(SignInKind),
     #[error("client closed")]
     Closed,
     #[error(transparent)]

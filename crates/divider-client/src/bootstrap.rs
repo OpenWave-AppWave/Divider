@@ -663,6 +663,18 @@ mod tests {
         assert!(find_in(None, "windows-x86_64", Some(&desktop), Some("linux-x86_64")).is_err());
     }
 
+    #[test]
+    fn a_server_without_a_bundle_installs_its_own_build_on_the_same_platform() {
+        // Spec 011 R11: a daemon's `divider` dials B; no divider-hosts next to it.
+        let root = test_dir("bundle-self");
+        let exe = root.join("divider");
+        std::fs::write(&exe, b"SELF").unwrap();
+        let bin = find_in(None, "linux-aarch64", Some(&exe), Some("linux-aarch64")).unwrap();
+        assert_eq!((bin.path, bin.bytes), (exe.clone(), b"SELF".to_vec()));
+        let other = find_in(None, "macos-aarch64", Some(&exe), Some("linux-aarch64"));
+        assert!(matches!(other, Err(Error::NoHostBinary { .. })));
+    }
+
     const BIN_PATH: &str = "C:\\Users\\Jan Kowalski\\divider-hosts\\linux-x86_64\\divider";
 
     fn bin() -> HostBinary {

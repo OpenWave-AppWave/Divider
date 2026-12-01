@@ -2,6 +2,7 @@
 //! byte stream, with JSON-RPC 2.0 for control.
 
 pub mod frame;
+pub mod hosts;
 pub mod rpc;
 pub mod skill;
 pub mod stream;

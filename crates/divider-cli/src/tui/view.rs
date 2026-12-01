@@ -239,8 +239,17 @@ impl App {
             Some(divider_client::ConnectionState::Connecting) => {
                 ("connecting…".to_owned(), t.muted())
             }
-            Some(divider_client::ConnectionState::Reconnecting { attempt, .. }) => {
-                (format!("reconnecting ({attempt})"), t.error())
+            Some(divider_client::ConnectionState::Reconnecting {
+                attempt, next_in, ..
+            }) => (
+                format!(
+                    "reconnecting ({attempt}) · {}",
+                    divider_client::short_duration(next_in.as_millis() as u64)
+                ),
+                t.error(),
+            ),
+            Some(divider_client::ConnectionState::SignIn { .. }) => {
+                ("sign in needed (^B R)".to_owned(), t.text())
             }
             Some(divider_client::ConnectionState::Disconnected { .. }) => {
                 ("disconnected".to_owned(), t.error())

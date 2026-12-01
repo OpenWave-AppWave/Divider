@@ -534,6 +534,8 @@ impl Session {
             project: start.as_deref().map(project_of).unwrap_or_default(),
             instance: None,
             keys: spec.keys,
+            remote: None,
+            origin: None,
         };
         let (tx, rx) = mpsc::channel();
         let io = Io::start(spec.id, Pty::Native(pty.master), reader, writer, wait, &tx)?;
@@ -661,6 +663,11 @@ impl Session {
 
     pub fn rename(&self, name: String) {
         self.meta.lock().expect("meta").name = name;
+    }
+
+    /// Who started the session from another host (spec 011), sanitised.
+    pub fn set_origin(&self, origin: &str) {
+        self.meta.lock().expect("meta").origin = Some(divider_proto::rpc::clean_origin(origin));
     }
 
     /// The keys the session now holds (after a revoke, spec 010).
@@ -853,7 +860,10 @@ impl Owner {
                 notify(
                     &s,
                     method::SESSION_DETACHED,
-                    DetachedNotice { channel: s.channel },
+                    DetachedNotice {
+                        channel: s.channel,
+                        reason: None,
+                    },
                 );
             }
         }
@@ -890,7 +900,10 @@ impl Owner {
                     notify(
                         &s,
                         method::SESSION_DETACHED,
-                        DetachedNotice { channel: s.channel },
+                        DetachedNotice {
+                            channel: s.channel,
+                            reason: None,
+                        },
                     );
                 }
                 self.update_attached();

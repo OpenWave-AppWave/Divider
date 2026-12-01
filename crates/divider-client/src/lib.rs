@@ -11,7 +11,9 @@ mod error;
 mod hosts;
 mod link;
 mod local;
+mod problem;
 mod ssh;
+pub mod sshconfig;
 mod stream;
 pub mod vault;
 mod wsl;
@@ -25,10 +27,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use divider_proto::rpc::{
-    AttachParams, AttachResult, DetachParams, ExitedNotice, FocusParams, HelloParams, KeysParams,
-    LayoutKey, LayoutParams, LayoutResult, ReadParams, RemovedNotice, RenameParams, ResizeParams,
-    SessionRef, StatusEntry, StatusSnapshot, VaultAuditParams, VaultAuditResult, VaultGrantsParams,
-    VaultGrantsResult, VaultResolveParams, VaultRevokeParams, method,
+    AttachParams, AttachResult, DetachParams, DetachedNotice, ExitedNotice, FocusParams,
+    HelloParams, HostConnectParams, KeysParams, LayoutKey, LayoutParams, LayoutResult, ReadParams,
+    RemovedNotice, RenameParams, ResizeParams, SessionRef, StatusEntry, StatusSnapshot,
+    VaultAuditParams, VaultAuditResult, VaultGrantsParams, VaultGrantsResult, VaultResolveParams,
+    VaultRevokeParams, method,
 };
 use divider_proto::{Frame, PROTOCOL_VERSION, Priority};
 use serde_json::{Value, json};
@@ -39,11 +42,12 @@ pub use askpass::askpass_main;
 pub use bootstrap::ConnectReport;
 pub use divider_proto::RpcError;
 pub use divider_proto::rpc::{
-    AgentState, AuditEntry, AuditEvent, BlockedKind, CreateOptions, CreateParams, Grant, GrantMode,
-    GrantRow, HelloResult, KeyBadge, KeySource, KeysResult, ReadResult, RevokedRow, Secret,
-    SendParams, SendResult, SessionInfo, SessionState, SessionStatus, StatusDetail, StatusRecord,
-    StatusSource, VaultResolveResult, VaultRevokeResult, WaitParams, WaitReason, WaitResult,
-    WaitUntil, capability, code,
+    AgentState, AuditEntry, AuditEvent, BlockedKind, CreateOptions, CreateParams, DetachReason,
+    Grant, GrantMode, GrantRow, HelloResult, HostInfo, HostKind, KeyBadge, KeySource, KeysResult,
+    LinkInfo, LinkState, ListParams, Problem, ProblemClass, ReadResult, RemoteRef, RevokedRow,
+    Secret, SendParams, SendResult, SessionInfo, SessionState, SessionStatus, SignInKind,
+    SshTarget, StatusDetail, StatusRecord, StatusSource, VaultResolveResult, VaultRevokeResult,
+    WaitParams, WaitReason, WaitResult, WaitUntil, capability, code, short_duration,
 };
 pub use divider_proto::skill;
 pub use error::Error;
@@ -60,8 +64,43 @@ type Dial = Arc<dyn Fn() -> BoxFuture<'static, std::io::Result<(BoxRead, BoxWrit
 
 /// Consumed output between two acks (the daemon allows 512 KiB in flight).
 const ACK_EVERY: u64 = 64 * 1024;
-const BACKOFF_START: Duration = Duration::from_millis(250);
-const BACKOFF_MAX: Duration = Duration::from_secs(5);
+const RETRY_MAX: Duration = Duration::from_secs(120);
+
+/// Wait before automatic attempt `attempt` (1-based, spec 011 R5): 250 ms,
+/// then 1 s doubling to 2 min.
+pub fn retry_delay(attempt: u32) -> Duration {
+    match attempt {
+        0 | 1 => Duration::from_millis(250),
+        n => Duration::from_secs(1u64 << (n - 2).min(16)).min(RETRY_MAX),
+    }
+}
+
+/// Which prompts a connection may show (spec 011 research R4).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PromptPolicy {
+    /// Every attempt may prompt (CLI commands in a terminal).
+    #[default]
+    Always,
+    /// The first attempt may prompt; later ones answer from the password
+    /// cache only (owner actions in the desktop and TUI).
+    Initial,
+    /// No attempt prompts; a remembered password is reused once per attempt
+    /// (desktop background).
+    Never,
+    /// `ssh` in batch mode, no prompt helper, no forwarded agent (daemon
+    /// host links).
+    Unattended,
+}
+
+impl PromptPolicy {
+    /// After a connection succeeded: `Initial` stops prompting.
+    fn after_success(self) -> PromptPolicy {
+        match self {
+            PromptPolicy::Initial => PromptPolicy::Never,
+            p => p,
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct ConnectOptions {
@@ -78,6 +117,8 @@ pub struct ConnectOptions {
     /// Program `ssh` runs for prompts; default the current executable,
     /// which must call [`askpass_main`] first thing in `main`.
     pub askpass_program: Option<PathBuf>,
+    /// Which prompts the connection may show (default `Always`).
+    pub prompts: PromptPolicy,
 }
 
 impl ConnectOptions {
@@ -88,6 +129,7 @@ impl ConnectOptions {
             ssh_args: Vec::new(),
             host_binaries: None,
             askpass_program: None,
+            prompts: PromptPolicy::Always,
         }
     }
 }
@@ -121,7 +163,19 @@ impl Prompt {
 pub enum ConnectionState {
     Connecting,
     Connected,
-    Reconnecting { attempt: u32, error: String },
+    /// Waiting `next_in` before attempt `attempt`.
+    Reconnecting {
+        attempt: u32,
+        error: String,
+        next_in: Duration,
+    },
+    /// Stopped until [`Client::retry_now`]: an attempt needed a prompt the
+    /// policy refused, or the server refused every key.
+    SignIn {
+        kind: SignInKind,
+        problem: Problem,
+    },
+    /// Closed, or a fatal error stopped the supervisor (until `retry_now`).
     Disconnected { error: String },
 }
 
@@ -137,6 +191,9 @@ pub enum AttachEvent {
     Exited { exit_code: Option<u32> },
     /// Detached by someone else or the session was killed; no more events.
     Detached,
+    /// The serving daemon lost its link to the session's host (spec 011);
+    /// the session may still run: attach again with [`Client::attach_at`].
+    Unreachable,
 }
 
 /// A change in the status of a host's sessions (spec 003).
@@ -173,28 +230,9 @@ impl Drop for CloseOnDrop {
 impl Client {
     /// Connects to the host `opts.host` names ([`HostAddress`]): over `ssh`,
     /// on this computer, or in a WSL distro, installing the daemon if needed.
-    /// The prompter is only asked for SSH hosts.
-    pub async fn connect(mut opts: ConnectOptions, prompter: Prompter) -> Result<Client, Error> {
-        let transport = match HostAddress::parse(&opts.host)? {
-            HostAddress::Local => Transport::Local,
-            HostAddress::Wsl(distro) => Transport::Wsl {
-                program: wsl::program().ok_or_else(wsl::unavailable)?,
-                distro,
-            },
-            HostAddress::Ssh(host) => {
-                opts.host = host;
-                Transport::Ssh
-            }
-        };
-        Self::start(Dialer::Host {
-            transport,
-            opts,
-            prompter,
-            cache: Default::default(),
-            linger_declined: AtomicBool::new(false),
-            windows: AtomicBool::new(false),
-        })
-        .await
+    /// The prompter is only asked for SSH hosts, as `opts.prompts` allows.
+    pub async fn connect(opts: ConnectOptions, prompter: Prompter) -> Result<Client, Error> {
+        Self::start(Dialer::host(opts, prompter)?).await
     }
 
     /// Connects through `connect`, typically to this machine's daemon
@@ -230,8 +268,11 @@ impl Client {
             feeds: Mutex::new(Vec::new()),
             next_feed: AtomicU64::new(1),
             streams: Default::default(),
+            retry: Mutex::new(None),
+            retry_wake: tokio::sync::Notify::new(),
+            attempts: watch::channel(0).0,
         });
-        let link = shared.establish().await?;
+        let link = shared.establish(None).await?;
         tokio::spawn(supervise(shared.clone(), link));
         Ok(Client {
             _guard: Arc::new(CloseOnDrop(shared.clone())),
@@ -270,6 +311,69 @@ impl Client {
             .await
     }
 
+    /// Wakes the supervisor and runs one attempt now with `policy` (spec
+    /// 011); the state after it. No-op when connected.
+    pub async fn retry_now(&self, policy: PromptPolicy) -> ConnectionState {
+        let state = self.shared.state.subscribe();
+        if *state.borrow() == ConnectionState::Connected {
+            return ConnectionState::Connected;
+        }
+        let mut attempts = self.shared.attempts.subscribe();
+        attempts.borrow_and_update();
+        *self.shared.retry.lock().expect("retry") = Some(policy);
+        self.shared.retry_wake.notify_one();
+        let _ = attempts.changed().await;
+        let now = state.borrow().clone();
+        now
+    }
+
+    /// Lineage of the connected daemon (spec 009); empty from protocol 1.
+    pub fn lineage(&self) -> String {
+        self.info().lineage
+    }
+
+    fn hosts_unsupported(&self) -> Error {
+        Error::Rpc(RpcError::new(
+            code::HOSTS_UNSUPPORTED,
+            "the Divider daemon on this host is older than this client",
+        ))
+    }
+
+    /// A call needing capability `hosts`.
+    async fn hosts_call<T: serde::de::DeserializeOwned>(
+        &self,
+        name: &str,
+        params: impl serde::Serialize,
+    ) -> Result<T, Error> {
+        if !self.info().has(capability::HOSTS) {
+            return Err(self.hosts_unsupported());
+        }
+        match self.shared.link()?.call(name, params).await {
+            Err(Error::Rpc(e)) if e.code == code::METHOD_NOT_FOUND => Err(self.hosts_unsupported()),
+            r => r,
+        }
+    }
+
+    /// `host.list`: hosts the daemon's machine reaches, with link states.
+    pub async fn host_list(&self) -> Result<Vec<HostInfo>, Error> {
+        self.hosts_call(method::HOST_LIST, json!({})).await
+    }
+
+    /// `host.connect`: one link attempt now; the link's state after it.
+    pub async fn host_connect(&self, host: &str) -> Result<LinkInfo, Error> {
+        let p = HostConnectParams { host: host.into() };
+        self.hosts_call(method::HOST_CONNECT, p).await
+    }
+
+    /// `session.list {host}`: that host's own sessions through the daemon's
+    /// link, with ids of this daemon.
+    pub async fn list_sessions_on(&self, host: &str) -> Result<Vec<SessionInfo>, Error> {
+        let p = ListParams {
+            host: Some(host.into()),
+        };
+        self.hosts_call(method::SESSION_LIST, p).await
+    }
+
     pub async fn create_session(&self, params: CreateParams) -> Result<SessionInfo, Error> {
         let info = self
             .shared
@@ -290,6 +394,10 @@ impl Client {
         // without keys after receiving their values (spec 010 R11).
         if !options.grants.is_empty() && !self.info().has(capability::VAULT) {
             return Err(Error::NoVault);
+        }
+        // An older daemon would start it here instead (spec 011).
+        if options.on.is_some() && !self.info().has(capability::HOSTS) {
+            return Err(self.hosts_unsupported());
         }
         let mut p = serde_json::to_value(params).expect("params serialize");
         if let (Some(p), Value::Object(o)) = (
@@ -511,6 +619,18 @@ impl Client {
     }
 
     pub async fn attach(&self, session: &str, cols: u16, rows: u16) -> Result<Attachment, Error> {
+        self.attach_at(session, cols, rows, None).await
+    }
+
+    /// `attach` resuming at output position `last_seq` (exact resume after
+    /// [`AttachEvent::Unreachable`]: no output lost or repeated).
+    pub async fn attach_at(
+        &self,
+        session: &str,
+        cols: u16,
+        rows: u16,
+        last_seq: Option<u64>,
+    ) -> Result<Attachment, Error> {
         let link = self.shared.link()?;
         let channel = self.shared.next_channel.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::unbounded_channel();
@@ -521,7 +641,7 @@ impl Client {
                 cols,
                 rows,
                 tx,
-                received: None,
+                received: last_seq,
                 snapshot: Vec::new(),
                 focused: false,
             },
@@ -531,7 +651,7 @@ impl Client {
             channel,
             cols,
             rows,
-            last_seq: None,
+            last_seq,
             visible: true,
         };
         match link
@@ -554,8 +674,9 @@ impl Client {
                     channel,
                     rx,
                     session: result.session,
-                    consumed: 0,
-                    acked: 0,
+                    consumed: last_seq.unwrap_or(0),
+                    acked: last_seq.unwrap_or(0),
+                    positioned: last_seq.is_some(),
                     detached: false,
                 })
             }
@@ -580,12 +701,20 @@ pub struct Attachment {
     session: SessionInfo,
     consumed: u64,
     acked: u64,
+    /// Output or a snapshot was received: `consumed` is a position.
+    positioned: bool,
     detached: bool,
 }
 
 impl Attachment {
     pub fn session(&self) -> &SessionInfo {
         &self.session
+    }
+
+    /// The output position after the events taken so far (for
+    /// [`Client::attach_at`]); `None` before the first output.
+    pub fn position(&self) -> Option<u64> {
+        self.positioned.then_some(self.consumed)
     }
 
     /// The next event; `None` once detached or the client closed. Taking
@@ -595,10 +724,12 @@ impl Attachment {
         let ack_now = match &event {
             AttachEvent::Output { seq, bytes } => {
                 self.consumed = seq + bytes.len() as u64;
+                self.positioned = true;
                 self.consumed - self.acked >= ACK_EVERY
             }
             AttachEvent::Snapshot { seq, .. } => {
                 self.consumed = *seq;
+                self.positioned = true;
                 true
             }
             _ => false,
@@ -774,6 +905,8 @@ enum Dialer {
         linger_declined: AtomicBool,
         /// The SSH host turned out to be Windows: reconnects skip `sh -s`.
         windows: AtomicBool,
+        /// The policy of the next automatic attempt.
+        policy: Mutex<PromptPolicy>,
     },
     Stream(Dial),
 }
@@ -884,8 +1017,48 @@ impl From<Error> for Failure {
 }
 
 impl Dialer {
-    async fn dial(&self) -> Result<Dialed, Error> {
-        let (transport, opts, windows) = match self {
+    fn host(mut opts: ConnectOptions, prompter: Prompter) -> Result<Dialer, Error> {
+        let transport = match HostAddress::parse(&opts.host)? {
+            HostAddress::Local => Transport::Local,
+            HostAddress::Wsl(distro) => Transport::Wsl {
+                program: wsl::program().ok_or_else(wsl::unavailable)?,
+                distro,
+            },
+            HostAddress::Ssh(host) => {
+                opts.host = host;
+                Transport::Ssh
+            }
+        };
+        Ok(Dialer::Host {
+            transport,
+            policy: Mutex::new(opts.prompts),
+            opts,
+            prompter,
+            cache: Default::default(),
+            linger_declined: AtomicBool::new(false),
+            windows: AtomicBool::new(false),
+        })
+    }
+
+    /// The host this dialer reaches, for [`problem`].
+    fn address(&self) -> HostAddress {
+        match self {
+            Dialer::Host {
+                transport: Transport::Ssh,
+                opts,
+                ..
+            } => HostAddress::Ssh(opts.host.clone()),
+            Dialer::Host {
+                transport: Transport::Wsl { distro, .. },
+                ..
+            } => HostAddress::Wsl(distro.clone()),
+            _ => HostAddress::Local,
+        }
+    }
+
+    /// One attempt; `policy` overrides the stored one (`retry_now`).
+    async fn dial(&self, policy: Option<PromptPolicy>) -> Result<Dialed, Error> {
+        let (transport, opts, windows, stored) = match self {
             Dialer::Stream(dial) => {
                 let (rd, wr) = dial().await?;
                 return Ok((rd, wr, None, None));
@@ -894,9 +1067,28 @@ impl Dialer {
                 transport,
                 opts,
                 windows,
+                policy,
                 ..
-            } => (transport, opts, windows),
+            } => (transport, opts, windows, policy),
         };
+        let policy = policy.unwrap_or(*stored.lock().expect("policy"));
+        let dialed = self.dial_with(transport, opts, windows, policy).await;
+        if dialed.is_ok() {
+            *stored.lock().expect("policy") = policy.after_success();
+        } else if policy == PromptPolicy::Initial {
+            // `Initial` is the first attempt only.
+            *stored.lock().expect("policy") = PromptPolicy::Never;
+        }
+        dialed
+    }
+
+    async fn dial_with(
+        &self,
+        transport: &Transport,
+        opts: &ConnectOptions,
+        windows: &AtomicBool,
+        policy: PromptPolicy,
+    ) -> Result<Dialed, Error> {
         #[cfg(windows)]
         if matches!(transport, Transport::Local) {
             return local::dial(opts.host_binaries.as_deref()).await;
@@ -905,11 +1097,11 @@ impl Dialer {
         let _ = opts;
         let ssh = matches!(transport, Transport::Ssh);
         if ssh && windows.load(Ordering::Relaxed) {
-            return self.bootstrap(true).await.map_err(|f| f.error);
+            return self.bootstrap(true, policy).await.map_err(|f| f.error);
         }
-        match self.bootstrap(false).await {
+        match self.bootstrap(false, policy).await {
             Ok(dialed) => Ok(dialed),
-            Err(first) if ssh && first.wrong_shell => match self.bootstrap(true).await {
+            Err(first) if ssh && first.wrong_shell => match self.bootstrap(true, policy).await {
                 Ok(dialed) => {
                     windows.store(true, Ordering::Relaxed);
                     Ok(dialed)
@@ -924,7 +1116,7 @@ impl Dialer {
 
     /// One bootstrap over a new transport process: spec 002's `sh -s`, or
     /// with `windows` the PowerShell bootstrap (SSH only).
-    async fn bootstrap(&self, windows: bool) -> Result<Dialed, Failure> {
+    async fn bootstrap(&self, windows: bool, policy: PromptPolicy) -> Result<Dialed, Failure> {
         let Dialer::Host {
             transport,
             opts,
@@ -938,22 +1130,52 @@ impl Dialer {
         };
         // Lives until the bootstrap is done (ssh asks before it).
         let mut _askpass = None;
+        let mut record = None;
         let (mut child, stderr) = match transport {
             Transport::Ssh => {
-                let askpass = askpass::Askpass::start(prompter.clone(), cache.clone())
-                    .await
-                    .map_err(Error::from)?;
+                let askpass = match policy {
+                    PromptPolicy::Unattended => None,
+                    p => Some(
+                        askpass::Askpass::start(
+                            prompter.clone(),
+                            cache.clone(),
+                            matches!(p, PromptPolicy::Always | PromptPolicy::Initial),
+                        )
+                        .await
+                        .map_err(Error::from)?,
+                    ),
+                };
                 let remote = if windows {
                     bootstrap::windows_command()
                 } else {
                     vec!["sh".to_owned(), "-s".to_owned()]
                 };
-                let spawned = ssh::spawn(opts, &askpass, &remote)?;
-                _askpass = Some(askpass);
+                let spawned = ssh::spawn(opts, askpass.as_ref(), &remote)?;
+                record = askpass.as_ref().map(|a| a.record.clone());
+                _askpass = askpass;
                 spawned
             }
             Transport::Local => local::spawn()?,
             Transport::Wsl { program, distro } => wsl::spawn(program, distro)?,
+        };
+        // A refused prompt, or a password/code that did not work under a
+        // policy that does not keep prompting: sign-in needed (spec 011).
+        let sign_in = |error: Error| -> Error {
+            let r = record
+                .as_ref()
+                .map(|r| *r.lock().expect("record"))
+                .unwrap_or_default();
+            match (&error, r.refused, r.asked) {
+                (Error::Ssh(_) | Error::Disconnected | Error::Io(_), Some(k), _) => {
+                    Error::SignIn(k)
+                }
+                (Error::Ssh(s), None, Some(k))
+                    if policy != PromptPolicy::Always && s.contains("Permission denied (") =>
+                {
+                    Error::SignIn(k)
+                }
+                _ => error,
+            }
         };
         let mut wr = child.stdin.take().expect("piped stdin");
         let mut rd = BufReader::new(child.stdout.take().expect("piped stdout"));
@@ -975,13 +1197,20 @@ impl Dialer {
                     let (error, ended) = transport.failed(&mut child, &stderr, e).await;
                     // `ssh` exits 255 for its own failures (connect, auth).
                     let wrong_shell = matches!(ended, Some(code) if code != Some(255));
-                    return Err(Failure { error, wrong_shell });
+                    return Err(Failure {
+                        error: sign_in(error),
+                        wrong_shell,
+                    });
                 }
             };
         let ask_linger = || -> BoxFuture<'_, bool> {
             Box::pin(async move {
-                // Local and WSL sessions end with the login or the distro by design.
-                if !matches!(transport, Transport::Ssh) || linger_declined.load(Ordering::Relaxed) {
+                // Local and WSL sessions end with the login or the distro by
+                // design; background connections never ask.
+                if !matches!(transport, Transport::Ssh)
+                    || !matches!(policy, PromptPolicy::Always | PromptPolicy::Initial)
+                    || linger_declined.load(Ordering::Relaxed)
+                {
                     return false;
                 }
                 let text = "This host stops your programs when you log out. Keep Divider sessions \
@@ -1012,6 +1241,24 @@ impl Dialer {
     }
 }
 
+/// Transport and bootstrap up to `DIVIDER1 PROXY`, for a daemon host link
+/// (spec 011 R9): the raw stream to the host's daemon, no [`Client`]. The
+/// transport process lives as long as the returned reader. `opts.prompts`
+/// must be `Unattended`.
+pub async fn dial(opts: ConnectOptions) -> Result<(BoxRead, BoxWrite, ConnectReport), Error> {
+    if opts.prompts != PromptPolicy::Unattended {
+        return Err(Error::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "dial needs PromptPolicy::Unattended",
+        )));
+    }
+    let prompter: Prompter = Arc::new(|_| Box::pin(async { None }));
+    let dialer = Dialer::host(opts, prompter)?;
+    let (rd, wr, child, report) = dialer.dial(None).await?;
+    let report = report.ok_or_else(|| Error::Protocol("no bootstrap report".into()))?;
+    Ok((Box::new(link::ChildRead::new(rd, child)), wr, report))
+}
+
 struct Shared {
     dialer: Dialer,
     state: watch::Sender<ConnectionState>,
@@ -1025,6 +1272,11 @@ struct Shared {
     next_feed: AtomicU64,
     /// Byte streams of the current link (spec 009).
     streams: Arc<stream::Streams>,
+    /// `retry_now`: the policy of the attempt asked for, and the wake-up.
+    retry: Mutex<Option<PromptPolicy>>,
+    retry_wake: tokio::sync::Notify,
+    /// Counts finished supervisor attempts (`retry_now` waits for one).
+    attempts: watch::Sender<u64>,
 }
 
 impl Shared {
@@ -1105,8 +1357,8 @@ impl Shared {
         }
     }
 
-    async fn establish(self: &Arc<Self>) -> Result<Arc<Link>, Error> {
-        let (rd, wr, child, report) = self.dialer.dial().await?;
+    async fn establish(self: &Arc<Self>, policy: Option<PromptPolicy>) -> Result<Arc<Link>, Error> {
+        let (rd, wr, child, report) = self.dialer.dial(policy).await?;
         let sink: Arc<dyn Sink> = self.clone();
         let link = Link::start(rd, wr, child, Arc::downgrade(&sink));
         let info: HelloResult = match Self::hello(&link).await {
@@ -1312,8 +1564,14 @@ impl Sink for Shared {
                 }
             }
             method::SESSION_DETACHED => {
+                let link_lost = serde_json::from_value::<DetachedNotice>(params)
+                    .is_ok_and(|d| d.reason == Some(DetachReason::Link));
                 if let Some(slot) = slots.remove(&channel) {
-                    let _ = slot.tx.send(AttachEvent::Detached);
+                    let _ = slot.tx.send(if link_lost {
+                        AttachEvent::Unreachable
+                    } else {
+                        AttachEvent::Detached
+                    });
                 }
                 return;
             }
@@ -1325,8 +1583,9 @@ impl Sink for Shared {
     }
 }
 
-/// Keeps the connection alive: on a drop, reconnects with backoff and
-/// re-attaches, until the client is closed.
+/// Keeps the connection alive: on a drop, reconnects with backoff (spec
+/// 011 R5) and re-attaches, until the client is closed. Sign-in needed and
+/// fatal problems stop it until `retry_now`.
 async fn supervise(shared: Arc<Shared>, mut link: Arc<Link>) {
     let mut closed = shared.closed.subscribe();
     loop {
@@ -1339,24 +1598,54 @@ async fn supervise(shared: Arc<Shared>, mut link: Arc<Link>) {
         };
         // Streams are not resumed across reconnects.
         shared.streams.fail_all();
-        let mut delay = BACKOFF_START;
+        // A `retry_now` asked for before this drop is stale.
+        shared.retry.lock().expect("retry").take();
         let mut attempt = 0;
+        // `true`: wait for `retry_now` only (stopped).
+        let mut stopped = false;
         link = loop {
-            attempt += 1;
-            shared.state.send_replace(ConnectionState::Reconnecting {
-                attempt,
-                error: error.clone(),
-            });
-            tokio::select! {
-                _ = tokio::time::sleep(delay) => {}
-                _ = closed.wait_for(|c| *c) => return,
-            }
-            match shared.establish().await {
+            let policy = if stopped {
+                tokio::select! {
+                    _ = shared.retry_wake.notified() => {}
+                    _ = closed.wait_for(|c| *c) => return,
+                }
+                shared.retry.lock().expect("retry").take()
+            } else {
+                attempt += 1;
+                let next_in = retry_delay(attempt);
+                shared.state.send_replace(ConnectionState::Reconnecting {
+                    attempt,
+                    error: error.clone(),
+                    next_in,
+                });
+                tokio::select! {
+                    _ = tokio::time::sleep(next_in) => {}
+                    _ = shared.retry_wake.notified() => {}
+                    _ = closed.wait_for(|c| *c) => return,
+                }
+                shared.retry.lock().expect("retry").take()
+            };
+            let result = shared.establish(policy).await;
+            shared.attempts.send_modify(|n| *n += 1);
+            match result {
                 Ok(l) => break l,
                 Err(Error::Closed) => return,
                 Err(e) => {
+                    let p = problem(&shared.dialer.address(), &e);
                     error = e.to_string();
-                    delay = (delay * 2).min(BACKOFF_MAX);
+                    stopped = p.fatal;
+                    if !stopped {
+                        continue;
+                    }
+                    shared.state.send_replace(match (p.class, p.kind) {
+                        (ProblemClass::SignIn, Some(kind)) => {
+                            ConnectionState::SignIn { kind, problem: p }
+                        }
+                        _ => ConnectionState::Disconnected {
+                            error: error.clone(),
+                        },
+                    });
+                    attempt = 0;
                 }
             }
         };
@@ -1521,14 +1810,7 @@ echo "posix" >> '{log}/attempts'
         opts.host_binaries = Some(dir.join("hosts"));
         opts.askpass_program = Some(PathBuf::from("/bin/true"));
         let prompter: Prompter = Arc::new(|_| Box::pin(async { None }));
-        let dialer = Dialer::Host {
-            transport: Transport::Ssh,
-            opts,
-            prompter,
-            cache: Default::default(),
-            linger_declined: AtomicBool::new(false),
-            windows: AtomicBool::new(false),
-        };
+        let dialer = Dialer::host(opts, prompter).unwrap();
         (dir, dialer)
     }
 
@@ -1547,7 +1829,7 @@ echo "posix" >> '{log}/attempts'
             "cmd",
             "echo \"'sh' nie jest rozpoznawane jako polecenie\" >&2; exit 1",
         );
-        let (_, _, child, report) = dialer.dial().await.unwrap();
+        let (_, _, child, report) = dialer.dial(None).await.unwrap();
         let report = report.unwrap();
         assert_eq!(report.platform, "windows-x86_64");
         assert!(report.transferred);
@@ -1564,7 +1846,7 @@ echo "posix" >> '{log}/attempts'
         drop(child);
         // Remembered: the next dial goes straight to the Windows bootstrap.
         assert!(is_windows(&dialer));
-        let (_, _, child, _) = dialer.dial().await.unwrap();
+        let (_, _, child, _) = dialer.dial(None).await.unwrap();
         drop(child);
         assert_eq!(attempts(&dir), "posix\nwindows\nwindows\n");
     }
@@ -1575,7 +1857,7 @@ echo "posix" >> '{log}/attempts'
             "mingw",
             "printf 'DIVIDER1 HELLO MINGW64_NT-10.0-26100 x86_64 no no\\n'; exec cat > /dev/null",
         );
-        let (_, _, child, report) = dialer.dial().await.unwrap();
+        let (_, _, child, report) = dialer.dial(None).await.unwrap();
         drop(child);
         assert_eq!(report.unwrap().platform, "windows-x86_64");
         assert_eq!(attempts(&dir), "posix\nwindows\n");
@@ -1587,7 +1869,7 @@ echo "posix" >> '{log}/attempts'
             "refused",
             "echo 'ssh: connect to host winpc port 22: Connection refused' >&2; exit 255",
         );
-        let e = dialer.dial().await.err().unwrap();
+        let e = dialer.dial(None).await.err().unwrap();
         assert!(
             matches!(&e, Error::Ssh(m) if m.contains("Connection refused")),
             "{e}"

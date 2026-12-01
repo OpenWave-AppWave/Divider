@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::frame::{Frame, FrameError};
+pub use crate::hosts::*;
 
 /// Wire protocol version, exchanged in `hello`. Bump on any change that
 /// cannot be expressed as a capability.
@@ -30,6 +31,9 @@ pub mod capability {
     /// Key grants in `session.create`, `SessionInfo.keys`, `vault.*`
     /// methods (spec 010).
     pub const VAULT: &str = "vault";
+    /// Host lists and daemon host links: `host.*`, `session.list {host}`,
+    /// `session.create {on}`, `SessionInfo.{remote,origin}` (spec 011).
+    pub const HOSTS: &str = "hosts";
 }
 
 /// Method and notification names.
@@ -81,6 +85,9 @@ pub mod method {
     pub const VAULT_REVOKE: &str = "vault.revoke";
     pub const VAULT_AUDIT: &str = "vault.audit";
     pub const VAULT_RESOLVE: &str = "vault.resolve";
+    /// Hosts the daemon's machine can reach, with link states (spec 011).
+    pub const HOST_LIST: &str = "host.list";
+    pub const HOST_CONNECT: &str = "host.connect";
 }
 
 /// Error codes: JSON-RPC's own, then Divider's (positive).
@@ -115,6 +122,13 @@ pub mod code {
     pub const KEY_PROJECT_MISMATCH: i64 = 21;
     /// `vault.revoke` matched nothing.
     pub const NO_SUCH_GRANT: i64 = 22;
+    /// The host link cannot be (re)established within the deadline
+    /// (spec 011); `data: {host, link: LinkInfo}`.
+    pub const HOST_UNREACHABLE: i64 = 30;
+    /// Key grants cannot travel over a host link.
+    pub const KEYS_NOT_FORWARDED: i64 = 31;
+    /// Client side: the daemon did not negotiate `hosts`.
+    pub const HOSTS_UNSUPPORTED: i64 = 32;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -400,6 +414,14 @@ pub struct SessionInfo {
     /// Keys the session holds (spec 010): names and modes, never values.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub keys: Vec<KeyBadge>,
+    /// Where a session reached through a host link runs (spec 011):
+    /// cross-host helpers and `session.list {host}` items.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<RemoteRef>,
+    /// `"<host label>/<id> <name>"` of the session on another host that
+    /// started this one through a host link (spec 011), ≤ 128 characters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -439,6 +461,14 @@ pub struct CreateOptions {
     /// `capability::VAULT`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub grants: Vec<Grant>,
+    /// Start the session on this host through the daemon's host link
+    /// (spec 011); sent only to daemons offering `capability::HOSTS`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on: Option<String>,
+    /// Who started the session, set by a daemon creating it over a host
+    /// link; ignored from other callers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
 }
 
 impl Default for CreateOptions {
@@ -449,6 +479,8 @@ impl Default for CreateOptions {
             outlive: false,
             report: true,
             grants: Vec::new(),
+            on: None,
+            origin: None,
         }
     }
 }
@@ -527,6 +559,9 @@ pub struct ExitedNotice {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DetachedNotice {
     pub channel: u32,
+    /// Sent only to connections with `hosts` (spec 011).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<DetachReason>,
 }
 
 /// An agent's state as Divider shows it (spec 003, OSC 7501 states).
@@ -1477,5 +1512,49 @@ mod tests {
         assert_eq!(v["event"], "recovery_shown");
         assert!(v.get("key").is_none());
         assert_eq!(serde_json::from_value::<AuditEntry>(v).unwrap(), e);
+    }
+
+    #[test]
+    fn hosts_fields_are_additive() {
+        // A 009/010 session item decodes without the new fields.
+        let old = json!({"id": 3, "name": "a", "command": [], "cwd": "/", "cols": 80, "rows": 24,
+            "state": "running", "exit_code": null, "created_ms": 1, "last_activity_ms": 2,
+            "attached": 0, "seq": 0});
+        let info: SessionInfo = serde_json::from_value(old).unwrap();
+        assert_eq!((info.remote.as_ref(), info.origin.as_ref()), (None, None));
+        let v = serde_json::to_value(&info).unwrap();
+        assert!(v.get("remote").is_none() && v.get("origin").is_none());
+        // New fields round-trip.
+        let with = SessionInfo {
+            remote: Some(RemoteRef {
+                host: "b".into(),
+                id: 9,
+                lineage: "ab".into(),
+                reachable: false,
+            }),
+            origin: Some("vps/7 claude".into()),
+            ..info
+        };
+        let back: SessionInfo =
+            serde_json::from_value(serde_json::to_value(&with).unwrap()).unwrap();
+        assert_eq!(back, with);
+        // Options: `on`/`origin` omitted when unset; old params decode.
+        let o = serde_json::to_value(CreateOptions::default()).unwrap();
+        assert!(o.get("on").is_none() && o.get("origin").is_none());
+        let o: CreateOptions = serde_json::from_value(json!({"parent": 4})).unwrap();
+        assert_eq!((o.parent, o.on), (Some(4), None));
+        // `session.detached` without a reason is the 002 body.
+        let d = DetachedNotice {
+            channel: 2,
+            reason: None,
+        };
+        assert_eq!(serde_json::to_value(d).unwrap(), json!({"channel": 2}));
+        let d: DetachedNotice =
+            serde_json::from_value(json!({"channel": 2, "reason": "link"})).unwrap();
+        assert_eq!(d.reason, Some(DetachReason::Link));
+        assert_eq!(
+            serde_json::from_value::<ListParams>(json!({})).unwrap(),
+            ListParams::default()
+        );
     }
 }

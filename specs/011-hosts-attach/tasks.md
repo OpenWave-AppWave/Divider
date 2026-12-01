@@ -14,19 +14,19 @@ unfinished task. Field rules are cited as `data-model.md Entity.field`.
   handover header with optional fields); note any drift against plan.md "Dependencies" in
   research.md R14 ("R14 check against the merged code"); no new dependency needed — `Cargo.toml`
   (workspace, read only).
-- [ ] T002 [P] Capture stderr fixtures, one file per row of contracts/hosts.md "Failure classes",
+- [X] T002 [P] Capture stderr fixtures, one file per row of contracts/hosts.md "Failure classes",
   from OpenSSH 9.x on Linux (dev VPS, throwaway sshd and unroutable/invalid aliases) and from
   Win32-OpenSSH 9.x texts (documented upstream messages), named `<row>-<platform>.txt` —
   `crates/divider-client/src/problem/fixtures/`.
 
 ## Phase 2: Foundational (blocks every story)
 
-- [ ] T003 [P] Alias scanner per contracts/ssh-config.md (lines, quotes, `=`, `Host` patterns,
+- [X] T003 [P] Alias scanner per contracts/ssh-config.md (lines, quotes, `=`, `Host` patterns,
   `Match` + `exec` detection, `Include` with `${VAR}`/`%d`/`%u`/`~`/relative/wildcards, depth,
   cycles, limits) producing `data-model.md SshConfigScan.aliases`, `SshConfigScan.files`,
   `SshConfigScan.match_exec`; tests: the contract fixture (SC-001 exact list), CRLF/BOM, missing
   include, depth 17, cycle, 500-alias timing < 50 ms — `crates/divider-client/src/sshconfig.rs`.
-- [ ] T004 [P] Protocol: capability `hosts`; methods `host.list`, `host.connect`; types
+- [X] T004 [P] Protocol: capability `hosts`; methods `host.list`, `host.connect`; types
   `HostInfo` (`data-model.md HostInfo.kind`, `HostInfo.target`), `LinkInfo` (`data-model.md
   LinkInfo.state`, `LinkInfo.attempt`, `LinkInfo.next_in_ms`, `LinkInfo.problem`), `RemoteRef` (`data-model.md
   RemoteRef.host`, `RemoteRef.id`, `RemoteRef.lineage`, `RemoteRef.reachable`);
@@ -39,30 +39,30 @@ unfinished task. Field rules are cited as `data-model.md Entity.field`.
   instance discovery (`Relay::connect` dials `ipc::connect` then calls it) and a *link mode* for
   host links (ids from a per-host table, no automatic listing, `reason: "link"` on loss — R14
   check); test with an in-memory duplex — `crates/divider-core/src/relay.rs`.
-- [ ] T006 [P] Failure classifier per contracts/hosts.md (rows evaluated in order) producing
+- [X] T006 [P] Failure classifier per contracts/hosts.md (rows evaluated in order) producing
   `data-model.md Problem.class`, `Problem.kind`, `Problem.fatal`, `Problem.message` (sanitised,
   ≤ 300 chars), `Problem.fix` (non-empty); tests over every T002 fixture (SC-007) —
   `crates/divider-client/src/problem.rs`.
-- [ ] T007 Prompt policy: `ConnectOptions.prompts` (`data-model.md PromptPolicy`), askpass answers
+- [X] T007 Prompt policy: `ConnectOptions.prompts` (`data-model.md PromptPolicy`), askpass answers
   by policy and records the refused kind, `Error::SignIn` (`data-model.md SignInKind`),
   `ConnectionState::SignIn` and `data-model.md ConnectionState.Reconnecting` (`next_in`), supervisor backoff 250 ms → 1 s doubling →
   120 s with reset, stop on fatal problems, `Client::retry_now(policy)`; `Initial` → `Never` after
   the first success; tests with the fake `ssh` of `lib.rs` tests: password prompt under `Never`
   with and without cache, 2FA never cached, host-key prompt refused, retry schedule, retry_now —
   `crates/divider-client/src/lib.rs`, `crates/divider-client/src/askpass.rs`.
-- [ ] T008 `Unattended`: `BatchMode=yes`, no `SSH_ASKPASS*`, `SSH_AUTH_SOCK` removed; public
+- [X] T008 `Unattended`: `BatchMode=yes`, no `SSH_ASKPASS*`, `SSH_AUTH_SOCK` removed; public
   `dial(opts)` returning the raw stream after `DIVIDER1 PROXY` (rejects other policies);
   bootstrap streams `current_exe()` when the bundle lacks the reported platform and it equals
   ours; tests: argv/env of the fake ssh, dial against the fake host, install source choice —
   `crates/divider-client/src/ssh.rs`, `crates/divider-client/src/lib.rs`,
   `crates/divider-client/src/bootstrap.rs`.
-- [ ] T009 `hosts()` from `SshConfigScan.aliases` (spec 006 order and `ssh:` rule kept);
+- [X] T009 `hosts()` from `SshConfigScan.aliases` (spec 006 order and `ssh:` rule kept);
   `resolve()` running `ssh -G` (3 s, ≤ 4 concurrent, cache keyed by `SshConfigScan.files`, none
   when `SshConfigScan.match_exec`) into `data-model.md SshTarget.hostname`, `SshTarget.port`
   (22 default), `SshTarget.user`, `SshTarget.proxy_jump`, `SshTarget.proxy_command`; `Display`;
   `ssh_config_uses_match_exec()`; tests with a fake `ssh -G` (values, `none`, failure, timeout,
   Match exec skip) — `crates/divider-client/src/hosts.rs`.
-- [ ] T010 Client RPC helpers: `capabilities()`, `lineage()`, `host_list()`, `host_connect()`,
+- [X] T010 Client RPC helpers: `capabilities()`, `lineage()`, `host_list()`, `host_connect()`,
   `list_sessions_on()`, `CreateOptions.on` guard (`HOSTS_UNSUPPORTED` without the capability) —
   `crates/divider-client/src/lib.rs`.
 
