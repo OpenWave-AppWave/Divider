@@ -482,6 +482,9 @@ async fn start_service(
             };
             let acceptor = acceptor.clone();
             let seen = seen2.clone();
+            // As production HTTPS servers do: with Nagle on this side, each proxied first
+            // request waited ~40 ms for a delayed ACK (SC-006 measured the test service).
+            let _ = s.set_nodelay(true);
             tokio::spawn(async move {
                 let Ok(tls) = acceptor.accept(s).await else {
                     return;
