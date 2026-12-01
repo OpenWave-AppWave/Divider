@@ -140,8 +140,7 @@ pub fn resume(fd: i32) -> io::Result<()> {
             .map(|(s, _)| s.info.id)
             .collect();
         let count = pairs.len();
-        let restored =
-            crate::session::Session::restore_all(pairs, &daemon.status, &daemon.ended)?;
+        let restored = crate::session::Session::restore_all(pairs, &daemon.status, &daemon.ended)?;
         daemon.adopt(restored);
         // Helpers of a program that ended during the handover end too.
         for id in finished {

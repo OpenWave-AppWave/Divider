@@ -106,7 +106,11 @@ impl Table {
             return;
         }
         let refuse = |reason: &str| {
-            send(&self.out, Priority::Control, close_frame(id, close::REFUSED, reason));
+            send(
+                &self.out,
+                Priority::Control,
+                close_frame(id, close::REFUSED, reason),
+            );
         };
         if id >= stream::DAEMON_IDS {
             return refuse("client stream ids are below 2^31");
@@ -294,7 +298,11 @@ impl StreamIo {
         if self.is_aborted() || self.shared.ended_out.swap(true, Ordering::AcqRel) {
             return;
         }
-        send(&self.out, Priority::Bulk, close_frame(self.id, close::END, ""));
+        send(
+            &self.out,
+            Priority::Bulk,
+            close_frame(self.id, close::END, ""),
+        );
     }
 
     /// Aborts the whole stream (`close::CANCEL` or `close::ERROR`).
@@ -303,7 +311,11 @@ impl StreamIo {
             return;
         }
         self.shared.wake.notify_waiters();
-        send(&self.out, Priority::Control, close_frame(self.id, code, message));
+        send(
+            &self.out,
+            Priority::Control,
+            close_frame(self.id, code, message),
+        );
     }
 }
 
@@ -354,7 +366,12 @@ mod tests {
         let k = kinds();
         t.open(&k, 1, stream::DEFAULT_WINDOW, &header("nope"));
         t.open(&k, 2, 1000, &header("test.echo"));
-        t.open(&k, stream::DAEMON_IDS, stream::DEFAULT_WINDOW, &header("test.echo"));
+        t.open(
+            &k,
+            stream::DAEMON_IDS,
+            stream::DEFAULT_WINDOW,
+            &header("test.echo"),
+        );
         t.open(&k, 3, stream::DEFAULT_WINDOW, b"{");
         let codes: Vec<u8> = frames(&mut rx)
             .into_iter()
@@ -378,13 +395,23 @@ mod tests {
         t.open(&k, 1, stream::DEFAULT_WINDOW, &header("test.echo"));
         assert!(matches!(
             frames(&mut rx)[..],
-            [(Priority::Control, Frame::StreamCredit { stream: 1, grant: stream::DEFAULT_WINDOW })]
+            [(
+                Priority::Control,
+                Frame::StreamCredit {
+                    stream: 1,
+                    grant: stream::DEFAULT_WINDOW
+                }
+            )]
         ));
         t.data(1, b"hello".to_vec());
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         let got = frames(&mut rx);
         assert!(got.iter().any(|(p, f)| *p == Priority::Bulk
-            && *f == Frame::StreamData { stream: 1, data: b"hello".to_vec() }));
+            && *f
+                == Frame::StreamData {
+                    stream: 1,
+                    data: b"hello".to_vec()
+                }));
         // Frames for unknown streams are ignored.
         t.data(9, b"x".to_vec());
         t.credit(9, 10);
@@ -422,7 +449,14 @@ mod tests {
         t.close(1, close::END);
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         assert!(frames(&mut rx).iter().any(|(p, f)| *p == Priority::Bulk
-            && matches!(f, Frame::StreamClose { stream: 1, code: close::END, .. })));
+            && matches!(
+                f,
+                Frame::StreamClose {
+                    stream: 1,
+                    code: close::END,
+                    ..
+                }
+            )));
         assert!(t.is_empty(), "both directions ended");
     }
 }

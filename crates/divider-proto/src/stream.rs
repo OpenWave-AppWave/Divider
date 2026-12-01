@@ -120,8 +120,8 @@ impl RecvWindow {
         let n = (n as u64).min(self.unconsumed);
         self.unconsumed -= n;
         self.consumed += n;
-        let due = self.consumed >= u64::from(GRANT_STEP)
-            || (self.unconsumed == 0 && self.consumed > 0);
+        let due =
+            self.consumed >= u64::from(GRANT_STEP) || (self.unconsumed == 0 && self.consumed > 0);
         // Never more outstanding than the window.
         let room = u64::from(self.window) - self.outstanding - self.unconsumed;
         let grant = self.consumed.min(room);

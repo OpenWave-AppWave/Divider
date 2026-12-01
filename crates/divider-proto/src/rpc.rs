@@ -839,7 +839,12 @@ mod tests {
             "attached": 0, "seq": 0});
         let info: SessionInfo = serde_json::from_value(v1).unwrap();
         assert_eq!(info.instance, None);
-        assert!(serde_json::to_value(&info).unwrap().get("instance").is_none());
+        assert!(
+            serde_json::to_value(&info)
+                .unwrap()
+                .get("instance")
+                .is_none()
+        );
         // A v2 answer decoded by a v1 client's type: unknown fields ignored.
         #[derive(Deserialize)]
         struct V1Hello {
@@ -863,7 +868,10 @@ mod tests {
             pid: 9,
             ..base.clone()
         };
-        assert!(handed.same_sessions_as(&base), "a handover keeps the lineage");
+        assert!(
+            handed.same_sessions_as(&base),
+            "a handover keeps the lineage"
+        );
         let restarted = HelloResult {
             lineage: "l2".into(),
             ..base.clone()
@@ -874,8 +882,17 @@ mod tests {
             ..base.clone()
         };
         assert!(v1.same_sessions_as(&v1.clone()));
-        assert!(!HelloResult { pid: 8, ..v1.clone() }.same_sessions_as(&v1));
-        assert!(!v1.same_sessions_as(&base), "lineage vanished: another daemon");
+        assert!(
+            !HelloResult {
+                pid: 8,
+                ..v1.clone()
+            }
+            .same_sessions_as(&v1)
+        );
+        assert!(
+            !v1.same_sessions_as(&base),
+            "lineage vanished: another daemon"
+        );
     }
 
     #[test]

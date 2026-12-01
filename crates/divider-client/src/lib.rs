@@ -1020,7 +1020,11 @@ impl Shared {
             client_version: env!("CARGO_PKG_VERSION").into(),
             capabilities,
         };
-        let caps = [capability::STREAMS, capability::HANDOVER, capability::INSTANCES];
+        let caps = [
+            capability::STREAMS,
+            capability::HANDOVER,
+            capability::INSTANCES,
+        ];
         let first = hello(PROTOCOL_VERSION, caps.map(String::from).to_vec());
         match link.call(method::HELLO, first).await {
             Err(Error::Rpc(e)) if e.code == code::PROTOCOL_MISMATCH => {

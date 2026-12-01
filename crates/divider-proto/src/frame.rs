@@ -93,20 +93,17 @@ impl fmt::Display for FrameError {
 
 impl std::error::Error for FrameError {}
 
+/// A frame's encoding pieces: kind, channel, then the optional u64, u32
+/// and byte fields, then the data.
+type Parts<'a> = (u8, u32, Option<u64>, Option<u32>, Option<u8>, &'a [u8]);
+
 impl Frame {
     /// Appends the encoded frame to `out`; a payload over [`MAX_PAYLOAD`] is
     /// an error and leaves `out` unchanged (data senders chunk first).
     pub fn encode(&self, out: &mut Vec<u8>) -> Result<(), FrameError> {
         // After the header: an optional u64 (position or token), an
         // optional u32 (window or grant), an optional flag/code byte.
-        let (kind, channel, num, num32, flag, data): (
-            u8,
-            u32,
-            Option<u64>,
-            Option<u32>,
-            Option<u8>,
-            &[u8],
-        ) = match self {
+        let (kind, channel, num, num32, flag, data): Parts<'_> = match self {
             Self::Control(json) => (KIND_CONTROL, 0, None, None, None, json),
             Self::Output { channel, seq, data } => {
                 (KIND_OUTPUT, *channel, Some(*seq), None, None, data)

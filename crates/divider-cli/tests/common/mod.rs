@@ -308,7 +308,9 @@ pub fn exe_of(pid: u32) -> String {
 
 /// The number after the last `marker` in a daemon log.
 pub fn log_number(log: &str, marker: &str) -> u64 {
-    let at = log.rfind(marker).unwrap_or_else(|| panic!("{marker:?} in log:\n{log}"));
+    let at = log
+        .rfind(marker)
+        .unwrap_or_else(|| panic!("{marker:?} in log:\n{log}"));
     log[at + marker.len()..]
         .chars()
         .take_while(char::is_ascii_digit)

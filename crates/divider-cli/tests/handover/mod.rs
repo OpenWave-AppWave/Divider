@@ -144,7 +144,10 @@ async fn handover_keeps_sessions_programs_and_streams() {
     }
     let started = Instant::now();
     let new = connect_build(&sshd, &home, "b2").await;
-    println!("build 2 connected (with handover) in {:?}", started.elapsed());
+    println!(
+        "build 2 connected (with handover) in {:?}",
+        started.elapsed()
+    );
     let new_install = new.connect_report().unwrap().install_id;
     assert_ne!(new_install, old_install);
     let info = new.info();
@@ -168,13 +171,25 @@ async fn handover_keeps_sessions_programs_and_streams() {
     let key = |l: &[divider_client::SessionInfo]| {
         let mut v: Vec<_> = l
             .iter()
-            .map(|s| (s.id, s.name.clone(), s.command.clone(), s.created_ms, s.parent))
+            .map(|s| {
+                (
+                    s.id,
+                    s.name.clone(),
+                    s.command.clone(),
+                    s.created_ms,
+                    s.parent,
+                )
+            })
             .collect();
         v.sort();
         v
     };
     assert_eq!(key(&after), key(&before));
-    assert_eq!(common::children_of(daemon), programs, "program pids unchanged");
+    assert_eq!(
+        common::children_of(daemon),
+        programs,
+        "program pids unchanged"
+    );
     assert!(!sigs.exists(), "a program received a signal");
     let agent_now = after.iter().find(|s| s.name == "agent").unwrap();
     assert_eq!(agent_now.status.state, AgentState::Working);
@@ -196,7 +211,10 @@ async fn handover_keeps_sessions_programs_and_streams() {
         &state(&reference),
         "client attached across the handover vs reference",
     );
-    assert_eq!(screen.snapshots, 1, "only the first attach; resumed by replay");
+    assert_eq!(
+        screen.snapshots, 1,
+        "only the first attach; resumed by replay"
+    );
     assert_eq!(old.info().instance, new_install);
 
     // Status keeps flowing; a new task is a new turn.
@@ -239,7 +257,13 @@ async fn handover_keeps_sessions_programs_and_streams() {
         !l.iter().any(|s| s.id == helper.id)
     })
     .await;
-    assert!(new.list_sessions().await.unwrap().iter().any(|s| s.id == w.id));
+    assert!(
+        new.list_sessions()
+            .await
+            .unwrap()
+            .iter()
+            .any(|s| s.id == w.id)
+    );
     assert!(
         new.list_sessions()
             .await
@@ -261,7 +285,11 @@ async fn handover_of_ten_busy_sessions_is_quick_and_complete() {
         create(
             &old,
             &format!("busy{i}"),
-            &["sh", "-c", "i=0; while :; do i=$((i+1)); echo line $i of a busy session; done"],
+            &[
+                "sh",
+                "-c",
+                "i=0; while :; do i=$((i+1)); echo line $i of a busy session; done",
+            ],
         )
         .await;
     }
@@ -276,15 +304,20 @@ async fn handover_of_ten_busy_sessions_is_quick_and_complete() {
             .unwrap_or_default()
     };
     let start = common::log_number(&log(&old.connect_report().unwrap().install_id), "(start ");
-    let serving =
-        common::log_number(&log(&new.connect_report().unwrap().install_id), "(serving ");
+    let serving = common::log_number(&log(&new.connect_report().unwrap().install_id), "(serving ");
     let took = serving - start;
     println!("SC-002: handover of 10 busy sessions took {took} ms (sessions paused)");
     if !cfg!(debug_assertions) {
         assert!(took < 3000, "{took} ms");
     }
     // Output continues in every session.
-    let seq: Vec<u64> = new.list_sessions().await.unwrap().iter().map(|s| s.seq).collect();
+    let seq: Vec<u64> = new
+        .list_sessions()
+        .await
+        .unwrap()
+        .iter()
+        .map(|s| s.seq)
+        .collect();
     tokio::time::sleep(Duration::from_millis(500)).await;
     let later = new.list_sessions().await.unwrap();
     assert!(later.iter().zip(&seq).all(|(s, before)| s.seq > *before));
@@ -322,7 +355,12 @@ async fn chained_handovers_keep_everything() {
     let home = sshd.home("chain", &[], "", true);
     let first = connect_build(&sshd, &home, "").await;
     let daemon = first.info().pid;
-    create(&first, "c", &["sh", "-c", "while :; do echo tick; sleep 0.1; done"]).await;
+    create(
+        &first,
+        "c",
+        &["sh", "-c", "while :; do echo tick; sleep 0.1; done"],
+    )
+    .await;
     let programs = common::children_of(daemon);
     let mut installs = vec![first.connect_report().unwrap().install_id];
     let mut clients = vec![first];

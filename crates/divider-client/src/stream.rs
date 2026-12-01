@@ -65,7 +65,10 @@ impl Streams {
                     || e.tx.send(Event::Data(data)).is_err()
                 {
                     abort(e);
-                    link.send(Priority::Control, close_frame(stream, close::ERROR, "credit exceeded"));
+                    link.send(
+                        Priority::Control,
+                        close_frame(stream, close::ERROR, "credit exceeded"),
+                    );
                     map.remove(&stream);
                 }
             }
@@ -147,7 +150,11 @@ pub(crate) fn open(
         aborted: AtomicBool::new(false),
         ended_out: AtomicBool::new(false),
     });
-    streams.map.lock().expect("streams").insert(id, entry.clone());
+    streams
+        .map
+        .lock()
+        .expect("streams")
+        .insert(id, entry.clone());
     link.send(
         Priority::Control,
         Frame::StreamOpen {

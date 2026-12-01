@@ -13,8 +13,8 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use divider_proto::rpc::{self, HandoverParams, Message, RpcError, code};
 use divider_proto::Priority;
+use divider_proto::rpc::{self, HandoverParams, Message, RpcError, code};
 use serde::{Deserialize, Serialize};
 
 use crate::ring::RING_BYTES;
@@ -60,7 +60,11 @@ impl Header {
     /// Every descriptor the new daemon inherits.
     pub fn fds(&self) -> Vec<RawFd> {
         let masters = self.sessions.iter().filter_map(|s| s.master_fd);
-        let endpoints = self.endpoints.iter().flat_map(|e| [e.listener, e.lock]).flatten();
+        let endpoints = self
+            .endpoints
+            .iter()
+            .flat_map(|e| [e.listener, e.lock])
+            .flatten();
         masters.chain(endpoints).collect()
     }
 }
@@ -68,7 +72,10 @@ impl Header {
 /// The state file's bytes.
 pub fn encode(header: &Header, saved: &[Saved]) -> Vec<u8> {
     let json = serde_json::to_vec(header).expect("header serializes");
-    let size: usize = saved.iter().map(|s| 16 + s.ring.len() + s.snapshot.len()).sum();
+    let size: usize = saved
+        .iter()
+        .map(|s| 16 + s.ring.len() + s.snapshot.len())
+        .sum();
     let mut out = Vec::with_capacity(MAGIC.len() + 8 + json.len() + size);
     out.extend_from_slice(MAGIC);
     out.extend_from_slice(&FORMAT.to_be_bytes());
@@ -85,8 +92,15 @@ pub fn encode(header: &Header, saved: &[Saved]) -> Vec<u8> {
 
 /// Parses a state file; anything malformed is an error.
 pub fn decode(bytes: &[u8]) -> io::Result<(Header, Vec<Saved>)> {
-    let bad = |what: &str| io::Error::new(io::ErrorKind::InvalidData, format!("handover state: {what}"));
-    let mut rest = bytes.strip_prefix(MAGIC).ok_or_else(|| bad("not a handover state"))?;
+    let bad = |what: &str| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("handover state: {what}"),
+        )
+    };
+    let mut rest = bytes
+        .strip_prefix(MAGIC)
+        .ok_or_else(|| bad("not a handover state"))?;
     let mut take = |n: usize| -> io::Result<&[u8]> {
         if rest.len() < n {
             return Err(bad("truncated"));
@@ -189,9 +203,19 @@ pub fn read_memory(fd: RawFd) -> io::Result<Vec<u8>> {
         }
         let len = st.st_size as usize;
         if len == 0 {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "empty handover state"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "empty handover state",
+            ));
         }
-        let map = libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ, libc::MAP_SHARED, fd, 0);
+        let map = libc::mmap(
+            std::ptr::null_mut(),
+            len,
+            libc::PROT_READ,
+            libc::MAP_SHARED,
+            fd,
+            0,
+        );
         if map == libc::MAP_FAILED {
             return Err(io::Error::last_os_error());
         }
@@ -224,9 +248,7 @@ pub fn valid_instance(name: &str) -> bool {
     let Some((version, sha)) = name.rsplit_once('-') else {
         return false;
     };
-    sha.len() == 16
-        && sha.bytes().all(|b| b.is_ascii_hexdigit())
-        && version_of(version).is_some()
+    sha.len() == 16 && sha.bytes().all(|b| b.is_ascii_hexdigit()) && version_of(version).is_some()
 }
 
 /// `1.2.3` → `[1, 2, 3]`; a pre-release suffix (`-rc1`) is ignored.
@@ -289,6 +311,7 @@ impl Daemon {
 
     /// Prepare (all-or-nothing), commit, exec. `Err` before the commit
     /// leaves everything as it was.
+    #[allow(clippy::unnecessary_cast)] // `mode_t` is u16 on macOS
     fn hand_over(
         self: &Arc<Self>,
         rt: &tokio::runtime::Handle,
@@ -471,7 +494,10 @@ fn target_exe(root: &Path, instance: &str, exe: &Path) -> Result<PathBuf, String
         .canonicalize()
         .map_err(|e| format!("{}: {e}", exe.display()))?;
     if got != want {
-        return Err(format!("{} is not the installed build {instance}", exe.display()));
+        return Err(format!(
+            "{} is not the installed build {instance}",
+            exe.display()
+        ));
     }
     let meta = std::fs::metadata(&want).map_err(|e| e.to_string())?;
     let executable = std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o111 != 0;
@@ -547,9 +573,18 @@ mod tests {
         let a = "0.0.1-0123456789abcdef";
         let b = "0.0.1-fedcba9876543210";
         assert!(may_hand_over(a, b) && may_hand_over(b, a), "equal versions");
-        assert!(may_hand_over("0.0.9-0123456789abcdef", "0.1.0-0123456789abcdef"));
-        assert!(!may_hand_over("0.1.0-0123456789abcdef", "0.0.9-0123456789abcdef"));
-        assert!(may_hand_over("0.9.0-0123456789abcdef", "0.10.0-0123456789abcdef"));
+        assert!(may_hand_over(
+            "0.0.9-0123456789abcdef",
+            "0.1.0-0123456789abcdef"
+        ));
+        assert!(!may_hand_over(
+            "0.1.0-0123456789abcdef",
+            "0.0.9-0123456789abcdef"
+        ));
+        assert!(may_hand_over(
+            "0.9.0-0123456789abcdef",
+            "0.10.0-0123456789abcdef"
+        ));
         assert!(!may_hand_over("garbage", b));
     }
 
@@ -582,7 +617,10 @@ mod tests {
         assert_eq!(back.fds(), vec![7, 8]);
         assert!(saved.is_empty());
         assert!(decode(&good[..good.len() - 1]).is_err(), "truncated");
-        assert!(decode(&[good.as_slice(), b"x"].concat()).is_err(), "trailing");
+        assert!(
+            decode(&[good.as_slice(), b"x"].concat()).is_err(),
+            "trailing"
+        );
         assert!(decode(b"nonsense").is_err());
         let mut future = good.clone();
         future[MAGIC.len() + 3] = 9;

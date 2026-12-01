@@ -165,3 +165,17 @@ instance.
 5. Relayed daemons are left running when their sessions end (they never stop themselves today);
    risk noted in plan.md.
 6. No production stream kinds in 009; test kinds only (`testkit` feature).
+7. macOS memory file: `shm_open` with a random name, unlinked at once (not a file in the run
+   directory) — nothing touches the disk, as spec 010's key vault requires; both platforms
+   write/read it through `ftruncate` + `mmap`.
+8. The handover state header is serde JSON with `#[serde(default)]`-friendly fields, and
+   `Header::fds()` is the single list of inherited descriptors (CLOEXEC cleared before the exec,
+   set again on resume) — the hook point spec 010 extends.
+9. A second build in tests is the same binary with bytes appended (a different sha256 → another
+   instance, same version 0.0.1); no compile-time version override was needed because the
+   version rule allows equal versions.
+10. Stream kinds in this spec are registered only through `Daemon::register_stream_kind`
+    (`testkit` feature); the e2e suite covers handover, the core unit tests cover the stream
+    table and the client `Stream` type compiles against it. A client↔daemon stream e2e (64 MiB
+    source with terminal echo, 1,000 cancel cycles — SC-004/SC-005) and the two-daemon relay test
+    (T024/T025) were not written before the run ended; see the final report.

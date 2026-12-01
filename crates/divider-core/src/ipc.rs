@@ -276,8 +276,8 @@ pub fn call(
     name: &str,
     params: impl serde::Serialize,
 ) -> Result<serde_json::Value, String> {
-    use divider_proto::rpc::{self, Message};
     use divider_proto::Frame;
+    use divider_proto::rpc::{self, Message};
     let frame =
         rpc::control_frame(&Message::request(id, name, params)).map_err(|e| e.to_string())?;
     s.write_all(&frame).map_err(|e| format!("{name}: {e}"))?;

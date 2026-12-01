@@ -226,7 +226,13 @@ impl Relay {
 
     /// The other daemon's sessions, as this daemon lists them.
     pub fn sessions(&self) -> Vec<SessionInfo> {
-        self.state.lock().expect("relay").sessions.values().cloned().collect()
+        self.state
+            .lock()
+            .expect("relay")
+            .sessions
+            .values()
+            .cloned()
+            .collect()
     }
 
     /// The other daemon's id of the session this daemon calls `r` (id or
@@ -248,10 +254,14 @@ impl Relay {
     /// `session` is replaced); the answer goes back with ids mapped.
     pub fn forward(&self, out: &Outbox, id: u64, name: &str, mut params: Value, foreign: u64) {
         params["session"] = json!(foreign.to_string());
-        self.request(name, params, Pending::Forward {
-            out: out.clone(),
-            id,
-        });
+        self.request(
+            name,
+            params,
+            Pending::Forward {
+                out: out.clone(),
+                id,
+            },
+        );
     }
 
     /// Forwards `session.attach`; returns the relay channel the client's
@@ -310,9 +320,11 @@ impl Relay {
                 Ok(Message::Notification { method, params }) => self.notification(&method, params),
                 _ => {}
             },
-            Frame::Output { channel, seq, data } => {
-                self.route(channel, |c| Frame::Output { channel: c, seq, data })
-            }
+            Frame::Output { channel, seq, data } => self.route(channel, |c| Frame::Output {
+                channel: c,
+                seq,
+                data,
+            }),
             Frame::Snapshot {
                 channel,
                 seq,
@@ -434,7 +446,10 @@ impl Relay {
         // Queued after the debounce; the flag clears when a list arrives.
         let out = self.out.clone();
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        self.pending.lock().expect("pending").insert(id, Pending::List);
+        self.pending
+            .lock()
+            .expect("pending")
+            .insert(id, Pending::List);
         let frame = rpc::control_frame(&Message::request(id, method::SESSION_LIST, json!({})));
         tokio::spawn(async move {
             tokio::time::sleep(REFRESH_DEBOUNCE).await;
@@ -455,7 +470,11 @@ impl Relay {
             .sessions
             .keys()
             .copied()
-            .filter(|local| !st.foreign_of.get(local).is_some_and(|f| present.contains(f)))
+            .filter(|local| {
+                !st.foreign_of
+                    .get(local)
+                    .is_some_and(|f| present.contains(f))
+            })
             .collect();
         for local in gone {
             st.sessions.remove(&local);

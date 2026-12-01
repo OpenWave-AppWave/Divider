@@ -35,8 +35,7 @@ impl Pty {
                     ws_ypixel: 0,
                 };
                 // SAFETY: TIOCSWINSZ reads a winsize from the pointer.
-                if unsafe { libc::ioctl(fd.as_raw_fd(), libc::TIOCSWINSZ as _, &raw const ws) }
-                    != 0
+                if unsafe { libc::ioctl(fd.as_raw_fd(), libc::TIOCSWINSZ as _, &raw const ws) } != 0
                 {
                     return Err(io::Error::last_os_error());
                 }
@@ -89,8 +88,7 @@ mod unix {
             return Err(io::Error::last_os_error());
         }
         // SAFETY: both are fresh descriptors we own.
-        let (read, write) =
-            unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+        let (read, write) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
         for fd in [&read, &write] {
             set_cloexec(fd.as_raw_fd(), true)?;
         }
@@ -292,12 +290,20 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::zombie_processes)] // reaped by `reap`, the code under test
     fn a_running_child_is_not_reaped() {
-        let mut child = std::process::Command::new("sleep").arg("5").spawn().unwrap();
+        let mut child = std::process::Command::new("sleep")
+            .arg("5")
+            .spawn()
+            .unwrap();
         assert_eq!(reap(child.id() as i32), None);
         child.kill().unwrap();
         assert!(wait_exit(child.id() as i32));
-        assert_eq!(reap(child.id() as i32), Some(Some(1)), "a signal counts as 1");
+        assert_eq!(
+            reap(child.id() as i32),
+            Some(Some(1)),
+            "a signal counts as 1"
+        );
     }
 
     #[test]

@@ -95,6 +95,8 @@ pub struct Daemon {
     /// Open connections, and a wake-up when one ends.
     pub(crate) live_conns: AtomicUsize,
     pub(crate) conn_ended: Notify,
+    /// One handover at a time (Unix).
+    #[cfg_attr(windows, allow(dead_code))]
     pub(crate) handing_over: AtomicBool,
 }
 
@@ -201,7 +203,10 @@ impl Daemon {
         }
     }
 
-    async fn accept_loop(self: Arc<Self>, mut listener: crate::ipc::Listener) -> std::io::Result<()> {
+    async fn accept_loop(
+        self: Arc<Self>,
+        mut listener: crate::ipc::Listener,
+    ) -> std::io::Result<()> {
         let mut phase = self.phase.subscribe();
         loop {
             if *phase.borrow() != Phase::Running {
@@ -236,8 +241,13 @@ impl Daemon {
                     continue;
                 }
                 let endpoint = self.paths.endpoint_of(&name);
-                match Relay::connect(&name, &endpoint, self.status.clone(), self.next_session.clone())
-                    .await
+                match Relay::connect(
+                    &name,
+                    &endpoint,
+                    self.status.clone(),
+                    self.next_session.clone(),
+                )
+                .await
                 {
                     Ok(relay) => {
                         self.relays.lock().expect("relays").insert(name, relay);
@@ -395,10 +405,12 @@ impl Daemon {
                 true
             }
             Frame::Ack { channel, seq } => {
-                self.route(conn, channel, |sub| Cmd::Ack { sub, seq }, |c| Frame::Ack {
-                    channel: c,
-                    seq,
-                });
+                self.route(
+                    conn,
+                    channel,
+                    |sub| Cmd::Ack { sub, seq },
+                    |c| Frame::Ack { channel: c, seq },
+                );
                 true
             }
             Frame::Ping(token) => {
@@ -469,7 +481,10 @@ impl Daemon {
     /// The relay and its daemon's id for session `r`, when `r` is not one
     /// of this daemon's own sessions.
     fn foreign(&self, r: &str) -> Option<(Arc<Relay>, u64)> {
-        if self.find(&self.sessions.lock().expect("sessions"), r).is_ok() {
+        if self
+            .find(&self.sessions.lock().expect("sessions"), r)
+            .is_ok()
+        {
             return None;
         }
         self.relays
@@ -750,7 +765,10 @@ impl Daemon {
         } else {
             HashSet::new()
         };
-        log!("client {} connected (protocol {protocol})", p.client_version);
+        log!(
+            "client {} connected (protocol {protocol})",
+            p.client_version
+        );
         Ok(json!(HelloResult {
             protocol,
             daemon_version: env!("CARGO_PKG_VERSION").into(),

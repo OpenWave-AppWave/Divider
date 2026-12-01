@@ -527,27 +527,19 @@ impl Session {
         let io = Io::start(spec.id, Pty::Native(pty.master), reader, writer, wait, &tx)?;
         let tracker = Tracker::new(&spec.command);
         let (cols, rows, helper) = (spec.cols, spec.rows, spec.helper);
-        let session = launch(
-            (tx, rx),
-            meta,
-            io,
-            pid,
-            hub,
-            spec.ended,
-            move || {
-                Ok(Init {
-                    term: vt::new_terminal(cols, rows)?,
-                    ring: Ring::new(RING_BYTES),
-                    scanner: Scanner::default(),
-                    tracker,
-                    agent: agent::AgentIo::new(helper),
-                    resized_at: 0,
-                    eof: false,
-                    exit: None,
-                    finalized: false,
-                })
-            },
-        )?;
+        let session = launch((tx, rx), meta, io, pid, hub, spec.ended, move || {
+            Ok(Init {
+                term: vt::new_terminal(cols, rows)?,
+                ring: Ring::new(RING_BYTES),
+                scanner: Scanner::default(),
+                tracker,
+                agent: agent::AgentIo::new(helper),
+                resized_at: 0,
+                eof: false,
+                exit: None,
+                finalized: false,
+            })
+        })?;
         log!(
             "session {} started: {:?} pid {:?}",
             spec.id,
@@ -579,7 +571,14 @@ impl Session {
                 .helper()
                 .filter(|(_, reports)| *reports)
                 .and_then(|(parent, _)| senders.get(&parent).cloned());
-            out.push(Self::restore(state, saved, reports, chan, hub.clone(), ended.clone())?);
+            out.push(Self::restore(
+                state,
+                saved,
+                reports,
+                chan,
+                hub.clone(),
+                ended.clone(),
+            )?);
         }
         Ok(out)
     }
@@ -746,6 +745,8 @@ struct Owner {
     ring: Ring,
     subs: Vec<Sub>,
     input: Sender<Vec<u8>>,
+    /// Answers to input flush markers (a handover freeze, Unix).
+    #[cfg_attr(windows, allow(dead_code))]
     flushed: Receiver<()>,
     /// `None` once a Windows hangup closed the pseudo console.
     master: Master,
@@ -979,10 +980,14 @@ impl Owner {
         self.agent_freeze();
         // Input already accepted reaches the program first.
         while self.flushed.try_recv().is_ok() {}
-        if self.exit.is_none() && self.input.send(Vec::new()).is_ok()
+        if self.exit.is_none()
+            && self.input.send(Vec::new()).is_ok()
             && self.flushed.recv_timeout(Duration::from_secs(1)).is_err()
         {
-            log!("session {}: the program did not read its input in time", self.id());
+            log!(
+                "session {}: the program did not read its input in time",
+                self.id()
+            );
         }
         // Stop the reader; process everything it read before stopping.
         let mut deferred = Vec::new();
@@ -1005,7 +1010,8 @@ impl Owner {
                     Ok(cmd @ (Cmd::Output(_) | Cmd::Exited(_) | Cmd::Reap)) => self.handle(cmd),
                     Ok(cmd) => deferred.push(cmd),
                     Err(_) => {
-                        let _ = reply.send(Err(format!("session {}: reader did not stop", self.id())));
+                        let _ =
+                            reply.send(Err(format!("session {}: reader did not stop", self.id())));
                         return self.thaw(deferred, false);
                     }
                 }
