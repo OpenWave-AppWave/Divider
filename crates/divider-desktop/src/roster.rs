@@ -594,6 +594,7 @@ mod tests {
             outlive: false,
             project: String::new(),
             instance: None,
+            keys: Vec::new(),
         }
     }
 

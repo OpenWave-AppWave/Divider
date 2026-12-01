@@ -49,6 +49,7 @@ fn spawn(id: u64, command: &str) -> Session {
             exec: None,
             helper: None,
             ended: None,
+            keys: Vec::new(),
         },
         Arc::new(Hub::default()),
     )
