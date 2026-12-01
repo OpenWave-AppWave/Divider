@@ -155,6 +155,26 @@ Research: `docs/research-vault.md`. Twarde ograniczenie przyjęte do wiadomości
 
 Zmienia zasadę spec'u 002 „nic z poświadczeń na dysku klienta”: zaszyfrowany vault na komputerze właściciela jest świadomym wyjątkiem.
 
+## Odpowiedzi właściciela (runda 11 — zrzuty, limity, issue, historia, aktualizacje)
+
+Research: `docs/research-extras.md`.
+
+| # | Temat | Decyzja |
+|---|---|---|
+| 1 | Zrzuty: klawisze | Ctrl+V / Alt+V z obrazkiem w schowku przechwytywane (tekst bez zmian), wyłączalne; plus Ctrl+Shift+V, prawy klik, przeciągnięcie pliku. Plik trafia na host (`~/.divider/paste/`, poza repo), agent dostaje ścieżkę. TUI: `divider paste` uruchamiane na PC |
+| 2 | Zrzuty: retencja | 24 h oraz 1 h po końcu sesji, max 512 MB na host |
+| 3 | Limity: koszt | **Zawsze pokazuj też dolary** (przy subskrypcji oznaczone jako szacunek wg cennika API) |
+| 4 | Limity: linia statusu Claude | Divider wpina się przed linią statusu właściciela i ją zachowuje (wyłączalne); nigdy nieoficjalny endpoint Anthropic |
+| 5 | Limity: alerty | **Bez alertów**, tylko licznik |
+| 6 | Zadanie z issue: tracker | Jira, potem GitHub (`gh`), Linear później |
+| 7 | Zadanie z issue: odpisywanie | **Automatycznie** (komentarz / przejście statusu po skończeniu pracy agenta) |
+| 8 | Historia | Tekst sesji Dividera (30 dni / 2 GB, „nie zapisuj” per sesja) + transkrypty Claude/Codex/omp; indeks tylko na hoście |
+| 9 | Aktualizacje: źródło | **Na razie z folderu / ręcznie**; format feedu od razu docelowy (manifest podpisany ed25519), serwer HTTPS później |
+| 10 | Aktualizacje: instalacja | Pobieranie w tle, pytanie o restart, bez wymuszania; kanały stable + preview |
+| 11 | Podpis kodu | Na razie tylko nasz podpis ed25519; certyfikat Windows/Apple przy udostępnieniu innym |
+
+Kolejność spec'ów po 011: **012** wklejanie zrzutów → **013** automatyczne aktualizacje → **014** licznik limitów → **015** pliki (API, eksplorator, Ctrl+P, transfery) → **016** edytor z LSP → **017** zmiany agentów (diffy, checkpointy tur) → **018** porty → **019** wyszukiwanie w historii → **020** zadanie z issue + worktree na zadanie (ADR-008). Ta numeracja zastępuje podział z rundy 9 dla spec'ów od 012 w górę.
+
 ---
 
 ## ADR-001 — Serwer jest właścicielem workspace'u
