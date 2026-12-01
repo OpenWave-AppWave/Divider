@@ -1828,15 +1828,25 @@ mod live {
             &mut app,
             "printf '\\033[1mbold\\033[0m %s\\n' sc006; echo typed-$((40+2))\r",
         );
+        // Wait for the prompt after the echo too, so the shell is quiet.
         pump(&mut app, &mut rx, &mut term, "the echo", |a| {
-            focused_text(a).contains("typed-42")
+            focused_text(a).contains("typed-42\n")
         })
         .await;
-        // SC-006: the pane shows what the daemon's emulator holds.
+        // SC-006: the pane shows what the daemon's emulator holds. The
+        // daemon can be a frame ahead of the pane, so the pane must catch up
+        // to the daemon's text rather than equal it at one instant.
         let client = app.client.clone().unwrap();
         let first = *app.sessions.keys().next().unwrap();
         let read = client.read_session(&first.to_string(), None).await.unwrap();
-        assert_eq!(focused_text(&app), read.text);
+        pump(
+            &mut app,
+            &mut rx,
+            &mut term,
+            "the pane to match the daemon",
+            |a| focused_text(a) == read.text,
+        )
+        .await;
 
         // Split: a second live pane in the same tab.
         app.act(Action::SplitRight);
