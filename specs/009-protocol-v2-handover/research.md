@@ -133,7 +133,7 @@ go at Control. Frames for unknown or closed ids are ignored (an abort may overta
 
 **Rationale**: docs/research-m2.md Q2 "Transfers"; per-stream credit bounds what one stream puts
 in the SSH window, Bulk keeps terminals first (risk #2). Half-close lets an upload end its data
-and still receive a result (spec 011).
+and still receive a result (spec 015; spec 012's `paste.put` is a subset of that upload).
 
 ## R9 — Negotiation
 
@@ -175,7 +175,8 @@ instance.
    instance, same version 0.0.1); no compile-time version override was needed because the
    version rule allows equal versions.
 10. Stream kinds in this spec are registered only through `Daemon::register_stream_kind`
-    (`testkit` feature); the e2e suite covers handover, the core unit tests cover the stream
-    table and the client `Stream` type compiles against it. A client↔daemon stream e2e (64 MiB
-    source with terminal echo, 1,000 cancel cycles — SC-004/SC-005) and the two-daemon relay test
-    (T024/T025) were not written before the run ended; see the final report.
+    (`testkit` feature). The client↔daemon stream tests, the two-daemon relay test, the relay of
+    a real protocol-1 daemon (the pre-009 artifact, `DIVIDER_V1_BIN`, ignored test) and the
+    in-process freeze/thaw/restore test live in `crates/divider-cli/tests/v2/mod.rs`.
+11. The flaky `concurrent_installers_agree` was a test race: two parallel tests shared one fake
+    bundle directory and one deleted it while the other installed; each now has its own.

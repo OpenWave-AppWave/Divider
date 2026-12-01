@@ -42,6 +42,6 @@ As §2 with the local host (`divider ls local`), to confirm exec-in-place on mac
 
 ## 5. Streams
 
-No user-visible stream yet (spec 011 adds transfers). `cargo test -p divider-cli --test local
-streams` runs echo/source/sink kinds against an in-process daemon, including a 64 MiB source
-while a terminal echoes keys (SC-004) and 1,000 open/cancel cycles (SC-005).
+No user-visible stream yet (spec 012 adds `paste.put`, 015 transfers). `cargo test -p divider-cli
+--test e2e v2::` runs echo/source kinds against an in-process daemon, including a 64 MiB source
+while a terminal echoes keys (SC-004), 1,000 open/cancel cycles (SC-005) and a dropped connection.

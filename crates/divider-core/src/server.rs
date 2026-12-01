@@ -161,7 +161,7 @@ impl Daemon {
             .push((instance.to_owned(), lock));
     }
 
-    /// Offers stream kind `kind` (tests; production kinds come with 011).
+    /// Offers stream kind `kind` (tests; the first production kind comes with spec 012).
     #[cfg(any(test, feature = "testkit"))]
     pub fn register_stream_kind(&self, kind: &str, opener: streams::Opener) {
         self.stream_kinds

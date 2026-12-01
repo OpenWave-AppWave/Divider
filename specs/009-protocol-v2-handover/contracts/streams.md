@@ -60,8 +60,9 @@ ERROR, REFUSED: `Control`.
 Spec 009 offers no stream kind in production. Kinds are registered per daemon; tests register
 `test.echo` (returns what it receives, then END after the opener's END), `test.source`
 (`params.bytes`: sends that many bytes then END) and `test.sink` (consumes everything; after the
-opener's END replies END). Specs 011 (files, transfers) and 014 (ports) add the first production
-kinds and their capability names.
+opener's END replies END). Spec 012 (screenshot paste) adds the first production kind,
+`paste.put`, a subset of spec 015's upload; 015 (files, transfers) and 018 (ports) add the rest,
+each with its capability name.
 
 ## Client API (divider-client)
 

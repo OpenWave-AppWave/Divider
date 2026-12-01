@@ -20,7 +20,7 @@ instance until they end."
 
 Every Divider build runs its own daemon instance, so today an update starts a fresh, empty daemon
 while the agents of the previous build keep running out of sight (docs/research-m2.md, risk #1).
-M2 (files, transfers, ports, editor with LSP, specs 010–014) also needs to move bulk data over the
+M2 (files, transfers, ports, editor with LSP, specs 010–018) also needs to move bulk data over the
 one SSH connection without slowing terminals (risk #2), and to add capabilities without breaking
 the clients already in use. Owner decisions: round 9, item 7 ("hand sessions to the new daemon
 without interruption on Linux/macOS; on Windows the new client shows the old version's sessions").
@@ -38,7 +38,7 @@ ADR-003; ADR-019) and conservative defaults.
 - Q: Agent operations in flight (`send`, `wait`)? → A: Never typed twice, never lost silently: a started paste completes; queued sends and pending waits fail with a "handover, retry" error that the client library retries after reconnecting.
 - Q: Pre-009 daemons on Linux (the owner's VPS today)? → A: Same as Windows: shown and usable through the new daemon until their sessions end (Story 2); no attempt to move them.
 - Q: Do relayed (older) daemons get stopped when empty? → A: No; they are left running (they never stop themselves today). Recorded as a risk.
-- Q: Stream kinds in this spec? → A: None in production; the layer is verified with test kinds. Files (011) and ports (014) add kinds.
+- Q: Stream kinds in this spec? → A: None in production; the layer is verified with test kinds. Screenshot paste (012, `paste.put`), files (015) and ports (018) add kinds.
 - Q: Which side opens streams? → A: Either side; ids are split (client below 2^31, daemon from 2^31) so they never collide.
 - Q: Compatibility rule for protocol 1 clients? → A: The daemon accepts protocol 1 and 2 and never sends protocol-1 connections frames or fields they do not know; new clients fall back to protocol 1 for a protocol-1 daemon.
 - Q: Handover on Windows? → A: Never (ConPTY handles cannot move); Story 2 covers it.
@@ -128,7 +128,7 @@ A client and a daemon agree on which optional features both understand when they
 client that knows a feature the daemon lacks (or the reverse) keeps working with everything else.
 Clients of the previous protocol keep working against the new daemon.
 
-**Why this priority**: Specs 010–014 each add capabilities; without negotiation each would force
+**Why this priority**: Specs 010–018 each add capabilities; without negotiation each would force
 every client and daemon to update together.
 
 **Independent Test**: Connect a client announcing an unknown capability: it connects and the
@@ -219,5 +219,5 @@ capability is not used. Connect with the previous protocol version: all existing
 - "Not older" compares the semantic version of the build; builds of the same version (development and owner test artifacts, all 0.0.1) may hand over to each other in either direction, the most recently connected build winning.
 - Daemons built before this feature have no handover; on Unix they are covered by Story 2 until their sessions end.
 - Handover moves terminals of the same user on the same host; no cross-host or cross-user moves.
-- No stream kinds are offered by this feature itself; specs 011 (files, transfers) and 014 (ports) add the first ones. Stream behaviour is verified with test kinds.
+- No stream kinds are offered by this feature itself; specs 012 (screenshot paste, `paste.put`, a subset of 015's upload), 015 (files, transfers) and 018 (ports) add the first ones. Stream behaviour is verified with test kinds.
 - Clients connected through SSH reconnect through SSH after a handover; with key-based login (the supported setup, ADR-002) this needs no user action.

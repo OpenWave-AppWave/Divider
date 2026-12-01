@@ -5,6 +5,7 @@
 mod common;
 mod handover;
 mod sshd;
+mod v2;
 
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
