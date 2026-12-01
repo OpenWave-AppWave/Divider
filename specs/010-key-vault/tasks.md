@@ -21,7 +21,7 @@ the canonical source, tasks state only additions.
   `tokio-rustls` (ring), `rustls-native-certs`, `rcgen` (ring, pem); `crates/divider-client/Cargo.toml`
   + `age` (armor; x25519 + scrypt are default); `crates/divider-proto/Cargo.toml` + `zeroize`;
   `cargo deny check licenses` passes; `cargo tree -p divider-cli -i aws-lc-sys` is empty.
-- [ ] T003 Spec 009 re-check: before T034, re-read `specs/009-protocol-v2-handover/` as merged
+- [X] T003 Spec 009 re-check: before T034, re-read `specs/009-protocol-v2-handover/` as merged
   and compare with contract points P1–P9 of `specs/010-key-vault/contracts/handover.md` (published
   009 documents of 2026-12-01: capability list, `daemon.handover` params, header JSON, inherited
   fds and close-on-exec lists, `--check-handover`, macOS memory file, relay forwarding table, codes
@@ -244,8 +244,8 @@ and are tested; clients can detect vault support.
 - [ ] T033 [US4] Handover header field `vault` (format 1) encode/decode in
   `crates/divider-core/src/vault.rs` (contracts/handover.md): CA, grants (incl. data-model.md
   Grant.value, Grant.placeholder, Grant.sessions, Grant.uses), proxies and tunnels with their
-  descriptor numbers; macOS variant writing the object into an `shm_open` object (random name,
-  unlinked at once) and leaving `{format, shm_fd, len}` in the header; buffers zeroized after use.
+  descriptor numbers; rides 009's memory file on Linux and macOS (T003: 009's macOS file is an
+  unlinked `shm_open` object); buffers zeroized after use.
   Unit tests: round trip equals; buffer zeroed after drop; unknown format rejected.
 - [ ] T034 [US4] Handover integration in `crates/divider-core/src/handover.rs` and
   `crates/divider-core/src/server.rs` (009 contract points P2–P6 of contracts/handover.md):
@@ -253,9 +253,10 @@ and are tested; clients can detect vault support.
   client's proxy sends its build's list) and refusal while grants are live without `vault` (audit
   `veto`); prepare in 009 step 6.1 (data-model.md Session proxy.state `draining`: stop accept,
   pause tunnels after flushing, ≤ 2 s for inspected requests, then close); resume on thaw; vault
-  fds added to the close-on-exec lists of steps 7.4/8.1; `--check-handover` decodes the field and
-  checks the fds; restore after sessions in step 8 (re-`harden()` first, listeners and tunnels from
-  descriptors, PEM files re-checked), audit `handover`.
+  fds added to `handover::Header::fds()` (009's single close-on-exec list); `--check-handover`
+  decodes and validates the field (the checker does not inherit the fds, T003); restore after
+  sessions in step 8 (re-`harden()` first, listeners and tunnels from descriptors checked with
+  `fstat`, PEM files re-checked), audit `handover`.
 - [ ] T035 [US4] Handover test in `crates/divider-cli/tests/local.rs` using 009's handover harness:
   hidden keys work after the handover with the same placeholders and ports; `SessionInfo.keys`
   and `vault.grants` counters preserved; a tunnelled download running across the handover arrives

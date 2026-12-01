@@ -256,8 +256,8 @@ listeners (connections wait in the kernel backlog), pauses tunnels after flushin
 gives inspected connections up to 2 s to finish the request in progress and closes the rest. The
 new build proves it can take the keys by listing `vault` in the new optional `capabilities` of
 `daemon.handover`; without it, A refuses while grants are live. On abort, listeners and tunnels
-resume. On macOS the vault part goes into its own `shm_open` object, because 009's macOS memory
-file is a disk file (unlinked, but its pages can reach the disk).
+resume. Spec 009 as merged writes its memory file with `memfd_create` (Linux) and an unlinked
+`shm_open` object (macOS), so the vault part rides that file on both platforms (T003).
 
 **Rationale**: 009 re-executes in place, so descriptors survive by inheritance and the state
 travels in memory; listener fds keep the `HTTPS_PROXY` port in every session environment valid;
@@ -369,8 +369,21 @@ Spec 009's agent was told about the macOS memory file and the extension points. 
    rules narrow it; audit makes it visible.
 5. **Echo endpoints** with compressed bodies escape scrubbing (identity is requested).
 6. **Handover cuts long requests to allowed domains** after 2 s; agents typically retry.
-7. **009 contract drift** (P1–P9) — T003 re-check; 009's macOS memory file stays disk-backed
-   unless 009 adopts `shm_open` (010 then uses its own shm object, contracts/handover.md P4).
+7. **009 contract drift** (P1–P9) — T003 re-checked 009 as merged; differences are recorded in
+   contracts/handover.md and "Decisions taken during implementation" below.
 8. **Recovery key exposure or loss** — anyone with the key and a copy of the vault file can open
    it; the UI says to keep it offline and lets the owner replace it (older backups still open with
    the old key). Losing both password and recovery key means re-issuing keys at their services.
+
+## Decisions taken during implementation
+
+(Owner reachable only through the integrator; recorded as they were taken.)
+
+1. **T003 — 009 as merged vs this plan.** P1, P2, P7, P9 unchanged. P3: prepare = `Phase::Paused`,
+   the vault drains right after it and before `freeze_all`; resume on the same failure path and
+   after a failed exec. P4: 009's macOS memory file is an unlinked `shm_open` object (009
+   decision 7), so the vault rides 009's file everywhere; the separate macOS shm object of T033 is
+   dropped. P5: the hook is `Header::fds()`. P6: 009's checker inherits only the memory file, so it
+   cannot check descriptors; the vault check validates the field and fd numbers, and B `fstat`s
+   every vault fd at restore. P8: relayed `vault.grants`/`vault.revoke` are answered by querying
+   each relay that announced `vault` and merging (ids mapped through the relay's id table).
