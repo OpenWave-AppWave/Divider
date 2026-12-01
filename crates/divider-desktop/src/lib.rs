@@ -2,13 +2,15 @@
 //!
 //! Platform-independent modules (terminal engine, colours and glass model, roster, demo
 //! workspace, settings, replay, workloads, benchmark statistics and report, command line, key
-//! vault flows) build without the `gui` feature so the Linux build host can test them; the GPUI
-//! application is behind `gui`.
+//! vault flows, host preferences and host flows) build without the `gui` feature so the Linux
+//! build host can test them; the GPUI application is behind `gui`.
 
 pub mod bench;
 pub mod cli;
 pub mod demo;
 pub mod glass;
+pub mod hostprefs;
+pub mod hosts_flow;
 pub mod keys;
 pub mod palette;
 pub mod remote;

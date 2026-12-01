@@ -6,13 +6,35 @@
 
 use std::f32::consts::{FRAC_PI_2, TAU};
 
+use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::{
-    BorderStyle, Bounds, Hsla, IntoElement, ParentElement as _, PathBuilder, Pixels, Point,
-    Styled as _, Window, canvas, div, point, px, quad, transparent_black,
+    AnyElement, BorderStyle, Bounds, Hsla, IntoElement, ParentElement as _, PathBuilder, Pixels,
+    Point, Styled as _, Window, canvas, div, point, px, quad, transparent_black,
 };
 
-use crate::roster::Mark;
+use crate::roster::{HostMark, Mark};
 use crate::ui::theme::Look;
+
+/// A host's mark (spec 011 research R17): the tracking arc while connecting, the faint dashed
+/// ring offline, a hollow ring with the key icon when sign-in is needed, × on an error.
+pub fn host_mark(mark: HostMark, look: &Look, sweep: f32) -> AnyElement {
+    match mark {
+        HostMark::Arc => status_mark(Mark::Arc, look, sweep).into_any_element(),
+        HostMark::DashedRing => status_mark(Mark::DashedRing, look, 0.).into_any_element(),
+        HostMark::Cross => status_mark(Mark::Cross, look, 0.).into_any_element(),
+        HostMark::SignIn => gpui_kit::base::h_flex()
+            .flex_none()
+            .gap(px(3.))
+            .items_center()
+            .child(status_mark(Mark::Ring, look, 0.))
+            .child(
+                Icon::new(gpui_kit::assets::IconName::Key)
+                    .xsmall()
+                    .text_color(look.text),
+            )
+            .into_any_element(),
+    }
+}
 
 /// Edge length of a mark's box, px.
 pub const MARK_SIZE: f32 = 13.0;

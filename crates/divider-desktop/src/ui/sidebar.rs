@@ -4,7 +4,7 @@
 //! Its own view, so the tracking-arc animation re-renders only the sidebar (≤ 24 frames/s, only
 //! while working rows are shown and motion is allowed).
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use gpui_kit::base::{h_flex, v_flex};
 use gpui_kit::component::tooltip::Tooltip;
@@ -23,13 +23,7 @@ const FRAME: Duration = Duration::from_millis(42);
 const IDLE_TICK: Duration = Duration::from_secs(1);
 const AGE_REFRESH_MS: u64 = 30_000;
 
-/// Epoch milliseconds now.
-#[must_use]
-pub fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-}
+pub use crate::roster::now_ms;
 
 /// The roster as a shared model: the sidebar, tabs, palette and status line read it.
 pub struct RosterState {

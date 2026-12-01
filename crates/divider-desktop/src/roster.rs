@@ -1,18 +1,29 @@
 //! The roster: every session on every watched host (plus local panes), grouped by who needs
-//! the owner (data-model "Session row", research R7–R9).
+//! the owner (data-model "Session row", research R7–R9), and each watched host's state (spec 011
+//! data-model `HostState`, research R16–R17).
 //!
 //! One model feeds the sidebar, the title-bar tabs, the command palette, the status line and the
 //! window-title badge. Platform-independent and tested on the build host.
 
 use std::collections::BTreeMap;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use divider_client::{
-    AgentState, BlockedKind, HostAddress, KeyBadge, SessionInfo, SessionState, SessionStatus,
-    StatusEvent,
+    AgentState, BlockedKind, ConnectionState, Error, HostAddress, KeyBadge, Problem, ProblemClass,
+    RemoteRef, SessionInfo, SessionState, SessionStatus, SignInKind, StatusEvent,
 };
 
+use crate::hostprefs::CachedSession;
 use crate::palette::lerp_oklab;
 use crate::terminal::frame::Rgb;
+
+/// Epoch milliseconds now.
+#[must_use]
+pub fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
 
 /// Identity of a row: a daemon session, or a pane that is not one (replay, demo).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -68,8 +79,10 @@ pub struct Row {
     pub key: RowKey,
     /// Host address (`local`, `wsl:Ubuntu`, `vps`).
     pub host: String,
-    /// What a person calls the host ("This computer", "Ubuntu (WSL)", "vps").
+    /// What a person calls the host ("This computer", "Ubuntu (WSL)", "vps", "gpu via vps").
     pub host_label: String,
+    /// The session's name (empty for panes).
+    pub name: String,
     pub agent: String,
     pub project: String,
     pub cwd: String,
@@ -88,6 +101,17 @@ pub struct Row {
     pub note: Option<&'static str>,
     /// Keys the session holds (`SessionInfo.keys`: names and modes, never values).
     pub keys: Vec<KeyBadge>,
+    /// Clients attached to the session (other windows, the TUI, this window's panes).
+    pub attached: u32,
+    /// From the `hosts.json` cache of a host that is not connected (data-model `Row.cached`).
+    pub cached: bool,
+    /// A cross-host helper: where it really runs (data-model `Row.remote`).
+    pub remote: Option<RemoteRef>,
+    /// "<host label>/<id> <name>" of the session that started this one on another host.
+    pub origin: Option<String>,
+    /// The host's state while it is not connected ("offline", "reconnecting", …): the row is
+    /// drawn stale (dashed ring, recency floor, group Idle), never with its last mark.
+    link_note: Option<&'static str>,
 }
 
 /// The last path component of `cwd`, `~` for a home directory.
@@ -125,16 +149,24 @@ fn agent_of(session: &SessionInfo) -> String {
 }
 
 impl Row {
-    /// A row for a daemon session on `host`.
+    /// A row for a daemon session on `host`; a cross-host helper's host reads "B via A".
     #[must_use]
     pub fn from_session(host: &str, host_label: &str, session: &SessionInfo) -> Self {
+        let label = match &session.remote {
+            Some(remote) => format!(
+                "{} via {host_label}",
+                crate::remote::host_label(&remote.host)
+            ),
+            None => host_label.to_owned(),
+        };
         let mut row = Self {
             key: RowKey::Session {
                 host: host.to_owned(),
                 id: session.id,
             },
             host: host.to_owned(),
-            host_label: host_label.to_owned(),
+            host_label: label,
+            name: session.name.clone(),
             agent: agent_of(session),
             project: project_of(&session.cwd),
             cwd: session.cwd.clone(),
@@ -148,9 +180,43 @@ impl Row {
             status_ms: 0,
             note: None,
             keys: session.keys.clone(),
+            attached: session.attached,
+            cached: false,
+            remote: session.remote.clone(),
+            origin: session.origin.clone().filter(|o| !o.is_empty()),
+            link_note: None,
         };
         row.apply_status(&session.status);
         row
+    }
+
+    /// A row for a session remembered in `hosts.json` (no status, no message).
+    #[must_use]
+    pub fn from_cached(host: &str, host_label: &str, session: &CachedSession) -> Self {
+        let agent = session
+            .agent
+            .clone()
+            .filter(|a| !a.is_empty())
+            .or_else(|| {
+                (!session.name.is_empty() && session.name.parse::<u64>().is_err())
+                    .then(|| session.name.clone())
+            })
+            .unwrap_or_else(|| "shell".into());
+        Self {
+            name: session.name.clone(),
+            agent,
+            project: session.project.clone(),
+            cwd: session.cwd.clone(),
+            changed_ms: session.last_activity_ms,
+            cached: true,
+            key: RowKey::Session {
+                host: host.to_owned(),
+                id: session.id,
+            },
+            host: host.to_owned(),
+            host_label: host_label.to_owned(),
+            ..Self::for_pane(0, "", "", 0)
+        }
     }
 
     /// A row for a pane that is not a daemon session.
@@ -160,6 +226,7 @@ impl Row {
             key: RowKey::Pane(id),
             host: "local".into(),
             host_label: HostAddress::Local.label(),
+            name: String::new(),
             agent: label.to_owned(),
             project: String::new(),
             cwd: String::new(),
@@ -171,8 +238,13 @@ impl Row {
             exited: None,
             changed_ms: opened_ms,
             status_ms: 0,
-            note: Some(note),
+            note: Some(note).filter(|n| !n.is_empty()),
             keys: Vec::new(),
+            attached: 0,
+            cached: false,
+            remote: None,
+            origin: None,
+            link_note: None,
         }
     }
 
@@ -193,9 +265,15 @@ impl Row {
         self.changed_ms = self.changed_ms.max(status.changed_ms);
     }
 
+    /// Drawn stale: a cached row, or a row of a host that is not connected.
+    #[must_use]
+    pub fn stale(&self) -> bool {
+        self.cached || self.link_note.is_some()
+    }
+
     #[must_use]
     pub fn group(&self) -> Group {
-        if self.exited.is_some() {
+        if self.exited.is_some() || self.stale() {
             return Group::Idle;
         }
         match self.state {
@@ -208,7 +286,7 @@ impl Row {
 
     #[must_use]
     pub fn mark(&self) -> Mark {
-        if self.exited.is_some() && self.state != AgentState::Error {
+        if self.stale() || (self.exited.is_some() && self.state != AgentState::Error) {
             return Mark::DashedRing;
         }
         match self.state {
@@ -220,9 +298,13 @@ impl Row {
         }
     }
 
-    /// What the row is doing, without the host: the question, the task, "exited".
+    /// What the row is doing, without the host: the question, the task, "exited"; for a stale
+    /// row the host's state ("offline").
     #[must_use]
     pub fn detail(&self) -> Option<String> {
+        if self.stale() {
+            return Some(self.link_note.unwrap_or("not connected").into());
+        }
         if let Some(code) = self.exited
             && self.state != AgentState::Error
         {
@@ -261,13 +343,19 @@ impl Row {
         }
     }
 
-    /// Second line: host label, then the detail.
+    /// "from ORIGIN" for a session started from another host.
+    #[must_use]
+    pub fn from_origin(&self) -> Option<String> {
+        self.origin.as_ref().map(|o| format!("from {o}"))
+    }
+
+    /// Second line: host label, then the detail, then "from ORIGIN".
     #[must_use]
     pub fn second_line(&self) -> String {
-        match self.detail() {
-            Some(detail) => format!("{} · {detail}", self.host_label),
-            None => self.host_label.clone(),
-        }
+        let mut parts = vec![self.host_label.clone()];
+        parts.extend(self.detail());
+        parts.extend(self.from_origin());
+        parts.join(" · ")
     }
 
     /// "agent · project" (palette, tabs), or the agent alone.
@@ -280,16 +368,27 @@ impl Row {
         }
     }
 
+    /// The session's name, else its title (notifications).
+    #[must_use]
+    pub fn display_name(&self) -> String {
+        if self.name.is_empty() || self.name.parse::<u64>().is_ok() {
+            self.title()
+        } else {
+            self.name.clone()
+        }
+    }
+
     /// Right-aligned age: "now", "4m", "2h", "1d".
     #[must_use]
     pub fn age(&self, now_ms: u64) -> String {
         format_age(now_ms.saturating_sub(self.changed_ms))
     }
 
-    /// Recency weight in 0..=1 (1 = fresh); needs-you and done rows never dim.
+    /// Recency weight in 0..=1 (1 = fresh); needs-you and done rows never dim, stale and exited
+    /// rows sit on the floor.
     #[must_use]
     pub fn recency(&self, now_ms: u64) -> f64 {
-        if self.exited.is_some() && self.state != AgentState::Error {
+        if self.stale() || (self.exited.is_some() && self.state != AgentState::Error) {
             return 0.0;
         }
         if matches!(self.group(), Group::NeedsYou | Group::Done) {
@@ -332,13 +431,255 @@ pub fn recency_color(text: Rgb, floor: Rgb, weight: f64) -> Rgb {
     lerp_oklab(floor, text, weight.clamp(0.0, 1.0))
 }
 
-/// Connection state of a watched host.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum HostLink {
+/// The state of a host as the desktop shows it (data-model `HostState`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum HostState {
+    /// Listed, not watched.
+    #[default]
+    Idle,
+    /// First attempt of a watch, or after "Sign in"/"Retry now".
     Connecting,
     Connected,
+    /// The connection dropped after it existed this run; next attempt at `next_at_ms`.
+    Reconnecting {
+        attempt: u32,
+        next_at_ms: u64,
+    },
+    /// Unreachable and never connected this run.
+    Offline {
+        attempt: u32,
+        next_at_ms: u64,
+    },
+    /// Stopped until the owner signs in ("Sign in").
+    SignIn {
+        kind: SignInKind,
+        fix: String,
+    },
+    /// `next_at_ms: None` = fatal, waits for the owner.
+    Error {
+        message: String,
+        fix: String,
+        next_at_ms: Option<u64>,
+    },
+}
+
+/// The host mark (research R17); connected and idle hosts have none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HostMark {
+    /// Connecting / reconnecting: the tracking arc.
+    Arc,
+    /// Offline: the faint dashed ring.
+    DashedRing,
+    /// Sign-in needed: hollow ring and the key icon.
+    SignIn,
+    /// Error: × in the error colour.
+    Cross,
+}
+
+/// The host problems the status line counts, in its order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum HostProblem {
+    Offline,
     Reconnecting,
-    Disconnected(String),
+    SignIn,
+    Error,
+}
+
+impl HostProblem {
+    pub const ALL: [HostProblem; 4] = [
+        HostProblem::Offline,
+        HostProblem::Reconnecting,
+        HostProblem::SignIn,
+        HostProblem::Error,
+    ];
+
+    /// "1 offline", "2 sign-in needed", "2 errors".
+    #[must_use]
+    pub fn count_text(self, n: usize) -> String {
+        let label = match self {
+            HostProblem::Offline => "offline",
+            HostProblem::Reconnecting => "reconnecting",
+            HostProblem::SignIn => "sign-in needed",
+            HostProblem::Error if n == 1 => "error",
+            HostProblem::Error => "errors",
+        };
+        format!("{n} {label}")
+    }
+}
+
+/// "40 s" under a minute, else "1:20" (contracts/hosts.md "States shown").
+#[must_use]
+pub fn next_try(remaining_ms: u64) -> String {
+    let s = remaining_ms.div_ceil(1000);
+    if s < 60 {
+        format!("{s} s")
+    } else {
+        format!("{}:{:02}", s / 60, s % 60)
+    }
+}
+
+impl HostState {
+    /// The state a client connection is in. `Reconnecting` only exists after a connection, so
+    /// it is never `Offline`; a stopped supervisor is a fatal error waiting for the owner.
+    #[must_use]
+    pub fn from_connection(state: &ConnectionState, host: &HostAddress, now_ms: u64) -> Self {
+        match state {
+            ConnectionState::Connecting => Self::Connecting,
+            ConnectionState::Connected => Self::Connected,
+            ConnectionState::Reconnecting {
+                attempt, next_in, ..
+            } => Self::Reconnecting {
+                attempt: *attempt,
+                next_at_ms: now_ms.saturating_add(duration_ms(*next_in)),
+            },
+            ConnectionState::SignIn { kind, problem } => Self::SignIn {
+                kind: *kind,
+                fix: problem.fix.clone(),
+            },
+            ConnectionState::Disconnected { error } => {
+                let problem = divider_client::problem(host, &Error::Ssh(error.clone()));
+                Self::Error {
+                    message: problem.message,
+                    fix: problem.fix,
+                    next_at_ms: None,
+                }
+            }
+        }
+    }
+
+    /// The state after a failed attempt classified as `problem`; `next_at_ms` is the next
+    /// automatic attempt (`None` when the problem is fatal).
+    #[must_use]
+    pub fn from_problem(
+        problem: &Problem,
+        connected_before: bool,
+        attempt: u32,
+        next_at_ms: Option<u64>,
+    ) -> Self {
+        match problem.class {
+            ProblemClass::SignIn => Self::SignIn {
+                kind: problem.kind.unwrap_or(SignInKind::Password),
+                fix: problem.fix.clone(),
+            },
+            ProblemClass::Offline => {
+                let next_at_ms = next_at_ms.unwrap_or_default();
+                if connected_before {
+                    Self::Reconnecting {
+                        attempt,
+                        next_at_ms,
+                    }
+                } else {
+                    Self::Offline {
+                        attempt,
+                        next_at_ms,
+                    }
+                }
+            }
+            ProblemClass::Error => Self::Error {
+                message: problem.message.clone(),
+                fix: problem.fix.clone(),
+                next_at_ms,
+            },
+        }
+    }
+
+    #[must_use]
+    pub fn is_connected(&self) -> bool {
+        *self == Self::Connected
+    }
+
+    /// The desktop label (contracts/hosts.md "States shown"); `None` for idle and connected.
+    #[must_use]
+    pub fn label(&self, now_ms: u64) -> Option<String> {
+        let wait = |at: u64| next_try(at.saturating_sub(now_ms));
+        match self {
+            Self::Idle | Self::Connected => None,
+            Self::Connecting => Some("Connecting…".into()),
+            Self::Reconnecting { next_at_ms, .. } if *next_at_ms > now_ms => {
+                Some(format!("Reconnecting · next try in {}", wait(*next_at_ms)))
+            }
+            Self::Reconnecting { .. } => Some("Reconnecting…".into()),
+            Self::Offline { next_at_ms, .. } if *next_at_ms > now_ms => {
+                Some(format!("Offline · next try in {}", wait(*next_at_ms)))
+            }
+            Self::Offline { .. } => Some("Offline · trying now".into()),
+            Self::SignIn { kind, .. } => Some(format!("Sign in needed ({})", kind.label())),
+            Self::Error { message, .. } => Some(message.clone()),
+        }
+    }
+
+    /// The label is drawn in the text colour (sign-in needed asks for the owner); every other
+    /// label is muted.
+    #[must_use]
+    pub fn label_is_text(&self) -> bool {
+        matches!(self, Self::SignIn { .. })
+    }
+
+    /// The name is drawn at the recency floor (a host that is not connected).
+    #[must_use]
+    pub fn name_dimmed(&self) -> bool {
+        matches!(self, Self::Idle | Self::Offline { .. })
+    }
+
+    #[must_use]
+    pub fn mark(&self) -> Option<HostMark> {
+        match self {
+            Self::Idle | Self::Connected => None,
+            Self::Connecting | Self::Reconnecting { .. } => Some(HostMark::Arc),
+            Self::Offline { .. } => Some(HostMark::DashedRing),
+            Self::SignIn { .. } => Some(HostMark::SignIn),
+            Self::Error { .. } => Some(HostMark::Cross),
+        }
+    }
+
+    #[must_use]
+    pub fn problem(&self) -> Option<HostProblem> {
+        match self {
+            Self::Offline { .. } => Some(HostProblem::Offline),
+            Self::Reconnecting { .. } => Some(HostProblem::Reconnecting),
+            Self::SignIn { .. } => Some(HostProblem::SignIn),
+            Self::Error { .. } => Some(HostProblem::Error),
+            Self::Idle | Self::Connecting | Self::Connected => None,
+        }
+    }
+
+    /// The command that shows or fixes the problem ("Copy fix").
+    #[must_use]
+    pub fn fix(&self) -> Option<&str> {
+        match self {
+            Self::SignIn { fix, .. } | Self::Error { fix, .. } => Some(fix),
+            _ => None,
+        }
+    }
+
+    /// The next automatic attempt, while one is scheduled.
+    #[must_use]
+    pub fn next_at_ms(&self) -> Option<u64> {
+        match self {
+            Self::Reconnecting { next_at_ms, .. } | Self::Offline { next_at_ms, .. } => {
+                Some(*next_at_ms)
+            }
+            Self::Error { next_at_ms, .. } => *next_at_ms,
+            _ => None,
+        }
+    }
+
+    /// Line 2 of a stale row of this host; `None` while connected.
+    fn row_note(&self) -> Option<&'static str> {
+        match self {
+            Self::Connected => None,
+            Self::Idle => Some("not connected"),
+            Self::Connecting => Some("connecting"),
+            Self::Reconnecting { .. } => Some("reconnecting"),
+            Self::Offline { .. } => Some("offline"),
+            Self::SignIn { .. } => Some("sign in needed"),
+            Self::Error { .. } => Some("error"),
+        }
+    }
+}
+
+fn duration_ms(d: std::time::Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
 }
 
 /// Counts for the status line and the badge.
@@ -352,11 +693,22 @@ pub struct Counts {
     pub hosts: usize,
 }
 
-/// All rows, by key, plus the watched hosts' connection states.
+/// What the roster knows of a watched host.
+#[derive(Clone, Debug, PartialEq)]
+struct Watched {
+    label: String,
+    state: HostState,
+    /// The host daemon's lineage (spec 009) once connected; empty before or from protocol 1.
+    lineage: String,
+    /// A session list arrived since the watch started.
+    listed: bool,
+}
+
+/// All rows, by key, plus the watched hosts' states.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Roster {
     rows: BTreeMap<RowKey, Row>,
-    hosts: BTreeMap<String, (String, HostLink)>,
+    hosts: BTreeMap<String, Watched>,
 }
 
 impl Roster {
@@ -368,7 +720,12 @@ impl Roster {
             roster
                 .hosts
                 .entry(row.host.clone())
-                .or_insert_with(|| (row.host_label.clone(), HostLink::Connected));
+                .or_insert_with(|| Watched {
+                    label: row.host_label.clone(),
+                    state: HostState::Connected,
+                    lineage: String::new(),
+                    listed: true,
+                });
             roster.rows.insert(row.key.clone(), row);
         }
         roster
@@ -388,7 +745,12 @@ impl Roster {
     pub fn watch(&mut self, host: &str, label: &str) {
         self.hosts
             .entry(host.to_owned())
-            .or_insert_with(|| (label.to_owned(), HostLink::Connecting));
+            .or_insert_with(|| Watched {
+                label: label.to_owned(),
+                state: HostState::Connecting,
+                lineage: String::new(),
+                listed: false,
+            });
     }
 
     #[must_use]
@@ -396,22 +758,82 @@ impl Roster {
         self.hosts.contains_key(host)
     }
 
-    pub fn set_link(&mut self, host: &str, link: HostLink) {
-        if let Some(entry) = self.hosts.get_mut(host) {
-            entry.1 = link;
+    /// `host`'s state; `Idle` when it is not watched.
+    #[must_use]
+    pub fn host_state(&self, host: &str) -> HostState {
+        self.hosts
+            .get(host)
+            .map_or(HostState::Idle, |w| w.state.clone())
+    }
+
+    /// Watched hosts: (address, label, state).
+    #[must_use]
+    pub fn hosts(&self) -> Vec<(String, String, HostState)> {
+        self.hosts
+            .iter()
+            .map(|(host, w)| (host.clone(), w.label.clone(), w.state.clone()))
+            .collect()
+    }
+
+    /// A session list of `host` arrived since it was watched.
+    #[must_use]
+    pub fn listed(&self, host: &str) -> bool {
+        self.hosts.get(host).is_some_and(|w| w.listed)
+    }
+
+    /// Sets `host`'s state; its rows go stale or live with it.
+    pub fn set_state(&mut self, host: &str, state: HostState) {
+        let Some(entry) = self.hosts.get_mut(host) else {
+            return;
+        };
+        let note = state.row_note();
+        entry.state = state;
+        for row in self.rows.values_mut().filter(|r| r.host == host) {
+            row.link_note = if row.cached {
+                note.or(Some("connecting"))
+            } else {
+                note
+            };
         }
     }
 
-    /// Replaces `host`'s session rows with `sessions`, keeping fresher status already held.
+    pub fn set_lineage(&mut self, host: &str, lineage: &str) {
+        if let Some(entry) = self.hosts.get_mut(host) {
+            lineage.clone_into(&mut entry.lineage);
+        }
+    }
+
+    /// Shows `sessions` from `hosts.json` for a watched `host` that has no rows yet.
+    pub fn apply_cached(&mut self, host: &str, sessions: &[CachedSession]) {
+        let Some(entry) = self.hosts.get(host) else {
+            return;
+        };
+        if self.rows.values().any(|r| r.host == host) {
+            return;
+        }
+        let note = entry.state.row_note().or(Some("connecting"));
+        for session in sessions {
+            let mut row = Row::from_cached(host, &entry.label, session);
+            row.link_note = note;
+            self.rows.insert(row.key.clone(), row);
+        }
+    }
+
+    /// Replaces `host`'s rows (cached ones included) with `sessions`, keeping fresher status
+    /// already held.
     pub fn apply_sessions(&mut self, host: &str, sessions: &[SessionInfo]) {
-        let label = self
-            .hosts
-            .get(host)
-            .map_or_else(|| crate::remote::host_label(host), |(l, _)| l.clone());
+        let (label, note) = match self.hosts.get_mut(host) {
+            Some(entry) => {
+                entry.listed = true;
+                (entry.label.clone(), entry.state.row_note())
+            }
+            None => (crate::remote::host_label(host), None),
+        };
         let mut fresh: BTreeMap<RowKey, Row> = sessions
             .iter()
             .map(|s| {
-                let row = Row::from_session(host, &label, s);
+                let mut row = Row::from_session(host, &label, s);
+                row.link_note = note;
                 (row.key.clone(), row)
             })
             .collect();
@@ -478,8 +900,29 @@ impl Roster {
         }
     }
 
+    /// A cross-host helper row is hidden when a watched host has the far daemon's lineage and
+    /// lists the same id itself (research R16).
+    fn shown_directly(&self, row: &Row) -> bool {
+        let Some(remote) = &row.remote else {
+            return false;
+        };
+        !remote.lineage.is_empty()
+            && self.hosts.iter().any(|(host, w)| {
+                w.lineage == remote.lineage
+                    && self.rows.contains_key(&RowKey::Session {
+                        host: host.clone(),
+                        id: remote.id,
+                    })
+            })
+    }
+
+    /// Every row the owner sees (cross-host duplicates left out).
+    fn visible(&self) -> impl Iterator<Item = &Row> {
+        self.rows.values().filter(|r| !self.shown_directly(r))
+    }
+
     fn sorted(&self) -> Vec<&Row> {
-        let mut rows: Vec<&Row> = self.rows.values().collect();
+        let mut rows: Vec<&Row> = self.visible().collect();
         rows.sort_by(|a, b| {
             (a.group(), a.exited.is_some())
                 .cmp(&(b.group(), b.exited.is_some()))
@@ -508,14 +951,23 @@ impl Roster {
         self.sorted()
     }
 
+    /// `host`'s rows in palette order (the attach picker).
+    #[must_use]
+    pub fn rows_on(&self, host: &str) -> Vec<&Row> {
+        self.sorted()
+            .into_iter()
+            .filter(|r| r.host == host && matches!(r.key, RowKey::Session { .. }))
+            .collect()
+    }
+
     #[must_use]
     pub fn counts(&self) -> Counts {
         let mut counts = Counts {
-            sessions: self.rows.len(),
             hosts: self.hosts.len(),
             ..Counts::default()
         };
-        for row in self.rows.values() {
+        for row in self.visible() {
+            counts.sessions += 1;
             match row.group() {
                 Group::NeedsYou => counts.needs_you += 1,
                 Group::Working => counts.working += 1,
@@ -524,6 +976,23 @@ impl Roster {
             }
         }
         counts
+    }
+
+    /// Watched hosts per problem, non-zero only, in status-line order.
+    #[must_use]
+    pub fn host_problems(&self) -> Vec<(HostProblem, usize)> {
+        HostProblem::ALL
+            .into_iter()
+            .map(|p| {
+                let n = self
+                    .hosts
+                    .values()
+                    .filter(|w| w.state.problem() == Some(p))
+                    .count();
+                (p, n)
+            })
+            .filter(|(_, n)| *n > 0)
+            .collect()
     }
 
     /// Window title (the taskbar badge, research R12).
@@ -535,43 +1004,39 @@ impl Roster {
         }
     }
 
-    /// Left side of the status line: "4 hosts · 30 sessions · vps connected".
+    /// The host part of the status line: "5 hosts · 1 offline · 1 sign-in needed".
     #[must_use]
-    pub fn status_summary(&self) -> String {
-        let counts = self.counts();
-        let plural =
-            |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
-        let mut parts = vec![
-            plural(counts.hosts, "host", "hosts"),
-            plural(counts.sessions, "session", "sessions"),
-        ];
-        let trouble = self.hosts.values().find_map(|(label, link)| match link {
-            HostLink::Connecting => Some(format!("{label} connecting")),
-            HostLink::Reconnecting => Some(format!("{label} reconnecting")),
-            HostLink::Disconnected(_) => Some(format!("{label} disconnected")),
-            HostLink::Connected => None,
-        });
-        if let Some(trouble) = trouble {
-            parts.push(trouble);
-        } else {
-            let remote: Vec<&String> = self
-                .hosts
-                .iter()
-                .filter(|(host, _)| host.as_str() != "local")
-                .map(|(_, (label, _))| label)
-                .collect();
-            match remote.as_slice() {
-                [] => {}
-                [one] => parts.push(format!("{one} connected")),
-                _ => parts.push("all hosts connected".into()),
-            }
-        }
+    pub fn host_summary(&self) -> String {
+        let mut parts = vec![plural(self.hosts.len(), "host", "hosts")];
+        parts.extend(
+            self.host_problems()
+                .into_iter()
+                .map(|(p, n)| p.count_text(n)),
+        );
         parts.join(" · ")
     }
+
+    /// The session part of the status line: "30 sessions".
+    #[must_use]
+    pub fn session_summary(&self) -> String {
+        plural(self.counts().sessions, "session", "sessions")
+    }
+
+    /// Left side of the status line: hosts, their problems, sessions.
+    #[must_use]
+    pub fn status_summary(&self) -> String {
+        format!("{} · {}", self.host_summary(), self.session_summary())
+    }
+}
+
+fn plural(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
 }
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use divider_client::SessionStatus;
 
     use super::*;
@@ -613,10 +1078,22 @@ mod tests {
         }
     }
 
+    fn cached(id: u64, name: &str, at: u64) -> CachedSession {
+        CachedSession {
+            id,
+            name: name.into(),
+            agent: Some("claude".into()),
+            project: "api".into(),
+            cwd: "/srv/api".into(),
+            last_activity_ms: at,
+        }
+    }
+
     #[test]
     fn groups_follow_state_and_order_by_recency() {
         let mut roster = Roster::default();
         roster.watch("vps", "vps");
+        roster.set_state("vps", HostState::Connected);
         roster.apply_sessions(
             "vps",
             &[
@@ -797,12 +1274,9 @@ mod tests {
         let mut roster = Roster::default();
         roster.watch("local", "This computer");
         roster.watch("vps", "vps");
-        assert_eq!(
-            roster.status_summary(),
-            "2 hosts · 0 sessions · This computer connecting"
-        );
-        roster.set_link("local", HostLink::Connected);
-        roster.set_link("vps", HostLink::Connected);
+        assert_eq!(roster.status_summary(), "2 hosts · 0 sessions");
+        roster.set_state("local", HostState::Connected);
+        roster.set_state("vps", HostState::Connected);
         roster.apply_sessions(
             "vps",
             &[
@@ -812,12 +1286,7 @@ mod tests {
             ],
         );
         assert_eq!(roster.window_title(), "(2) Divider — 2 need you");
-        assert_eq!(
-            roster.status_summary(),
-            "2 hosts · 3 sessions · vps connected"
-        );
-        roster.set_link("vps", HostLink::Reconnecting);
-        assert!(roster.status_summary().ends_with("vps reconnecting"));
+        assert_eq!(roster.status_summary(), "2 hosts · 3 sessions");
         let done = RowKey::Session {
             host: "vps".into(),
             id: 3,
@@ -829,5 +1298,302 @@ mod tests {
         roster.set_panes([]);
         assert_eq!(roster.counts().sessions, 3);
         assert_eq!(Roster::default().window_title(), "Divider");
+    }
+
+    #[test]
+    fn host_problems_are_counted_for_the_status_line() {
+        let mut roster = Roster::default();
+        for host in ["local", "a", "b", "c", "d", "e"] {
+            roster.watch(host, host);
+        }
+        roster.set_state("local", HostState::Connected);
+        roster.set_state(
+            "a",
+            HostState::Offline {
+                attempt: 1,
+                next_at_ms: 9,
+            },
+        );
+        roster.set_state(
+            "b",
+            HostState::SignIn {
+                kind: SignInKind::Password,
+                fix: "ssh b".into(),
+            },
+        );
+        roster.set_state(
+            "c",
+            HostState::Reconnecting {
+                attempt: 3,
+                next_at_ms: 9,
+            },
+        );
+        roster.set_state(
+            "d",
+            HostState::Error {
+                message: "boom".into(),
+                fix: "divider connect d".into(),
+                next_at_ms: None,
+            },
+        );
+        roster.set_state(
+            "e",
+            HostState::Error {
+                message: "boom".into(),
+                fix: "divider connect e".into(),
+                next_at_ms: Some(5),
+            },
+        );
+        assert_eq!(
+            roster.host_summary(),
+            "6 hosts · 1 offline · 1 reconnecting · 1 sign-in needed · 2 errors"
+        );
+        assert_eq!(roster.host_state("zzz"), HostState::Idle);
+    }
+
+    #[test]
+    fn host_state_labels_marks_and_problems_follow_the_contract() {
+        let now = 1_000_000;
+        let reconnecting = HostState::Reconnecting {
+            attempt: 3,
+            next_at_ms: now + 40_000,
+        };
+        assert_eq!(
+            reconnecting.label(now).unwrap(),
+            "Reconnecting · next try in 40 s"
+        );
+        let offline = HostState::Offline {
+            attempt: 7,
+            next_at_ms: now + 80_000,
+        };
+        assert_eq!(offline.label(now).unwrap(), "Offline · next try in 1:20");
+        assert_eq!(offline.label(now + 80_000).unwrap(), "Offline · trying now");
+        let sign_in = HostState::SignIn {
+            kind: SignInKind::Password,
+            fix: "ssh vps".into(),
+        };
+        assert_eq!(sign_in.label(now).unwrap(), "Sign in needed (password)");
+        assert!(sign_in.label_is_text());
+        assert_eq!(sign_in.fix(), Some("ssh vps"));
+        assert_eq!(HostState::Connecting.label(now).unwrap(), "Connecting…");
+        assert_eq!(HostState::Connected.label(now), None);
+        assert_eq!(HostState::Idle.label(now), None);
+        assert!(HostState::Idle.name_dimmed());
+        assert!(!HostState::Connected.name_dimmed());
+        assert_eq!(HostState::Connected.mark(), None);
+        assert_eq!(HostState::Connecting.mark(), Some(HostMark::Arc));
+        assert_eq!(reconnecting.mark(), Some(HostMark::Arc));
+        assert_eq!(offline.mark(), Some(HostMark::DashedRing));
+        assert_eq!(sign_in.mark(), Some(HostMark::SignIn));
+        let error = HostState::Error {
+            message: "unsupported host platform".into(),
+            fix: "ssh vps uname -sm".into(),
+            next_at_ms: None,
+        };
+        assert_eq!(error.mark(), Some(HostMark::Cross));
+        assert_eq!(error.label(now).unwrap(), "unsupported host platform");
+        assert_eq!(error.next_at_ms(), None);
+        assert_eq!(next_try(500), "1 s");
+        assert_eq!(next_try(120_000), "2:00");
+    }
+
+    #[test]
+    fn connection_states_and_problems_map_to_host_states() {
+        let vps = HostAddress::Ssh("vps".into());
+        let now = 10_000;
+        assert_eq!(
+            HostState::from_connection(&ConnectionState::Connected, &vps, now),
+            HostState::Connected
+        );
+        let reconnecting = ConnectionState::Reconnecting {
+            attempt: 2,
+            error: "eof".into(),
+            next_in: Duration::from_secs(1),
+        };
+        assert_eq!(
+            HostState::from_connection(&reconnecting, &vps, now),
+            HostState::Reconnecting {
+                attempt: 2,
+                next_at_ms: 11_000
+            }
+        );
+        let problem = divider_client::problem(&vps, &Error::SignIn(SignInKind::Code));
+        assert_eq!(
+            HostState::from_connection(
+                &ConnectionState::SignIn {
+                    kind: SignInKind::Code,
+                    problem: problem.clone()
+                },
+                &vps,
+                now
+            ),
+            HostState::SignIn {
+                kind: SignInKind::Code,
+                fix: "ssh vps".into()
+            }
+        );
+        let gone = HostState::from_connection(
+            &ConnectionState::Disconnected {
+                error: "ssh: REMOTE HOST IDENTIFICATION HAS CHANGED".into(),
+            },
+            &vps,
+            now,
+        );
+        assert!(
+            matches!(&gone, HostState::Error { fix, next_at_ms: None, .. } if fix.starts_with("ssh-keygen -R"))
+        );
+        // The same offline failure reads "offline" before any connection this run and
+        // "reconnecting" after one.
+        let timeout = divider_client::problem(
+            &vps,
+            &Error::Ssh("ssh: connect to host vps port 22: Connection timed out".into()),
+        );
+        assert_eq!(
+            HostState::from_problem(&timeout, false, 1, Some(5)),
+            HostState::Offline {
+                attempt: 1,
+                next_at_ms: 5
+            }
+        );
+        assert_eq!(
+            HostState::from_problem(&timeout, true, 1, Some(5)),
+            HostState::Reconnecting {
+                attempt: 1,
+                next_at_ms: 5
+            }
+        );
+        assert_eq!(
+            HostState::from_problem(&problem, false, 1, None),
+            HostState::SignIn {
+                kind: SignInKind::Code,
+                fix: "ssh vps".into()
+            }
+        );
+    }
+
+    #[test]
+    fn cached_rows_show_while_the_host_is_not_connected_and_live_rows_replace_them() {
+        let mut roster = Roster::default();
+        roster.watch("vps", "vps");
+        roster.apply_cached("vps", &[cached(4, "deploy", 50), cached(5, "", 90)]);
+        roster.set_state(
+            "vps",
+            HostState::Offline {
+                attempt: 1,
+                next_at_ms: 0,
+            },
+        );
+        let key = RowKey::Session {
+            host: "vps".into(),
+            id: 4,
+        };
+        let row = roster.get(&key).unwrap();
+        assert!(row.cached && row.stale());
+        assert_eq!(row.mark(), Mark::DashedRing);
+        assert_eq!(row.group(), Group::Idle);
+        assert_eq!(row.recency(60), 0.0);
+        assert_eq!(row.second_line(), "vps · offline");
+        assert_eq!(row.display_name(), "deploy");
+        assert_eq!(roster.groups()[0].1.len(), 2);
+        // A host with rows keeps them; cached rows never overwrite live ones.
+        roster.apply_cached("vps", &[cached(9, "x", 1)]);
+        assert_eq!(roster.counts().sessions, 2);
+        roster.set_state("vps", HostState::Connected);
+        assert_eq!(roster.get(&key).unwrap().second_line(), "vps · connecting");
+        assert!(!roster.listed("vps"));
+        roster.apply_sessions("vps", &[session(4, "/srv/api", AgentState::Blocked, 100)]);
+        assert!(roster.listed("vps"));
+        let live = roster.get(&key).unwrap();
+        assert!(!live.stale());
+        assert_eq!(live.group(), Group::NeedsYou);
+        assert_eq!(roster.counts().sessions, 1);
+    }
+
+    #[test]
+    fn rows_of_a_disconnected_host_go_stale_and_never_keep_their_last_mark() {
+        let mut roster = Roster::default();
+        roster.watch("vps", "vps");
+        roster.set_state("vps", HostState::Connected);
+        roster.apply_sessions("vps", &[session(1, "/srv/api", AgentState::Blocked, 10)]);
+        assert_eq!(roster.window_title(), "(1) Divider — 1 need you");
+        roster.set_state(
+            "vps",
+            HostState::Reconnecting {
+                attempt: 1,
+                next_at_ms: 0,
+            },
+        );
+        let key = RowKey::Session {
+            host: "vps".into(),
+            id: 1,
+        };
+        let row = roster.get(&key).unwrap();
+        assert_eq!(row.mark(), Mark::DashedRing);
+        assert_eq!(row.group(), Group::Idle);
+        assert_eq!(row.second_line(), "vps · reconnecting");
+        assert_eq!(roster.window_title(), "Divider");
+        roster.set_state(
+            "vps",
+            HostState::SignIn {
+                kind: SignInKind::Key,
+                fix: "ssh-copy-id vps".into(),
+            },
+        );
+        assert_eq!(
+            roster.get(&key).unwrap().second_line(),
+            "vps · sign in needed"
+        );
+        roster.set_state("vps", HostState::Connected);
+        assert_eq!(roster.get(&key).unwrap().mark(), Mark::Diamond);
+    }
+
+    #[test]
+    fn cross_host_helpers_read_b_via_a_and_hide_behind_a_direct_row() {
+        let mut helper = session(17, "/srv/train", AgentState::Working, 5);
+        helper.remote = Some(RemoteRef {
+            host: "gpu".into(),
+            id: 3,
+            lineage: "L-gpu".into(),
+            reachable: true,
+        });
+        helper.origin = None;
+        let mut roster = Roster::default();
+        roster.watch("vps", "vps");
+        roster.set_state("vps", HostState::Connected);
+        roster.apply_sessions("vps", std::slice::from_ref(&helper));
+        let via = RowKey::Session {
+            host: "vps".into(),
+            id: 17,
+        };
+        assert_eq!(roster.get(&via).unwrap().host_label, "gpu via vps");
+        assert_eq!(roster.counts().sessions, 1);
+        // The desktop watches gpu too, but it has another lineage: both rows stay.
+        roster.watch("gpu", "gpu");
+        roster.set_state("gpu", HostState::Connected);
+        roster.set_lineage("gpu", "L-other");
+        roster.apply_sessions("gpu", &[session(3, "/srv/train", AgentState::Working, 5)]);
+        assert_eq!(roster.counts().sessions, 2);
+        // Same lineage and the id is listed directly: one row.
+        roster.set_lineage("gpu", "L-gpu");
+        assert_eq!(roster.counts().sessions, 1);
+        assert!(
+            roster
+                .palette_order()
+                .iter()
+                .all(|r| r.key != via && r.host == "gpu")
+        );
+        // gpu drops the session: the helper row through vps shows again.
+        roster.apply_sessions("gpu", &[]);
+        assert_eq!(roster.counts().sessions, 1);
+        assert_eq!(roster.palette_order()[0].key, via);
+    }
+
+    #[test]
+    fn sessions_started_from_another_host_say_so() {
+        let mut s = session(2, "/srv/api", AgentState::Idle, 0);
+        s.origin = Some("vps/7 claude".into());
+        let row = Row::from_session("gpu", "gpu", &s);
+        assert_eq!(row.second_line(), "gpu · from vps/7 claude");
+        assert_eq!(row.from_origin().unwrap(), "from vps/7 claude");
     }
 }

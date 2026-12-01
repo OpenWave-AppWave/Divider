@@ -73,7 +73,7 @@ parallel with US3/US4 daemon work).
 
 Goal: the desktop lists every host with its effective target. Independent test: spec US1.
 
-- [ ] T011 [US1] Hosts view replacing `open_hosts_dialog`: overlay per contracts/desktop.md (this
+- [X] T011 [US1] Hosts view replacing `open_hosts_dialog`: overlay per contracts/desktop.md (this
   computer/WSL and SSH config sections, two-line rows, target line filled asynchronously from
   `resolve`, filter, keyboard, Match exec footer, address field + Connect; "New terminal" and the
   existing "Reopen" kept until T023); headless test: fixture config → rows and targets, no
@@ -84,34 +84,34 @@ Goal: the desktop lists every host with its effective target. Independent test: 
 
 Goal: quiet startup, badges, sign in, backoff, pinning. Independent test: spec US2.
 
-- [ ] T012 [P] [US2] `hosts.json` load/save (atomic, ≤ 10 s debounce + exit) with
+- [X] T012 [P] [US2] `hosts.json` load/save (atomic, ≤ 10 s debounce + exit) with
   `data-model.md HostPrefs.version`, `HostPrefs.hosts` (≤ 500, oldest unpinned dropped),
   `HostPrefs.pinned`, `HostPrefs.last_used_ms`, `HostPrefs.cache` (pinned or recent only),
   `HostPrefs.cache.sessions` (≤ 200, `data-model.md CachedSession` fields only); recent set
   (14 days, ≤ 10, not pinned); tests: round trip, bad file → empty, limits, recent set —
   `crates/divider-desktop/src/hostprefs.rs`.
-- [ ] T013 [US2] `HostState` replaces `HostLink` (`data-model.md HostState` transitions;
+- [X] T013 [US2] `HostState` replaces `HostLink` (`data-model.md HostState` transitions;
   `HostState.Reconnecting` vs `HostState.Offline` by "connected this run", their `attempt`/
   `next_at_ms`; `HostState.SignIn` `kind`/`fix`; `HostState.Error` `next_at_ms: None` = fatal);
   cached rows (`data-model.md Row.cached`: dashed ring, recency floor, group Idle, never the last
   mark); counts by problem for the status line; tests — `crates/divider-desktop/src/roster.rs`.
-- [ ] T014 [US2] Watcher: connects with the given policy (`Never` background, `Initial` owner
+- [X] T014 [US2] Watcher: connects with the given policy (`Never` background, `Initial` owner
   action), maps `ConnectionState`/first-connect errors through `problem()` into
   `HostEvent::State`, uses the client backoff (no fixed 30 s), handles `retry_now` commands
   ("Sign in" = `Initial`, "Retry now" = `Never`), feeds session lists to the prefs cache —
   `crates/divider-desktop/src/remote.rs`.
-- [ ] T015 [US2] Startup policy (contracts/hosts.md: local, pinned, recent, policy `Never`);
+- [X] T015 [US2] Startup policy (contracts/hosts.md: local, pinned, recent, policy `Never`);
   `last_used_ms` stamped on new/attach/open; owner actions on a host in `SignIn` call
   `retry_now(Initial)`; status line problem counts and click → Hosts view —
   `crates/divider-desktop/src/ui/workspace.rs`.
-- [ ] T016 [US2] Hosts view: Pinned, Recent and "Not in ssh config" sections, pin toggle (writes
+- [X] T016 [US2] Hosts view: Pinned, Recent and "Not in ssh config" sections, pin toggle (writes
   prefs), state marks and labels per research R17 / contracts/hosts.md "States shown", Sign in /
   Retry now / Copy fix (clipboard of `Problem.fix`), "…" overflow —
   `crates/divider-desktop/src/ui/hosts_view.rs`.
-- [ ] T017 [P] [US2] Pane header phrases from `HostState` with a "Sign in" button in `SignIn`;
+- [X] T017 [P] [US2] Pane header phrases from `HostState` with a "Sign in" button in `SignIn`;
   palette host rows with state mark and label — `crates/divider-desktop/src/ui/pane.rs`,
   `crates/divider-desktop/src/ui/palette_view.rs`.
-- [ ] T018 [US2] Headless tests: startup with four pinned fake hosts (key ok, password, 2FA,
+- [X] T018 [US2] Headless tests (as model tests in `hosts_flow.rs`, research decision 13): startup with four pinned fake hosts (key ok, password, 2FA,
   unreachable) → zero prompter calls before an owner action and final badges (SC-002); "Sign in"
   prompts exactly once and connects; offline host shows cached rows dimmed; unpin affects only the
   next start; contrast of new labels via the `glass.rs` test helpers —
@@ -144,7 +144,7 @@ Goal: one-click attach (desktop) and the TUI picker through the daemon. Independ
   reattach by the same id with exact resume (FR-014), redial to a far daemon with the same lineage
   keeps every mapped id (FR-024, the 009 handover case), `host.list` states for a failing dial per
   problem class, grants refused, self-link → local — `crates/divider-core/src/hostlink/tests.rs`.
-- [ ] T023 [US3] Desktop attach picker (gpui-kit `Command`, contracts/desktop.md "Attach picker"):
+- [X] T023 [US3] Desktop attach picker (gpui-kit `Command`, contracts/desktop.md "Attach picker"):
   groups, "open elsewhere"/"open", filter, Enter → `open_row`, "Open all detached" (replaces
   "Reopen", removed from rows), connecting/problem states in place, opened from Hosts view, palette
   Hosts Enter and cached rows (connect `Initial`, preselect, "has ended" notification) —
@@ -155,7 +155,7 @@ Goal: one-click attach (desktop) and the TUI picker through the daemon. Independ
   link-detached phrase and reattach); `insta` snapshots of both steps and every host state —
   `crates/divider-cli/src/tui/app.rs`, `crates/divider-cli/src/tui/view.rs`,
   `crates/divider-cli/src/tui/keys.rs`.
-- [ ] T025 [US3] Desktop headless tests: picker lists and orders sessions, click opens a pane,
+- [X] T025 [US3] Desktop headless tests (model tests, decision 13): picker lists and orders sessions, click opens a pane,
   second click focuses it (SC-004), "Open all detached", non-connected host shows progress then
   the list — `crates/divider-desktop/src/ui/hosts_view.rs` (tests module).
 
@@ -199,7 +199,7 @@ Goal: `run --on` with spec 004 semantics. Independent test: spec US4.
   run --on, list tree, origin on b, report, read/send/wait, parent end, outlive, link `ssh` killed
   60 s (SC-005, SC-006), `--key` refusal — `crates/divider-cli/tests/e2e.rs`,
   `crates/divider-cli/tests/sshd/mod.rs`.
-- [ ] T033 [P] [US4] Desktop: rows with `data-model.md Row.remote` labelled "B via A"; hidden when
+- [X] T033 [P] [US4] Desktop: rows with `data-model.md Row.remote` labelled "B via A"; hidden when
   a watched host has the same lineage and lists the id (research R16); opening such a row attaches
   through A when B is not connected; "from ORIGIN" on rows, pane header and picker rows
   (`data-model.md SessionInfo.origin`); tests — `crates/divider-desktop/src/roster.rs`,

@@ -463,3 +463,9 @@ last mark. The status line adds host problems: "5 hosts · 1 offline · 1 sign-i
     shown and are not restored after a TUI restart; the step-2 list loads once on entry; typed
     keys in an unreachable pane are dropped (Enter or a click reattaches); hosts never use the
     red-light colour.
+13. Desktop (T011–T018, T023, T025, T033): the startup, picker, prefs and state decisions live in
+    platform-independent modules (`hosts_flow.rs`, `hostprefs.rs`, `roster.rs`, `remote.rs`) and
+    are unit-tested there. GPUI cannot be built on the Linux host, so the "headless" tests of
+    T018/T025 are these model tests. "Next try in" uses "N s" under a minute, "M:SS" above. A
+    client's `Disconnected` shows as `Error` with no next attempt. Cross-host helpers are not
+    cached in hosts.json. `reopen` runs only at startup.
