@@ -251,7 +251,7 @@ file. From the PC: `divider files put --host vps ./dir ~/x`, `divider files get 
 - Filesystems without change notifications (network mounts, `/mnt/c` inside WSL): the tree is correct after "Refresh" (button and F5) or re-expanding; no promise of live updates there.
 - The host's limit on watched folders is reached: folders beyond it are marked "not live" and refresh on expand.
 - A file changes while it is being downloaded: the download fails with "changed while downloading" and can be retried; it never yields a mix of versions.
-- Two uploads of the same file to the same place at once (two windows): one wins as a whole; neither leaves a partial file.
+- Two uploads of the same file to the same place at once (two windows): the second is refused while the first runs; neither leaves a partial file.
 - A file in use by another program on a Windows host (sharing violation): replace/rename/delete fail with "in use by another program".
 - Names that Windows forbids (`CON`, `aux.txt`, trailing dot or space, `<>:"|?*`): refused when creating, renaming or uploading to a Windows host; when downloading to the PC they are made valid and the change reported.
 - Case: on a Windows host `a.txt` and `A.txt` are the same file; a case-only rename works; on Linux they are two files and both are listed.

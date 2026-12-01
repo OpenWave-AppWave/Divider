@@ -73,6 +73,7 @@ an agent session (`claude`) whose working directory is inside it.
 | 3 | Open a file in Notepad++ (or Word) that holds it open, then rename or delete it from Divider | "… is in use by another program". |
 | 4 | Upload into a folder deep enough that the path exceeds 260 characters | Works. |
 | 5 | In a **WSL** distro host, open a project under `/home/…` | Live updates work. Open a folder under `/mnt/c/…`: changes made on the Windows side need Refresh (F5) — expected (no notifications there). |
+| 6 | Expand a folder in the explorer of the native Windows host, then rename that folder (and its parent) in Windows Explorer | Both renames work and the tree shows them; if Windows reports the folder "in use", note it (research R6 known gap). |
 
 ## 5. Owner — TUI over SSH and the CLI
 

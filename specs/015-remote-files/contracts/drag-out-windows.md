@@ -23,7 +23,8 @@ local like patches 1–2 (rounds 3–4: no upstream PR).
    - otherwise create `%TEMP%\Divider\drag\<16 hex>\` with a `.pending` marker and start the
      download (client `download` into that folder; folders as archives — cancelled with
      "<name> is larger than 256 MB" when the archive header's `bytes` exceeds the limit). The
-     transfer is not shown in the Transfers list (internal), but failures are notified.
+     transfer is not shown in the Transfers list and not queued behind other transfers (it runs
+     at once), but failures are notified.
    - on success remove `.pending`; on failure write `.failed` containing the reason and remove
      `.pending`.
 2. Resolver: returns `Files([(<dir>\<local name>, is_dir)])` immediately (the path is final; its
@@ -72,7 +73,7 @@ already enabled for the drop target — keep the list minimal).
 
 ## Verification
 
-- Spike first (tasks T030, owner's Windows 11): log which path Explorer takes (async
+- Spike first (tasks T028–T030, owner's Windows 11): log which path Explorer takes (async
   `StartOperation` + `GetData` thread id vs UI thread), drop on the desktop and in an Explorer
   window, a 5 MB file (ready before the drop), a 200 MB file dropped at once (pending at drop),
   drag back into the window, Esc during the drag; GPUI keeps repainting during the modal loop.

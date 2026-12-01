@@ -128,6 +128,8 @@ changed for Windows", "· 3 links skipped") with button "Show in folder" (`cx.re
   content tint per DESIGN.md "Terminals" background rules), built-in find (Ctrl+F) and copy.
   Opening at a line scrolls it to the upper third and selects the match (search) or the line
   (`:N`).
+- Content comes from `read_file(path, 4 MiB)`: over 4 MiB (or binary) the client stops after the
+  header, so large files are never transferred for a preview.
 - Binary / too large (> 4 MiB or > 50,000 lines): centred "Binary file · 2.3 MB" / "Too large to
   preview · 12 MB" (16 px SemiBold heading style of the empty state) and a primary button
   "Download to…".

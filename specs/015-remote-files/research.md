@@ -142,8 +142,11 @@ links. No-replace renames close the window in which an agent creates the same na
 
 **Decision**: `notify` 8 (already in the lock file) with the platform's recommended watcher
 (inotify; FSEvents on macOS; `ReadDirectoryChangesW` on Windows), every watch
-`RecursiveMode::NonRecursive`. Our own coalescing ("debouncer"): events are mapped to the watched
-path they affect (the folder whose direct entry changed, or the watched file itself), collected
+`RecursiveMode::NonRecursive`. A watched *file* is watched through its parent folder (OS watch on
+the folder, events filtered to that name), because editors and agents save by renaming a new file
+over the old one and an inode watch would go silent after the first such save. Our own coalescing
+("debouncer"): events are mapped to the watched path they affect (the folder whose direct entry
+changed, or the watched file itself), collected
 per connection, and flushed every 100 ms as one `fs.changed {paths, rescan}`; a path is reported
 at most twice per second. `fs.changed` says *which watched path changed*, not how: clients re-list
 a folder or re-read/re-stat a file — the listing is the truth, so event kinds and rename pairing
@@ -167,7 +170,7 @@ issue #62545); polling (cost and latency).
 events → Refresh; on Windows a watched folder cannot be renamed by other programs while watched
 (RDCW holds a handle) [INFERENCE: standard RDCW behaviour; `notify` opens with
 `FILE_SHARE_DELETE`, which allows rename of the folder itself but not of its parent on some
-versions] — verified in quickstart §2.
+versions] — verified in quickstart §4.
 
 ## R7 — Path index and quick open
 
@@ -192,11 +195,11 @@ versions] — verified in quickstart §2.
 
 **Rationale**: research-m2 Q2 ("index on the daemon, nucleo, only top N back; the TUI reuses
 it"). `nucleo-matcher` alone is enough: a single-threaded match over 300,000 short strings takes
-tens of milliseconds [INFERENCE from nucleo's published benchmarks; measured in T019], and the
+tens of milliseconds [INFERENCE from nucleo's published benchmarks; measured in T041], and the
 full `nucleo` adds a worker pool and injector we do not need for request/response queries. A
 recursive watch to keep the index exact is avoided (R6); the 10-second re-walk keeps it fresh
 enough for "file created a moment ago" (US2 #3: a re-walk of 100,000 files takes well under a
-second on the VPS [INFERENCE; measured in T019]).
+second on the VPS [INFERENCE; measured in T041]).
 
 **Alternatives**: client-side index (research Q1 lesson: never copy the tree to the client);
 `fuzzy-matcher`/skim (worse path ranking); a streaming find session with notifications (more
@@ -288,6 +291,8 @@ when absent; protocol-1 decoders ignore it): `CONFLICT` → `{"etag": current | 
 → `{"path": existing}`. For `fs.*` stream kinds, the StreamClose REFUSED/ERROR message is that
 same error object as JSON (`{"code":73,"message":"…","data":{…}}`, ≤ 4,096 bytes); clients that
 cannot parse it show it as text. CLI: `NOT_FOUND` → exit 3 (`not_found`), everything else → 1.
+Rust constants: `code::FILES_UNSUPPORTED` and `code::FS_<NAME>` for 71–79 — the prefix avoids
+collisions with generic names that specs 016–020 (developed in parallel) may want.
 
 **Rationale**: machine-readable conflicts are required by FR-004/FR-013; reusing the RPC error
 shape on streams keeps one decoder. 012 keeps plain-text messages for `paste.put` (its contract).
@@ -397,7 +402,7 @@ temp dir first" (GPUI's payload is local paths; `ExternalDragPayload` lives in t
 `SHDoDragDrop` supplies the drop source and the drag image. Posting the drag out of the event
 dispatch avoids re-entrant borrows of the window state during the modal loop.
 
-**Unverified (spike T030 on the owner's PC before the rest of the story)**: that Explorer uses
+**Unverified (spike T028–T030 on the owner's PC, started early)**: that Explorer uses
 `IDataObjectAsyncCapability` with `CF_HDROP` from another process and calls `GetData` on its
 background thread through the free-threaded marshaler; that GPUI keeps rendering during the modal
 loop (the window procedure is still pumped). If async extraction is not used, the fallback in

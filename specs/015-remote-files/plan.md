@@ -161,7 +161,7 @@ new crate.
 ## Risks
 
 1. **Drag-out depends on unverified Explorer behaviour** (async extraction through the
-   free-threaded marshaler, GPUI repainting during the modal loop). Mitigation: spike T030 first;
+   free-threaded marshaler, GPUI repainting during the modal loop). Mitigation: spike T028–T030 first;
    the synchronous fallback is defined and small; "Download to…" covers the need.
 2. **Spec 012 not merged when 015 starts**: `upload.rs` would not exist. Mitigation: T005 creates
    it with 012's documented interface; if 012 lands later, its `paste.put` moves onto it (012 plan

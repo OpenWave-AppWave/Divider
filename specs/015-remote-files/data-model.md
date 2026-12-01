@@ -12,7 +12,9 @@ add fields.
 "fs.write"`, `STREAM_FS_SEARCH = "fs.search"`; limits `LIST_PAGE_MAX = 5_000`, `FIND_LIMIT_MAX =
 200`, `INDEX_MAX_FILES = 300_000`, `SEARCH_MAX_MATCHES = 10_000`, `SEARCH_MAX_PER_FILE = 100`,
 `SEARCH_LINE_MAX = 500`, `HASH_MAX = 16 MiB`, `FREE_RESERVE = 64 MiB`, `WATCH_MAX = 4_096`;
-codes 70–79 in `rpc::code` (research R10).
+codes 70–79 in `rpc::code` as `FILES_UNSUPPORTED`, `FS_NOT_FOUND`, `FS_EXISTS`, `FS_CONFLICT`,
+`FS_PERMISSION_DENIED`, `FS_WRONG_KIND`, `FS_NO_SPACE`, `FS_INVALID_PATH`, `FS_BUSY`,
+`FS_IO_ERROR` (research R10; the prefix keeps generic names free for other specs).
 
 ### RpcError (changed, additive)
 
@@ -91,7 +93,8 @@ the client watches).
 | Field | Type | Rule |
 |---|---|---|
 | `watcher` | `notify::RecommendedWatcher` | Created lazily on the first watch. |
-| `paths` | `HashMap<PathBuf, WatchRef>` | `WatchRef {count: u32, conns: SmallSet<ConnId>}`; OS watch added at count 0→1, removed at 1→0. |
+| `paths` | `HashMap<PathBuf, WatchRef>` | Watched paths: `WatchRef {count: u32, conns: SmallSet<ConnId>}`. |
+| `os` | `HashMap<PathBuf, u32>` | OS watches (folders only: a watched folder itself, or the parent of a watched file), ref-counted; added at 0→1, removed at 1→0. |
 | `pending` | `HashMap<ConnId, (BTreeSet<String>, bool)>` | Changed paths and rescan flag, flushed every 100 ms. |
 | `last_sent` | `HashMap<(ConnId, PathBuf), Instant>` | Rate limit 2/s per path. |
 
@@ -128,6 +131,7 @@ single paths in `Ready` (re-sorting not needed: matching scans all entries).
 | `target` | PathBuf | Resolved through symlinks (research R5). |
 | `temp` | PathBuf | `upload_dir/<upload_id>.part` (resumable) or `<dir>/.<name>.<16 hex>.divider-tmp`. |
 | `resumable` | bool | `upload_id` given and `temp` on the target's device. |
+| (daemon-wide) `active_uploads` | `Mutex<HashSet<String>>` in `FsService` | `upload_id`s of running writes; a second open with the same id → `BUSY`. |
 | `expected_size`, `received` | u64 | Data beyond size → ERROR. |
 | `hasher` | Sha256 | Over every byte, including re-hashed resumed bytes. |
 | `expected_sha` | [u8; 32] | From params. |

@@ -97,8 +97,8 @@ user's home, a filesystem root (`/`, `C:\`, a UNC share root), any ancestor of t
 
 `{root, query, limit = 50}` (limit 1–200) → `FindResult` (data-model.md).
 
-- Index per `root` (research R7): non-ignored regular files (and links to files, not followed for
-  folders), `.git` skipped, at most 300,000 (`capped`). First use starts the walk; until it ends
+- Index per `root` (research R7): non-ignored regular files only (links are neither followed nor
+  listed), `.git` skipped, at most 300,000 (`capped`). First use starts the walk; until it ends
   results come from what was found so far and `complete` is `false`. A query on an index whose last
   walk ended more than 10 s ago starts a background re-walk (results still from the current index).
 - `query`: fzf syntax via nucleo (`foo bar` = both atoms, `'exact`, `^prefix`, `suffix$`,
@@ -108,6 +108,9 @@ user's home, a filesystem root (`/`, `C:\`, a UNC share root), any ancestor of t
 - Errors: `NOT_FOUND`, `WRONG_KIND` (root not a folder).
 
 ## Error codes (added)
+
+Rust constants carry an `FS_` prefix (`code::FS_NOT_FOUND`, …; `code::FILES_UNSUPPORTED`), so
+generic names stay free for other specs; the names below are documentation names.
 
 | Code | Name | `data` |
 |---|---|---|

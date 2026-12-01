@@ -38,8 +38,9 @@ Params `ReadParams {path, offset = 0, if_match?, archive = false}`.
 1. Accept (credit = 009 default window).
 2. Header line `{"kind":"file","size":S,"etag":"…","binary":B,"mtime_ms":M,"mode":N?}`. Files
    ≤ 16 MiB are read whole and hashed before the header (tag with hash; stat before/after must
-   agree, one retry, else ERROR `CONFLICT` "file changed while reading"); larger files get a tag
-   without hash. `binary` = NUL byte in the first 8 KiB.
+   agree, one retry, else ERROR `CONFLICT` "file changed while reading"; at most 4 such
+   whole-file reads run at once per daemon, others wait); larger files get a tag without hash.
+   `binary` = NUL byte in the first 8 KiB (read before the header).
 3. Bytes `[offset, S)`, then END.
 4. Larger files: after the last byte the daemon re-stats; size, mtime or identity changed → ERROR
    `CONFLICT` "file changed while downloading" instead of END.
@@ -83,6 +84,7 @@ false}`; (folder) `{path, archive: true, bytes, keep_both = false}`.
 | `if_match` = tag and current file differs or is gone | `CONFLICT` (`data.etag`, null when gone) |
 | `if_match` = null, no `keep_both`, target exists | `EXISTS` (`data.path`) |
 | free space at the temp location < `size` (or `bytes`) + 64 MiB − bytes of a resumable part | `NO_SPACE` (`data {needed, free}`) |
+| `upload_id` already used by a running `fs.write` on this daemon | `BUSY` ("the same upload is already running") |
 | temp cannot be created | `PERMISSION_DENIED` / `IO_ERROR` |
 
 ### File transfer

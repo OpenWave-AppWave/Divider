@@ -22,8 +22,9 @@ impl Client {
     pub async fn fs_delete(&self, path: &str) -> Result<u64, Error>;
     pub async fn fs_find(&self, root: &str, query: &str, limit: u16) -> Result<FindResult, Error>;
 
-    /// Whole file ≤ 16 MiB with its tag (used by the file card and, later, spec 016).
-    pub async fn read_file(&self, path: &str) -> Result<FileContent, Error>;
+    /// File content with its tag when the header says size ≤ `max` (≤ 16 MiB) and not binary;
+    /// otherwise stops after the header (CANCEL) and returns `ReadFile::Skipped`.
+    pub async fn read_file(&self, path: &str, max: u64) -> Result<ReadFile, Error>;
     /// Conditional save (`if_match`: tag, "*" or None = create only); not resumable; retried
     /// once from the start after a reconnect. Returns the new tag.
     pub async fn write_file(&self, path: &str, bytes: &[u8], if_match: Option<&str>) -> Result<WriteResult, Error>;
@@ -39,7 +40,8 @@ impl Client {
                           progress: impl FnMut(Progress)) -> Result<Downloaded, Error>;
 }
 
-pub struct FileContent { pub bytes: Vec<u8>, pub etag: String, pub binary: bool, pub size: u64 }
+pub enum ReadFile { Content(FileContent), Skipped { size: u64, binary: bool, etag: String } }
+pub struct FileContent { pub bytes: Vec<u8>, pub etag: String, pub size: u64 }
 pub struct SearchStream { /* next().await -> Option<Result<SearchItem, Error>> */ }
 pub enum SearchItem { File(SearchFile), Done(SearchSummary) }
 pub enum Conflict { Fail, Replace, KeepBoth }   // Skip is decided by the caller before calling
