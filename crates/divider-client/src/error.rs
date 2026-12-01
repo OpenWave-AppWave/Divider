@@ -19,6 +19,9 @@ pub enum Error {
     Rpc(#[from] RpcError),
     #[error("protocol: {0}")]
     Protocol(String),
+    /// The daemon refused, cancelled or failed a byte stream (spec 009).
+    #[error("stream closed by the daemon: {message} (code {code})")]
+    Stream { code: u8, message: String },
     #[error("not connected")]
     Disconnected,
     #[error("client closed")]

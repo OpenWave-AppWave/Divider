@@ -27,7 +27,7 @@ pub enum Event {
     Reset,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum State {
     Ground,
     Esc,
@@ -41,7 +41,8 @@ enum State {
     StrEsc,
 }
 
-#[derive(Debug)]
+/// Serializable for a handover (spec 009): held-back bytes move with it.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Scanner {
     state: State,
     /// Body of the current OSC while it can still matter (≤ MAX_SEQUENCE).

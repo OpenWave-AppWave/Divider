@@ -99,6 +99,11 @@ impl Hub {
         self.lock().subs.retain(|(c, _)| *c != conn);
     }
 
+    /// Drops every subscriber (a handover closes all connections).
+    pub fn unsubscribe_all(&self) {
+        self.lock().subs.clear();
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         self.inner.lock().expect("status hub")
     }

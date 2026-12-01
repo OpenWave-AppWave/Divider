@@ -2,19 +2,25 @@
 //! and the `proxy` that bridges an SSH session's stdio to it. Unix and
 //! Windows (spec 007); each platform difference lives in one module:
 //! `ipc` (endpoint), `daemon` (lock, detach), `session::terminator`
-//! (process tree), `status::fg` (process table), `conpty` (Windows PTY).
+//! (process tree), `status::fg` (process table), `conpty` (Windows PTY),
+//! `session::pty` and `handover` (moving sessions to a new build, Unix);
+//! `relay` shows other running daemons' sessions (spec 009).
 
 pub mod conpty;
 pub mod daemon;
+#[cfg(unix)]
+pub mod handover;
 pub mod ipc;
 pub mod layout;
 pub mod paths;
 pub mod proxy;
+pub mod relay;
 pub mod ring;
 pub mod server;
 pub mod session;
 pub mod settings;
 pub mod status;
+pub mod streams;
 pub mod vt;
 
 #[cfg(any(test, feature = "testkit"))]

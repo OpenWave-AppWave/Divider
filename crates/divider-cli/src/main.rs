@@ -178,6 +178,12 @@ enum Command {
     Daemon {
         #[arg(long)]
         foreground: bool,
+        /// Continue the sessions handed over in this descriptor (spec 009)
+        #[arg(long, value_name = "FD", conflicts_with = "check_handover")]
+        resume: Option<i32>,
+        /// Check a handover state without taking it over (spec 009)
+        #[arg(long, value_name = "FD")]
+        check_handover: Option<i32>,
     },
     /// Bridge stdio to the daemon (run by the bootstrap)
     #[command(hide = true)]
@@ -211,8 +217,23 @@ fn main() -> ExitCode {
     };
     // Host-side commands run before any thread exists (the daemon forks).
     match command {
-        Command::Daemon { foreground } => {
-            return match divider_core::daemon::run(*foreground) {
+        Command::Daemon {
+            foreground,
+            resume,
+            check_handover,
+        } => {
+            let result = match (resume, check_handover) {
+                #[cfg(unix)]
+                (Some(fd), _) => divider_core::daemon::resume(*fd),
+                #[cfg(unix)]
+                (_, Some(fd)) => divider_core::daemon::check_handover(*fd),
+                #[cfg(not(unix))]
+                (Some(_), _) | (_, Some(_)) => Err(std::io::Error::other(
+                    "session handover is not available on this platform",
+                )),
+                (None, None) => divider_core::daemon::run(*foreground),
+            };
+            return match result {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
                     divider_core::log!("daemon failed: {e}");
