@@ -262,7 +262,7 @@ password; the key works as in Story 2; quitting the TUI forgets the unlocked vau
 
 - **FR-031**: The desktop MUST provide vault management (projects, keys, import, lock, password change, backup), a way to start a session in a project with chosen keys, and a per-host view of grants with revoke and audit log.
 - **FR-032**: The TUI MUST offer key picking when opening a tab in a project space, a password prompt for the host vault, and a view of grants with revoke.
-- **FR-033**: The CLI MUST offer `divider vault` commands to create, unlock-check, add, edit, import, list, remove, reveal, change password, list grants, revoke and read the audit log, and `--key` on `divider new` and `divider run` for granting chosen keys; the vault password is read only from a terminal, never from arguments, environment or a pipe.
+- **FR-033**: The CLI MUST offer `divider vault` commands to create, show status, manage projects, add, edit (including moving a key to another project), import, list, remove, reveal, change password, back up, list grants, revoke and read the audit log, and `--key` on `divider new` and `divider run` for granting chosen keys; the vault password is read only from a terminal, never from arguments, environment or a pipe; `divider vault --help` carries the honest limits of FR-020–FR-022.
 
 ### Key Entities
 

@@ -78,7 +78,8 @@ Reserved `env` names: `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `TERM`, `PWD`,
 `NO_PROXY` (any case), `NODE_USE_ENV_PROXY`, `NODE_OPTIONS`, and every trust variable of
 contracts/proxy.md (`SSL_CERT_FILE`, `SSL_CERT_DIR`, `CURL_CA_BUNDLE`, `REQUESTS_CA_BUNDLE`,
 `GIT_SSL_CAINFO`, `CARGO_HTTP_CAINFO`, `PIP_CERT`, `AWS_CA_BUNDLE`, `NODE_EXTRA_CA_CERTS`,
-`DENO_CERT`).
+`DENO_CERT`), and `CLAUDE_CODE_OAUTH_TOKEN` (agent CLI logins stay with the agent CLI —
+constitution IV; message: "agent logins are managed by the agent itself, not the vault").
 
 ## Grant (host, daemon memory only)
 
@@ -117,7 +118,7 @@ ended). Neither state is persisted.
 | Field | Type | Rule |
 |---|---|---|
 | `key` | Secret (P-256) | memory only; in the handover section |
-| `cert` | DER | subject `CN=Divider session proxy <instance>`, `CA:true, pathlen:0`, 30 days |
+| `cert` | DER | subject `CN=Divider session proxy <instance>`, `CA:true, pathlen:0`, valid 10 years (research R8) |
 | `fingerprint` | string | first 16 hex of SHA-256 of `cert`; names the public files |
 | `leaves` | cache host → (cert, key) | 24 h validity, memory only, not handed over (re-minted) |
 
@@ -146,7 +147,7 @@ Never a value or placeholder.
 | `key` | string or null | item name |
 | `mode` | enum or null | |
 | `domain`, `method`, `status` | string/u16 or null | `use` and `refuse` only |
-| `reason` | string or null | `refuse`: `method`, `header`, `host`, `plain_http`; `veto`: text |
+| `reason` | string or null | `refuse`: `host`, `method`, `header`, `upstream_tls`, `limit` (contracts/proxy.md); `veto`: text |
 | `count` | u32 or null | `import`, `handover` |
 
 Never: values, placeholders, URL paths or queries, header names other than the configured one.

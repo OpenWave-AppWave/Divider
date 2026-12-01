@@ -52,7 +52,9 @@ the canonical source, tasks state only additions.
   temp repos: plain repo, linked worktree, nested independent repo (no match), non-repo folder,
   missing path.
 - [ ] T007 [P] `crates/divider-core/src/vault/audit.rs`: append JSONL with fields of data-model.md
-  Audit entry.t, Audit entry.event (host set), Audit entry.reason, Audit entry.count; file 0600 at
+  Audit entry.t, Audit entry.event (host set), Audit entry.host, Audit entry.session, Audit
+  entry.project, Audit entry.key, Audit entry.mode, Audit entry.domain, Audit entry.method, Audit
+  entry.status, Audit entry.reason, Audit entry.count; file 0600 at
   `~/.divider/state/vault-audit.jsonl`, `O_APPEND` single-write lines, rotation at 10 MB to `.1`;
   reader newest-first across both files with `limit` 1–2000 and `before`. The entry type has no
   field able to hold a value (compile-time guarantee: only names, ids, domain, method, status).
@@ -71,7 +73,8 @@ the canonical source, tasks state only additions.
 - [ ] T010 [P] `crates/divider-client/src/lib.rs`: `capabilities()` from `hello` (per T003; until
   then the field name assumed in research A1), refuse non-empty `grants` without `vault` (error
   text T-TOO-OLD of contracts/ui.md), `vault_grants`, `vault_revoke`, `vault_audit`,
-  `vault_resolve`; re-export the new types.
+  `vault_resolve`; re-export the new types. Test: `create_session_with` with non-empty `grants`
+  against a fake `hello` without `vault` fails before anything is sent.
 - [ ] T011 `crates/divider-core/src/server.rs`: dispatch `vault.resolve` (T006) and `vault.audit`
   (T007); `vault` added to the daemon's capability list (location per T003; until then next to the
   `hello` result).
@@ -87,7 +90,8 @@ and are tested; clients can detect vault support.
 - [ ] T012 [P] [US1] `crates/divider-client/src/vault/path.rs`: per-OS location of
   contracts/vault-file.md (directory 0700 on Unix); test with overridden `APPDATA`/`XDG_CONFIG_HOME`.
 - [ ] T013 [US1] `crates/divider-client/src/vault.rs`: format v1 per contracts/vault-file.md —
-  create (data-model.md Vault.format, Vault.version, Identity.id, Identity.recipient,
+  create (data-model.md Vault.format, Vault.version, Vault.identities, Vault.projects, Identity.id,
+  Identity.recipient, Project.id,
   Identity.secret with scrypt work factor 2^18), unlock/lock with zeroize (data-model.md Vault
   states and idle range), projects (data-model.md ProjectEntry.id, ProjectEntry.blob, Project.name,
   Project.locations, Project.recipients, Project.items, Location.host, Location.path), items
@@ -110,14 +114,18 @@ and are tested; clients can detect vault support.
   type can carry a value.
 - [ ] T016 [US1] `crates/divider-cli/src/vault.rs` + `crates/divider-cli/src/main.rs`: password
   prompt (research R16; no terminal → exit 2), `vault init|status|projects|project add|project
-  rm|list|add|edit|rm|reveal|import|passwd|backup` per contracts/cli.md, mode label
-  `env — agent can read this`, `--env-mode` prints T-ENV-CONFIRM and asks `y`, JSON when piped.
-  Tests in `crates/divider-cli/tests/local.rs` (private HOME, scripted pseudo-terminal for the
-  password): init → add → import → list → wrong password → passwd → list; no terminal refused.
+  rm|list|add|edit (incl. --move-to)|rm|reveal|import|passwd|backup` per contracts/cli.md, mode
+  label `env — agent can read this`, `--env-mode` prints T-ENV-CONFIRM and asks `y`, JSON when
+  piped; `divider vault --help` long text carries T-HIDDEN-HELP, T-HIDDEN-LIMITS and T-SAME-USER
+  (FR-020–FR-022); every command records its client audit event through T015. Tests in
+  `crates/divider-cli/tests/local.rs` (private HOME, scripted pseudo-terminal for the password):
+  init → add → import → move → list → wrong password → passwd → list; no terminal refused; the
+  local audit log has one entry per command.
 - [ ] T017 [US1] `crates/divider-desktop/src/ui/vault.rs` (+ `ui/palette_view.rs` `Keys…`,
   `settings.rs` `vault_idle_lock_minutes`): unlock/create dialog (T-NO-RECOVERY), manager, key
-  editor with T-HIDDEN-HELP/T-HIDDEN-LIMITS/T-SAME-USER, env switch behind T-ENV-CONFIRM, import
-  review, delete, change password, back up, lock now, idle lock timer (contracts/ui.md).
+  editor (incl. moving to another project) with T-HIDDEN-HELP/T-HIDDEN-LIMITS/T-SAME-USER, env
+  switch behind T-ENV-CONFIRM, import review, delete, change password, back up, lock now, idle lock
+  timer (contracts/ui.md); client audit events through T015.
 - [ ] T018 [US1] Desktop headless tests (`crates/divider-desktop`): env switch does nothing until
   confirmed; env rows always show the open-eye glyph + T-ENV-LABEL; idle lock forgets the vault.
 
@@ -130,7 +138,8 @@ and are tested; clients can detect vault support.
   authority.key, Certificate authority.cert, Certificate authority.fingerprint), leaf cache
   (data-model.md Certificate authority.leaves), public files `ca-<fp>.pem` and `bundle-<fp>.pem`
   (host roots via `rustls-native-certs` + CA) under `~/.divider/run/vault/` (0700 dir, 0644 files),
-  cleanup of own files on clean exit and of files older than 30 days at start. Tests: leaf
+  cleanup of its own files on clean exit (no age-based deletion: another daemon's long-lived CA
+  files must survive; stale public certificates are harmless). Tests: leaf
   verifies against the CA for the host name; bundle contains the CA; key never serialized except by
   T033.
 - [ ] T020 [P] [US2] `crates/divider-core/src/vault/scrub.rs`: streaming replacer (research R7);
@@ -151,13 +160,17 @@ and are tested; clients can detect vault support.
   → 405; echo endpoint returns the placeholder (plain and chunked/streamed); gzip echo marked
   `scrub: skipped`; WebSocket handshake replaced; revoke → next request carries the placeholder
   (SC-008); p95 added connect latency ≤ 50 ms over 100 connections (SC-006); exactly one audit
-  entry per use/refusal and none contains a value (SC-007).
+  entry per use/refusal and none contains a value (SC-007); upstream with an invalid certificate
+  (wrong name, untrusted root, and the daemon CA itself as upstream issuer) → 502 + audit
+  `upstream_tls`, the value never sent (FR-017); 257th concurrent connection refused (`limit`).
 - [ ] T023 [US2] `crates/divider-core/src/server.rs` `create()` + `crates/divider-core/src/session.rs`:
   steps 1–7 of contracts/rpc.md `session.create` — validate (T005), project check (T006 →
   `KEY_PROJECT_MISMATCH`), placeholders and grants (T009), listener (T021) and CA (T019) for hidden
   grants, environment additions exactly as contracts/proxy.md, `SessionInfo.keys` (data-model.md Key
   badge), drop + zeroize on spawn failure, release grants and listener on session end, audit
-  `grant`/`end`.
+  `grant`/`end`. Parse and validation errors of `session.create` never echo request text (a
+  generic message plus `data.item`/`data.reason` only), so a value cannot come back in an error
+  or reach `log!`; test with a malformed grant whose value is a marker string.
 - [ ] T024 [US2] Session tests in `crates/divider-core/src/session/tests/vault.rs` (real PTYs):
   hidden grant → `env` shows the placeholder, never the value, plus the proxy/trust variables;
   session without hidden grants has none of them; invalid grant / wrong project → no session and
@@ -169,7 +182,9 @@ and are tested; clients can detect vault support.
   `crates/divider-cli/src/agent.rs`, `crates/divider-cli/src/vault.rs`) per contracts/cli.md; tests
   in `crates/divider-cli/tests/local.rs`: `new --key` against a local TLS service (hidden works,
   `env` shows placeholder), unknown key → exit 2, no terminal → exit 2, and the final byte search of
-  every file under the private `HOME` and `TMPDIR` for values and placeholders → none (SC-001).
+  every file under the private `HOME` and `TMPDIR` for values and placeholders → none (SC-001);
+  after the creating CLI disconnects, a second connection runs `curl` in the session and the hidden
+  key still works (FR-024).
 - [ ] T027 [US2] Desktop: `New session in project…` dialog (none ticked by default, env label,
   `needs domains` disabled, T-TOO-OLD), `crates/divider-desktop/src/remote.rs` create with `cwd` +
   `grants`, key badge in `ui/sidebar.rs` and `ui/pane.rs` (contracts/ui.md); headless test that a
@@ -190,10 +205,12 @@ and are tested; clients can detect vault support.
   hidden grant exists) and `exposed` in `vault.revoke`; session test in
   `crates/divider-core/src/session/tests/vault.rs`: env grant → value visible in `env`; revoke →
   `exposed` lists it.
-- [ ] T031 [US3] Label consistency: CLI tables and `--key` pre-start line
-  (`crates/divider-cli/src/vault.rs`), desktop picker rows and T-REVOKE-ENV after revoke
-  (`crates/divider-desktop/src/ui/vault.rs`), session card tooltip; test in
-  `crates/divider-cli/tests/local.rs` that every env row printed contains `agent can read this`.
+- [ ] T031 [US3] Label consistency: CLI tables, `divider list` (new keys column from
+  `SessionInfo.keys`: names with `env` marked `agent can read this`, FR-028) and the `--key`
+  pre-start line (`crates/divider-cli/src/vault.rs`, `crates/divider-cli/src/main.rs`), desktop
+  picker rows and T-REVOKE-ENV after revoke (`crates/divider-desktop/src/ui/vault.rs`), session card
+  tooltip; test in `crates/divider-cli/tests/local.rs` that every env row printed (vault list,
+  grants, `divider list`) contains `agent can read this`.
 
 ## Phase 6: User Story 4 — Helpers and handover (P2)
 

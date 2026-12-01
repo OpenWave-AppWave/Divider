@@ -174,12 +174,15 @@ is usually zero bytes, so streamed model responses are not delayed (SC-006).
 ## R8 — Certificate authority and trust variables
 
 **Decision**: each daemon creates an ECDSA P-256 CA in memory at the first hidden grant (validity
-30 days, renewed on demand when < 7 days remain for new sessions only), mints leaf certificates per
+10 years from one hour before creation: a daemon can run for months, and an expiring CA would break
+every hidden key at once; the key never leaves memory and dies with the daemon or its handover
+successor, so a long validity adds no exposure), mints leaf certificates per
 host on demand (24 h, cached in memory). Public files, written once per CA under the
 version-independent directory `~/.divider/run/vault/` (directory 0700, files 0644):
 `ca-<sha256-16>.pem` (CA only) and `bundle-<sha256-16>.pem` (host trust roots from
 `rustls-native-certs` + the CA). A daemon deletes its CA files when it exits cleanly with no
-session referencing them, and at start deletes files older than 30 days.
+session referencing them; there is no age-based cleanup (another daemon's long-lived CA files must
+survive, and stale public certificates are harmless).
 
 Variables set in a session with at least one hidden grant (contracts/proxy.md lists the exact
 set): `HTTPS_PROXY`/`https_proxy`, `NO_PROXY`/`no_proxy` (`localhost,127.0.0.1,::1`),
@@ -322,6 +325,13 @@ The owner is reachable only through the integrator; these were decided conservat
     is refused. Helpers get keys only by inheritance.
 13. The TUI picks keys, unlocks, shows and revokes grants; key management on a server is done with
     `divider vault` (runs in any TUI tab). Full management UI is in the desktop.
+14. `CLAUDE_CODE_OAUTH_TOKEN` is a reserved variable name: storing and proxying an agent CLI's own
+    OAuth login would break constitution IV; API keys (e.g. `ANTHROPIC_API_KEY`) are allowed.
+15. The daemon CA is valid for 10 years (R8): an expiring CA in a months-old daemon would break
+    every hidden key at once; its key never leaves memory.
+16. The constitution's Principle I wording ("a client MUST NOT substitute its own … credentials")
+    is not amended here; the tension is justified in plan.md Complexity Tracking and recorded as
+    ADR-020 (T044). Whether to amend the principle is left to the owner (`/speckit-constitution`).
 
 ## Dependency on spec 009 (assumed contract)
 

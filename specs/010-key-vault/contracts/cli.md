@@ -18,7 +18,7 @@ Values are never printed except by `reveal`.
 | `vault project rm <name>` | remove a project and its keys (asks `y`) |
 | `vault list [--project N]` | keys: project, name, env, mode label, domains, methods, header, version, `needs domains` |
 | `vault add <name> --project N --env VAR [--domain D]… [--method M]… [--header H] [--env-mode]` | add a key; the value is typed with echo off (twice); `--env-mode` prints the env-mode warning and asks `y` |
-| `vault edit <name> --project N [--rename X] [--env VAR] [--domain D]… [--clear-domains] [--method M]… [--header H] [--hidden \| --env-mode] [--value]` | change fields; `--value` prompts for a new value |
+| `vault edit <name> --project N [--rename X] [--move-to P] [--env VAR] [--domain D]… [--clear-domains] [--method M]… [--header H] [--hidden \| --env-mode] [--value]` | change fields; `--move-to` moves the key to project `P` (live grants are unaffected); `--value` prompts for a new value |
 | `vault rm <name> --project N` | delete; then offers to revoke its live grants on reachable hosts (`--host` list from the project's location) |
 | `vault reveal <name> --project N` | print the value (terminal only); client audit entry `reveal` |
 | `vault import <file> --project N [--yes]` | parse `.env`, show the review table (line, env, selected, suggested domains, warnings); `--yes` accepts the defaults; imported keys are hidden |

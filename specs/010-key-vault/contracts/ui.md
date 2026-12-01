@@ -36,7 +36,8 @@ create flow (password twice, T-NO-RECOVERY, `Create vault`). Idle lock after 15 
   folder field → normalised by `vault.resolve`; host offline → refuse with "connect to <host> first").
 - Right: keys of the selected project: name, env, mode badge (`hidden` or open-eye + T-ENV-LABEL),
   domains, `needs domains` marker, live-grant count, "N live grants hold an older version".
-- Key editor: name, env, value (masked; `Reveal` button, audit), mode switch (env requires
+- Key editor: name, env, project (moving a key to another project; live grants unaffected), value
+  (masked; `Reveal` button, audit), mode switch (env requires
   T-ENV-CONFIRM), domains (chips, validated as typed), methods (checkboxes, default any), header
   (optional), T-HIDDEN-HELP / T-HIDDEN-LIMITS.
 - `Import .env…`: file picker → review table (selected, env, value masked, suggested domains,
