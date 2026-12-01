@@ -136,7 +136,24 @@ Research: `docs/research-m2.md`. Właściciel testuje M0/M1 równolegle; M2 bez 
 | 7 | Aktualizacja a agenci | **Przekazanie sesji do nowego daemona bez przerywania** (Linux/macOS); na Windows nowy klient pokazuje sesje starej wersji |
 | 8 | `run --on B` | Daemon na A łączy się z B po SSH własną konfiguracją i kluczami |
 
-Podział M2 i kolejność (wspólny katalog `target`, więc po kolei): **009** protokół v2 — strumienie bajtów, priorytet Bulk, przekazanie sesji między wersjami daemona → **010** hosty (Include, `ssh -G`, przypinanie, stany), podpinanie istniejących sesji, `run --on` → **011** pliki: API plików w daemonie, eksplorator, Ctrl+P, wyszukiwanie, transfery (w tym przeciąganie na zewnątrz) → **012** edytor główny z LSP przez daemon → **013** zmiany agentów: diffy od HEAD i per tura → **014** porty.
+Podział M2 i kolejność (wspólny katalog `target`, więc po kolei): **009** protokół v2 — strumienie bajtów, priorytet Bulk, przekazanie sesji między wersjami daemona → **010** vault kluczy (runda 10) → **011** hosty (Include, `ssh -G`, przypinanie, stany), podpinanie istniejących sesji, `run --on` → **012** pliki: API plików w daemonie, eksplorator, Ctrl+P, wyszukiwanie, transfery (w tym przeciąganie na zewnątrz) → **013** edytor główny z LSP przez daemon → **014** zmiany agentów: diffy od HEAD i per tura → **015** porty.
+
+## Odpowiedzi właściciela (runda 10 — vault kluczy)
+
+Research: `docs/research-vault.md`. Twarde ograniczenie przyjęte do wiadomości: wartość w środowisku procesu agent może wypisać; prawdziwe ukrycie daje tylko podmiana tokenu w wychodzącym HTTPS.
+
+| # | Temat | Decyzja |
+|---|---|---|
+| 1 | Domyślny tryb | **Ukryty**: agent dostaje fałszywy token, daemon podmienia go na prawdziwy w HTTPS tylko do dozwolonych domen; tryb „zmienna środowiskowa” per klucz z etykietą „agent widzi” |
+| 2 | Gdzie vault | Główny na komputerze właściciela (aplikacja); opcjonalny vault na hoście odblokowywany hasłem (praca tylko z TUI) |
+| 3 | Odblokowanie | **Zawsze hasło główne** (bez Windows Hello) |
+| 4 | Przydział | **Ręcznie**: właściciel wybiera klucze dla każdej sesji |
+| 5 | Pomocnicy | Dziedziczą tylko klucze ukryte i tylko z tego samego projektu |
+| 6 | Projekt | **Folder repozytorium na danym hoście** |
+| 7 | Serwer zespołowy (później) | Szyfrowanie end-to-end; format v1 od razu pod odbiorców age/X25519 |
+| 8 | Import | Pliki `.env` |
+
+Zmienia zasadę spec'u 002 „nic z poświadczeń na dysku klienta”: zaszyfrowany vault na komputerze właściciela jest świadomym wyjątkiem.
 
 ---
 
