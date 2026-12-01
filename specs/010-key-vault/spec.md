@@ -30,6 +30,20 @@ service, and it is not a defence against malware running as the owner's own user
 host. Env mode protects nothing against the agent; it only removes keys from `.env` files and shell
 profiles.
 
+## Clarifications
+
+### Session 2026-12-01
+
+The owner is reachable only through the integrator; each answer below was taken from round 10
+and `docs/research-vault.md`, choosing the conservative option, and is recorded in
+`research.md` ("Decisions taken while the owner was away").
+
+- Q: Where is a host vault decrypted, and is the vault on the owner's computer shared between the desktop app and the `divider` command there? → A: A vault file lives with the Divider program that opens it and is decrypted only in that program's memory (the desktop app, or the `divider` CLI/TUI); daemons never read vault files and only receive the keys picked for a session. One vault per user per machine: on the owner's computer the desktop and the CLI share it; on a server it is the "host vault".
+- Q: How is the host of a project identified? → A: By the host address the owner uses in Divider (`local`, `wsl:<distro>`, or the SSH host name), together with the absolute folder path as that host reports it.
+- Q: What happens to running sessions when the owner edits or deletes a key they hold? → A: Nothing changes in running sessions (a grant is a copy taken at session start); the vault shows how many live grants hold an older version, and deleting a key offers to revoke its live grants on connected hosts.
+- Q: Does the owner's computer ever send keys to a host other than the ones picked for a session? → A: No. Only the picked keys' values are sent, only to the host running the new session, only when it starts; nothing is preloaded or synced to hosts.
+- Q: How long are audit logs kept? → A: Each log (host and owner's computer) is rotated when it reaches 10 MB, keeping one previous file; files are readable only by the owner's user.
+
 ## User Scenarios & Testing *(mandatory)*
 
 ### User Story 1 - Keep keys in one encrypted vault, organised by project (Priority: P1)
@@ -189,7 +203,8 @@ password; the key works as in Story 2; quitting the TUI forgets the unlocked vau
 - Desktop disconnected, laptop closed: sessions keep their keys and keep working.
 - Daemon crash: sessions end with it (spec 002); keys are gone from memory with them.
 - Older host daemon without vault support: the session picker says the host must be updated before keys can be given; no key is sent.
-- Vault file edited by the desktop and the CLI on the same computer at the same time: edits are serialised; neither silently overwrites the other.
+- Vault file edited by the desktop and the CLI on the same computer at the same time (they share one vault): edits are serialised; neither silently overwrites the other.
+- Owner edits or deletes a key that running sessions hold: running sessions keep the copy they were given; the vault says how many live grants hold an older version; deleting offers to revoke them.
 - Vault file corrupted or truncated: the previous good copy is kept next to it and offered for recovery.
 - Wrong master password: refused; repeated attempts are slowed by the key derivation itself; the attempt is recorded in the local audit log.
 - Agent inside a session runs `divider run --key …`: Divider asks for the vault password on a terminal; without a terminal the request is refused (agents cannot obtain keys themselves; helpers inherit automatically).
@@ -201,17 +216,17 @@ password; the key works as in Story 2; quitting the TUI forgets the unlocked vau
 **Vault**
 
 - **FR-001**: The owner MUST be able to create a vault on their computer, protected by a master password that is required every time the vault is opened; there is no other unlock method.
-- **FR-002**: Keys MUST be organised by project, where a project is a folder on a named host; a key has a name, an environment variable name, a value, a mode (hidden or env) and, in hidden mode, one or more allowed domains, optionally a list of allowed HTTP methods and optionally one request header it may be sent in.
+- **FR-002**: Keys MUST be organised by project, where a project is a folder on a host, identified by the host address the owner uses in Divider (`local`, `wsl:<distro>`, SSH host name) and the absolute folder path as that host reports it; a key has a name, an environment variable name, a value, a mode (hidden or env) and, in hidden mode, one or more allowed domains, optionally a list of allowed HTTP methods and optionally one request header it may be sent in.
 - **FR-003**: The vault file MUST reveal no values, names, variable names, domains or folders without the master password, and MUST be stored in a format that allows adding more recipients (team members, devices) later without migrating existing vaults.
 - **FR-004**: The vault MUST lock after an idle period (default 15 minutes, configurable) and when the app exits; locking MUST NOT take keys away from running sessions.
-- **FR-005**: The owner MUST be able to add, edit, rename, move between projects, reveal (explicit action) and delete keys, add and remove projects, change the master password, and export a backup copy of the encrypted vault.
+- **FR-005**: The owner MUST be able to add, edit, rename, move between projects, reveal (explicit action) and delete keys, add and remove projects, change the master password, and export a backup copy of the encrypted vault. Edits MUST NOT change grants already given to running sessions; the vault MUST show how many live grants hold an older version of a key, and deleting a key MUST offer to revoke its live grants on connected hosts.
 - **FR-006**: The owner MUST be able to import `.env` files into a project, reviewing every entry before import; values are taken literally (no variable expansion); known services get suggested allowed domains; imported keys default to hidden mode.
-- **FR-007**: A vault MAY also exist on a host for TUI-only work, with its own password and the same format; it is managed with `divider vault` commands and opened by the TUI.
+- **FR-007**: A vault file MUST be decrypted only inside the Divider program that opens it (the desktop app or the `divider` CLI/TUI) and MUST NOT be read by daemons; there is one vault per user per machine, shared by the desktop and the CLI on that machine. A vault on a server (the "host vault", for TUI-only work) has its own password and the same format; it is managed with `divider vault` commands and opened by the TUI.
 - **FR-008**: Concurrent edits to the same vault file from two Divider programs MUST NOT lose either edit; a damaged vault file MUST NOT destroy the last good copy.
 
 **Granting keys to sessions**
 
-- **FR-009**: Keys MUST be given to a session only by the owner, explicitly, when the session is started (desktop, TUI or CLI); no key is given by default and keys cannot be added to a session that is already running.
+- **FR-009**: Keys MUST be given to a session only by the owner, explicitly, when the session is started (desktop, TUI or CLI); no key is given by default and keys cannot be added to a session that is already running. Only the picked keys' values are sent, only to the host running that session; nothing from the vault is preloaded or synced to hosts.
 - **FR-010**: The host MUST refuse keys whose project does not match the session's project folder (including linked git worktrees of that folder), keys with invalid or reserved variable names, duplicate variable names, invalid domain patterns, and hidden-mode values that cannot be sent in an HTTP header.
 - **FR-011**: For a hidden key, the session's environment MUST contain only a placeholder that is unique to that grant, unguessable, and shaped like the real key where possible (same leading service prefix and length) so that client libraries accept it.
 - **FR-012**: For a session holding at least one hidden key, all programs started in it MUST be directed to a proxy on the host that only that session uses, and MUST trust a certificate authority that exists only in that host daemon's memory; sessions without hidden keys MUST be unchanged.
@@ -241,7 +256,7 @@ password; the key works as in Story 2; quitting the TUI forgets the unlocked vau
 
 - **FR-028**: Session listings MUST show each session's key names and modes (never values or placeholders).
 - **FR-029**: The owner MUST be able to list grants per host with source, use count and last use, and revoke any grant; revoking a hidden key MUST take effect for new requests within 1 second.
-- **FR-030**: The host MUST keep an audit log of grants, revocations, uses (domain, method, result), refused attempts and handovers; the owner's computer MUST keep an audit log of vault unlocks (including failures), edits, imports, grants sent and revocations; neither log may contain values or placeholders; logs are readable only by the owner's user and bounded in size.
+- **FR-030**: The host MUST keep an audit log of grants, revocations, uses (domain, method, result), refused attempts and handovers; the owner's computer MUST keep an audit log of vault unlocks (including failures), edits, imports, grants sent and revocations; neither log may contain values or placeholders; each log is readable only by the owner's user and is rotated at 10 MB, keeping one previous file.
 
 **Surfaces**
 
