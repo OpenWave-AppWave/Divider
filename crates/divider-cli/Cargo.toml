@@ -29,6 +29,8 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"
 # `tui.toml` (same features as divider-core's settings).
 toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] }
 unicode-width = "0.2"
+# Wipes typed vault passwords and values (spec 010; already in the tree via divider-proto).
+zeroize = "1"
 
 # The daemon, the stdio proxy and the hook reporter run on every host
 # platform, Windows included (spec 007).
@@ -40,7 +42,9 @@ windows-sys = { version = "0.61", features = ["Win32_System_Console"] }
 
 [dev-dependencies]
 divider-core = { path = "../divider-core", features = ["testkit"] }
+divider-proto = { path = "../divider-proto" }
 insta = "1"
 
 [target.'cfg(unix)'.dev-dependencies]
+libc = "0.2"
 portable-pty = "0.9"

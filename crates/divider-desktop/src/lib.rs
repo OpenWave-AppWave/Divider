@@ -1,9 +1,9 @@
 //! Divider desktop client: the GPUI workspace (spec 001, redesigned in spec 008).
 //!
 //! Platform-independent modules (terminal engine, colours and glass model, roster, demo
-//! workspace, settings, replay, workloads, benchmark statistics and report, command line) build
-//! without the `gui` feature so the Linux build host can test them; the GPUI application is
-//! behind `gui`.
+//! workspace, settings, replay, workloads, benchmark statistics and report, command line, key
+//! vault flows) build without the `gui` feature so the Linux build host can test them; the GPUI
+//! application is behind `gui`.
 
 pub mod bench;
 pub mod cli;
@@ -16,6 +16,7 @@ pub mod replay;
 pub mod roster;
 pub mod settings;
 pub mod terminal;
+pub mod vault_flow;
 pub mod workloads;
 
 #[cfg(feature = "gui")]

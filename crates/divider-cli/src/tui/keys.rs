@@ -106,6 +106,10 @@ pub enum Action {
     RenameSpace,
     Goto,
     Inbox,
+    /// New tab with keys from the vault (spec 010).
+    KeysTab,
+    /// Grants on this host, revoke, audit, lock (spec 010).
+    KeysView,
     Sidebar,
     Copy,
     Help,
@@ -298,6 +302,20 @@ pub const BINDINGS: &[Binding] = &[
         help: "",
     },
     Binding {
+        keys: &[c('S')],
+        action: Action::KeysTab,
+        key_label: "S",
+        hint: "keys tab",
+        help: "new tab with keys from the vault",
+    },
+    Binding {
+        keys: &[c('V')],
+        action: Action::KeysView,
+        key_label: "V",
+        hint: "keys",
+        help: "keys on this host: revoke, audit, lock",
+    },
+    Binding {
         keys: &[c('?')],
         action: Action::Help,
         key_label: "?",
@@ -395,6 +413,8 @@ mod tests {
             Action::Help,
             Action::Goto,
             Action::Inbox,
+            Action::KeysTab,
+            Action::KeysView,
         ] {
             assert!(binding(action).is_some_and(|b| !b.hint.is_empty()));
         }

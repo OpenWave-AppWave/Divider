@@ -99,6 +99,23 @@ impl Paths {
         }
     }
 
+    /// The endpoint of another instance's daemon of this user, given its
+    /// run directory name (spec 009 relays).
+    pub fn endpoint_of(&self, run_name: &str) -> PathBuf {
+        #[cfg(unix)]
+        {
+            self.root.join("run").join(run_name).join("d.sock")
+        }
+        #[cfg(windows)]
+        {
+            // `\\.\pipe\divider-<SID>-<own run name>` → the other's name.
+            let own = self.run.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let pipe = self.socket.to_string_lossy();
+            let prefix = pipe.strip_suffix(own).unwrap_or(&pipe);
+            PathBuf::from(format!("{prefix}{run_name}"))
+        }
+    }
+
     /// Creates the private directories (mode 0700 on Unix; on Windows the
     /// profile's own ACL already admits only the user, SYSTEM and admins).
     pub fn create(&self) -> io::Result<()> {

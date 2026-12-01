@@ -13,6 +13,7 @@ mod status;
 mod target;
 mod term;
 mod tui;
+mod vault;
 
 use std::ffi::OsString;
 use std::io::IsTerminal;
@@ -22,8 +23,8 @@ use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use divider_client::{
-    Client, ConnectOptions, CreateOptions, CreateParams, Error, HostAddress, SessionInfo,
-    SessionState,
+    Client, ConnectOptions, CreateOptions, CreateParams, Error, GrantMode, HostAddress, KeyBadge,
+    SessionInfo, SessionState,
 };
 
 use crate::agent::HostArg;
@@ -98,7 +99,9 @@ enum Command {
         /// Inside a session: keep running when that session ends
         #[arg(long)]
         outlive_parent: bool,
-        /// Program and arguments (default: your login shell)
+        /// Give the session this vault key (repeatable; the password is asked on the terminal)
+        #[arg(long = "key", value_name = "NAME")]
+        keys: Vec<String>,
         #[arg(last = true)]
         command: Vec<String>,
     },
@@ -118,6 +121,12 @@ enum Command {
     Skill {
         #[command(subcommand)]
         action: skill::Action,
+    },
+    /// The key vault: projects, keys, grants and audit (see --help)
+    #[command(long_about = vault::long_about())]
+    Vault {
+        #[command(subcommand)]
+        action: vault::Action,
     },
     /// Attach to a session (Ctrl+\ detaches; twice sends Ctrl+\)
     Attach {
@@ -178,6 +187,12 @@ enum Command {
     Daemon {
         #[arg(long)]
         foreground: bool,
+        /// Continue the sessions handed over in this descriptor (spec 009)
+        #[arg(long, value_name = "FD", conflicts_with = "check_handover")]
+        resume: Option<i32>,
+        /// Check a handover state without taking it over (spec 009)
+        #[arg(long, value_name = "FD")]
+        check_handover: Option<i32>,
     },
     /// Bridge stdio to the daemon (run by the bootstrap)
     #[command(hide = true)]
@@ -211,8 +226,23 @@ fn main() -> ExitCode {
     };
     // Host-side commands run before any thread exists (the daemon forks).
     match command {
-        Command::Daemon { foreground } => {
-            return match divider_core::daemon::run(*foreground) {
+        Command::Daemon {
+            foreground,
+            resume,
+            check_handover,
+        } => {
+            let result = match (resume, check_handover) {
+                #[cfg(unix)]
+                (Some(fd), _) => divider_core::daemon::resume(*fd),
+                #[cfg(unix)]
+                (_, Some(fd)) => divider_core::daemon::check_handover(*fd),
+                #[cfg(not(unix))]
+                (Some(_), _) | (_, Some(_)) => Err(std::io::Error::other(
+                    "session handover is not available on this platform",
+                )),
+                (None, None) => divider_core::daemon::run(*foreground),
+            };
+            return match result {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
                     divider_core::log!("daemon failed: {e}");
@@ -388,6 +418,7 @@ async fn run(cli: &Cli) -> Result<ExitCode, Error> {
             detached,
             no_hooks,
             outlive_parent,
+            keys,
             command,
         } => {
             let host = match one(host, host_flag) {
@@ -400,12 +431,24 @@ async fn run(cli: &Cli) -> Result<ExitCode, Error> {
             options.hooks = !no_hooks;
             options.parent = target::own_session(host.as_deref());
             options.outlive = *outlive_parent;
+            let mut cwd = cwd.clone();
+            if !keys.is_empty() {
+                match vault::session_keys(&client, host.as_deref(), cwd.as_deref(), keys, &input)
+                    .await
+                {
+                    Ok((dir, grants)) => {
+                        cwd = Some(dir);
+                        options.grants = grants;
+                    }
+                    Err(f) => return vault::exit(f),
+                }
+            }
             let info = client
                 .create_session_with(
                     CreateParams {
                         name: name.clone(),
                         command: command.clone(),
-                        cwd: cwd.clone(),
+                        cwd,
                         cols,
                         rows,
                     },
@@ -421,8 +464,24 @@ async fn run(cli: &Cli) -> Result<ExitCode, Error> {
         Command::Run(a) => {
             let client = hosts.connect(a.host.host.clone()).await?;
             let parent = target::own_session(a.host.host.as_deref());
-            return agent::run(&client, a, parent).await;
+            let mut keys = None;
+            if !a.keys.is_empty() {
+                match vault::session_keys(
+                    &client,
+                    a.host.host.as_deref(),
+                    a.cwd.as_deref(),
+                    &a.keys,
+                    &input,
+                )
+                .await
+                {
+                    Ok(k) => keys = Some(k),
+                    Err(f) => return vault::exit(f),
+                }
+            }
+            return agent::run(&client, a, parent, keys).await;
         }
+        Command::Vault { action } => return vault::run(action, &hosts, &input).await,
         Command::Send(a) => {
             let client = hosts.connect(a.host.host.clone()).await?;
             return agent::send(&client, a).await;
@@ -602,8 +661,16 @@ fn print_sessions(sessions: &[SessionInfo]) {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
+    let keys: Vec<String> = sessions.iter().map(|s| keys_cell(&s.keys)).collect();
+    let kw = keys.iter().map(|k| k.chars().count()).max().unwrap_or(0);
+    let kw = if kw == 0 { 0 } else { kw.max(4) };
+    let keys_head = if kw == 0 {
+        String::new()
+    } else {
+        format!("{:<kw$}  ", "KEYS")
+    };
     println!(
-        "{:<4} {:<16} {:<12} {:<24} {:<12} {:<9} {:>4} {:>9}  COMMAND",
+        "{:<4} {:<16} {:<12} {:<24} {:<12} {:<9} {:>4} {:>9}  {keys_head}COMMAND",
         "ID", "NAME", "STATE", "STATUS", "AGENT", "SIZE", "ATT", "ACTIVE"
     );
     for (depth, s) in tree(sessions) {
@@ -624,8 +691,16 @@ fn print_sessions(sessions: &[SessionInfo]) {
             0 => s.name.clone(),
             d => format!("{}└ {}", "  ".repeat(d - 1), s.name),
         };
+        let keys = match kw {
+            0 => String::new(),
+            _ => {
+                let k = keys_cell(&s.keys);
+                let pad = kw - k.chars().count();
+                format!("{k}{}  ", " ".repeat(pad))
+            }
+        };
         println!(
-            "{:<4} {:<16} {state} {} {:<12} {:<9} {:>4} {:>9}  {command}",
+            "{:<4} {:<16} {state} {} {:<12} {:<9} {:>4} {:>9}  {keys}{command}",
             s.id,
             name,
             status::cell(&s.status, 24),
@@ -635,6 +710,18 @@ fn print_sessions(sessions: &[SessionInfo]) {
             ago(now.saturating_sub(s.last_activity_ms)),
         );
     }
+}
+
+/// A session's keys for `divider list`: names, env-mode ones marked
+/// (FR-028).
+fn keys_cell(keys: &[KeyBadge]) -> String {
+    keys.iter()
+        .map(|k| match k.mode {
+            GrantMode::Hidden => k.name.clone(),
+            GrantMode::Env => format!("{} (env — {})", k.name, vault::ENV_LABEL),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn ago(ms: u64) -> String {

@@ -23,10 +23,11 @@ pub fn run(foreground: bool) -> io::Result<()> {
     // Sessions must not hold the log (or a starter's pipes) open.
     #[cfg(windows)]
     crate::ipc::no_inherit_std_handles();
-    let Some(_lock) = try_lock(&paths.lock)? else {
+    let Some(lock) = try_lock(&paths.lock)? else {
         log!("another daemon holds {}; exiting", paths.lock.display());
         return Ok(());
     };
+    crate::vault::harden::harden();
     let lost = std::fs::read_to_string(&paths.live)
         .ok()
         .and_then(|s| s.trim().parse().ok())
@@ -45,7 +46,129 @@ pub fn run(foreground: bool) -> io::Result<()> {
     runtime.block_on(async {
         let listener = crate::ipc::Listener::bind(&paths)?;
         log!("listening on {}", paths.socket.display());
-        Daemon::new(paths, lost).serve(listener).await
+        let instance = paths.instance.clone();
+        let daemon = Daemon::new(paths, lost);
+        daemon.hold_lock(&instance, lock);
+        let served = daemon.clone().serve(vec![(instance, listener)]).await;
+        daemon.vault.remove_files();
+        served
+    })
+}
+
+/// `divider daemon --check-handover <fd>` (spec 009): run by the old
+/// daemon before it executes this build.
+#[cfg(unix)]
+pub fn check_handover(fd: i32) -> io::Result<()> {
+    crate::handover::check(fd)
+}
+
+/// `divider daemon --resume <fd>` (spec 009): this process was the
+/// previous build's daemon; continue its sessions.
+#[cfg(unix)]
+pub fn resume(fd: i32) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    let started = std::time::Instant::now();
+    crate::vault::harden::harden();
+    let mut bytes = crate::handover::read_memory(fd);
+    drop(crate::handover::inherited(fd));
+    let decoded = bytes
+        .as_ref()
+        .map_err(|e| io::Error::new(e.kind(), e.to_string()))
+        .and_then(|b| crate::handover::decode(b));
+    if let Ok(b) = &mut bytes {
+        zeroize::Zeroize::zeroize(b);
+    }
+    let (mut header, saved) = decoded?;
+    for fd in header.fds() {
+        crate::session::pty::set_cloexec(fd, true)?;
+    }
+    let vault = header.vault.take();
+    let paths = Paths::from_env()?;
+    paths.create()?;
+    // Log to this build's file from now on.
+    if let Ok(log) = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(&paths.log)
+    {
+        // SAFETY: replaces stderr with the log file.
+        unsafe { libc::dup2(log.as_raw_fd(), 2) };
+    }
+    if let Some(mask) = header.umask {
+        let _ = crate::session::SESSION_UMASK.set(mask as libc::mode_t);
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let lock = loop {
+        match try_lock(&paths.lock)? {
+            Some(l) => break Some(l),
+            None if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            None => {
+                log!(
+                    "another daemon holds {}; serving the handed-over endpoints only",
+                    paths.lock.display()
+                );
+                break None;
+            }
+        }
+    };
+    std::fs::write(&paths.pid, std::process::id().to_string())?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async {
+        let instance = paths.instance.clone();
+        let mut listeners = Vec::new();
+        for e in &header.endpoints {
+            if let Some(fd) = e.listener {
+                listeners.push((e.instance.clone(), crate::ipc::Listener::inherited(fd)?));
+            }
+        }
+        if lock.is_some() {
+            listeners.push((instance.clone(), crate::ipc::Listener::bind(&paths)?));
+        }
+        let daemon = Daemon::build(
+            paths,
+            header.lost_sessions,
+            header.lineage.clone(),
+            header.next_session,
+        );
+        for e in &header.endpoints {
+            if let Some(fd) = e.lock {
+                daemon.hold_lock(&e.instance, crate::handover::inherited(fd));
+            }
+        }
+        if let Some(lock) = lock {
+            daemon.hold_lock(&instance, lock);
+        }
+        let from = header.from.clone();
+        let pairs: Vec<_> = header.sessions.into_iter().zip(saved).collect();
+        let finished: Vec<u64> = pairs
+            .iter()
+            .filter(|(s, _)| s.finalized)
+            .map(|(s, _)| s.info.id)
+            .collect();
+        let count = pairs.len();
+        let restored = crate::session::Session::restore_all(pairs, &daemon.status, &daemon.ended)?;
+        daemon.adopt(restored);
+        if let Some(v) = vault {
+            daemon.vault.restore(v)?;
+        }
+        // Helpers of a program that ended during the handover end too.
+        for id in finished {
+            let _ = daemon.ended.send(id);
+        }
+        log!(
+            "daemon {instance} resumed {count} sessions from {from} in {} ms (serving {})",
+            started.elapsed().as_millis(),
+            crate::now_ms()
+        );
+        let served = daemon.clone().serve(listeners).await;
+        daemon.vault.remove_files();
+        served
     })
 }
 

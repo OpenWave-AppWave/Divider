@@ -172,8 +172,11 @@ pub(crate) async fn dial(host_binaries: Option<&Path>) -> Result<crate::Dialed, 
 mod tests {
     use super::*;
 
-    fn bundle() -> HostBinary {
-        let dir = std::env::temp_dir().join(format!("divider-local-src-{}", std::process::id()));
+    /// A fake Windows bundle in a directory of its own: the two tests run
+    /// in parallel, and a shared directory let one delete the other's.
+    fn bundle(name: &str) -> HostBinary {
+        let dir =
+            std::env::temp_dir().join(format!("divider-local-src-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let hosts = dir.join("divider-hosts").join("windows-x86_64");
         std::fs::create_dir_all(&hosts).unwrap();
@@ -191,7 +194,7 @@ mod tests {
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&root);
-        let bin = bundle();
+        let bin = bundle("once");
         let (exe, fresh) = install(&root, &bin).unwrap();
         assert!(fresh);
         assert_eq!(exe, root.join("bin").join(&bin.id).join("divider.exe"));
@@ -214,7 +217,7 @@ mod tests {
     fn concurrent_installers_agree() {
         let root = std::env::temp_dir().join(format!("divider-local-race-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let bin = std::sync::Arc::new(bundle());
+        let bin = std::sync::Arc::new(bundle("concurrent"));
         let handles: Vec<_> = (0..8)
             .map(|_| {
                 let (root, bin) = (root.clone(), bin.clone());

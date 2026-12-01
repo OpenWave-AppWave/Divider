@@ -55,3 +55,6 @@ exits on stdin EOF.
 code 1 (`PROTOCOL_MISMATCH`). Any change to frame layout, kinds or method semantics bumps the version
 (constitution II). The client always brings its exact daemon binary, so a mismatch means a foreign
 daemon. Reserved for later milestones: fd handover between daemon versions (ADR-003).
+
+Superseded in part by protocol v2 (spec 009): `specs/009-protocol-v2-handover/contracts/protocol-v2.md`
+(negotiation, streams, handover by exec in place instead of fd passing, ADR-020).

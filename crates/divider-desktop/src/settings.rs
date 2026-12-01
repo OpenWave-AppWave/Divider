@@ -1,4 +1,5 @@
-//! Desktop settings file (research R15): the glass opacity slider, persisted across runs.
+//! Desktop settings file (research R15): the glass opacity slider, persisted across runs, and the
+//! key vault's idle lock (spec 010 contracts/ui.md).
 //!
 //! `%APPDATA%\Divider\desktop.json` on Windows, `$XDG_CONFIG_HOME/divider/desktop.json` (else
 //! `~/.config/divider/desktop.json`) elsewhere. A missing or unreadable file means the defaults.
@@ -15,6 +16,13 @@ pub struct Settings {
     /// Terminal layer opacity in percent (70–100).
     #[serde(default = "default_opacity")]
     pub terminal_opacity: u8,
+    /// Minutes without a vault action before the unlocked vault is forgotten (1–1440).
+    #[serde(default = "default_idle_lock")]
+    pub vault_idle_lock_minutes: u32,
+}
+
+fn default_idle_lock() -> u32 {
+    crate::vault_flow::DEFAULT_IDLE_LOCK_MINUTES
 }
 
 fn default_opacity() -> u8 {
@@ -32,6 +40,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             terminal_opacity: default_opacity(),
+            vault_idle_lock_minutes: default_idle_lock(),
         }
     }
 }
@@ -44,6 +53,7 @@ impl Settings {
         settings.terminal_opacity = settings
             .terminal_opacity
             .clamp(percent(TERMINAL_MIN), percent(TERMINAL_MAX));
+        settings.vault_idle_lock_minutes = settings.vault_idle_lock_minutes.clamp(1, 1440);
         settings
     }
 
@@ -58,6 +68,7 @@ impl Settings {
     pub fn with_terminal_level(self, level: f32) -> Self {
         Self {
             terminal_opacity: percent(level.clamp(TERMINAL_MIN, TERMINAL_MAX)),
+            ..self
         }
     }
 
@@ -112,6 +123,21 @@ pub fn path() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_lock_defaults_clamps_and_survives_the_slider() {
+        assert_eq!(Settings::parse("{}").vault_idle_lock_minutes, 15);
+        assert_eq!(
+            Settings::parse(r#"{"vault_idle_lock_minutes": 0}"#).vault_idle_lock_minutes,
+            1
+        );
+        assert_eq!(
+            Settings::parse(r#"{"vault_idle_lock_minutes": 30}"#)
+                .with_terminal_level(0.9)
+                .vault_idle_lock_minutes,
+            30
+        );
+    }
 
     #[test]
     fn parse_clamps_and_defaults() {

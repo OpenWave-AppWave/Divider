@@ -103,6 +103,14 @@ reply: divider send 7 "…" · read more: divider read 7 --lines 40
 
 Read more with `divider read`, answer with `divider send`, or stop it with `divider kill`.
 
+## Keys
+
+Environment variables holding keys may be Divider placeholders: they work only for HTTPS
+requests to the key's service, sent through the session's proxy. Do not print, decode or
+"fix" them. A request refused with an `x-divider-refused` header is a key rule: report it to
+the owner. Agents cannot obtain keys themselves; helpers you start in the same project inherit
+your hidden keys.
+
 ## A second opinion, end to end
 
 ```sh
