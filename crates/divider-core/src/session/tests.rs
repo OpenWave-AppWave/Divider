@@ -621,3 +621,4 @@ fn session_info_carries_the_project() {
 
 mod agent;
 mod status;
+mod vault;

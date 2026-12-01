@@ -26,7 +26,8 @@ use std::time::Duration;
 use divider_proto::rpc::{
     AttachParams, AttachResult, DetachParams, ExitedNotice, FocusParams, HelloParams, KeysParams,
     LayoutKey, LayoutParams, LayoutResult, ReadParams, RemovedNotice, RenameParams, ResizeParams,
-    SessionRef, StatusEntry, StatusSnapshot, capability, method,
+    SessionRef, StatusEntry, StatusSnapshot, VaultAuditParams, VaultAuditResult, VaultGrantsParams,
+    VaultGrantsResult, VaultResolveParams, VaultRevokeParams, capability, method,
 };
 use divider_proto::{Frame, PROTOCOL_VERSION, Priority};
 use serde_json::{Value, json};
@@ -37,9 +38,11 @@ pub use askpass::askpass_main;
 pub use bootstrap::ConnectReport;
 pub use divider_proto::RpcError;
 pub use divider_proto::rpc::{
-    AgentState, BlockedKind, CreateOptions, CreateParams, HelloResult, KeysResult, ReadResult,
+    AgentState, AuditEntry, AuditEvent, BlockedKind, CreateOptions, CreateParams, Grant, GrantMode,
+    GrantRow, HelloResult, KeyBadge, KeySource, KeysResult, ReadResult, RevokedRow, Secret,
     SendParams, SendResult, SessionInfo, SessionState, SessionStatus, StatusDetail, StatusRecord,
-    StatusSource, WaitParams, WaitReason, WaitResult, WaitUntil, code,
+    StatusSource, VaultResolveResult, VaultRevokeResult, WaitParams, WaitReason, WaitResult,
+    WaitUntil, code,
 };
 pub use divider_proto::skill;
 pub use error::Error;
@@ -282,6 +285,11 @@ impl Client {
         params: CreateParams,
         options: CreateOptions,
     ) -> Result<SessionInfo, Error> {
+        // An older daemon ignores `grants` and would start the session
+        // without keys after receiving their values (spec 010 R11).
+        if !options.grants.is_empty() && !self.info().has(capability::VAULT) {
+            return Err(Error::NoVault);
+        }
         let mut p = serde_json::to_value(params).expect("params serialize");
         if let (Some(p), Value::Object(o)) = (
             p.as_object_mut(),
@@ -292,6 +300,67 @@ impl Client {
         let info = self.shared.link()?.call(method::SESSION_CREATE, p).await?;
         self.shared.session_created();
         Ok(info)
+    }
+
+    /// Capabilities of the connected daemon (spec 009 `hello`).
+    pub fn capabilities(&self) -> Vec<String> {
+        self.info().capabilities
+    }
+
+    /// A `vault.*` call; a daemon without `vault` → [`Error::NoVault`].
+    async fn vault_call<T: serde::de::DeserializeOwned>(
+        &self,
+        name: &str,
+        params: impl serde::Serialize,
+    ) -> Result<T, Error> {
+        if !self.info().has(capability::VAULT) {
+            return Err(Error::NoVault);
+        }
+        match self.shared.link()?.call(name, params).await {
+            Err(Error::Rpc(e)) if e.code == code::METHOD_NOT_FOUND => Err(Error::NoVault),
+            r => r,
+        }
+    }
+
+    /// `vault.grants`: keys held by sessions (one session's, or all).
+    pub async fn vault_grants(&self, session: Option<&str>) -> Result<Vec<GrantRow>, Error> {
+        let p = VaultGrantsParams {
+            session: session.map(str::to_owned),
+        };
+        let r: VaultGrantsResult = self.vault_call(method::VAULT_GRANTS, p).await?;
+        Ok(r.grants)
+    }
+
+    /// `vault.revoke`: a session's key, all keys of a session, or a key in
+    /// every session.
+    pub async fn vault_revoke(
+        &self,
+        session: Option<&str>,
+        item: Option<&str>,
+    ) -> Result<VaultRevokeResult, Error> {
+        let p = VaultRevokeParams {
+            session: session.map(str::to_owned),
+            item: item.map(str::to_owned),
+        };
+        self.vault_call(method::VAULT_REVOKE, p).await
+    }
+
+    /// `vault.audit`: the host's audit log, newest first.
+    pub async fn vault_audit(
+        &self,
+        limit: Option<u32>,
+        before: Option<u64>,
+    ) -> Result<Vec<AuditEntry>, Error> {
+        let r: VaultAuditResult = self
+            .vault_call(method::VAULT_AUDIT, VaultAuditParams { limit, before })
+            .await?;
+        Ok(r.entries)
+    }
+
+    /// `vault.resolve`: the project folder of `path` on the host.
+    pub async fn vault_resolve(&self, path: &str) -> Result<VaultResolveResult, Error> {
+        let p = VaultResolveParams { path: path.into() };
+        self.vault_call(method::VAULT_RESOLVE, p).await
     }
 
     /// Summary and records of one session's status.
@@ -1024,6 +1093,7 @@ impl Shared {
             capability::STREAMS,
             capability::HANDOVER,
             capability::INSTANCES,
+            capability::VAULT,
         ];
         let first = hello(PROTOCOL_VERSION, caps.map(String::from).to_vec());
         match link.call(method::HELLO, first).await {

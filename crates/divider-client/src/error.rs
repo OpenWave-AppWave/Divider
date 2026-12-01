@@ -24,6 +24,11 @@ pub enum Error {
     Stream { code: u8, message: String },
     #[error("not connected")]
     Disconnected,
+    /// The host's daemon does not offer the key vault (spec 010).
+    #[error(
+        "the host's Divider is too old for keys; update it (reconnect installs the current version)"
+    )]
+    NoVault,
     #[error("client closed")]
     Closed,
     #[error(transparent)]

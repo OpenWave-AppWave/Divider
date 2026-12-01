@@ -856,7 +856,7 @@ impl Daemon {
             .ok_or_else(|| RpcError::new(code::NO_SUCH_SESSION, format!("no session {r:?}")))
     }
 
-    fn create(&self, p: CreateParams, opts: CreateOptions) -> Result<Value, RpcError> {
+    pub(crate) fn create(&self, p: CreateParams, opts: CreateOptions) -> Result<Value, RpcError> {
         check_size(p.cols, p.rows)?;
         check_create_limits(&p)?;
         let mut sessions = self.sessions.lock().expect("sessions");
@@ -1105,7 +1105,7 @@ impl Daemon {
         Ok(json!(sessions[&id].info()))
     }
 
-    fn kill(&self, p: SessionRef) -> Result<Value, RpcError> {
+    pub(crate) fn kill(&self, p: SessionRef) -> Result<Value, RpcError> {
         let mut sessions = self.sessions.lock().expect("sessions");
         let id = self.find(&sessions, &p.session)?;
         let session = sessions.remove(&id).expect("found");
