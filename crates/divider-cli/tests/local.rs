@@ -38,7 +38,9 @@ mod suite {
     };
     use divider_core::vt::new_terminal;
 
-    use super::common::{COLS, ROWS, Screen, create, next_status, reconnected};
+    use super::common::{
+        COLS, ROWS, Screen, children_of, create, next_status, reconnected, second_build, serving,
+    };
     use super::sshd::{daemon_pids, divider_bin, kill_tree, no_prompts};
 
     struct Env {
@@ -81,6 +83,11 @@ mod suite {
                 "local_lost_sessions",
                 false,
                 Box::pin(local_lost_sessions()),
+            ),
+            (
+                "local_handover_keeps_sessions",
+                false,
+                Box::pin(local_handover_keeps_sessions()),
             ),
             (
                 "local_status_and_hooks",
@@ -516,6 +523,106 @@ printf '%s\n' "$1"
     async fn reattach_100_cycles() {
         for seed in 0..3 {
             reattach_locally(34, 10 + seed).await;
+        }
+    }
+
+    /// Spec 009 on the local host: a daemon with sessions hands them to the
+    /// next build (the same binary with bytes appended) when that build's
+    /// client connects; ids, pids and screens stay, the attached client of
+    /// the old build resumes by replay.
+    async fn local_handover_keeps_sessions() {
+        reset_home();
+        let home = &env().home;
+        let old = connect("local").await;
+        let daemon = old.info().pid;
+        let lineage = old.info().lineage.clone();
+        let data = with_probes(&workload(Workload::ALL[2], 21, 300, COLS, ROWS), 21);
+        let shown = visible(&data);
+        let mut reference = new_terminal(COLS, ROWS).unwrap();
+        reference.vt_write(&shown);
+        let fifo = home.join("h.fifo");
+        let _ = std::fs::remove_file(&fifo);
+        assert!(
+            Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let cmd = format!("stty raw -echo; cat {}; exec sleep 600", fifo.display());
+        create(&old, "w", &["sh", "-c", &cmd]).await;
+        create(
+            &old,
+            "shell",
+            &["sh", "-c", "echo ready-$((6*7)); exec sleep 600"],
+        )
+        .await;
+        let mut att = old.attach("w", COLS, ROWS).await.unwrap();
+        let mut screen = Screen::new();
+        let writer_data = data.clone();
+        let writer = std::thread::spawn(move || {
+            let mut f = std::fs::OpenOptions::new().write(true).open(&fifo).unwrap();
+            for c in writer_data.chunks(writer_data.len().div_ceil(30)) {
+                f.write_all(c).unwrap();
+                std::thread::sleep(Duration::from_millis(40));
+            }
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !old
+            .read_session("shell", None)
+            .await
+            .is_ok_and(|r| r.text.contains("ready-42"))
+        {
+            assert!(Instant::now() < deadline, "shell output");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let until = tokio::time::Instant::now() + Duration::from_millis(400);
+        while let Ok(Some(ev)) = tokio::time::timeout_at(until, att.next()).await {
+            screen.apply(&ev);
+        }
+        let ids = |l: &[divider_client::SessionInfo]| {
+            let mut v: Vec<_> = l
+                .iter()
+                .map(|s| (s.id, s.name.clone(), s.created_ms))
+                .collect();
+            v.sort();
+            v
+        };
+        let before = old.list_sessions().await.unwrap();
+        let programs = children_of(daemon);
+        assert_eq!(programs.len(), before.len(), "one program per session");
+        let shell_before = old.read_session("shell", None).await.unwrap().text;
+
+        let mut opts = ConnectOptions::new("local");
+        opts.host_binaries = Some(second_build(&env().base, "b2"));
+        let new = Client::connect(opts, no_prompts()).await.expect("build 2");
+        let new_install = new.connect_report().unwrap().install_id;
+        assert_eq!(new.info().instance, new_install, "build 2's daemon answers");
+        assert_eq!(new.info().pid, daemon, "the same process, now build 2");
+        assert_eq!(new.info().lineage, lineage, "the same sessions");
+        assert!(new.info().other_daemons.is_empty());
+        assert_eq!(daemon_pids(home), vec![daemon as i32]);
+        let after = new.list_sessions().await.unwrap();
+        assert_eq!(ids(&after), ids(&before));
+        assert_eq!(children_of(daemon), programs, "program pids unchanged");
+        assert_eq!(
+            new.read_session("shell", None).await.unwrap().text,
+            shell_before
+        );
+
+        serving(&old, &new_install).await;
+        writer.join().unwrap();
+        screen.follow_to(&mut att, shown.len() as u64).await;
+        assert_same(
+            &state(&screen.term),
+            &state(&reference),
+            "client attached across the handover vs reference",
+        );
+        assert_eq!(screen.snapshots, 1, "resumed by replay, no new snapshot");
+        let next = create(&new, "fresh", &["sleep", "600"]).await;
+        assert!(next.id > before.iter().map(|s| s.id).max().unwrap());
+        for name in ["w", "shell", "fresh"] {
+            new.kill_session(name).await.unwrap();
         }
     }
 
