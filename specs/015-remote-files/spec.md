@@ -41,7 +41,7 @@ round 11 order), docs/research-m2.md and conservative defaults. Details: researc
 - Q: What does opening a file do before the editor (spec 016) exists? → A: A read-only file card in the dock with line numbers and find-in-file; one card is reused for successive opens ("Open to the side" makes another). Spec 016 turns it into the editor.
 - Q: Which folder does the explorer show? → A: The project of the focused session (its repository root, else its working directory, else the host's home), following focus; "Open folder…" pins another folder on that host until the owner chooses to follow again.
 - Q: Which keys open quick open and search, given that plain Ctrl+letter belongs to the terminal (spec 008)? → A: Ctrl+P when focus is outside a terminal; Ctrl+Shift+P everywhere (Cmd+P on macOS); Ctrl+Shift+F search, Ctrl+Shift+E explorer. Palette commands for each.
-- Q: Delete to a trash or permanently? → A: Permanently, after a confirmation naming the item and, for folders, how many files it holds (servers have no desktop trash; VS Code Remote behaves the same). The daemon refuses to delete the home folder or a filesystem root.
+- Q: Delete to a trash or permanently? → A: Permanently, after a confirmation naming the item and, for folders, stating that everything inside goes too (servers have no desktop trash; VS Code Remote behaves the same). The daemon refuses to delete the home folder or a filesystem root.
 - Q: Upload size limit? → A: None besides free space: the host refuses an upload that would leave less than 64 MiB free. Interrupted uploads and downloads resume.
 - Q: Folder conflicts on upload or download? → A: Files: Replace, Keep both, Skip. Folders: Keep both or Skip — a folder is never replaced or merged by a transfer.
 - Q: How does drag-out work when the file is remote? → A: The download into a temporary folder on the PC starts as soon as the drag starts; Windows Explorer receives those local files. If the download is not finished at the drop, Explorer waits for it (with its own progress) where it supports delayed extraction; otherwise the drop is refused with a message pointing to "Download to…". Drag-out is limited to 256 MiB per drag.
@@ -193,7 +193,7 @@ host, and to move a folder into itself.
 1. **Given** a folder, **When** the owner creates a file or folder with a name that is free and valid on the host, **Then** it appears in the tree; an existing or invalid name is refused with the reason.
 2. **Given** an item, **When** renamed (also only in letter case on a case-insensitive host), **Then** the tree shows the new name; renaming onto another existing item is refused.
 3. **Given** an item dragged onto another folder in the tree, **When** the owner confirms, **Then** it moves; a name conflict, a move into itself or onto another filesystem is refused with the reason and nothing changes.
-4. **Given** delete on a folder, **When** the confirmation (name and number of files inside) is accepted, **Then** the folder is removed permanently; the home folder and filesystem roots cannot be deleted.
+4. **Given** delete on a folder, **When** the confirmation (naming the folder and saying that everything inside is deleted) is accepted, **Then** the folder is removed permanently; the home folder and filesystem roots cannot be deleted.
 
 ---
 
