@@ -1,0 +1,16 @@
+---
+source: crates/divider-cli/src/tui/view/tests.rs
+expression: term.backend()
+---
+" ≡ vps · divider  ◔ train  +                                                                      connecting… "
+"╭ Sessions ──────────────────╮╭ ◔ train · claude · on gpu · Working · now · attaching… ──────────────────────╮"
+"│divider                    ◔││                                                                              │"
+"│◔ api claude              1m││                                                                              │"
+"│└ ◔ train claude @gpu    now││                                                                              │"
+"│└ ◌ eval @gpu unreachable 1h││                                                                              │"
+"│○ fix ← laptop/4 review… 10m││                                                                              │"
+"│                            ││                                                                              │"
+"│                            ││                                                                              │"
+"│                            ││                                                                              │"
+"╰────────────────────────────╯╰──────────────────────────────────────────────────────────────────────────────╯"
+" ^B prefix   ^B v split   ^B ←→ move   ^B c new tab   ^B g goto   ^B i inbox   ^B [ scroll          ^B q quit "

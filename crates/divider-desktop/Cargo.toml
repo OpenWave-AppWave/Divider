@@ -12,7 +12,7 @@ default = ["gui"]
 # The GPUI application. Without it the crate builds only its platform-independent logic
 # (terminal engine, replay, palette, workloads, benchmark report), which is what the Linux
 # build host tests: GPUI's Linux backend needs system libraries the host does not have.
-gui = ["dep:gpui-kit", "dep:image"]
+gui = ["dep:gpui-kit"]
 
 [[bin]]
 name = "divider-desktop"
@@ -33,12 +33,15 @@ smol = "2"
 # Remote panes (FR-007a): spec 002's client runtime, and the tokio it runs on (already in the
 # graph through divider-client; `rt` + `sync` + `macros` for the source's pump task).
 divider-client = { path = "../divider-client" }
+# The install's state files and rules, shared with the launcher (spec 013).
+divider-launcher = { path = "../divider-launcher" }
 tokio = { version = "1", features = ["rt", "sync", "macros", "time"] }
 
 # `profiler` exposes GPUI's per-frame draw/present timings to the benchmark mode.
 gpui-kit = { version = "=0.11.0", features = ["profiler"], optional = true }
-# The pixel buffer GPUI draws Kitty graphics images from (GPUI uses 0.25).
-image = { version = "0.25", default-features = false, optional = true }
+# The pixel buffer GPUI draws Kitty graphics images from (GPUI uses 0.25), and the BMP/TIFF →
+# PNG conversion of pasted clipboard images (spec 012 FR-014).
+image = { version = "0.25", default-features = false, features = ["png", "bmp", "tiff"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
@@ -46,6 +49,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_ProcessStatus",
     "Win32_System_Registry",
     "Win32_System_Threading",
+    "Win32_System_Time",
     "Win32_UI_WindowsAndMessaging",
 ] }
 

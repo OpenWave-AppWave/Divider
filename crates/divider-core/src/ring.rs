@@ -58,6 +58,21 @@ impl Ring {
         out.extend_from_slice(&b[b_at..b_at + rest]);
         Some(out)
     }
+
+    /// The retained bytes (they start at [`Ring::start`]), for a handover.
+    pub fn bytes(&self) -> Vec<u8> {
+        let (a, b) = self.buf.as_slices();
+        [a, b].concat()
+    }
+
+    /// A ring holding `bytes` that start at position `start` (the newest
+    /// `cap` of them).
+    pub fn from_parts(cap: usize, start: u64, bytes: &[u8]) -> Self {
+        let mut ring = Ring::new(cap);
+        ring.end = start;
+        ring.push(bytes);
+        ring
+    }
 }
 
 #[cfg(test)]

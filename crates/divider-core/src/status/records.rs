@@ -10,7 +10,7 @@ use super::osc7501::{Action, Fields, Report};
 
 pub const MAX_RECORDS: usize = 256;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Record {
     pub fields: Fields,
     /// Logical time of the last update (for eviction and freshness).
@@ -18,7 +18,7 @@ pub struct Record {
     pub updated_ms: u64,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Records {
     map: BTreeMap<String, Record>,
 }

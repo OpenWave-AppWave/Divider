@@ -151,7 +151,24 @@ fn connect_or_start<S>(mut connect: impl FnMut(&Path) -> io::Result<S>) -> io::R
     if let Ok(s) = connect(&paths.socket) {
         return Ok(s);
     }
-    start_daemon()?;
+    // One starter at a time per user: concurrent first connects and
+    // handovers end on one daemon (spec 009 FR-010).
+    let start_lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(paths.root.join("run").join("start.lock"))?;
+    start_lock.lock()?;
+    if let Ok(s) = connect(&paths.socket) {
+        return Ok(s);
+    }
+    #[cfg(unix)]
+    let handed = try_handover(&paths);
+    #[cfg(not(unix))]
+    let handed = false;
+    if !handed {
+        start_daemon()?;
+    }
     let deadline = Instant::now() + START_TIMEOUT;
     loop {
         match connect(&paths.socket) {
@@ -171,6 +188,54 @@ fn connect_or_start<S>(mut connect: impl FnMut(&Path) -> io::Result<S>) -> io::R
             Err(_) => std::thread::sleep(Duration::from_millis(50)),
         }
     }
+}
+
+/// Asks a running daemon of another, not newer build to hand its sessions
+/// to this build (spec 009 contracts/handover.md steps 3–4); `true` once
+/// one agreed (it is executing this build now).
+#[cfg(unix)]
+fn try_handover(paths: &Paths) -> bool {
+    use crate::handover::may_hand_over;
+    use crate::paths::valid_instance;
+    if !valid_instance(&paths.instance) {
+        return false; // a development build is not installed
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    crate::daemon::other_daemons(paths)
+        .iter()
+        .filter(|name| !name.ends_with("-admin") && may_hand_over(name, &paths.instance))
+        .any(|name| ask_handover(paths, name, &exe).is_ok())
+}
+
+#[cfg(unix)]
+fn ask_handover(paths: &Paths, name: &str, exe: &Path) -> Result<(), String> {
+    use divider_proto::rpc::{HandoverParams, HelloParams, HelloResult, capability, method};
+    let endpoint = paths.endpoint_of(name);
+    // The old daemon freezes, writes and checks its state before it answers.
+    let mut s = crate::ipc::connect_blocking(&endpoint, Some(Duration::from_secs(30)))
+        .map_err(|e| e.to_string())?;
+    let hello = HelloParams {
+        protocol: divider_proto::PROTOCOL_VERSION,
+        client_version: divider_proto::VERSION.into(),
+        capabilities: vec![capability::HANDOVER.into()],
+    };
+    let info: HelloResult =
+        serde_json::from_value(crate::ipc::call(&mut s, 1, method::HELLO, hello)?)
+            .map_err(|e| e.to_string())?;
+    if !info.has(capability::HANDOVER) {
+        return Err(format!("daemon {name} cannot hand over"));
+    }
+    let p = HandoverParams {
+        exe: exe.to_string_lossy().into_owned(),
+        instance: paths.instance.clone(),
+        capabilities: crate::server::CAPABILITIES
+            .iter()
+            .map(|c| (*c).to_owned())
+            .collect(),
+    };
+    crate::ipc::call(&mut s, 2, method::DAEMON_HANDOVER, p).map(drop)
 }
 
 /// Launches `divider daemon`, inside a `systemd-run --user --scope` when

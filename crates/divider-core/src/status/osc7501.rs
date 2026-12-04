@@ -19,7 +19,7 @@ const MAX_SEGMENT: usize = 32;
 const MAX_DEPTH: usize = 8;
 
 /// What a record holds after a report (every key of that report).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Fields {
     /// Never `Unknown`.
     pub state: AgentState,

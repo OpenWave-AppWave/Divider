@@ -2,18 +2,23 @@
 //! of the text, plus checks of the colour rules and of clicks and keys.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
-use divider_client::{AttachEvent, SessionInfo};
+use divider_client::vault::{Inject, Item, Project};
+use divider_client::{
+    AttachEvent, AuditEntry, AuditEvent, ConnectionState, Error, GrantMode, GrantRow, HostInfo,
+    KeySource, LinkInfo, RpcError, Secret, SessionInfo, SignInKind, VaultResolveResult, code,
+};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::style::Color;
 use serde_json::json;
 use tokio::sync::mpsc;
 
-use crate::tui::app::{App, Click, Mode, Msg, Target};
+use crate::tui::app::{App, AttachPicker, Click, Mode, Msg, Target};
 use crate::tui::keys::{Action, Chord};
 use crate::tui::layout::Axis;
 use crate::tui::pane::{Effects, PaneCmd};
 use crate::tui::theme::{Depth, NIGHT, Theme};
+use crate::tui::vault::{Checklist, GrantsView, password_prompt, revoke_env};
 
 const NOW: u64 = 1_800_000_000_000;
 
@@ -403,4 +408,564 @@ fn selection_and_copy_mode_copy_with_osc52() {
     app.on_key(key(KeyCode::Char('y'), KeyModifiers::NONE));
     assert!(matches!(app.mode, Mode::Normal));
     assert_eq!(app.out, crate::tui::pane::osc52(b"$ npm run dev"));
+}
+
+// ----- keys from the vault (spec 010) ------------------------------------------
+
+/// Never on screen: the test keys' value.
+const VALUE: &str = "sk-test-0123456789";
+
+fn screen(term: &Terminal<TestBackend>) -> String {
+    let b = term.backend().buffer();
+    (0..b.area.height)
+        .map(|y| line(term, y))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn item(name: &str, env: &str, mode: GrantMode, hosts: &[&str]) -> Item {
+    Item {
+        id: format!("id-{name}"),
+        name: name.into(),
+        env: env.into(),
+        value: Secret::new(VALUE.into()),
+        mode,
+        inject: Inject {
+            hosts: hosts.iter().map(|h| h.to_string()).collect(),
+            methods: None,
+            header: None,
+        },
+        version: 1,
+        created_ms: NOW,
+        updated_ms: NOW,
+        updated_by: "test".into(),
+        origin: "manual".into(),
+    }
+}
+
+fn project() -> Project {
+    Project {
+        id: "p1".into(),
+        name: "divider".into(),
+        locations: Vec::new(),
+        recipients: Vec::new(),
+        items: vec![
+            item(
+                "OpenAI",
+                "OPENAI_API_KEY",
+                GrantMode::Hidden,
+                &["api.openai.com"],
+            ),
+            item("Database", "DATABASE_URL", GrantMode::Env, &[]),
+            item("Stripe", "STRIPE_KEY", GrantMode::Hidden, &[]),
+        ],
+    }
+}
+
+#[test]
+fn vault_password_prompt_is_masked() {
+    let (mut app, mut term) = workspace(120, 24, Depth::TrueColor);
+    app.mode = Mode::Prompt(password_prompt(VaultResolveResult {
+        project: "/src/divider".into(),
+        main: None,
+    }));
+    for c in "hunter22".chars() {
+        app.on_key(key(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+    draw(&mut app, &mut term);
+    insta::assert_snapshot!("vault_password", term.backend());
+    let hint = line(&term, 23);
+    assert!(hint.starts_with(" Vault password: ••••••••"), "{hint}");
+    assert!(!screen(&term).contains("hunter22"));
+    // A wrong password keeps the prompt open with the reason.
+    if let Mode::Prompt(p) = &mut app.mode {
+        p.text.clear();
+        p.error = Some("wrong password".into());
+    }
+    draw(&mut app, &mut term);
+    let hint = line(&term, 23);
+    assert!(
+        hint.starts_with(" Vault password:   wrong password"),
+        "{hint}"
+    );
+    app.on_key(key(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(matches!(app.mode, Mode::Normal));
+}
+
+#[test]
+fn vault_checklist_rows() {
+    let (mut app, mut term) = workspace(120, 24, Depth::TrueColor);
+    let p = project();
+    app.mode = Mode::Keys(Checklist::new(
+        &p,
+        "/src/divider".into(),
+        "/src/divider".into(),
+    ));
+    draw(&mut app, &mut term);
+    let text = screen(&term);
+    // None ticked by default.
+    assert!(!text.contains("[x]"), "{text}");
+    // Space ticks; `needs domains` rows cannot be ticked.
+    let space = key(KeyCode::Char(' '), KeyModifiers::NONE);
+    app.on_key(space);
+    app.on_key(key(KeyCode::Down, KeyModifiers::NONE));
+    app.on_key(key(KeyCode::Down, KeyModifiers::NONE));
+    app.on_key(space);
+    let Mode::Keys(c) = &app.mode else { panic!() };
+    let picked: Vec<bool> = c.rows.iter().map(|r| r.picked).collect();
+    assert_eq!(picked, [true, false, false]);
+    draw(&mut app, &mut term);
+    insta::assert_snapshot!("vault_checklist", term.backend());
+    let text = screen(&term);
+    assert!(
+        text.contains("[x] OpenAI  OPENAI_API_KEY  hidden"),
+        "{text}"
+    );
+    assert!(
+        text.contains("[ ] Database  DATABASE_URL  ◉ env — agent can read this"),
+        "{text}"
+    );
+    assert!(
+        text.contains("[ ] Stripe  STRIPE_KEY  needs domains"),
+        "{text}"
+    );
+    assert!(!text.contains(VALUE));
+    // A click toggles a row; Esc closes without starting anything.
+    let (x, y) = spot(&app, &Click::KeyRow(1));
+    click(&mut app, x, y);
+    let Mode::Keys(c) = &app.mode else { panic!() };
+    assert!(c.rows[1].picked);
+    app.on_key(key(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(matches!(app.mode, Mode::Normal));
+}
+
+fn grant_row(session: u64, name: &str, env: &str, mode: GrantMode, uses: u64) -> GrantRow {
+    GrantRow {
+        session,
+        item: format!("id-{name}"),
+        version: 1,
+        name: name.into(),
+        env: env.into(),
+        mode,
+        source: KeySource::Owner,
+        hosts: Vec::new(),
+        methods: None,
+        header: None,
+        project: "/src/divider".into(),
+        granted_ms: NOW - 600_000,
+        uses,
+        last_use_ms: if uses > 0 { NOW - 300_000 } else { 0 },
+        shared_with: Vec::new(),
+        instance: None,
+    }
+}
+
+#[test]
+fn vault_grants_view_and_audit() {
+    let (mut app, mut term) = workspace(120, 24, Depth::TrueColor);
+    app.mode = Mode::Grants(GrantsView {
+        rows: vec![
+            grant_row(1, "OpenAI", "OPENAI_API_KEY", GrantMode::Hidden, 3),
+            grant_row(2, "Database", "DATABASE_URL", GrantMode::Env, 0),
+        ],
+        notice: Some(revoke_env("Database")),
+        ..GrantsView::default()
+    });
+    draw(&mut app, &mut term);
+    insta::assert_snapshot!("vault_grants", term.backend());
+    let text = screen(&term);
+    assert!(text.contains("env — agent can read this"), "{text}");
+    assert!(text.contains("Database was in env mode"), "{text}");
+    app.on_key(key(KeyCode::Down, KeyModifiers::NONE));
+    let Mode::Grants(g) = &app.mode else { panic!() };
+    assert_eq!(g.cursor, 1);
+    // `a` switches to the audit list (newest first, as the host sends it).
+    app.on_key(key(KeyCode::Char('a'), KeyModifiers::NONE));
+    let Mode::Grants(g) = &mut app.mode else {
+        panic!()
+    };
+    let mut used = AuditEntry::new(AuditEvent::Use, "vps");
+    used.t = NOW - 120_000;
+    used.session = Some(1);
+    used.key = Some("OpenAI".into());
+    used.mode = Some(GrantMode::Hidden);
+    used.domain = Some("api.openai.com".into());
+    used.method = Some("POST".into());
+    used.status = Some(200);
+    g.audit = Some(vec![used]);
+    g.loading = false;
+    draw(&mut app, &mut term);
+    let text = screen(&term);
+    assert!(text.contains(" Audit · vps "), "{text}");
+    let row = text
+        .lines()
+        .find(|l| l.contains("api.openai.com POST 200"))
+        .unwrap_or_else(|| panic!("{text}"));
+    assert!(row.contains(" use ") && row.contains(" api ") && row.contains(" OpenAI "));
+    app.on_key(key(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(matches!(app.mode, Mode::Normal));
+}
+
+#[test]
+fn sidebar_key_badges() {
+    let keyed = |mode: &str| {
+        json!({"keys": [
+            {"name": "OpenAI", "env": "OPENAI_API_KEY", "mode": "hidden", "source": "owner"},
+            {"name": "Database", "env": "DATABASE_URL", "mode": mode, "source": "owner"},
+        ]})
+    };
+    let list = vec![
+        session(1, "api", "/src/divider", keyed("env")),
+        session(2, "web", "/src/divider", keyed("hidden")),
+        session(4, "4", "/home/ana", json!({})),
+    ];
+    for (depth, name, api, web) in [
+        (Depth::TrueColor, "sidebar_keys", "api ⚿2 env", "web ⚿2"),
+        (
+            Depth::Ansi256,
+            "sidebar_keys_fallback",
+            "api k:2 env",
+            "web k:2",
+        ),
+    ] {
+        let (mut app, _rx) = app(depth);
+        app.load(None, list.clone());
+        let mut term = Terminal::new(TestBackend::new(100, 12)).unwrap();
+        draw(&mut app, &mut term);
+        let text = screen(&term);
+        assert!(text.contains(api), "{text}");
+        assert!(text.contains(&format!("{web} ")), "{text}");
+        assert!(!text.contains(&format!("{web} env")), "{text}");
+        insta::assert_snapshot!(name, term.backend());
+    }
+}
+
+// ----- spec 011: hosts, attach, cross-host helpers ---------------------------
+
+fn host(host: &str, kind: &str, link: serde_json::Value) -> HostInfo {
+    let mut v = json!({"host": host, "label": host, "kind": kind, "link": link});
+    if kind == "ssh" {
+        v["target"] = json!({"user": "ana", "hostname": format!("{host}.example.net"), "port": 22});
+    }
+    serde_json::from_value(v).unwrap()
+}
+
+/// One host in every link state, the daemon's own host listed last (the
+/// picker puts it first).
+fn hosts() -> Vec<HostInfo> {
+    let problem = |class: &str, kind: Option<&str>, message: &str, fix: &str| json!({"class": class, "kind": kind, "fatal": true, "message": message, "fix": fix});
+    vec![
+        host("build", "ssh", json!({"state": "connected"})),
+        host("ci", "ssh", json!({"state": "connecting"})),
+        host(
+            "gpu",
+            "ssh",
+            json!({"state": "reconnecting", "attempt": 3, "next_in_ms": 40_000}),
+        ),
+        host(
+            "laptop",
+            "ssh",
+            json!({"state": "offline", "next_in_ms": 80_000,
+                "problem": problem("offline", None, "no route to host", "ping laptop")}),
+        ),
+        host(
+            "nas",
+            "ssh",
+            json!({"state": "sign_in",
+                "problem": problem("sign_in", Some("password"), "a password is needed", "ssh nas")}),
+        ),
+        host(
+            "old",
+            "ssh",
+            json!({"state": "error",
+                "problem": problem("error", None, "divider not installed", "ssh old divider --version")}),
+        ),
+        host("spare", "ssh", json!({"state": "idle"})),
+        host("local", "local", json!({"state": "connected"})),
+    ]
+}
+
+/// Sessions of host `build` as `session.list {host}` returns them.
+fn build_sessions() -> Vec<SessionInfo> {
+    let remote = |id: u64| json!({"host": "build", "id": id, "lineage": "b1", "reachable": true});
+    let mut agent = status("working", "claude", 30);
+    agent["remote"] = remote(3);
+    let mut shell = json!({"remote": remote(7)});
+    shell["origin"] = json!("vps/1 api");
+    vec![
+        session(101, "deploy", "/srv/app", agent),
+        session(102, "logs", "/srv/app", shell),
+    ]
+}
+
+fn attach_mode(app: &App) -> &AttachPicker {
+    let Mode::Attach(p) = &app.mode else {
+        panic!("not in the attach picker")
+    };
+    p
+}
+
+#[test]
+fn attach_picker_hosts_and_sign_in() {
+    let (mut app, mut term) = workspace(120, 24, Depth::TrueColor);
+    app.on_key(key(KeyCode::Char('b'), KeyModifiers::CONTROL));
+    app.on_key(key(KeyCode::Char('a'), KeyModifiers::NONE));
+    assert!(matches!(app.mode, Mode::Attach(_)));
+    app.handle(Msg::Hosts(Ok(hosts())));
+    draw(&mut app, &mut term);
+    assert_eq!(attach_mode(&app).hosts[0].host, "local", "own host first");
+    let hint = line(&term, 23);
+    assert!(
+        hint.starts_with(" ↑↓ move   enter open   ⌫ back   tab filter"),
+        "{hint}"
+    );
+    assert!(hint.trim_end().ends_with("esc close"), "{hint}");
+    insta::assert_snapshot!("attach_hosts", term.backend());
+
+    // Sign-in needed: the row shows where to sign in, and stays.
+    for c in "nas".chars() {
+        app.on_key(key(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+    app.on_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    draw(&mut app, &mut term);
+    assert_eq!(attach_mode(&app).expanded.as_deref(), Some("nas"));
+    assert!(screen(&term).contains("on vps run: ssh nas"));
+    insta::assert_snapshot!("attach_sign_in", term.backend());
+
+    // An older daemon: one line instead of the hosts.
+    app.handle(Msg::Hosts(Err(Error::Rpc(RpcError::new(
+        code::HOSTS_UNSUPPORTED,
+        "older",
+    )))));
+    draw(&mut app, &mut term);
+    let text = screen(&term);
+    assert!(
+        text.contains("the Divider daemon on vps is older than this client"),
+        "{text}"
+    );
+}
+
+#[test]
+fn attach_picker_sessions_of_another_host() {
+    let (mut app, mut term) = workspace(120, 24, Depth::TrueColor);
+    app.act(Action::Attach);
+    app.handle(Msg::Hosts(Ok(hosts())));
+    // `host.connect` running for the idle host: its row says so.
+    if let Mode::Attach(p) = &mut app.mode {
+        p.connecting = Some("spare".into());
+        p.cursor = 7;
+    }
+    draw(&mut app, &mut term);
+    let text = screen(&term);
+    let row = text.lines().find(|l| l.contains(" spare ")).unwrap();
+    assert!(row.contains("◔ spare   connecting…"), "{text}");
+    app.handle(Msg::HostLink {
+        host: "spare".into(),
+        result: Ok(LinkInfo::connected()),
+    });
+    assert_eq!(attach_mode(&app).on.as_ref().unwrap().host, "spare");
+    draw(&mut app, &mut term);
+    assert!(screen(&term).contains("loading…"));
+    // Back to the hosts, then the connected `build`.
+    app.on_key(key(KeyCode::Backspace, KeyModifiers::NONE));
+    assert!(attach_mode(&app).on.is_none());
+    for c in "build".chars() {
+        app.on_key(key(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+    app.on_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    app.handle(Msg::HostSessions {
+        host: "build".into(),
+        result: Ok(build_sessions()),
+    });
+    draw(&mut app, &mut term);
+    insta::assert_snapshot!("attach_sessions", term.backend());
+
+    // Enter opens it in a space of that host; the pane says where it runs.
+    app.on_key(key(KeyCode::Down, KeyModifiers::NONE));
+    app.on_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(matches!(app.mode, Mode::Normal));
+    assert_eq!(app.layout.tab().unwrap().focused().session, 102);
+    assert_eq!(app.layout.space().unwrap().project, "build:/srv/app");
+    assert_eq!(app.layout.space().unwrap().label(), "build:app");
+    // The daemon's own list does not have it: it stays while shown.
+    app.handle(Msg::Sessions(sessions()));
+    assert!(app.sessions.contains_key(&102));
+    draw(&mut app, &mut term);
+    let title = line(&term, 1);
+    assert!(title.contains("logs ← vps/1 api · on build"), "{title}");
+
+    // The link drops: the pane says so and keeps where to resume.
+    let id = app.focus().unwrap();
+    let generation = app.panes[&id].generation;
+    app.handle(Msg::Unreachable {
+        pane: id,
+        generation,
+        position: Some(42),
+    });
+    draw(&mut app, &mut term);
+    assert_eq!(app.panes[&id].resume, Some(42));
+    let title = line(&term, 1);
+    assert!(
+        title.contains("host unreachable — click to reattach"),
+        "{title}"
+    );
+    insta::assert_snapshot!("pane_unreachable", term.backend());
+}
+
+#[test]
+fn attach_picker_own_host_lists_own_sessions() {
+    let (mut app, mut term) = workspace(120, 24, Depth::TrueColor);
+    app.act(Action::Attach);
+    app.handle(Msg::Hosts(Ok(hosts())));
+    app.on_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    let p = attach_mode(&app);
+    let step = p.on.as_ref().unwrap();
+    assert!(step.own);
+    assert_eq!(app.host_session_rows(step, &p.query).len(), 5);
+    draw(&mut app, &mut term);
+    assert!(screen(&term).contains("Attach · local"));
+}
+
+#[test]
+fn sidebar_remote_helpers_and_origin() {
+    let remote = |id: u64, reachable: bool| json!({"host": "gpu", "id": id, "lineage": "g1", "reachable": reachable});
+    let mut train = status("working", "claude", 30);
+    train["parent"] = json!(1);
+    train["remote"] = remote(5, true);
+    train["project"] = json!("/data/train");
+    let mut eval = json!({"parent": 1, "remote": remote(6, false), "project": "/data/eval"});
+    eval["name"] = json!("eval");
+    let mut fix = status("idle", "codex", 600);
+    fix["origin"] = json!("laptop/4 review");
+    let list = vec![
+        session(1, "api", "/src/divider", status("working", "claude", 60)),
+        session(8, "train", "/data/train", train),
+        session(9, "eval", "/data/eval", eval),
+        session(10, "fix", "/src/divider", fix),
+    ];
+    let (mut app, _rx) = app(Depth::TrueColor);
+    app.load(None, list);
+    let mut term = Terminal::new(TestBackend::new(110, 12)).unwrap();
+    draw(&mut app, &mut term);
+    let text = screen(&term);
+    assert!(text.contains("└ ◔ train claude @gpu"), "{text}");
+    assert!(text.contains("└ ◌ eval @gpu unreachable"), "{text}");
+    assert!(text.contains("fix ← laptop/4 review"), "{text}");
+    assert_eq!(
+        app.layout.spaces.len(),
+        1,
+        "helpers live in their parent's space"
+    );
+    insta::assert_snapshot!("sidebar_remote", term.backend());
+}
+
+#[test]
+fn connection_chip_texts() {
+    let (mut app, mut term) = workspace(120, 24, Depth::TrueColor);
+    app.handle(Msg::Conn(ConnectionState::SignIn {
+        kind: SignInKind::Password,
+        problem: serde_json::from_value(json!({"class": "sign_in", "kind": "password",
+            "fatal": true, "message": "a password is needed", "fix": "ssh vps"}))
+        .unwrap(),
+    }));
+    draw(&mut app, &mut term);
+    insta::assert_snapshot!("chip_sign_in", line(&term, 0));
+    app.handle(Msg::Conn(ConnectionState::Reconnecting {
+        attempt: 3,
+        error: "connection reset".into(),
+        next_in: std::time::Duration::from_secs(40),
+    }));
+    draw(&mut app, &mut term);
+    insta::assert_snapshot!("chip_reconnecting", line(&term, 0));
+    // `^B R` is in the key map.
+    app.on_key(key(KeyCode::Char('b'), KeyModifiers::CONTROL));
+    app.on_key(key(KeyCode::Char('R'), KeyModifiers::SHIFT));
+    draw(&mut app, &mut term);
+    assert!(
+        line(&term, 23).contains("not connected yet"),
+        "{}",
+        line(&term, 23)
+    );
+}
+
+#[test]
+fn paste_hints_for_files_of_the_other_computer() {
+    use crate::tui::app::{paste_hint, pasted_paths};
+    // The recogniser: Windows, UNC, POSIX, quoted, several lines; mixed text is not a paste of paths.
+    assert_eq!(
+        pasted_paths(r"C:\Users\ana\a.png"),
+        Some(vec![r"C:\Users\ana\a.png"])
+    );
+    assert_eq!(
+        pasted_paths("\"C:/a b/c.pdf\"\n"),
+        Some(vec!["C:/a b/c.pdf"])
+    );
+    assert_eq!(
+        pasted_paths(r"\\nas\share\x.png"),
+        Some(vec![r"\\nas\share\x.png"])
+    );
+    assert_eq!(
+        pasted_paths("'/tmp/a b'\n/tmp/c"),
+        Some(vec!["/tmp/a b", "/tmp/c"])
+    );
+    assert_eq!(pasted_paths("look at /tmp/a"), None);
+    assert_eq!(pasted_paths("C:relative"), None);
+    assert_eq!(pasted_paths("/tmp/a\nhello"), None);
+    assert_eq!(pasted_paths("  \n"), None);
+    // Rows of contracts/tui.md.
+    let yes = |_: &str| true;
+    let no = |_: &str| false;
+    assert_eq!(
+        paste_hint("vps", r"C:\a.png", yes, "pc").as_deref(),
+        Some(
+            r#"That file is on this computer. Paste it with: divider paste --host vps "C:\a.png""#
+        )
+    );
+    assert_eq!(paste_hint("vps", r"C:\a.png", no, "pc"), None);
+    assert_eq!(
+        paste_hint("local", r"C:\a.png", no, "vps1").as_deref(),
+        Some(r#"That file is on your computer. Run there: divider paste --host vps1 "C:\a.png""#)
+    );
+    assert_eq!(paste_hint("local", "/etc/hostname", yes, "vps1"), None);
+    assert_eq!(paste_hint("vps", "plain text", yes, "pc"), None);
+
+    // Drawn in the hint bar, muted, for 10 s or until a key.
+    let (mut app, mut term) = workspace(140, 24, Depth::TrueColor);
+    let hint = paste_hint("vps", r"C:\Users\ana\shot.png", yes, "pc").unwrap();
+    app.paste_hint = Some((hint, std::time::Instant::now()));
+    draw(&mut app, &mut term);
+    insta::assert_snapshot!("paste_hint_remote", term.backend());
+    let bar = line(&term, 23);
+    let x = bar.find("That file").unwrap() as u16;
+    assert_eq!(
+        term.backend().buffer()[(x, 23)].fg,
+        app.theme.muted().fg.unwrap(),
+        "muted text, not an error"
+    );
+    app.on_key(key(KeyCode::Char('x'), KeyModifiers::NONE));
+    assert!(app.paste_hint.is_none(), "a key dismisses it");
+    let hint = paste_hint("local", r"C:\Users\ana\shot.png", no, "vps1").unwrap();
+    app.paste_hint = Some((hint, std::time::Instant::now()));
+    draw(&mut app, &mut term);
+    insta::assert_snapshot!("paste_hint_on_the_host", term.backend());
+}
+
+/// Spec 013: the update notice ends the hint bar, muted, and is dropped
+/// first on a narrow bar.
+#[test]
+fn hint_bar_update_notice() {
+    let (mut app, mut term) = workspace(160, 24, Depth::TrueColor);
+    let without = line(&term, 23);
+    app.update_notice = Some(" · update 0.3.0: divider update".into());
+    draw(&mut app, &mut term);
+    let with = line(&term, 23);
+    assert!(with.contains("· update 0.3.0: divider update"), "{with}");
+    assert!(!without.contains("update 0.3.0"));
+    insta::assert_snapshot!("hint_update_wide", with.trim_end());
+    let (mut narrow, mut term) = workspace(80, 24, Depth::TrueColor);
+    narrow.update_notice = Some(" · update 0.3.0: divider update".into());
+    draw(&mut narrow, &mut term);
+    let bar = line(&term, 23);
+    assert!(!bar.contains("divider update"), "{bar}");
+    insta::assert_snapshot!("hint_update_narrow", bar.trim_end());
 }

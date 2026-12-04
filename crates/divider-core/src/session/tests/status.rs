@@ -19,10 +19,20 @@ fn temp_dir(name: &str) -> PathBuf {
     dir
 }
 
+/// Written by `cp`, never through a descriptor of this process: a child
+/// forked by a parallel test would inherit it and exec would fail with
+/// "Text file busy" (ETXTBSY).
 fn script(dir: &std::path::Path, name: &str, body: &str) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let path = dir.join(name);
-    std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    let source = dir.join(format!("{name}.src"));
+    std::fs::write(&source, format!("#!/bin/sh\n{body}\n")).unwrap();
+    let copied = std::process::Command::new("cp")
+        .arg(&source)
+        .arg(&path)
+        .status()
+        .unwrap();
+    assert!(copied.success());
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
     path
 }
@@ -279,12 +289,17 @@ fn an_agent_killed_mid_turn_leaves_no_working_state() {
 #[test]
 fn a_foreground_agent_that_exits_clears_working_and_a_prompt_clears_too() {
     let dir = temp_dir("fg");
-    // `claude` here is a stand-in that reports working and exits.
-    // Long enough to be seen by the 1 s foreground check under test load.
+    // `claude` here is a stand-in that reports working and stays in the
+    // foreground until the test has seen it (a gate file), then exits. A
+    // fixed sleep raced the 1 s foreground check under parallel test load.
+    let gate = dir.join("gate");
     let agent = script(
         &dir,
         "claude",
-        r"printf '\033]7501;state=working\007'; sleep 3",
+        &format!(
+            r"printf '\033]7501;state=working\007'; i=0; while [ ! -e '{}' ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done",
+            gate.display()
+        ),
     );
     let cmd = format!("set -m; {}; printf 'back\\n'; sleep 30", agent.display());
     let (s, _rx) = subscribed(26, &["sh", "-c", &cmd]);
@@ -292,6 +307,7 @@ fn a_foreground_agent_that_exits_clears_working_and_a_prompt_clears_too() {
         let st = s.info().status;
         st.state == AgentState::Working && st.agent.as_deref() == Some("claude")
     });
+    std::fs::write(&gate, b"").unwrap();
     wait_until("cleared when the agent left the foreground", || {
         let st = s.info().status;
         st.state == AgentState::Unknown && st.agent.is_none()
@@ -389,6 +405,7 @@ fn claude_gets_session_only_hooks_from_path_bash_and_argv() {
                 exec,
                 helper: None,
                 ended: None,
+                keys: Vec::new(),
             },
             hub,
         )

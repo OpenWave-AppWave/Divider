@@ -1,0 +1,28 @@
+---
+source: crates/divider-cli/src/tui/view/tests.rs
+expression: term.backend()
+---
+" ≡ vps · divider  ◆ web  +                                                                        ◆ 1  ✓ 1  connecting… "
+"╭ Sessions ──────────────────╮╭ ◆ api · claude · Waiting for you · 2m ────╮╭ ◔ web · codex · Working · 4m ─────────────╮"
+"│divider                    ◆││claude                                     ││$ npm run dev                              │"
+"│◆ api claude              2m││Allow Bash(ls)? [y/n]                      ││ready on :3000                             │"
+"│◔ web codex               4m││                                           ││$                                          │"
+"│└ ✓ tests claude          1m││                                           ││                                           │"
+"│~                          ○││                                           ││                                           │"
+"│○ shell                   1h││                                           ││                                           │"
+"│◌ old    ╭ Keys · vps ──────────────────────────────────────────────────────────────────────────────────────╮         │"
+"│         │  session       key             mode                         source     uses  last use            │         │"
+"│         │› api           OpenAI          hidden                       owner      3     5m                  │         │"
+"│         │  web           Database        ◉ env — agent can read this  owner      0     never               │         │"
+"│         │                                                                                                  │         │"
+"│         │  Database was in env mode: its value is already inside the session and may have been read.       │         │"
+"│         │  Rotate it at its service.                                                                       │         │"
+"│         ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯         │"
+"│                            ││                                           ││                                           │"
+"│                            ││                                           ││                                           │"
+"│                            ││                                           ││                                           │"
+"│                            ││                                           ││                                           │"
+"│                            ││                                           ││                                           │"
+"│                            ││                                           ││                                           │"
+"╰────────────────────────────╯╰───────────────────────────────────────────╯╰───────────────────────────────────────────╯"
+" ↑↓ move   r revoke   R revoke all in session   a audit   L lock vault                                        esc close "

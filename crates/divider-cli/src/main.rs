@@ -4,15 +4,19 @@
 mod agent;
 mod attach;
 mod detach;
+mod hostaccess;
 #[cfg(unix)]
 mod keep;
 #[cfg(unix)]
 mod links;
+mod paste;
 mod skill;
 mod status;
 mod target;
 mod term;
 mod tui;
+mod update;
+mod vault;
 
 use std::ffi::OsString;
 use std::io::IsTerminal;
@@ -22,8 +26,8 @@ use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use divider_client::{
-    Client, ConnectOptions, CreateOptions, CreateParams, Error, HostAddress, SessionInfo,
-    SessionState,
+    Client, ConnectOptions, CreateOptions, CreateParams, Error, GrantMode, HostAddress, KeyBadge,
+    SessionInfo, SessionState,
 };
 
 use crate::agent::HostArg;
@@ -34,7 +38,7 @@ use crate::term::{Band, Input};
 #[derive(Parser)]
 #[command(
     name = "divider",
-    version,
+    version = divider_client::version::VERSION,
     about = "Divider: terminal sessions that survive disconnects, on this computer, in WSL or over plain SSH",
     after_help = "HOST is `local` (this computer), `wsl:<distro>` (Windows), or an SSH host \
                   (`ssh:<name>` forces SSH). Inside a Divider session it may be omitted: \
@@ -62,6 +66,9 @@ enum Command {
         /// JSON output on a terminal too
         #[arg(long)]
         json: bool,
+        /// Do not resolve targets with `ssh -G`
+        #[arg(long)]
+        no_resolve: bool,
     },
     /// Connect to a host (installing Divider there if needed) and show the daemon
     Connect {
@@ -98,7 +105,12 @@ enum Command {
         /// Inside a session: keep running when that session ends
         #[arg(long)]
         outlive_parent: bool,
-        /// Program and arguments (default: your login shell)
+        /// Give the session this vault key (repeatable; the password is asked on the terminal)
+        #[arg(long = "key", value_name = "NAME")]
+        keys: Vec<String>,
+        /// Start it on this host, as seen by the serving daemon (spec 011)
+        #[arg(long, value_name = "HOST")]
+        on: Option<String>,
         #[arg(last = true)]
         command: Vec<String>,
     },
@@ -114,10 +126,21 @@ enum Command {
     Wait(agent::WaitArgs),
     /// Print a session's screen, or its last lines, as plain text
     Read(agent::ReadArgs),
+    /// Paste an image or files into a session's prompt on a host, without Enter
+    #[command(long_about = paste::LONG_ABOUT)]
+    Paste(paste::PasteArgs),
+    /// Update Divider on this machine from the owner's release folder or address
+    Update(update::UpdateArgs),
     /// Install the agent manual as a skill or an AGENTS.md section
     Skill {
         #[command(subcommand)]
         action: skill::Action,
+    },
+    /// The key vault: projects, keys, grants and audit (see --help)
+    #[command(long_about = vault::long_about())]
+    Vault {
+        #[command(subcommand)]
+        action: vault::Action,
     },
     /// Attach to a session (Ctrl+\ detaches; twice sends Ctrl+\)
     Attach {
@@ -178,6 +201,12 @@ enum Command {
     Daemon {
         #[arg(long)]
         foreground: bool,
+        /// Continue the sessions handed over in this descriptor (spec 009)
+        #[arg(long, value_name = "FD", conflicts_with = "check_handover")]
+        resume: Option<i32>,
+        /// Check a handover state without taking it over (spec 009)
+        #[arg(long, value_name = "FD")]
+        check_handover: Option<i32>,
     },
     /// Bridge stdio to the daemon (run by the bootstrap)
     #[command(hide = true)]
@@ -211,8 +240,23 @@ fn main() -> ExitCode {
     };
     // Host-side commands run before any thread exists (the daemon forks).
     match command {
-        Command::Daemon { foreground } => {
-            return match divider_core::daemon::run(*foreground) {
+        Command::Daemon {
+            foreground,
+            resume,
+            check_handover,
+        } => {
+            let result = match (resume, check_handover) {
+                #[cfg(unix)]
+                (Some(fd), _) => divider_core::daemon::resume(*fd, Some(hostaccess::access())),
+                #[cfg(unix)]
+                (_, Some(fd)) => divider_core::daemon::check_handover(*fd),
+                #[cfg(not(unix))]
+                (Some(_), _) | (_, Some(_)) => Err(std::io::Error::other(
+                    "session handover is not available on this platform",
+                )),
+                (None, None) => divider_core::daemon::run(*foreground, Some(hostaccess::access())),
+            };
+            return match result {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
                     divider_core::log!("daemon failed: {e}");
@@ -331,6 +375,9 @@ async fn run(cli: &Cli) -> Result<ExitCode, Error> {
         })
         .await;
     }
+    if let Command::Update(args) = command {
+        return Ok(update::run(args).await);
+    }
     let input = Input::start();
     let hosts = Connector {
         ssh_config: cli.ssh_config.clone(),
@@ -340,7 +387,7 @@ async fn run(cli: &Cli) -> Result<ExitCode, Error> {
     // `--host` or the positional of the older commands, not both.
     let one = |pos: &Option<String>, flag: &HostArg| target::one(flag.host.clone(), pos.clone());
     match command {
-        Command::Hosts { json } => print_hosts(*json),
+        Command::Hosts { json, no_resolve } => print_hosts(*json, !*no_resolve).await,
         Command::Connect { host, host_flag } => {
             let host = match one(host, host_flag) {
                 Ok(h) => h,
@@ -373,7 +420,7 @@ async fn run(cli: &Cli) -> Result<ExitCode, Error> {
                 Err(e) => return Ok(usage(&e)),
             };
             if host.is_none() && target::session_socket().is_none() {
-                print_hosts(false);
+                print_hosts(false, false).await;
                 return Ok(ExitCode::SUCCESS);
             }
             let client = hosts.connect(host).await?;
@@ -388,45 +435,95 @@ async fn run(cli: &Cli) -> Result<ExitCode, Error> {
             detached,
             no_hooks,
             outlive_parent,
+            keys,
+            on,
             command,
         } => {
             let host = match one(host, host_flag) {
                 Ok(h) => h,
                 Err(e) => return Ok(usage(&e)),
             };
+            if let Some(code) = on_preflight(on.as_deref(), keys, host.as_deref()) {
+                return Ok(code);
+            }
             let client = hosts.connect(host.clone()).await?;
             let (cols, rows) = term::size();
             let mut options = CreateOptions::default();
             options.hooks = !no_hooks;
             options.parent = target::own_session(host.as_deref());
+            options.on = on.clone();
             options.outlive = *outlive_parent;
-            let info = client
+            let mut cwd = cwd.clone();
+            if !keys.is_empty() {
+                match vault::session_keys(&client, host.as_deref(), cwd.as_deref(), keys, &input)
+                    .await
+                {
+                    Ok((dir, grants)) => {
+                        cwd = Some(dir);
+                        options.grants = grants;
+                    }
+                    Err(f) => return vault::exit(f),
+                }
+            }
+            let created = client
                 .create_session_with(
                     CreateParams {
                         name: name.clone(),
                         command: command.clone(),
-                        cwd: cwd.clone(),
+                        cwd,
                         cols,
                         rows,
                     },
                     options,
                 )
-                .await?;
+                .await;
+            let info = match created {
+                Ok(i) => i,
+                Err(e) => return Ok(on_failure(&e, on.as_deref(), host.as_deref())),
+            };
             if *detached {
-                println!("{} (id {})", info.name, info.id);
+                match &info.remote {
+                    Some(r) => println!("{} (id {}) on {}", info.name, info.id, r.host),
+                    None => println!("{} (id {})", info.name, info.id),
+                }
             } else {
                 return attach(&client, &info.id.to_string(), &input).await;
             }
         }
         Command::Run(a) => {
+            if let Some(code) = on_preflight(a.on.as_deref(), &a.keys, a.host.host.as_deref()) {
+                return Ok(code);
+            }
             let client = hosts.connect(a.host.host.clone()).await?;
             let parent = target::own_session(a.host.host.as_deref());
-            return agent::run(&client, a, parent).await;
+            let mut keys = None;
+            if !a.keys.is_empty() {
+                match vault::session_keys(
+                    &client,
+                    a.host.host.as_deref(),
+                    a.cwd.as_deref(),
+                    &a.keys,
+                    &input,
+                )
+                .await
+                {
+                    Ok(k) => keys = Some(k),
+                    Err(f) => return vault::exit(f),
+                }
+            }
+            return match agent::run(&client, a, parent, keys).await {
+                Err(e) if a.on.is_some() => {
+                    Ok(on_failure(&e, a.on.as_deref(), a.host.host.as_deref()))
+                }
+                r => r,
+            };
         }
+        Command::Vault { action } => return vault::run(action, &hosts, &input).await,
         Command::Send(a) => {
             let client = hosts.connect(a.host.host.clone()).await?;
             return agent::send(&client, a).await;
         }
+        Command::Paste(a) => return paste::run(&hosts, a).await,
         Command::Keys(a) => {
             let client = hosts.connect(a.host.host.clone()).await?;
             return agent::keys(&client, &a.session, a.keys.clone()).await;
@@ -486,7 +583,7 @@ async fn run(cli: &Cli) -> Result<ExitCode, Error> {
             };
             status::run(&client, rest.first().map(String::as_str), *follow, *json).await?;
         }
-        Command::Tui { .. } => unreachable!("handled above"),
+        Command::Tui { .. } | Command::Update(_) => unreachable!("handled above"),
         Command::Daemon { .. } | Command::Proxy { .. } | Command::Hook { .. } => {
             unreachable!("handled in main")
         }
@@ -498,32 +595,147 @@ async fn run(cli: &Cli) -> Result<ExitCode, Error> {
     Ok(ExitCode::SUCCESS)
 }
 
-/// `divider hosts` (contracts/hosts.md): JSON when piped or asked.
-fn print_hosts(json: bool) {
+/// `--on` checks before anything is sent (spec 011 contracts/cli.md).
+fn on_preflight(on: Option<&str>, keys: &[String], host: Option<&str>) -> Option<ExitCode> {
+    let on = on?;
+    if !keys.is_empty() {
+        return Some(usage(&format!(
+            "keys cannot be given to a session on another host; start it there directly: \
+             divider run --host {on} --key …"
+        )));
+    }
+    if host.is_none() && target::session_socket().is_none() {
+        return Some(agent::fail(
+            agent::exit::ERROR,
+            "--on needs a Divider daemon: run inside a Divider session or add --host HOST",
+        ));
+    }
+    None
+}
+
+/// A failed `run --on`/`new --on`: exit 12 with the host's state and fix,
+/// or the older-daemon message; other errors as usual.
+fn on_failure(e: &Error, on: Option<&str>, serving: Option<&str>) -> ExitCode {
+    use divider_client::code;
+    let serving = serving.unwrap_or("this host");
+    match (e, on) {
+        (Error::Rpc(r), Some(_)) if r.code == code::HOST_UNREACHABLE => agent::fail(
+            agent::exit::UNREACHABLE,
+            &agent::unreachable_message(r, serving),
+        ),
+        (Error::Rpc(r), Some(_)) if r.code == code::HOSTS_UNSUPPORTED => agent::fail(
+            agent::exit::ERROR,
+            &format!(
+                "the Divider daemon on {serving} is older than this client and cannot start \
+                 sessions on other hosts"
+            ),
+        ),
+        _ => agent::fail(agent::error_code(e), &agent::error_message(e)),
+    }
+}
+
+/// `divider hosts` (contracts/hosts.md): JSON when piped or asked; targets
+/// from `ssh -G` unless `resolve` is false.
+async fn print_hosts(json: bool, resolve: bool) {
     let hosts = divider_client::hosts();
-    let kind = |a: &HostAddress| match a {
-        HostAddress::Local => "local",
-        HostAddress::Wsl(_) => "wsl",
-        HostAddress::Ssh(_) => "ssh",
-    };
+    let pending: Vec<_> = hosts
+        .iter()
+        .map(|h| {
+            let alias = match (&h.address, resolve) {
+                (HostAddress::Ssh(a), true) => Some(a.clone()),
+                _ => None,
+            };
+            tokio::spawn(async move {
+                match alias {
+                    Some(a) => divider_client::resolve(&a, std::path::Path::new("ssh"), &[]).await,
+                    None => None,
+                }
+            })
+        })
+        .collect();
+    let mut targets = Vec::with_capacity(hosts.len());
+    for p in pending {
+        targets.push(p.await.ok().flatten());
+    }
     if json || !std::io::stdout().is_terminal() {
-        let list: Vec<_> = hosts
-            .iter()
-            .map(|h| serde_json::json!({"host": h.address.to_string(), "kind": kind(&h.address)}))
-            .collect();
-        println!("{}", serde_json::Value::Array(list));
+        println!("{}", hosts_json(&hosts, &targets));
         return;
     }
-    println!("{:<20} KIND", "HOST");
-    for h in &hosts {
-        let kind = match &h.address {
-            HostAddress::Local if divider_client::elevated() => "this computer (administrator)",
-            HostAddress::Local => "this computer",
-            HostAddress::Wsl(_) => "WSL distro",
-            HostAddress::Ssh(_) => "ssh",
-        };
-        println!("{:<20} {kind}", h.address.to_string());
+    let match_exec = resolve && divider_client::ssh_config_uses_match_exec();
+    print!("{}", hosts_table(&hosts, &targets, match_exec));
+}
+
+fn hosts_json(
+    hosts: &[divider_client::HostEntry],
+    targets: &[Option<divider_client::SshTarget>],
+) -> serde_json::Value {
+    let list: Vec<_> = hosts
+        .iter()
+        .zip(targets)
+        .map(|(h, t)| {
+            let mut v = serde_json::json!({"host": h.address.to_string(), "kind": h.kind(),
+                "label": h.label});
+            if let Some(t) = t {
+                v["target"] = serde_json::json!(t);
+            }
+            v
+        })
+        .collect();
+    serde_json::Value::Array(list)
+}
+
+fn hosts_table(
+    hosts: &[divider_client::HostEntry],
+    targets: &[Option<divider_client::SshTarget>],
+    match_exec: bool,
+) -> String {
+    let kind = |a: &HostAddress| match a {
+        HostAddress::Local if divider_client::elevated() => "this computer (administrator)",
+        HostAddress::Local => "this computer",
+        HostAddress::Wsl(_) => "WSL distro",
+        HostAddress::Ssh(_) => "ssh",
+    };
+    let names: Vec<String> = hosts.iter().map(|h| h.address.to_string()).collect();
+    let w = names
+        .iter()
+        .map(|n| n.chars().count())
+        .max()
+        .unwrap_or(4)
+        .max(4)
+        + 2;
+    let kw = hosts
+        .iter()
+        .map(|h| kind(&h.address).len())
+        .max()
+        .unwrap_or(4)
+        .max(4)
+        + 2;
+    let mut out = format!("{:<w$}{:<kw$}TARGET\n", "HOST", "KIND");
+    for ((h, n), t) in hosts.iter().zip(&names).zip(targets) {
+        let target = t.as_ref().map(ToString::to_string).unwrap_or_default();
+        out.push_str(format!("{n:<w$}{:<kw$}{target}", kind(&h.address)).trim_end());
+        out.push('\n');
     }
+    if match_exec {
+        out.push_str("targets not shown: ~/.ssh/config uses Match exec\n");
+    }
+    out
+}
+
+/// `· on HOST [(unreachable)]` for a cross-host helper, `· from ORIGIN` for
+/// a session started from another host (spec 011 contracts/cli.md).
+fn host_suffix(s: &SessionInfo) -> String {
+    let mut out = String::new();
+    if let Some(r) = &s.remote {
+        out.push_str(&format!(" · on {}", r.host));
+        if !r.reachable {
+            out.push_str(" (unreachable)");
+        }
+    }
+    if let Some(o) = &s.origin {
+        out.push_str(&format!(" · from {o}"));
+    }
+    out
 }
 
 async fn attach(client: &Client, session: &str, input: &Input) -> Result<ExitCode, Error> {
@@ -602,8 +814,16 @@ fn print_sessions(sessions: &[SessionInfo]) {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
+    let keys: Vec<String> = sessions.iter().map(|s| keys_cell(&s.keys)).collect();
+    let kw = keys.iter().map(|k| k.chars().count()).max().unwrap_or(0);
+    let kw = if kw == 0 { 0 } else { kw.max(4) };
+    let keys_head = if kw == 0 {
+        String::new()
+    } else {
+        format!("{:<kw$}  ", "KEYS")
+    };
     println!(
-        "{:<4} {:<16} {:<12} {:<24} {:<12} {:<9} {:>4} {:>9}  COMMAND",
+        "{:<4} {:<16} {:<12} {:<24} {:<12} {:<9} {:>4} {:>9}  {keys_head}COMMAND",
         "ID", "NAME", "STATE", "STATUS", "AGENT", "SIZE", "ATT", "ACTIVE"
     );
     for (depth, s) in tree(sessions) {
@@ -620,12 +840,21 @@ fn print_sessions(sessions: &[SessionInfo]) {
         } else {
             s.command.join(" ")
         };
-        let name = match depth {
+        let mut name = match depth {
             0 => s.name.clone(),
             d => format!("{}└ {}", "  ".repeat(d - 1), s.name),
         };
+        name.push_str(&host_suffix(s));
+        let keys = match kw {
+            0 => String::new(),
+            _ => {
+                let k = keys_cell(&s.keys);
+                let pad = kw - k.chars().count();
+                format!("{k}{}  ", " ".repeat(pad))
+            }
+        };
         println!(
-            "{:<4} {:<16} {state} {} {:<12} {:<9} {:>4} {:>9}  {command}",
+            "{:<4} {:<16} {state} {} {:<12} {:<9} {:>4} {:>9}  {keys}{command}",
             s.id,
             name,
             status::cell(&s.status, 24),
@@ -635,6 +864,18 @@ fn print_sessions(sessions: &[SessionInfo]) {
             ago(now.saturating_sub(s.last_activity_ms)),
         );
     }
+}
+
+/// A session's keys for `divider list`: names, env-mode ones marked
+/// (FR-028).
+fn keys_cell(keys: &[KeyBadge]) -> String {
+    keys.iter()
+        .map(|k| match k.mode {
+            GrantMode::Hidden => k.name.clone(),
+            GrantMode::Env => format!("{} (env — {})", k.name, vault::ENV_LABEL),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn ago(ms: u64) -> String {
@@ -650,6 +891,73 @@ fn ago(ms: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hosts_table_json_and_list_suffixes() {
+        use divider_client::{HostEntry, RemoteRef, SshTarget};
+        let hosts: Vec<HostEntry> = ["local", "gpu", "vps"]
+            .iter()
+            .map(|h| {
+                let address = HostAddress::parse(h).unwrap();
+                HostEntry {
+                    label: address.label(),
+                    address,
+                }
+            })
+            .collect();
+        let targets = vec![
+            None,
+            Some(SshTarget {
+                user: Some("ubuntu".into()),
+                hostname: "gpu.lan".into(),
+                port: 2222,
+                proxy_jump: Some("bastion".into()),
+                proxy_command: false,
+            }),
+            None,
+        ];
+        let table = hosts_table(&hosts, &targets, true);
+        let lines: Vec<&str> = table.lines().collect();
+        assert_eq!(lines[0], "HOST   KIND           TARGET");
+        assert_eq!(lines[1], "local  this computer");
+        assert_eq!(
+            lines[2],
+            "gpu    ssh            ubuntu@gpu.lan:2222 via bastion"
+        );
+        assert_eq!(lines[3], "vps    ssh");
+        assert_eq!(lines[4], "targets not shown: ~/.ssh/config uses Match exec");
+        let json = hosts_json(&hosts, &targets);
+        assert_eq!(
+            json[1],
+            serde_json::json!({"host": "gpu", "kind": "ssh", "label": "gpu", "target":
+                {"user": "ubuntu", "hostname": "gpu.lan", "port": 2222, "proxy_jump": "bastion",
+                 "proxy_command": false}})
+        );
+        assert!(json[2].get("target").is_none());
+        let mut s: SessionInfo = serde_json::from_value(serde_json::json!({"id": 3, "name": "h",
+            "command": [], "cwd": "/", "cols": 80, "rows": 24, "state": "running",
+            "exit_code": null, "created_ms": 1, "last_activity_ms": 1, "attached": 0, "seq": 0}))
+        .unwrap();
+        assert_eq!(host_suffix(&s), "");
+        s.remote = Some(RemoteRef {
+            host: "b".into(),
+            id: 9,
+            lineage: String::new(),
+            reachable: false,
+        });
+        assert_eq!(host_suffix(&s), " · on b (unreachable)");
+        s.remote = None;
+        s.origin = Some("vps/7 claude".into());
+        assert_eq!(host_suffix(&s), " · from vps/7 claude");
+    }
+
+    #[test]
+    fn on_refuses_keys_before_connecting() {
+        let code = on_preflight(Some("b"), &["OpenAI".into()], Some("a"));
+        assert_eq!(code, Some(ExitCode::from(2)));
+        assert_eq!(on_preflight(None, &["OpenAI".into()], None), None);
+        assert_eq!(on_preflight(Some("b"), &[], Some("a")), None);
+    }
 
     /// A shell command line split like `sh` would: quotes, backslashes
     /// outside single quotes, a `#` comment at a word start.

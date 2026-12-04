@@ -1,5 +1,7 @@
 //! The command palette (Ctrl K, research R11): gpui-kit `Command` in a 97 % overlay, agents first
-//! (needs you → working → done → idle), then hosts, then commands.
+//! (needs you → working → done → idle), then hosts (state mark and label; Enter opens the host's
+//! attach picker, spec 011), then commands with "New terminal on <host>", then the key vault's
+//! `Session keys on <host>…` of connected hosts (spec 010).
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -12,8 +14,8 @@ use gpui_kit::*;
 
 use divider_client::HostEntry;
 
-use crate::roster::{Row, RowKey};
-use crate::ui::marks::status_mark;
+use crate::roster::{HostState, Row, RowKey, now_ms};
+use crate::ui::marks::{MARK_SIZE, host_mark, status_mark};
 use crate::ui::theme::{Look, TEXT_BODY, TEXT_SMALL, overlay_dialog};
 use crate::ui::workspace::Workspace;
 
@@ -27,9 +29,21 @@ pub enum PaletteCommand {
     SplitDown,
     ClosePane,
     Glass,
+    /// The key vault manager (spec 010).
+    Keys,
+    /// A session in a vault project, with keys.
+    NewInProject,
+    /// Image paste on Ctrl+V / Alt+V on or off (spec 012).
+    ImagePasteKeys,
+    /// The Updates panel (spec 013).
+    Updates,
+    /// Start a check and open the Updates panel.
+    CheckUpdates,
+    /// Restart into the downloaded version.
+    RestartToUpdate,
 }
 
-const COMMANDS: [(&str, PaletteCommand); 7] = [
+const COMMANDS: [(&str, PaletteCommand); 9] = [
     ("New terminal on this computer", PaletteCommand::NewLocal),
     ("Split right", PaletteCommand::SplitRight),
     ("Split down", PaletteCommand::SplitDown),
@@ -37,6 +51,8 @@ const COMMANDS: [(&str, PaletteCommand); 7] = [
     ("Hosts…", PaletteCommand::Hosts),
     ("Open replay…", PaletteCommand::OpenReplay),
     ("Glass opacity…", PaletteCommand::Glass),
+    ("Keys…", PaletteCommand::Keys),
+    ("New session in project…", PaletteCommand::NewInProject),
 ];
 
 /// The palette's groups, in order.
@@ -45,6 +61,33 @@ enum Section {
     Agents,
     Hosts,
     Commands,
+    Updates,
+    NewOn,
+    KeyHosts,
+}
+
+fn two_lines(look: &Look, title: String, second: String) -> Div {
+    v_flex()
+        .flex_1()
+        .min_w_0()
+        .gap(px(2.))
+        .child(
+            div()
+                .truncate()
+                .text_size(px(TEXT_BODY))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(look.text)
+                .child(title),
+        )
+        .when(!second.is_empty(), |s| {
+            s.child(
+                div()
+                    .truncate()
+                    .text_size(px(TEXT_SMALL))
+                    .text_color(look.muted)
+                    .child(second),
+            )
+        })
 }
 
 fn agent_item(row: &Row, look: &Look) -> CommandItem {
@@ -65,29 +108,7 @@ fn agent_item(row: &Row, look: &Look) -> CommandItem {
                 .gap(px(12.))
                 .items_center()
                 .child(status_mark(mark, &look, 0.))
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .gap(px(2.))
-                        .child(
-                            div()
-                                .truncate()
-                                .text_size(px(TEXT_BODY))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(look.text)
-                                .child(title.clone()),
-                        )
-                        .when(!second.is_empty(), |s| {
-                            s.child(
-                                div()
-                                    .truncate()
-                                    .text_size(px(TEXT_SMALL))
-                                    .text_color(look.muted)
-                                    .child(second.clone()),
-                            )
-                        }),
-                )
+                .child(two_lines(&look, title.clone(), second.clone()))
                 .child(
                     div()
                         .flex_none()
@@ -98,17 +119,51 @@ fn agent_item(row: &Row, look: &Look) -> CommandItem {
         })
 }
 
-/// Opens the palette over `workspace` with these agents and hosts.
+/// A host: its state mark, its label, and the state label as the second line.
+fn host_item(entry: &HostEntry, state: &HostState, look: &Look) -> CommandItem {
+    let label = entry.label.clone();
+    let second = state.label(now_ms()).unwrap_or_default();
+    let mark = state.mark();
+    let look = look.clone();
+    CommandItem::new()
+        .label(label.clone())
+        .keywords([entry.address.to_string()])
+        .child(move |_, _| {
+            h_flex()
+                .w_full()
+                .py(px(4.))
+                .gap(px(12.))
+                .items_center()
+                .child(mark.map_or_else(
+                    || div().size(px(MARK_SIZE)).flex_none().into_any_element(),
+                    |m| host_mark(m, &look, 0.),
+                ))
+                .child(two_lines(&look, label.clone(), second.clone()))
+        })
+}
+
+/// Opens the palette over `workspace` with these agents and hosts (with their states);
+/// `key_hosts` (address, label) are the connected hosts offered as `Session keys on <host>…`;
+/// `updates` are the update commands available now (spec 013).
 pub fn open(
     workspace: WeakEntity<Workspace>,
     rows: Vec<Row>,
-    hosts: Vec<HostEntry>,
+    hosts: Vec<(HostEntry, HostState)>,
+    key_hosts: Vec<(String, String)>,
+    updates: Vec<(&'static str, PaletteCommand)>,
     window: &mut Window,
     cx: &mut App,
 ) {
     let state = cx.new(|cx| CommandState::new(window, cx));
     let keys: Rc<Vec<RowKey>> = Rc::new(rows.iter().map(|r| r.key.clone()).collect());
-    let addresses: Rc<Vec<String>> = Rc::new(hosts.iter().map(|h| h.address.to_string()).collect());
+    let addresses: Rc<Vec<String>> =
+        Rc::new(hosts.iter().map(|(h, _)| h.address.to_string()).collect());
+    let key_addresses: Rc<Vec<String>> = Rc::new(
+        key_hosts
+            .iter()
+            .map(|(address, _)| address.clone())
+            .collect(),
+    );
     let first = Cell::new(true);
     window.open_dialog(cx, move |dialog, window, cx| {
         if first.replace(false) {
@@ -121,14 +176,38 @@ pub fn open(
         let host_group = CommandGroup::new().label("Hosts").items(
             hosts
                 .iter()
-                .map(|h| CommandItem::new().label(format!("New terminal on {}", h.label))),
+                .map(|(entry, state)| host_item(entry, state, &look)),
         );
+        // The setting's entry follows the fixed commands, worded by its state.
+        let toggle = crate::paste::toggle_label(crate::paste::image_paste_keys());
         let commands = CommandGroup::new().label("Commands").items(
             COMMANDS
                 .iter()
+                .map(|(label, _)| CommandItem::new().label(*label))
+                .chain(std::iter::once(CommandItem::new().label(toggle))),
+        );
+        let update_group = CommandGroup::new().label("Updates").items(
+            updates
+                .iter()
                 .map(|(label, _)| CommandItem::new().label(*label)),
         );
-        let (workspace, keys, addresses) = (workspace.clone(), keys.clone(), addresses.clone());
+        let update_commands: Vec<PaletteCommand> = updates.iter().map(|(_, c)| *c).collect();
+        let new_on = CommandGroup::new().label("New terminal").items(
+            hosts
+                .iter()
+                .map(|(h, _)| CommandItem::new().label(format!("New terminal on {}", h.label))),
+        );
+        let key_group = CommandGroup::new().label("Keys").items(
+            key_hosts
+                .iter()
+                .map(|(_, label)| CommandItem::new().label(format!("Session keys on {label}…"))),
+        );
+        let (workspace, keys, addresses, key_addresses) = (
+            workspace.clone(),
+            keys.clone(),
+            addresses.clone(),
+            key_addresses.clone(),
+        );
         let hint = look.muted;
         // Empty groups are left out, so the confirmed section is looked up, not assumed.
         let mut sections = Vec::new();
@@ -146,6 +225,18 @@ pub fn open(
         }
         command = command.group(commands);
         sections.push(Section::Commands);
+        if !update_commands.is_empty() {
+            command = command.group(update_group);
+            sections.push(Section::Updates);
+        }
+        if !hosts.is_empty() {
+            command = command.group(new_on);
+            sections.push(Section::NewOn);
+        }
+        if !key_hosts.is_empty() {
+            command = command.group(key_group);
+            sections.push(Section::KeyHosts);
+        }
         overlay_dialog(dialog, cx)
             .w(px(600.))
             .p_0()
@@ -163,12 +254,28 @@ pub fn open(
                             }
                             Some(Section::Hosts) => {
                                 if let Some(address) = addresses.get(path.row) {
-                                    ws.add_remote(address, window, cx);
+                                    ws.open_picker(address, None, window, cx);
                                 }
                             }
                             Some(Section::Commands) => {
-                                if let Some((_, command)) = COMMANDS.get(path.row) {
+                                let command = COMMANDS
+                                    .get(path.row)
+                                    .map_or(PaletteCommand::ImagePasteKeys, |(_, c)| *c);
+                                ws.run_command(command, window, cx);
+                            }
+                            Some(Section::Updates) => {
+                                if let Some(command) = update_commands.get(path.row) {
                                     ws.run_command(*command, window, cx);
+                                }
+                            }
+                            Some(Section::NewOn) => {
+                                if let Some(address) = addresses.get(path.row) {
+                                    ws.add_remote(address, window, cx);
+                                }
+                            }
+                            Some(Section::KeyHosts) => {
+                                if let Some(address) = key_addresses.get(path.row) {
+                                    ws.open_session_keys(address, window, cx);
                                 }
                             }
                             None => {}
