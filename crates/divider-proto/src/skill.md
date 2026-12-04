@@ -111,6 +111,13 @@ requests to the key's service, sent through the session's proxy. Do not print, d
 the owner. Agents cannot obtain keys themselves; helpers you start in the same project inherit
 your hidden keys.
 
+## Other machines
+
+`divider hosts` lists host names. `divider run --on HOST …` starts the program on
+HOST as your helper (same flags, same reports, address on your host). Your machine's ssh keys are
+used; nobody is asked for a password, so a host that needs one fails with exit 12 and a fix to show
+your user. Helpers on other hosts get no vault keys. Without --cwd they start in HOST's home.
+
 ## A second opinion, end to end
 
 ```sh
@@ -124,6 +131,7 @@ divider kill opinion
 
 0 ok · 1 error · 2 usage · 3 no such session · 4 name taken · 5 not ready for input ·
 6 user draft pending · 7 no session given · 9 blocked · 10 agent error · 11 exited ·
+12 host unreachable ·
 124 timeout (still running). Output is JSON when piped (`read` prints text; `read --json` for
 JSON); errors also come as `{"error": {"code": …, "message": …}}`.
 
