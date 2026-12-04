@@ -45,9 +45,15 @@ pub enum PaletteCommand {
     RestartToUpdate,
     /// The read-only usage overlay (spec 014).
     Usage,
+    /// Quick open (spec 015).
+    GoToFile,
+    /// The explorer's search panel (spec 015).
+    SearchFiles,
+    /// Show or hide the explorer card (spec 015).
+    ToggleFiles,
 }
 
-const COMMANDS: [(&str, PaletteCommand); 10] = [
+const COMMANDS: [(&str, PaletteCommand); 13] = [
     ("New terminal on this computer", PaletteCommand::NewLocal),
     ("Split right", PaletteCommand::SplitRight),
     ("Split down", PaletteCommand::SplitDown),
@@ -58,6 +64,9 @@ const COMMANDS: [(&str, PaletteCommand); 10] = [
     ("Keys…", PaletteCommand::Keys),
     ("New session in project…", PaletteCommand::NewInProject),
     ("Show usage", PaletteCommand::Usage),
+    ("Go to file…", PaletteCommand::GoToFile),
+    ("Search in files…", PaletteCommand::SearchFiles),
+    ("Show or hide files", PaletteCommand::ToggleFiles),
 ];
 
 /// The palette's groups, in order.

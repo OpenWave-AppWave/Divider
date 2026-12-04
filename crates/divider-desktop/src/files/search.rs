@@ -112,7 +112,10 @@ impl SearchModel {
         }
         let s = self.summary.as_ref()?;
         if s.truncated {
-            return Some(("Showing the first 10,000 results — refine the search".into(), false));
+            return Some((
+                "Showing the first 10,000 results — refine the search".into(),
+                false,
+            ));
         }
         if s.matches == 0 {
             return Some(("No results".into(), false));

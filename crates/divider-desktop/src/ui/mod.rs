@@ -1,5 +1,6 @@
 //! The GPUI application: window, glass title bar, sidebar, dock, the Obserwatorium look.
 
+pub mod files;
 pub mod hosts_view;
 pub mod marks;
 pub mod palette_view;

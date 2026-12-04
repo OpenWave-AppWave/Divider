@@ -29,6 +29,7 @@ use crate::remote::{HostCommand, HostEvent, RemoteSource, host_label};
 use crate::roster::{HostState, Mark, Roster, Row, RowKey};
 use crate::settings::{Settings, UpdateSettings};
 use crate::terminal::TerminalEvent;
+use crate::ui::files::{self as files_ui, ExplorerEvent, ExplorerView, FileCard, FileCardEvent};
 use crate::ui::hosts_view;
 use crate::ui::marks::status_mark;
 use crate::ui::palette_view::{self, PaletteCommand};
@@ -90,6 +91,7 @@ pub fn key_bindings(demo: bool) -> Vec<KeyBinding> {
         KeyBinding::new(keys::FOCUS_UP, FocusUp, None),
         KeyBinding::new(keys::FOCUS_DOWN, FocusDown, None),
     ];
+    bindings.extend(files_ui::key_bindings());
     if demo {
         bindings.push(KeyBinding::new("f2", ToggleMode, None));
         bindings.push(KeyBinding::new("f3", ToggleSolid, None));
@@ -145,6 +147,12 @@ pub struct Workspace {
     prefs: PrefsFile,
     /// Automatic updates (spec 013).
     updates: Updates,
+    /// The explorer card and whether it shows (spec 015).
+    explorer: Entity<ExplorerView>,
+    explorer_visible: bool,
+    /// Read-only file cards in the dock, and the order they were focused in (newest last).
+    file_cards: Vec<Entity<FileCard>>,
+    card_focus: Vec<EntityId>,
     _tasks: Vec<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -240,6 +248,29 @@ impl Workspace {
             cx.on_release(|this, _| this.save_prefs(true)),
         ];
         let (prompter, requests) = prompt::channel();
+        let explorer_settings = if kind == Kind::Live {
+            Settings::load().explorer
+        } else {
+            crate::settings::ExplorerSettings::default()
+        };
+        let explorer = {
+            let prompter = prompter.clone();
+            let width = f32::from(explorer_settings.width);
+            cx.new(|cx| ExplorerView::new(prompter, width, window, cx))
+        };
+        let mut subscriptions = subscriptions;
+        subscriptions.push(cx.subscribe_in(
+            &explorer,
+            window,
+            |this, _, event: &ExplorerEvent, window, cx| match event {
+                ExplorerEvent::Open {
+                    host,
+                    path,
+                    line,
+                    side,
+                } => this.open_file(host, path, *line, *side, window, cx),
+            },
+        ));
         let idle = if kind == Kind::Live {
             Settings::load().vault_idle_lock_minutes
         } else {
@@ -328,6 +359,10 @@ impl Workspace {
             vault,
             prefs,
             updates,
+            explorer,
+            explorer_visible: explorer_settings.visible && kind != Kind::Bench,
+            file_cards: Vec::new(),
+            card_focus: Vec::new(),
             _tasks: vec![prompts, hosts, saver],
             _subscriptions: subscriptions,
         };
@@ -540,12 +575,130 @@ impl Workspace {
             .selected
             .and_then(|id| self.panes.iter().find(|p| p.entity_id() == id))
             .map(|pane| Self::key_of(pane, cx));
+        let focused = selected.as_ref().and_then(|key| {
+            let row = self.roster.read(cx).roster.get(key)?.clone();
+            let RowKey::Session { host, id } = key else {
+                return None;
+            };
+            Some((host.clone(), format!("{host}/{id}"), row.project, row.cwd))
+        });
+        if focused.is_some() {
+            self.explorer
+                .update(cx, |e, cx| e.focus_session(focused, cx));
+        }
         self.roster.update(cx, |state, cx| {
             if state.selected != selected {
                 state.selected = selected;
                 cx.notify();
             }
         });
+        cx.notify();
+    }
+
+    // ----- files (spec 015) -------------------------------------------------------------------
+
+    /// Shows `path` of `host`: in the most recently focused file card, or a new card (to the
+    /// side of the focused card).
+    fn open_file(
+        &mut self,
+        host: &str,
+        path: &str,
+        line: Option<u32>,
+        side: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let client = self.explorer.read(cx).client();
+        let open: Vec<EntityId> = self.file_cards.iter().map(|c| c.entity_id()).collect();
+        let reuse = (!side)
+            .then(|| crate::files::file_card::reuse(&self.card_focus, &open))
+            .flatten()
+            .and_then(|id| {
+                self.file_cards
+                    .iter()
+                    .find(|c| c.entity_id() == id)
+                    .cloned()
+            });
+        if let Some(card) = reuse {
+            card.update(cx, |c, cx| {
+                c.retarget(host.to_owned(), path.to_owned(), line, client, window, cx);
+            });
+            card.read(cx).focus_handle(cx).focus(window, cx);
+            return;
+        }
+        let card =
+            cx.new(|cx| FileCard::new(host.to_owned(), path.to_owned(), line, client, window, cx));
+        let id = card.entity_id();
+        self._pane_subscriptions.push(cx.subscribe_in(
+            &card,
+            window,
+            move |this, _, event: &FileCardEvent, window, cx| match event {
+                FileCardEvent::Focused => {
+                    this.card_focus.retain(|c| *c != id);
+                    this.card_focus.push(id);
+                }
+                FileCardEvent::DownloadTo(_, path) => {
+                    let path = path.clone();
+                    this.explorer
+                        .update(cx, |e, cx| e.download_to(path, window, cx));
+                }
+            },
+        ));
+        self._pane_subscriptions
+            .push(cx.on_release_in(&card, window, move |this, _, _| {
+                this.file_cards.retain(|c| c.entity_id() != id);
+                this.card_focus.retain(|c| *c != id);
+            }));
+        let anchor = self.focused_node(cx);
+        let panel = panel_handle(card.clone());
+        let first = self.panes.is_empty() && self.file_cards.is_empty();
+        self.file_cards.push(card.clone());
+        self.card_focus.push(id);
+        self.dock.update(cx, |dock, cx| {
+            if first {
+                dock.set_center(DockLayout::tabs().panel_view(panel, cx), window, cx);
+                return;
+            }
+            dock.add_panel_view(panel, DockPlacement::Center, None, window, cx);
+            let node = anchor.or_else(|| {
+                dock.layout(DockPlacement::Center)
+                    .map(|tree| tree.root().id())
+            });
+            if let Some(node) = node {
+                dock.move_panel(
+                    PanelId::from(id),
+                    InsertTarget::Split {
+                        node,
+                        placement: Placement::Right,
+                        size: None,
+                    },
+                    window,
+                    cx,
+                );
+            }
+        });
+        card.read(cx).focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
+
+    fn toggle_explorer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.explorer_visible = !self.explorer_visible;
+        if self.explorer_visible {
+            self.explorer.read(cx).focus_handle(cx).focus(window, cx);
+        }
+        if self.kind == Kind::Live {
+            let mut settings = Settings::load();
+            settings.explorer.visible = self.explorer_visible;
+            if let Err(error) = settings.save() {
+                window.push_notification(format!("Setting not saved: {error}"), cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn show_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.explorer_visible = true;
+        self.explorer.update(cx, |e, cx| e.show_search(window, cx));
         cx.notify();
     }
 
@@ -1017,6 +1170,9 @@ impl Workspace {
             }
             PaletteCommand::RestartToUpdate => self.restart_to_update(window, cx),
             PaletteCommand::Usage => palette_view::open_usage(self.roster.clone(), window, cx),
+            PaletteCommand::GoToFile => files_ui::open_quick(self.explorer.clone(), window, cx),
+            PaletteCommand::SearchFiles => self.show_search(window, cx),
+            PaletteCommand::ToggleFiles => self.toggle_explorer(window, cx),
             PaletteCommand::ImagePasteKeys => {
                 let on = !crate::paste::image_paste_keys();
                 crate::paste::set_image_paste_keys(on);
@@ -1733,7 +1889,10 @@ impl Workspace {
 
     /// The empty state shows: nothing open and nothing on any host, or the demo's F4.
     fn empty(&self, cx: &App) -> bool {
-        self.stashed.is_some() || (self.panes.is_empty() && self.roster.read(cx).roster.is_empty())
+        self.stashed.is_some()
+            || (self.panes.is_empty()
+                && self.file_cards.is_empty()
+                && self.roster.read(cx).roster.is_empty())
     }
 
     fn title_bar(&self, look: &Look, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2072,7 +2231,22 @@ impl Render for Workspace {
             .when(look.glass.solid(), |s| {
                 s.bg(theme::hsla(look.tokens.ink, 1.0))
             })
-            .key_context("Workspace")
+            .key_context(if empty {
+                "Workspace EmptyState"
+            } else {
+                "Workspace"
+            })
+            .on_action(cx.listener(|this, _: &files_ui::QuickOpen, window, cx| {
+                files_ui::open_quick(this.explorer.clone(), window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &files_ui::SearchFiles, window, cx| {
+                this.show_search(window, cx);
+            }))
+            .on_action(
+                cx.listener(|this, _: &files_ui::ToggleExplorer, window, cx| {
+                    this.toggle_explorer(window, cx);
+                }),
+            )
             .on_action(cx.listener(Self::on_palette))
             .on_action(cx.listener(Self::toggle_mode))
             .on_action(cx.listener(Self::toggle_solid))
@@ -2111,6 +2285,9 @@ impl Render for Workspace {
                     .pt(px(4.))
                     .gap(px(GAP))
                     .child(self.sidebar.clone())
+                    .when(self.explorer_visible && self.kind != Kind::Bench, |s| {
+                        s.child(self.explorer.clone())
+                    })
                     .child(center),
             )
             .child(self.status_line(&look, cx))

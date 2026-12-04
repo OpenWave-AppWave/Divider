@@ -58,7 +58,10 @@ pub fn phrase(phase: &Phase, lossy: bool, since_reload: Option<Duration>) -> (St
             let s = since_reload.map_or(0, |d| d.as_secs());
             (format!("Reloaded · {s}s"), false)
         }
-        Phase::Live if lossy => ("Not UTF-8 — shown with replacement characters".into(), false),
+        Phase::Live if lossy => (
+            "Not UTF-8 — shown with replacement characters".into(),
+            false,
+        ),
         Phase::Live => ("Read-only".into(), false),
     }
 }
@@ -124,7 +127,10 @@ mod tests {
 
     #[test]
     fn phrases_lines_and_reuse() {
-        assert_eq!(phrase(&Phase::Live, false, None), ("Read-only".into(), false));
+        assert_eq!(
+            phrase(&Phase::Live, false, None),
+            ("Read-only".into(), false)
+        );
         assert!(phrase(&Phase::Deleted, false, None).1);
         assert_eq!(
             phrase(&Phase::Reloaded, false, Some(Duration::from_secs(3))).0,

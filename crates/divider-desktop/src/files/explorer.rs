@@ -53,14 +53,21 @@ pub struct DirState {
 /// A row of the tree.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NodeKind {
-    Folder { expanded: bool },
+    Folder {
+        expanded: bool,
+    },
     File,
-    Link { target: Option<LinkTarget> },
+    Link {
+        target: Option<LinkTarget>,
+    },
     Other,
     /// Disabled text row: "Loading…", "(empty)", an error.
     Placeholder,
     /// "Show N more": loads the folder's next page.
-    More { dir: String, shown: u32 },
+    More {
+        dir: String,
+        shown: u32,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -206,7 +213,14 @@ impl ExplorerModel {
     }
 
     /// A listing page arrived (`offset` 0 replaces the folder's entries).
-    pub fn listed(&mut self, dir: &str, offset: u32, entries: Vec<Entry>, total: u32, ignored: bool) {
+    pub fn listed(
+        &mut self,
+        dir: &str,
+        offset: u32,
+        entries: Vec<Entry>,
+        total: u32,
+        ignored: bool,
+    ) {
         let d = self.dirs.entry(dir.to_owned()).or_default();
         if offset == 0 {
             d.entries = entries;
@@ -258,7 +272,11 @@ impl ExplorerModel {
     /// The entry at `path`, when loaded.
     pub fn entry(&self, path: &str) -> Option<&Entry> {
         let parent = parent_of(path)?;
-        self.dirs.get(parent)?.entries.iter().find(|e| e.path == path)
+        self.dirs
+            .get(parent)?
+            .entries
+            .iter()
+            .find(|e| e.path == path)
     }
 
     /// The selection to apply after a rebuild: the selected path if still shown, else its
@@ -464,7 +482,10 @@ mod tests {
         assert!(m.default_root("/home/kc"));
         assert!(m.focus_session(Some(("vps/1", "/proj".into()))));
         assert!(!m.focus_session(None), "a file card keeps the root");
-        assert!(!m.focus_session(Some(("vps/2", "/proj".into()))), "same folder");
+        assert!(
+            !m.focus_session(Some(("vps/2", "/proj".into()))),
+            "same folder"
+        );
         m.pin("/etc".into());
         assert!(!m.focus_session(Some(("vps/3", "/other".into()))));
         assert_eq!(m.root.as_ref().unwrap().path(), "/etc");
@@ -482,10 +503,20 @@ mod tests {
         let mut m = loaded();
         let n = m.nodes();
         assert_eq!(n.len(), 3);
-        assert_eq!(n[0].children[0].kind, NodeKind::Placeholder, "unloaded folder");
+        assert_eq!(
+            n[0].children[0].kind,
+            NodeKind::Placeholder,
+            "unloaded folder"
+        );
         assert!(n[1].ignored);
         assert!(m.expand("/p/target"));
-        m.listed("/p/target", 0, vec![e("/p/target", "x", EntryKind::File, false)], 7001, true);
+        m.listed(
+            "/p/target",
+            0,
+            vec![e("/p/target", "x", EntryKind::File, false)],
+            7001,
+            true,
+        );
         let n = m.nodes();
         let t = &n[1].children;
         assert!(t[0].ignored, "children of an ignored folder are ignored");
@@ -517,7 +548,13 @@ mod tests {
     fn selection_survives_reloads_or_moves_to_the_parent() {
         let mut m = loaded();
         m.expand("/p/src");
-        m.listed("/p/src", 0, vec![e("/p/src", "main.rs", EntryKind::File, false)], 1, false);
+        m.listed(
+            "/p/src",
+            0,
+            vec![e("/p/src", "main.rs", EntryKind::File, false)],
+            1,
+            false,
+        );
         m.selected = Some("/p/src/main.rs".into());
         assert_eq!(m.reselect(&m.nodes()).as_deref(), Some("/p/src/main.rs"));
         m.listed("/p/src", 0, vec![], 0, false);

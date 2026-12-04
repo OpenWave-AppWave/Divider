@@ -177,7 +177,9 @@ pub fn phrase(item: &Item, rate: Option<u64>) -> String {
                 .total
                 .map(|t| format!(" of {}", human_size(t)))
                 .unwrap_or_default();
-            let rate = rate.map(|r| format!(" · {}/s", human_size(r))).unwrap_or_default();
+            let rate = rate
+                .map(|r| format!(" · {}/s", human_size(r)))
+                .unwrap_or_default();
             format!("{}{total}{rate}", human_size(item.progress.done))
         }
     }
@@ -272,10 +274,42 @@ mod tests {
     #[test]
     fn one_per_host_and_direction() {
         let mut t = TransferList::default();
-        let a = t.push("vps", Direction::Up, "a".into(), "~".into(), "a".into(), false, Conflict::Fail);
-        let b = t.push("vps", Direction::Up, "b".into(), "~".into(), "b".into(), false, Conflict::Fail);
-        let c = t.push("vps", Direction::Down, "c".into(), "C:\\".into(), "c".into(), true, Conflict::Fail);
-        let d = t.push("gpu", Direction::Up, "d".into(), "~".into(), "d".into(), true, Conflict::Fail);
+        let a = t.push(
+            "vps",
+            Direction::Up,
+            "a".into(),
+            "~".into(),
+            "a".into(),
+            false,
+            Conflict::Fail,
+        );
+        let b = t.push(
+            "vps",
+            Direction::Up,
+            "b".into(),
+            "~".into(),
+            "b".into(),
+            false,
+            Conflict::Fail,
+        );
+        let c = t.push(
+            "vps",
+            Direction::Down,
+            "c".into(),
+            "C:\\".into(),
+            "c".into(),
+            true,
+            Conflict::Fail,
+        );
+        let d = t.push(
+            "gpu",
+            Direction::Up,
+            "d".into(),
+            "~".into(),
+            "d".into(),
+            true,
+            Conflict::Fail,
+        );
         let started: Vec<u64> = t.start_ready().iter().map(|i| i.id).collect();
         assert_eq!(started, [a, c, d]);
         assert_eq!(t.items[0].state, State::Checking, "files hash first");
@@ -300,7 +334,15 @@ mod tests {
     #[test]
     fn progress_phrase() {
         let mut t = TransferList::default();
-        let a = t.push("vps", Direction::Down, "x".into(), "/tmp".into(), "x".into(), false, Conflict::Fail);
+        let a = t.push(
+            "vps",
+            Direction::Down,
+            "x".into(),
+            "/tmp".into(),
+            "x".into(),
+            false,
+            Conflict::Fail,
+        );
         t.start_ready();
         t.progress(
             a,
@@ -310,7 +352,10 @@ mod tests {
                 files: None,
             },
         );
-        assert_eq!(phrase(&t.items[0], Some(12_582_912)), "1.2 GB of 3.4 GB · 12 MB/s");
+        assert_eq!(
+            phrase(&t.items[0], Some(12_582_912)),
+            "1.2 GB of 3.4 GB · 12 MB/s"
+        );
     }
 
     #[test]
@@ -320,7 +365,11 @@ mod tests {
             is_dir,
             exists,
         };
-        let items = [c("a.txt", false, true), c("new", false, false), c("dir", true, true)];
+        let items = [
+            c("a.txt", false, true),
+            c("new", false, false),
+            c("dir", true, true),
+        ];
         let p = conflict_prompt(&items, "src").unwrap();
         assert_eq!(p.title, "2 items already exist in src");
         assert!(!p.replace, "a folder among the conflicts hides Replace");
@@ -328,13 +377,20 @@ mod tests {
         assert!(conflict_prompt(&items[1..2], "src").is_none());
         assert_eq!(
             decide(&items, Choice::Replace, true),
-            [Some(Conflict::Replace), Some(Conflict::Fail), Some(Conflict::KeepBoth)]
+            [
+                Some(Conflict::Replace),
+                Some(Conflict::Fail),
+                Some(Conflict::KeepBoth)
+            ]
         );
         assert_eq!(
             decide(&items, Choice::KeepBoth, false),
             [Some(Conflict::KeepBoth), Some(Conflict::Fail), None]
         );
-        assert_eq!(decide(&items, Choice::Skip, true), [None, Some(Conflict::Fail), None]);
+        assert_eq!(
+            decide(&items, Choice::Skip, true),
+            [None, Some(Conflict::Fail), None]
+        );
         let many: Vec<Candidate> = (0..8).map(|i| c(&format!("f{i}"), false, true)).collect();
         let p = conflict_prompt(&many, "x").unwrap();
         assert_eq!((p.names.len(), p.more), (5, 3));

@@ -71,7 +71,10 @@ mod tests {
 
     #[test]
     fn file_keys_stay_out_of_the_terminal() {
-        assert!(!WORKSPACE.contains(&QUICK_OPEN_LOCAL), "ctrl-p is never global");
+        assert!(
+            !WORKSPACE.contains(&QUICK_OPEN_LOCAL),
+            "ctrl-p is never global"
+        );
         assert!(!QUICK_OPEN_LOCAL_CONTEXTS.contains(&"Terminal"));
         if !MAC {
             assert_eq!(
