@@ -1,7 +1,8 @@
 //! Byte streams on one client connection (spec 009
 //! contracts/streams.md): the connection's stream table, and the handle a
-//! stream kind's handler uses. Spec 009 registers no production kind;
-//! tests register some through `testkit`.
+//! stream kind's handler uses. The handler accepts (first credit) or
+//! refuses its stream; spec 012's `paste.put` is the first production kind,
+//! tests register more through `testkit`.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -134,21 +135,14 @@ impl Table {
             aborted: AtomicBool::new(false),
             ended_out: AtomicBool::new(false),
         });
-        // Acceptance: our receive window.
-        send(
-            &self.out,
-            Priority::Control,
-            Frame::StreamCredit {
-                stream: id,
-                grant: stream::DEFAULT_WINDOW,
-            },
-        );
+        // The handler accepts (our receive window) or refuses.
         let (to_handler, rx) = mpsc::unbounded_channel();
         let io = StreamIo {
             id,
             out: self.out.clone(),
             rx,
             shared: shared.clone(),
+            accepted: false,
         };
         let task = tokio::spawn(opener(header.params, io));
         self.entries.insert(
@@ -234,6 +228,7 @@ pub struct StreamIo {
     out: Outbox,
     rx: mpsc::UnboundedReceiver<Event>,
     shared: Arc<Shared>,
+    accepted: bool,
 }
 
 impl StreamIo {
@@ -241,8 +236,55 @@ impl StreamIo {
         self.shared.aborted.load(Ordering::Acquire)
     }
 
+    /// Accepts the stream: grants the client our receive window. Implied
+    /// by the first `recv` or `send`.
+    pub fn accept(&mut self) {
+        if std::mem::replace(&mut self.accepted, true) || self.is_aborted() {
+            return;
+        }
+        send(
+            &self.out,
+            Priority::Control,
+            Frame::StreamCredit {
+                stream: self.id,
+                grant: stream::DEFAULT_WINDOW,
+            },
+        );
+    }
+
+    /// Resolves once the stream is aborted (the client's CANCEL, the
+    /// connection's end).
+    pub async fn closed(&self) {
+        loop {
+            let notified = self.shared.wake.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.is_aborted() {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    /// Refuses a stream not yet accepted (`REFUSED` with `message`).
+    pub fn refuse(mut self, message: &str) {
+        if self.accepted {
+            return self.abort(close::ERROR, message);
+        }
+        self.shared.ended_out.store(true, Ordering::Release);
+        if !self.shared.aborted.swap(true, Ordering::AcqRel) {
+            self.shared.wake.notify_waiters();
+            send(
+                &self.out,
+                Priority::Control,
+                close_frame(self.id, close::REFUSED, message),
+            );
+        }
+    }
+
     /// Sends `data` in chunks of at most 64 KiB, waiting for credit.
     pub async fn send(&mut self, mut data: &[u8]) -> Result<(), Aborted> {
+        self.accept();
         if self.shared.ended_out.load(Ordering::Acquire) {
             return Err(Aborted);
         }
@@ -274,6 +316,7 @@ impl StreamIo {
     /// The next chunk from the client; `None` after its END or an abort.
     /// Credit is granted back as chunks are taken.
     pub async fn recv(&mut self) -> Option<Vec<u8>> {
+        self.accept();
         match self.rx.recv().await? {
             Event::Data(data) => {
                 let grant = self.shared.recv.lock().expect("recv").consumed(data.len());
@@ -393,6 +436,8 @@ mod tests {
         let mut t = Table::new(out);
         let k = kinds();
         t.open(&k, 1, stream::DEFAULT_WINDOW, &header("test.echo"));
+        // The handler accepts as it starts.
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         assert!(matches!(
             frames(&mut rx)[..],
             [(

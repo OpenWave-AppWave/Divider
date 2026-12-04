@@ -702,7 +702,7 @@ impl HostLink {
 
     /// The relay and far id for mapped session `local`, waiting up to
     /// `deadline` for the link.
-    async fn relay_for(
+    pub(crate) async fn relay_for(
         self: &Arc<Self>,
         local: u64,
         deadline: Duration,

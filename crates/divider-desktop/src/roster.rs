@@ -1067,6 +1067,7 @@ mod tests {
             keys: Vec::new(),
             remote: None,
             origin: None,
+            last_input_ms: 0,
         }
     }
 

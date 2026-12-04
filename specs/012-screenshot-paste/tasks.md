@@ -19,26 +19,26 @@ unfinished task.
 
 ## Phase 2: Foundational (blocks every story)
 
-- [ ] T002 [P] Protocol types: `CAP_PASTE`, `STREAM_PASTE_PUT`, limits, `PasteParams`,
+- [X] T002 [P] Protocol types: `CAP_PASTE`, `STREAM_PASTE_PUT`, limits, `PasteParams`,
   `PasteResult`, `SessionPasteParams`/`SessionPasteResult`, method `session.paste`,
   `SessionInfo.last_input_ms` (serde default 0), client-side code `PASTE_UNSUPPORTED = 40`; tests:
   round trips, v1/009 `SessionInfo` JSON decodes with `last_input_ms = 0` — `crates/divider-proto/src/rpc.rs`.
-- [ ] T003 [P] Paste text: quoting (Unix/Windows rules) and per-agent table exactly as
+- [X] T003 [P] Paste text: quoting (Unix/Windows rules) and per-agent table exactly as
   contracts/paste-text.md; tests for every example row plus bare/quoted boundaries —
   `crates/divider-core/src/paste/text.rs`.
-- [ ] T004 [P] Paste store paths: root from `paths::home_dir()`, `session_dir(lineage, id)`, name
+- [X] T004 [P] Paste store paths: root from `paths::home_dir()`, `session_dir(lineage, id)`, name
   sanitiser, UTC timestamp formatting (days-to-civil, no date crate), image extension rule,
   folder creation 0700 (narrowing wider modes), safety check (`lstat`: directory, not symlink /
   reparse point, owner uid) → typed error; tests: sanitiser table (separators, `..`, unicode,
   leading dots, 300-byte names, empty), timestamp for known instants, Unix modes, symlinked root
   refused — `crates/divider-core/src/paste/store.rs`.
-- [ ] T005 Upload core: `Upload::begin(temp_dir, lineage, expected_size, sha, image_kind)` (counter
+- [X] T005 Upload core: `Upload::begin(temp_dir, lineage, expected_size, sha, image_kind)` (counter
   name, `O_CREAT|O_EXCL|O_NOFOLLOW`, 0600), `write(chunk)` (beyond size → error; magic check at
   ≥ 12 bytes or at end), `commit(final_path)` (size + SHA-256 → rename), `Drop` removes the temp
   unless committed; tests: happy path, short, long, bad checksum, bad magic per kind, drop
   mid-way leaves no file, the same content committed twice in one second yields one file —
   `crates/divider-core/src/upload.rs` (depends on T004).
-- [ ] T006 Stream kind `paste.put`: production registration (009's `register_stream_kind`
+- [X] T006 Stream kind `paste.put`: production registration (009's `register_stream_kind`
   without the `testkit` gate, or a production registry entry), handler doing the refusal checks in
   contracts/protocol.md order, receive loop over `StreamIo`, result `StreamData` + END, ERROR
   messages; capability `paste` in `hello`; `PasteResult.text` from T003 with the session's current
@@ -46,20 +46,20 @@ unfinished task.
   (testkit): stored file + result, each refusal message, image over 20 MiB refused before credit,
   CANCEL and disconnect remove the temp, session exited mid-upload still commits —
   `crates/divider-core/src/paste/mod.rs`, `crates/divider-core/src/server.rs`.
-- [ ] T007 `session.paste` and last input: `Cmd::Paste {text, reply}` through the owner's input
+- [X] T007 `session.paste` and last input: `Cmd::Paste {text, reply}` through the owner's input
   queue (`ghostty_vt::paste::encode`, no readiness/draft/blocked wait, ordered after a pending
   send's Enter), `EXITED`/`NO_SUCH_SESSION`/`INVALID_PARAMS`; `info.last_input_ms` set on owner
   Input frames (not terminal-reply-only input) and on paste; tests: paste during a send's 100 ms
   gap lands after the Enter, bracketed flag follows mode 2004, reply-only input leaves
   `last_input_ms` unchanged, `session.send` does not set it — `crates/divider-core/src/session.rs`,
   `crates/divider-core/src/server.rs`.
-- [ ] T008 Client API: `paste_upload` (hash, local limit, capability check → `PASTE_UNSUPPORTED`,
+- [X] T008 Client API: `paste_upload` (hash, local limit, capability check → `PASTE_UNSUPPORTED`,
   64 KiB chunks with progress, read result, cancel on drop), `paste_text`, `sniff_mime`,
   `paste_limit`, reconnect rule (≤ 30 s, same lineage → one restart); tests against an in-process
   daemon: upload, refusal surfaced as `Error::Stream`, connection killed mid-upload → exactly one
   stored file and one paste after the restart, different lineage → original error —
   `crates/divider-client/src/paste.rs`, `crates/divider-client/src/lib.rs` (depends on T002, T006, T007).
-- [ ] T009 Relay: forward `session.paste` like `session.send` (mapped ids, 011 link-down rule);
+- [X] T009 Relay: forward `session.paste` like `session.send` (mapped ids, 011 link-down rule);
   pipe `paste.put` streams (open far stream with mapped `session`, credit-coupled piping both
   ways, close codes passed through, far disconnect → near ERROR), refuse when the far connection
   lacks `paste`/`streams`; tests with two in-process daemons: paste into a relayed session stores

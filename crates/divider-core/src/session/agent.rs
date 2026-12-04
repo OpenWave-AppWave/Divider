@@ -8,8 +8,8 @@ use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
 use divider_proto::rpc::{
-    self, AgentState, KeysResult, ReadResult, RpcError, SendResult, WaitReason, WaitResult,
-    WaitUntil, code,
+    self, AgentState, KeysResult, ReadResult, RpcError, SendResult, SessionPasteResult, WaitReason,
+    WaitResult, WaitUntil, code,
 };
 use divider_proto::{Message, Priority};
 use ghostty_vt::key::{self, Key, Mods};
@@ -255,6 +255,8 @@ pub(super) struct AgentIo {
     pub(super) last_output: Instant,
     sends: VecDeque<PendingSend>,
     writing: Option<Writing>,
+    /// `session.paste` requests waiting for a written send's Enter.
+    pastes: VecDeque<(Reply, String)>,
     waits: Vec<PendingWait>,
     /// A written send waits for the agent's next turn: (turn then, when).
     awaiting_turn: Option<(u64, Instant)>,
@@ -273,6 +275,7 @@ impl AgentIo {
             last_output: Instant::now(),
             sends: VecDeque::new(),
             writing: None,
+            pastes: VecDeque::new(),
             waits: Vec::new(),
             awaiting_turn: None,
             last_turn: 0,
@@ -323,6 +326,7 @@ impl AgentIo {
             last_output: ago(b.quiet_ms),
             sends: VecDeque::new(),
             writing: None,
+            pastes: VecDeque::new(),
             waits: Vec::new(),
             awaiting_turn: b.awaiting_turn.map(|(turn, age)| (turn, ago(age))),
             last_turn: b.last_turn,
@@ -416,6 +420,29 @@ impl Owner {
             text,
             force,
             deadline: Instant::now() + timeout,
+        });
+    }
+
+    /// `session.paste`: written now, or right after a written send's Enter
+    /// (never between a send's paste and its Enter); no readiness, draft
+    /// or blocked wait — it is the owner's own action.
+    pub(super) fn paste(&mut self, reply: Reply, text: String) {
+        if self.agent.writing.is_some() {
+            self.agent.pastes.push_back((reply, text));
+        } else {
+            self.write_owner_paste(reply, &text);
+        }
+    }
+
+    fn write_owner_paste(&mut self, reply: Reply, text: &str) {
+        if self.exit.is_some() {
+            return reply.err(code::EXITED, "the program has exited");
+        }
+        let bracketed = self.write_paste(text);
+        self.meta.lock().expect("meta").last_input_ms = crate::now_ms();
+        reply.ok(SessionPasteResult {
+            session: self.id(),
+            bracketed,
         });
     }
 
@@ -625,6 +652,10 @@ impl Owner {
                     });
                 }
             }
+            // Pastes that arrived during the send go right after its Enter.
+            while let Some((reply, text)) = self.agent.pastes.pop_front() {
+                self.write_owner_paste(reply, &text);
+            }
         }
         while let Some(s) = self.agent.sends.front() {
             let status = self.tracker.status();
@@ -763,6 +794,9 @@ impl Owner {
         }
         for s in self.agent.sends.drain(..) {
             s.reply.err(code::EXITED, "the session ended");
+        }
+        for (reply, _) in self.agent.pastes.drain(..) {
+            reply.err(code::EXITED, "the session ended");
         }
         for w in std::mem::take(&mut self.agent.waits) {
             w.reply.ok(self.wait_result(WaitReason::Exited));

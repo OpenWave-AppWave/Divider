@@ -44,6 +44,7 @@ windows-sys = { version = "0.61", features = ["Win32_System_Console"] }
 divider-core = { path = "../divider-core", features = ["testkit"] }
 divider-proto = { path = "../divider-proto" }
 insta = "1"
+sha2 = "0.10"
 
 [target.'cfg(unix)'.dev-dependencies]
 libc = "0.2"

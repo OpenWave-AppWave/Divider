@@ -140,6 +140,11 @@ pub enum Cmd {
         force: bool,
         timeout: Duration,
     },
+    /// `session.paste` (spec 012): a paste without Enter.
+    Paste {
+        reply: Reply,
+        text: String,
+    },
     /// `session.keys`.
     Keys {
         reply: Reply,
@@ -537,6 +542,7 @@ impl Session {
             keys: spec.keys,
             remote: None,
             origin: None,
+            last_input_ms: 0,
         };
         let (tx, rx) = mpsc::channel();
         let io = Io::start(spec.id, Pty::Native(pty.master), reader, writer, wait, &tx)?;
@@ -920,7 +926,11 @@ impl Owner {
                     }
                 } else {
                     self.activate(sub, None);
-                    self.meta.lock().expect("meta").last_activity_ms = now_ms();
+                    let mut meta = self.meta.lock().expect("meta");
+                    let now = now_ms();
+                    meta.last_activity_ms = now;
+                    meta.last_input_ms = now;
+                    drop(meta);
                     self.agent.draft.input(&data);
                 }
                 if self.exit.is_none() && !data.is_empty() {
@@ -974,6 +984,7 @@ impl Owner {
                 force,
                 timeout,
             } => self.send_text(reply, text, force, timeout),
+            Cmd::Paste { reply, text } => self.paste(reply, text),
             Cmd::Keys { reply, keys } => self.press_keys(reply, keys),
             Cmd::Read { reply, lines } => self.read(reply, lines),
             Cmd::Wait {

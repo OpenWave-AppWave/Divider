@@ -21,10 +21,11 @@ use divider_proto::rpc::{
     StatusEntry, StatusSnapshot, VaultGrantsParams, VaultGrantsResult, VaultRevokeParams,
     VaultRevokeResult, capability, code, method,
 };
+use divider_proto::stream::{self, OpenHeader, RecvWindow, SendCredit, close};
 use divider_proto::{Frame, Message, PROTOCOL_VERSION, Priority, SendQueue};
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
 
 use crate::status::hub::Hub;
 use crate::{Outbox, log};
@@ -114,6 +115,11 @@ pub struct Relay {
     /// The other daemon offers `vault` (spec 010): its grants are listed and
     /// revoked through this one.
     vault: AtomicBool,
+    /// The other daemon offers `paste` and `streams` (spec 012).
+    paste: AtomicBool,
+    /// Streams this relay opened on the other daemon (spec 012 piping).
+    far_streams: Mutex<HashMap<u32, Arc<FarEntry>>>,
+    next_stream: AtomicU32,
     mode: Mode,
 }
 
@@ -155,6 +161,9 @@ impl Relay {
             refresh_due: AtomicBool::new(false),
             tasks: Mutex::new(Vec::new()),
             vault: AtomicBool::new(false),
+            paste: AtomicBool::new(false),
+            far_streams: Mutex::new(HashMap::new()),
+            next_stream: AtomicU32::new(1),
             mode,
         });
         let writer = tokio::spawn(async move {
@@ -213,6 +222,10 @@ impl Relay {
         relay
             .vault
             .store(hello.has(capability::VAULT), Ordering::Release);
+        relay.paste.store(
+            hello.has(capability::PASTE) && hello.has(capability::STREAMS),
+            Ordering::Release,
+        );
         relay.request(method::STATUS_SUBSCRIBE, json!({}), Pending::Ignore);
         if matches!(relay.mode, Mode::Instance) {
             relay.refresh();
@@ -266,8 +279,22 @@ impl Relay {
                 },
                 capabilities: match (protocol >= 2, link) {
                     (false, _) => Vec::new(),
-                    (true, false) => vec![capability::INSTANCES.into(), capability::VAULT.into()],
-                    (true, true) => vec![capability::INSTANCES.into(), capability::HOSTS.into()],
+                    (true, false) => [
+                        capability::INSTANCES,
+                        capability::VAULT,
+                        capability::STREAMS,
+                        capability::PASTE,
+                    ]
+                    .map(String::from)
+                    .to_vec(),
+                    (true, true) => [
+                        capability::INSTANCES,
+                        capability::HOSTS,
+                        capability::STREAMS,
+                        capability::PASTE,
+                    ]
+                    .map(String::from)
+                    .to_vec(),
                 },
             };
             let (tx, rx) = oneshot::channel();
@@ -292,6 +319,97 @@ impl Relay {
 
     pub fn has_vault(&self) -> bool {
         self.vault.load(Ordering::Acquire)
+    }
+
+    /// The other daemon can receive pastes (spec 012).
+    pub fn has_paste(&self) -> bool {
+        self.paste.load(Ordering::Acquire)
+    }
+
+    /// Opens a stream of `kind` on the other daemon.
+    pub(crate) fn open_stream(self: &Arc<Self>, kind: &str, params: Value) -> FarStream {
+        let id = self.next_stream.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::unbounded_channel();
+        let entry = Arc::new(FarEntry {
+            tx,
+            credit: Mutex::new(SendCredit::default()),
+            wake: Notify::new(),
+            accepted: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+        });
+        self.far_streams
+            .lock()
+            .expect("far streams")
+            .insert(id, entry.clone());
+        let header = serde_json::to_vec(&OpenHeader {
+            kind: kind.to_owned(),
+            params,
+        })
+        .expect("header serializes");
+        self.frame_out(
+            Priority::Control,
+            Frame::StreamOpen {
+                stream: id,
+                window: stream::DEFAULT_WINDOW,
+                header,
+            },
+        );
+        FarStream {
+            relay: self.clone(),
+            id,
+            entry,
+            rx,
+            recv: RecvWindow::new(stream::DEFAULT_WINDOW),
+            ended_out: false,
+            ended_in: false,
+        }
+    }
+
+    fn frame_out(&self, priority: Priority, frame: Frame) {
+        if let Ok(bytes) = frame.to_bytes() {
+            let _ = self.out.send((priority, bytes));
+        }
+    }
+
+    /// A stream frame from the other daemon.
+    fn stream_frame(&self, frame: Frame) {
+        let mut map = self.far_streams.lock().expect("far streams");
+        match frame {
+            Frame::StreamOpen { stream, .. } => {
+                drop(map);
+                self.frame_out(
+                    Priority::Control,
+                    far_close(stream, close::REFUSED, "a relay offers no stream kinds"),
+                );
+            }
+            Frame::StreamCredit { stream, grant } => {
+                if let Some(e) = map.get(&stream) {
+                    e.credit.lock().expect("credit").grant(grant);
+                    e.accepted.store(true, Ordering::Release);
+                    e.wake.notify_waiters();
+                }
+            }
+            Frame::StreamData { stream, data } => {
+                if let Some(e) = map.get(&stream) {
+                    let _ = e.tx.send(FarEvent::Data(data));
+                }
+            }
+            Frame::StreamClose {
+                stream,
+                code,
+                message,
+            } => {
+                if code == close::END {
+                    if let Some(e) = map.get(&stream) {
+                        let _ = e.tx.send(FarEvent::End);
+                    }
+                } else if let Some(e) = map.remove(&stream) {
+                    let message = String::from_utf8_lossy(&message).into_owned();
+                    e.close(code, message);
+                }
+            }
+            _ => {}
+        }
     }
 
     /// Attachments currently routed through this relay.
@@ -516,6 +634,10 @@ impl Relay {
                     let _ = self.out.send((Priority::Control, bytes));
                 }
             }
+            f @ (Frame::StreamOpen { .. }
+            | Frame::StreamCredit { .. }
+            | Frame::StreamData { .. }
+            | Frame::StreamClose { .. }) => self.stream_frame(f),
             _ => {}
         }
     }
@@ -771,6 +893,9 @@ impl Relay {
             }
         }
         drop(st);
+        for (_, e) in self.far_streams.lock().expect("far streams").drain() {
+            e.close(close::ERROR, format!("{} disconnected", self.instance));
+        }
         for (_, p) in self.pending.lock().expect("pending").drain() {
             if let Pending::Forward { out, id, .. } = p {
                 let result = Err(match &link {
@@ -789,6 +914,182 @@ impl Relay {
             Some(l) => l.gone(),
             None => log!("daemon {} is no longer shown", self.instance),
         }
+    }
+}
+
+enum FarEvent {
+    Data(Vec<u8>),
+    End,
+    Closed { code: u8, message: String },
+}
+
+/// One stream opened on the other daemon, shared with the frame reader.
+struct FarEntry {
+    tx: mpsc::UnboundedSender<FarEvent>,
+    credit: Mutex<SendCredit>,
+    wake: Notify,
+    /// The other daemon's first credit arrived.
+    accepted: AtomicBool,
+    /// Refused, cancelled or failed by the other daemon, or the relay ended.
+    closed: AtomicBool,
+}
+
+impl FarEntry {
+    fn close(&self, code: u8, message: String) {
+        self.closed.store(true, Ordering::Release);
+        let _ = self.tx.send(FarEvent::Closed { code, message });
+        self.wake.notify_waiters();
+    }
+}
+
+fn far_close(stream: u32, code: u8, message: &str) -> Frame {
+    let mut message = message.as_bytes().to_vec();
+    message.truncate(stream::MAX_CLOSE_MESSAGE);
+    Frame::StreamClose {
+        stream,
+        code,
+        message,
+    }
+}
+
+/// How a stream on the other daemon ended other than by END: its close
+/// code and message.
+pub(crate) type FarClosed = (u8, String);
+
+/// A stream this relay opened on the other daemon (spec 012: a client's
+/// `paste.put` piped to the session's own daemon).
+pub(crate) struct FarStream {
+    relay: Arc<Relay>,
+    id: u32,
+    entry: Arc<FarEntry>,
+    rx: mpsc::UnboundedReceiver<FarEvent>,
+    recv: RecvWindow,
+    ended_out: bool,
+    ended_in: bool,
+}
+
+impl FarStream {
+    /// The close that ended the stream, if one is queued.
+    fn closed_event(&mut self) -> FarClosed {
+        while let Ok(e) = self.rx.try_recv() {
+            if let FarEvent::Closed { code, message } = e {
+                self.ended_in = true;
+                return (code, message);
+            }
+        }
+        (
+            close::ERROR,
+            format!("{} disconnected", self.relay.instance),
+        )
+    }
+
+    /// Waits for the other daemon's acceptance (its first credit) or its
+    /// refusal.
+    pub(crate) async fn accepted(&mut self) -> Result<u64, FarClosed> {
+        let entry = self.entry.clone();
+        loop {
+            let notified = entry.wake.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.entry.accepted.load(Ordering::Acquire) {
+                return Ok(self.entry.credit.lock().expect("credit").available());
+            }
+            if self.entry.closed.load(Ordering::Acquire) {
+                return Err(self.closed_event());
+            }
+            notified.await;
+        }
+    }
+
+    /// Sends `data` as the other daemon's credit allows.
+    pub(crate) async fn send(&mut self, mut data: &[u8]) -> Result<(), FarClosed> {
+        let entry = self.entry.clone();
+        while !data.is_empty() {
+            let notified = entry.wake.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.entry.closed.load(Ordering::Acquire) {
+                return Err(self.closed_event());
+            }
+            let n = self.entry.credit.lock().expect("credit").take(data.len());
+            if n == 0 {
+                notified.await;
+                continue;
+            }
+            self.relay.frame_out(
+                Priority::Bulk,
+                Frame::StreamData {
+                    stream: self.id,
+                    data: data[..n].to_vec(),
+                },
+            );
+            data = &data[n..];
+        }
+        Ok(())
+    }
+
+    /// Ends this side's data (END).
+    pub(crate) fn finish(&mut self) {
+        if !std::mem::replace(&mut self.ended_out, true) {
+            self.relay
+                .frame_out(Priority::Bulk, far_close(self.id, close::END, ""));
+        }
+    }
+
+    /// The next chunk from the other daemon; `None` after its END.
+    pub(crate) async fn recv(&mut self) -> Option<Result<Vec<u8>, FarClosed>> {
+        if self.ended_in {
+            return None;
+        }
+        match self.rx.recv().await {
+            Some(FarEvent::Data(data)) => {
+                if self.recv.received(data.len()).is_err() {
+                    self.ended_in = true;
+                    return Some(Err((close::ERROR, "credit exceeded".into())));
+                }
+                if let Some(grant) = self.recv.consumed(data.len()) {
+                    self.relay.frame_out(
+                        Priority::Control,
+                        Frame::StreamCredit {
+                            stream: self.id,
+                            grant,
+                        },
+                    );
+                }
+                Some(Ok(data))
+            }
+            Some(FarEvent::End) => {
+                self.ended_in = true;
+                None
+            }
+            Some(FarEvent::Closed { code, message }) => {
+                self.ended_in = true;
+                Some(Err((code, message)))
+            }
+            None => {
+                self.ended_in = true;
+                Some(Err((
+                    close::ERROR,
+                    format!("{} disconnected", self.relay.instance),
+                )))
+            }
+        }
+    }
+}
+
+impl Drop for FarStream {
+    /// A stream dropped before both sides finished is cancelled.
+    fn drop(&mut self) {
+        let done = self.ended_in && self.ended_out;
+        if !done && !self.entry.closed.swap(true, Ordering::AcqRel) {
+            self.relay
+                .frame_out(Priority::Control, far_close(self.id, close::CANCEL, ""));
+        }
+        self.relay
+            .far_streams
+            .lock()
+            .expect("far streams")
+            .remove(&self.id);
     }
 }
 

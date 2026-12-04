@@ -140,6 +140,10 @@ struct Rpc {
 
 impl Rpc {
     async fn connect(socket: &Path) -> Rpc {
+        Self::connect_with(socket, &["hosts", "instances"]).await
+    }
+
+    async fn connect_with(socket: &Path, caps: &[&str]) -> Rpc {
         let stream = crate::ipc::connect(socket).await.unwrap();
         let (mut rd, mut wr) = crate::ipc::split(stream);
         let (out, mut out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
@@ -178,7 +182,7 @@ impl Rpc {
         };
         c.call(
             "hello",
-            json!({"protocol": 2, "client_version": "test", "capabilities": ["hosts", "instances"]}),
+            json!({"protocol": 2, "client_version": "test", "capabilities": caps}),
         )
         .await
         .unwrap();
@@ -767,4 +771,103 @@ async fn restored_records_keep_ids_and_redial_on_demand() {
     let list = cc.call("session.list", json!({"host": "b"})).await.unwrap();
     assert!(list.as_array().unwrap().iter().any(|s| s["id"] == local));
     let _ = far_id;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pastes_into_a_cross_host_helper_are_stored_on_its_host() {
+    use divider_proto::stream::{DEFAULT_WINDOW, OpenHeader, close};
+    use sha2::Digest;
+    let p = pair("paste").await;
+    let mut a = Rpc::connect_with(&p.a_sock, &["hosts", "instances", "streams", "paste"]).await;
+    let parent = a
+        .call("session.create", create_params("agent", "sleep 600"))
+        .await
+        .unwrap();
+    let mut v = create_params("h", "stty raw -echo; exec cat -v");
+    v["on"] = json!("b");
+    v["parent"] = parent["id"].clone();
+    let h = a.call("session.create", v).await.unwrap();
+    let (hid, far) = (
+        h["id"].as_u64().unwrap(),
+        h["remote"]["id"].as_u64().unwrap(),
+    );
+    let data = b"GIF89a a tiny image".to_vec();
+    let sha: String = sha2::Sha256::digest(&data)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let header = serde_json::to_vec(&OpenHeader {
+        kind: "paste.put".into(),
+        params: json!({"session": hid.to_string(), "mime": "image/gif", "size": data.len(),
+            "sha256": sha}),
+    })
+    .unwrap();
+    let send = |f: Frame| a.out.send(f.to_bytes().unwrap()).unwrap();
+    send(Frame::StreamOpen {
+        stream: 1,
+        window: DEFAULT_WINDOW,
+        header,
+    });
+    a.until("acceptance", |f| {
+        matches!(f, Frame::StreamCredit { stream: 1, .. })
+    })
+    .await;
+    let send = |f: Frame| a.out.send(f.to_bytes().unwrap()).unwrap();
+    send(Frame::StreamData {
+        stream: 1,
+        data: data.clone(),
+    });
+    send(Frame::StreamClose {
+        stream: 1,
+        code: close::END,
+        message: Vec::new(),
+    });
+    let reply = a
+        .until("result", |f| {
+            matches!(f, Frame::StreamData { stream: 1, .. })
+        })
+        .await;
+    let Frame::StreamData { data: reply, .. } = reply else {
+        unreachable!()
+    };
+    a.until("end", |f| {
+        matches!(
+            f,
+            Frame::StreamClose {
+                stream: 1,
+                code: close::END,
+                ..
+            }
+        )
+    })
+    .await;
+    let r: rpc::PasteResult = serde_json::from_slice(&reply).unwrap();
+    let folder =
+        p.b.paths
+            .root
+            .join("paste")
+            .join(format!("{}-{far}", p.b.lineage));
+    assert!(r.path.starts_with(folder.to_str().unwrap()), "{}", r.path);
+    assert!(r.path.ends_with(".gif"));
+    assert_eq!(std::fs::read(&r.path).unwrap(), data);
+    assert!(
+        !p.a.paths
+            .root
+            .join("paste")
+            .join(format!("{}-{hid}", p.a.lineage))
+            .exists()
+    );
+    // `session.paste` on the mapped id reaches B's session.
+    let pasted = a
+        .call(
+            "session.paste",
+            json!({"session": hid.to_string(), "text": r.text}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pasted["session"], hid);
+    wait_for("pasted on b", || {
+        p.b.sessions.lock().unwrap()[&far].info().last_input_ms > 0
+    })
+    .await;
 }

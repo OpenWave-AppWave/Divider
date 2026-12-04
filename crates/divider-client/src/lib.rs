@@ -11,6 +11,7 @@ mod error;
 mod hosts;
 mod link;
 mod local;
+mod paste;
 mod problem;
 mod ssh;
 pub mod sshconfig;
@@ -45,15 +46,17 @@ pub use divider_proto::rpc::{
     AgentState, AuditEntry, AuditEvent, BlockedKind, CreateOptions, CreateParams, DetachReason,
     Grant, GrantMode, GrantRow, HelloResult, HostInfo, HostKind, KeyBadge, KeySource, KeysResult,
     LinkInfo, LinkState, ListParams, Problem, ProblemClass, ReadResult, RemoteRef, RevokedRow,
-    Secret, SendParams, SendResult, SessionInfo, SessionState, SessionStatus, SignInKind,
-    SshTarget, StatusDetail, StatusRecord, StatusSource, VaultResolveResult, VaultRevokeResult,
-    WaitParams, WaitReason, WaitResult, WaitUntil, capability, code, short_duration,
+    Secret, SendParams, SendResult, SessionInfo, SessionPasteResult, SessionState, SessionStatus,
+    SignInKind, SshTarget, StatusDetail, StatusRecord, StatusSource, VaultResolveResult,
+    VaultRevokeResult, WaitParams, WaitReason, WaitResult, WaitUntil, capability, code,
+    short_duration,
 };
 pub use divider_proto::skill;
 pub use error::Error;
 pub use hosts::{HostAddress, HostEntry, elevated, hosts, resolve, ssh_config_uses_match_exec};
 pub use link::{BoxRead, BoxWrite};
 use link::{Link, Sink};
+pub use paste::{PasteUpload, Pasted, over_limit, paste_limit, sniff_mime};
 pub use problem::problem;
 pub use stream::Stream;
 pub use wsl::wsl_distros;
@@ -1350,6 +1353,7 @@ impl Shared {
             capability::HANDOVER,
             capability::INSTANCES,
             capability::VAULT,
+            capability::PASTE,
         ];
         let first = hello(PROTOCOL_VERSION, caps.map(String::from).to_vec());
         match link.call(method::HELLO, first).await {

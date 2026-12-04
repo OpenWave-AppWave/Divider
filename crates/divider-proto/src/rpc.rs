@@ -34,6 +34,9 @@ pub mod capability {
     /// Host lists and daemon host links: `host.*`, `session.list {host}`,
     /// `session.create {on}`, `SessionInfo.{remote,origin}` (spec 011).
     pub const HOSTS: &str = "hosts";
+    /// Screenshot and file paste (spec 012): stream kind `paste.put`,
+    /// `session.paste`, `SessionInfo.last_input_ms`. Needs `streams`.
+    pub const PASTE: &str = "paste";
 }
 
 /// Method and notification names.
@@ -88,6 +91,8 @@ pub mod method {
     /// Hosts the daemon's machine can reach, with link states (spec 011).
     pub const HOST_LIST: &str = "host.list";
     pub const HOST_CONNECT: &str = "host.connect";
+    /// Paste text into a session without Enter (spec 012).
+    pub const SESSION_PASTE: &str = "session.paste";
 }
 
 /// Error codes: JSON-RPC's own, then Divider's (positive).
@@ -129,6 +134,9 @@ pub mod code {
     pub const KEYS_NOT_FORWARDED: i64 = 31;
     /// Client side: the daemon did not negotiate `hosts`.
     pub const HOSTS_UNSUPPORTED: i64 = 32;
+    /// Client side: the daemon did not negotiate `paste` and `streams`
+    /// (spec 012).
+    pub const PASTE_UNSUPPORTED: i64 = 40;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -422,6 +430,11 @@ pub struct SessionInfo {
     /// started this one through a host link (spec 011), ≤ 128 characters.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<String>,
+    /// Unix ms of the owner's last input: typed in an attached client (not
+    /// terminal replies) or `session.paste` (spec 012); 0 = never or an
+    /// older daemon.
+    #[serde(default)]
+    pub last_input_ms: u64,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -738,6 +751,54 @@ pub struct SendParams {
     /// How long to wait for readiness and the owner's draft (default 60 s).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
+}
+
+/// Stream kind of a paste upload (spec 012 contracts/protocol.md).
+pub const STREAM_PASTE_PUT: &str = "paste.put";
+/// Largest pasted image and other file (spec 012 FR-002).
+pub const PASTE_IMAGE_MAX: u64 = 20 * 1024 * 1024;
+pub const PASTE_FILE_MAX: u64 = 100 * 1024 * 1024;
+/// Largest `session.paste` text.
+pub const PASTE_TEXT_MAX: usize = 64 * 1024;
+/// MIME types a paste may declare; the first four are images.
+pub const PASTE_IMAGE_MIMES: [&str; 4] = ["image/png", "image/jpeg", "image/webp", "image/gif"];
+pub const PASTE_FILE_MIME: &str = "application/octet-stream";
+
+/// `StreamOpen` params of `paste.put`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PasteParams {
+    pub session: String,
+    pub mime: String,
+    pub size: u64,
+    /// 64 lowercase hex digits of the whole content.
+    pub sha256: String,
+    /// The original file name; absent for clipboard images.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+/// The one `StreamData` of a successful `paste.put`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PasteResult {
+    /// Absolute path on the session's host.
+    pub path: String,
+    /// What to paste into the session for this file.
+    pub text: String,
+}
+
+/// Params of `session.paste`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionPasteParams {
+    pub session: String,
+    pub text: String,
+}
+
+/// Result of `session.paste`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionPasteResult {
+    pub session: u64,
+    /// Written as a bracketed paste (the program enabled mode 2004).
+    pub bracketed: bool,
 }
 
 /// Result of `session.send`.
@@ -1556,5 +1617,45 @@ mod tests {
             serde_json::from_value::<ListParams>(json!({})).unwrap(),
             ListParams::default()
         );
+    }
+
+    #[test]
+    fn paste_types_round_trip_and_last_input_defaults() {
+        let p: PasteParams = params(json!({"session": "7", "mime": "image/png", "size": 3,
+            "sha256": "ab"}))
+        .unwrap();
+        assert_eq!(p.name, None);
+        assert!(serde_json::to_value(&p).unwrap().get("name").is_none());
+        let p = PasteParams {
+            name: Some("a b.pdf".into()),
+            ..p
+        };
+        let back: PasteParams = serde_json::from_value(serde_json::to_value(&p).unwrap()).unwrap();
+        assert_eq!(back, p);
+        let r = PasteResult {
+            path: "/h/.divider/paste/x".into(),
+            text: "/h/.divider/paste/x ".into(),
+        };
+        assert_eq!(
+            serde_json::from_value::<PasteResult>(serde_json::to_value(&r).unwrap()).unwrap(),
+            r
+        );
+        let sp: SessionPasteParams = params(json!({"session": "a", "text": "x"})).unwrap();
+        assert_eq!(sp.text, "x");
+        let sr: SessionPasteResult =
+            serde_json::from_value(json!({"session": 3, "bracketed": true})).unwrap();
+        assert!(sr.bracketed);
+        // A 009/010/011 session item decodes with `last_input_ms = 0`.
+        let old = json!({"id": 3, "name": "a", "command": [], "cwd": "/", "cols": 80, "rows": 24,
+            "state": "running", "exit_code": null, "created_ms": 1, "last_activity_ms": 2,
+            "attached": 0, "seq": 0});
+        let info: SessionInfo = serde_json::from_value(old).unwrap();
+        assert_eq!(info.last_input_ms, 0);
+        let v = serde_json::to_value(SessionInfo {
+            last_input_ms: 5,
+            ..info
+        })
+        .unwrap();
+        assert_eq!(v["last_input_ms"], 5);
     }
 }

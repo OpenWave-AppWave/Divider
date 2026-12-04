@@ -12,9 +12,9 @@ use divider_proto::rpc::{
     self, AttachParams, CreateOptions, CreateParams, DetachParams, FocusParams, GrantRow,
     HelloParams, HelloResult, HostConnectParams, KeysParams, LayoutKey, LayoutParams, LayoutResult,
     ListParams, ReadParams, RenameParams, ReportParams, ResizeParams, RpcError, SendParams,
-    SessionInfo, SessionRef, VaultAuditParams, VaultAuditResult, VaultGrantsParams,
-    VaultGrantsResult, VaultResolveParams, VaultRevokeParams, VaultRevokeResult, WaitParams,
-    WaitUntil, capability, code, method,
+    SessionInfo, SessionPasteParams, SessionRef, VaultAuditParams, VaultAuditResult,
+    VaultGrantsParams, VaultGrantsResult, VaultResolveParams, VaultRevokeParams, VaultRevokeResult,
+    WaitParams, WaitUntil, capability, code, method,
 };
 use divider_proto::{Frame, Message, Priority, SendQueue};
 use serde_json::{Value, json};
@@ -55,6 +55,7 @@ pub const CAPABILITIES: &[&str] = &[
     capability::INSTANCES,
     capability::VAULT,
     capability::HOSTS,
+    capability::PASTE,
 ];
 
 /// What connections and accept loops do (a handover pauses, then closes).
@@ -88,7 +89,7 @@ pub struct Daemon {
     /// Sessions whose program ended: their helpers end too.
     pub(crate) ended: mpsc::UnboundedSender<u64>,
     ended_rx: Mutex<Option<mpsc::UnboundedReceiver<u64>>>,
-    /// Stream kinds offered (none in production in spec 009).
+    /// Stream kinds offered (`paste.put`, and test kinds).
     stream_kinds: Mutex<Kinds>,
     /// Other daemons shown through this one, by instance.
     pub(crate) relays: Mutex<BTreeMap<String, Arc<Relay>>>,
@@ -108,6 +109,8 @@ pub struct Daemon {
     pub(crate) vault: Arc<Vault>,
     /// Links to other hosts' daemons and cross-host helpers (spec 011).
     pub(crate) links: HostLinks,
+    /// The host's paste folder (spec 012).
+    pub(crate) paste: crate::paste::store::Store,
 }
 
 impl Daemon {
@@ -137,6 +140,7 @@ impl Daemon {
             .ok();
         let (ended, ended_rx) = mpsc::unbounded_channel();
         let vault = Vault::new(&paths, &lineage);
+        let paste = crate::paste::store::Store::new(paths.root.join("paste"), &lineage);
         Arc::new_cyclic(|me| Daemon {
             paths,
             lost_sessions,
@@ -151,7 +155,10 @@ impl Daemon {
             bin,
             ended,
             ended_rx: Mutex::new(Some(ended_rx)),
-            stream_kinds: Mutex::new(Kinds::new()),
+            stream_kinds: Mutex::new(Kinds::from([(
+                rpc::STREAM_PASTE_PUT.to_owned(),
+                crate::paste::opener(me.clone()),
+            )])),
             relays: Mutex::new(BTreeMap::new()),
             locks: Mutex::new(Vec::new()),
             #[cfg(unix)]
@@ -162,6 +169,7 @@ impl Daemon {
             handing_over: AtomicBool::new(false),
             vault,
             links: HostLinks::new(me.clone()),
+            paste,
         })
     }
 
@@ -180,7 +188,7 @@ impl Daemon {
             .push((instance.to_owned(), lock));
     }
 
-    /// Offers stream kind `kind` (tests; the first production kind comes with spec 012).
+    /// Offers stream kind `kind` (tests; production kinds are added in `build`).
     #[cfg(any(test, feature = "testkit"))]
     pub fn register_stream_kind(&self, kind: &str, opener: streams::Opener) {
         self.stream_kinds
@@ -200,11 +208,13 @@ impl Daemon {
             tokio::spawn(async move {
                 while let Some(id) = rx.recv().await {
                     daemon.vault.session_ended(id, true);
+                    daemon.paste.mark_ended(id);
                     daemon.end_helpers(id);
                 }
             });
         }
         tokio::spawn(self.clone().discover());
+        tokio::spawn(self.clone().housekeeping());
         let mut accepts = tokio::task::JoinSet::new();
         for (instance, listener) in listeners {
             #[cfg(unix)]
@@ -511,7 +521,7 @@ impl Daemon {
 
     /// The relay and its daemon's id for session `r`, when `r` is not one
     /// of this daemon's own sessions.
-    fn foreign(&self, r: &str) -> Option<(Arc<Relay>, u64)> {
+    pub(crate) fn foreign(&self, r: &str) -> Option<(Arc<Relay>, u64)> {
         if self
             .find(&self.sessions.lock().expect("sessions"), r)
             .is_ok()
@@ -722,6 +732,14 @@ impl Daemon {
                     Err(e) => Err(e),
                 }
             }
+            method::SESSION_PASTE => {
+                match rpc::params::<SessionPasteParams>(params)
+                    .and_then(|p| self.paste_text(conn, id, p))
+                {
+                    Ok(()) => return None,
+                    Err(e) => Err(e),
+                }
+            }
             method::SESSION_KEYS => {
                 match rpc::params::<KeysParams>(params).and_then(|p| self.keys(conn, id, p)) {
                     Ok(()) => return None,
@@ -815,6 +833,16 @@ impl Daemon {
             text: p.text,
             force: p.force,
             timeout: Duration::from_millis(timeout),
+        })
+    }
+
+    fn paste_text(&self, conn: &Conn, id: u64, p: SessionPasteParams) -> Result<(), RpcError> {
+        if p.text.is_empty() || p.text.len() > rpc::PASTE_TEXT_MAX {
+            return Err(invalid(format!("text has 1-{} bytes", rpc::PASTE_TEXT_MAX)));
+        }
+        self.to_owner(conn, id, &p.session, |reply| Cmd::Paste {
+            reply,
+            text: p.text,
         })
     }
 
@@ -927,7 +955,7 @@ impl Daemon {
         }))
     }
 
-    fn list(&self) -> Vec<SessionInfo> {
+    pub(crate) fn list(&self) -> Vec<SessionInfo> {
         let mut list = self.own_list();
         for relay in self.relays.lock().expect("relays").values() {
             list.extend(relay.sessions());
@@ -1266,6 +1294,7 @@ impl Daemon {
     /// handover until its owner is gone.
     fn retire(&self, session: Session) {
         session.send(Cmd::Kill);
+        self.paste.mark_ended(session.id);
         self.status.remove(session.id);
         self.vault.session_ended(session.id, true);
         let mut dying = self.dying.lock().expect("dying");
@@ -1382,6 +1411,7 @@ const FORWARDED: &[&str] = &[
     method::STATUS_GET,
     method::STATUS_REPORT,
     method::SESSION_SEND,
+    method::SESSION_PASTE,
     method::SESSION_KEYS,
     method::SESSION_READ,
     method::SESSION_WAIT,

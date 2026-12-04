@@ -16,6 +16,8 @@ use divider_core::streams::{Opener, StreamIo};
 
 use super::common::{self, COLS, ROWS, create, next_status};
 
+mod paste;
+
 fn root(name: &str) -> std::path::PathBuf {
     let r = std::env::temp_dir().join(format!("v2{name}{}", std::process::id() % 100000));
     let _ = std::fs::remove_dir_all(&r);

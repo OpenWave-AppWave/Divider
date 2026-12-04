@@ -13,6 +13,7 @@ pub mod handover;
 pub mod hostlink;
 pub mod ipc;
 pub mod layout;
+pub mod paste;
 pub mod paths;
 pub mod proxy;
 pub mod relay;
@@ -22,6 +23,7 @@ pub mod session;
 pub mod settings;
 pub mod status;
 pub mod streams;
+pub mod upload;
 pub mod vault;
 pub mod vt;
 
