@@ -131,8 +131,9 @@ mod tests {
             Tokens {
                 input: 2 + 5 + 7,
                 output: 412 + 90 + 33,
-                cache_write: 61802 + 1200 + 0,
-                cache_read: 0 + 61802 + 63002,
+                // The third request writes no cache; the first reads none.
+                cache_write: 61802 + 1200,
+                cache_read: 61802 + 63002,
             }
         );
         assert_eq!(model.as_deref(), Some("claude-opus-5-5"));

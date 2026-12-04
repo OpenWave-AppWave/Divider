@@ -106,7 +106,8 @@ mod tests {
             sum,
             Tokens {
                 input: (1200 - 1000 + 10) + (3000 - 2000),
-                output: (50 + 20) + (70 + 0),
+                // output + thoughts; the second message has no thoughts.
+                output: (50 + 20) + 70,
                 cache_write: 0,
                 cache_read: 3000,
             }

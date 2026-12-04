@@ -400,19 +400,12 @@ pub async fn handover(ctx: Ctx, new_build: PathBuf) -> u32 {
             .find(|u| u.session == info.id)
             .map(|u| (u.tokens, u.cost_usd, u.model.clone()))
     };
+    // Account keys with their windows, field for field.
     let accounts = |s: &UsageSnapshot| {
-        let mut v: Vec<(String, Vec<(u32, u64, u64)>)> = s
+        let mut v: Vec<(String, String)> = s
             .accounts
             .iter()
-            .map(|a| {
-                (
-                    a.key.clone(),
-                    a.windows
-                        .iter()
-                        .map(|w| (w.minutes, (w.used_pct * 10.0) as u64, w.observed_ms))
-                        .collect(),
-                )
-            })
+            .map(|a| (a.key.clone(), format!("{:?}", a.windows)))
             .collect();
         v.sort();
         v

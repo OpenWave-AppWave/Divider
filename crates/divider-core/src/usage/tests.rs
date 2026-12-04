@@ -383,13 +383,7 @@ fn probes_only_while_watched_at_most_every_five_minutes_per_home() {
         for minute in 0..day {
             let now = NOW + minute * 60_000;
             e.w.schedule_probes(watching, now);
-            for key in
-                e.w.fake_probes
-                    .as_mut()
-                    .unwrap()
-                    .drain(..)
-                    .collect::<Vec<_>>()
-            {
+            for key in std::mem::take(e.w.fake_probes.as_mut().unwrap()) {
                 runs.entry(key.clone()).or_default().push(now);
                 let result = match &key {
                     ProbeKey::ClaudeAuth(_) => ProbeResult::Claude(Ok(None)),
