@@ -1,7 +1,8 @@
 //! The command palette (Ctrl K, research R11): gpui-kit `Command` in a 97 % overlay, agents first
 //! (needs you → working → done → idle), then hosts (state mark and label; Enter opens the host's
 //! attach picker, spec 011), then commands with "New terminal on <host>", then the key vault's
-//! `Session keys on <host>…` of connected hosts (spec 010).
+//! `Session keys on <host>…` of connected hosts (spec 010). "Show usage" opens the read-only usage
+//! overlay (spec 014 contracts/ui.md "Palette").
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -14,8 +15,9 @@ use gpui_kit::*;
 
 use divider_client::HostEntry;
 
-use crate::roster::{HostState, Row, RowKey, now_ms};
+use crate::roster::{HostState, READINGS_NOTE, Row, RowKey, UsageOverview, now_ms};
 use crate::ui::marks::{MARK_SIZE, host_mark, status_mark};
+use crate::ui::sidebar::RosterState;
 use crate::ui::theme::{Look, TEXT_BODY, TEXT_SMALL, overlay_dialog};
 use crate::ui::workspace::Workspace;
 
@@ -41,9 +43,11 @@ pub enum PaletteCommand {
     CheckUpdates,
     /// Restart into the downloaded version.
     RestartToUpdate,
+    /// The read-only usage overlay (spec 014).
+    Usage,
 }
 
-const COMMANDS: [(&str, PaletteCommand); 9] = [
+const COMMANDS: [(&str, PaletteCommand); 10] = [
     ("New terminal on this computer", PaletteCommand::NewLocal),
     ("Split right", PaletteCommand::SplitRight),
     ("Split down", PaletteCommand::SplitDown),
@@ -53,6 +57,7 @@ const COMMANDS: [(&str, PaletteCommand); 9] = [
     ("Glass opacity…", PaletteCommand::Glass),
     ("Keys…", PaletteCommand::Keys),
     ("New session in project…", PaletteCommand::NewInProject),
+    ("Show usage", PaletteCommand::Usage),
 ];
 
 /// The palette's groups, in order.
@@ -291,5 +296,92 @@ pub fn open(
                             .child("↑↓ select · ↵ open · Esc close")
                     }),
             )
+    });
+}
+
+/// A muted section heading of the usage overlay.
+fn heading(look: &Look, text: &'static str) -> Div {
+    div()
+        .text_size(px(TEXT_SMALL))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(look.muted)
+        .child(text)
+}
+
+/// The overlay's content: accounts with the host of each reading, then the sessions.
+fn usage_content(look: &Look, overview: UsageOverview) -> Div {
+    let mut accounts = v_flex().gap(px(10.)).child(heading(look, "Accounts"));
+    if overview.accounts.is_empty() {
+        accounts = accounts.child(
+            div()
+                .text_size(px(TEXT_BODY))
+                .text_color(look.muted)
+                .child("No limit readings yet"),
+        );
+    }
+    for account in overview.accounts {
+        accounts = accounts.child(
+            v_flex()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .text_size(px(TEXT_BODY))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(look.text)
+                        .child(account.label),
+                )
+                .children(account.windows.into_iter().map(|line| {
+                    div()
+                        .text_size(px(TEXT_SMALL))
+                        .text_color(look.muted)
+                        .child(line)
+                })),
+        );
+    }
+    let sessions = (!overview.sessions.is_empty()).then(|| {
+        v_flex()
+            .gap(px(8.))
+            .child(heading(look, "Sessions"))
+            .children(overview.sessions.into_iter().map(|s| {
+                h_flex()
+                    .gap(px(12.))
+                    .child(two_lines(look, s.title, s.detail))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(TEXT_SMALL))
+                            .text_color(look.muted)
+                            .child(s.usage),
+                    )
+            }))
+    });
+    v_flex()
+        .gap(px(16.))
+        .child(accounts)
+        .children(sessions)
+        .child(
+            v_flex()
+                .gap(px(2.))
+                .text_size(px(TEXT_SMALL))
+                .text_color(look.muted)
+                .when(overview.legend, |s| {
+                    s.child("* ≈$ at API list price, not a bill")
+                })
+                .child(READINGS_NOTE),
+        )
+}
+
+/// The "Show usage" overlay (97 % glass, 600 px, Esc closes); it follows the roster while open.
+pub fn open_usage(roster: Entity<RosterState>, window: &mut Window, cx: &mut App) {
+    window.open_dialog(cx, move |dialog, _, cx| {
+        let look = Look::get(cx).clone();
+        let overview = roster.read(cx).roster.usage_overview();
+        overlay_dialog(dialog, cx).title("Usage").w(px(600.)).child(
+            div()
+                .id("usage-overview")
+                .max_h(px(480.))
+                .overflow_y_scroll()
+                .child(usage_content(&look, overview)),
+        )
     });
 }

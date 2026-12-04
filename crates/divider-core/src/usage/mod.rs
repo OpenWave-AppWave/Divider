@@ -381,6 +381,8 @@ struct Tracker {
     agent: Agent,
     home: PathBuf,
     cwd: String,
+    /// The agent's process, for the open-file scan (Linux only).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pid: Option<u32>,
     api: bool,
     files: Vec<TrackedFile>,
@@ -931,6 +933,7 @@ impl Worker {
                 match t.agent {
                     Agent::Codex => self.codex_bin = Some(exe),
                     Agent::Omp => self.omp_bin = Some(exe),
+                    Agent::Claude => self.claude_bin = Some(exe),
                     _ => {}
                 }
             }
@@ -1101,6 +1104,7 @@ impl Worker {
         let claude_bin = self
             .claude_bin
             .clone()
+            .filter(|p| p.is_file())
             .or_else(|| probe::find("claude", path.as_deref(), Some(&self.user)));
         if let Some(bin) = claude_bin {
             for home in claude_homes {
@@ -1339,11 +1343,9 @@ impl Worker {
 fn discover(t: &mut Tracker, now: u64) -> Option<PathBuf> {
     let since = t.seen_ms.saturating_sub(5_000);
     let mut found: Vec<PathBuf> = Vec::new();
-    let mut exe = None;
     #[cfg(target_os = "linux")]
-    if let Some(pid) = t.pid {
+    let exe = t.pid.and_then(|pid| {
         let tree = files::process_tree(pid);
-        exe = files::exe_named(&tree, t.agent.as_str());
         for p in files::open_files(&tree) {
             if let Some(c) = files::allowed(&p, t.agent, &t.home)
                 && !found.contains(&c)
@@ -1351,7 +1353,10 @@ fn discover(t: &mut Tracker, now: u64) -> Option<PathBuf> {
                 found.push(c);
             }
         }
-    }
+        files::exe_named(&tree, t.agent.as_str())
+    });
+    #[cfg(not(target_os = "linux"))]
+    let exe: Option<PathBuf> = None;
     if found.is_empty() {
         found = match t.agent {
             Agent::Codex => codex::recent_rollouts(&t.home)

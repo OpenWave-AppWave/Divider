@@ -389,8 +389,16 @@ Drift found when implementing (2026-12-04, upstream pinned in fixture headers):
 14. The process start time of the cwd/time discovery rule is the time Divider first saw the agent
     in the session minus 5 s (the foreground poll runs every second); Linux tries the `/proc` fd
     scan of the session's process tree first.
-15. Binaries for probes: `claude` — daemon `PATH`, else `~/.local/bin/claude` (Claude Code's
-    native install); `codex` and `omp` — the executable of the last agent process seen in a
-    session (Linux `/proc/<pid>/exe`), else daemon `PATH`, else `~/.local/bin`.
+15. Binaries for probes: the executable of the last agent process seen in a session (Linux
+    `/proc/<pid>/exe`, dropped once the file is gone, e.g. after a Claude Code update), else daemon
+    `PATH`, else `~/.local/bin` (Claude Code's native install) — the same rule for `claude`,
+    `codex` and `omp`.
 16. The usage worker is one daemon thread (file reads and probe bookkeeping never run on the async
     runtime); probes run on their own threads and report back to it.
+17. Desktop tests (T019/T020/T026): GPUI does not build on the Linux VPS, so the Limits block, row
+    usage text and "Show usage" overlay are tested through their view models in `roster.rs`
+    (`AccountChip`, `ChipLayout`, `RowUsage`, `UsageOverview`: 1 account with scoped windows,
+    reset, stale, truncation order, needs-you rows, removal); the GPUI code is compile- and
+    clippy-checked through `scripts/xwin.sh`. The overlay lists every session with usage, needs-you
+    ones included (the row hides its text, the overlay is the full table), and follows the roster
+    while open.

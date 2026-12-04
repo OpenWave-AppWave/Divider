@@ -13,7 +13,7 @@ unfinished task. Field rules are cited as `data-model.md Entity.field`.
 - [x] T001 Confirm preconditions: spec 009 merged (`capability::{STREAMS,HANDOVER,INSTANCES}`,
   `HelloResult.lineage`, `relay.rs` forwarding); note whether 010 (`SessionInfo.keys`) and 011
   (desktop watch set, host links) are merged; record drift in research.md R16 — read only.
-- [ ] T002 [P] Fixtures in `crates/divider-core/src/usage/testdata/`: (a) Claude transcript with
+- [x] T002 [P] Fixtures in `crates/divider-core/src/usage/testdata/`: (a) Claude transcript with
   repeated `message.id:requestId` lines and a `subagents/` file, from a VPS transcript with all
   text replaced by `x` (keep `type`, ids, `model`, `usage`); (b) omp session log likewise; (c)
   `omp usage --json --redact`, `omp usage --history --json --redact`, `omp usage accounts --json`
@@ -27,7 +27,7 @@ unfinished task. Field rules are cited as `data-model.md Entity.field`.
 
 ## Phase 2: Foundational (blocks every story)
 
-- [ ] T003 [P] Protocol: `capability::USAGE = "usage"`; types `UsageSnapshot`, `AccountUsage`
+- [x] T003 [P] Protocol: `capability::USAGE = "usage"`; types `UsageSnapshot`, `AccountUsage`
   (`data-model.md AccountUsage.key` pattern, `AccountUsage.label` ≤ 80, `AccountUsage.windows` ≤ 16),
   `LimitWindow` (`data-model.md LimitWindow.minutes` 1–525600, `LimitWindow.scope` pattern,
   `LimitWindow.used_pct` clamped), `SessionUsage`, `Tokens`, enums `Billing`, `CostSource`,
@@ -36,30 +36,30 @@ unfinished task. Field rules are cited as `data-model.md Entity.field`.
   `usage.get`/`usage.report`/`usage.snapshot`/`usage.changed`; code 60 `USAGE_UNSUPPORTED`; tests:
   round trip, optional fields omitted, a spec 003 `status.subscribe {}` still decodes —
   `crates/divider-proto/src/rpc.rs`.
-- [ ] T004 [P] Settings `[usage] claude_statusline` (default true); tests: missing section, false,
+- [x] T004 [P] Settings `[usage] claude_statusline` (default true); tests: missing section, false,
   malformed file → defaults — `crates/divider-core/src/settings.rs`.
-- [ ] T005 [P] Accounts: key derivation per research R8 rows (incl. email-only and host fallback),
+- [x] T005 [P] Accounts: key derivation per research R8 rows (incl. email-only and host fallback),
   label with masked email, `data-model.md AccountState` update rule (newer-or-equal
   `LimitWindow.observed_ms` replaces; omitted window kept), email-only fold into org account,
   provisional host account rekeyed when identity arrives, 8-day expiry; tests for each rule —
   `crates/divider-core/src/usage/account.rs`.
-- [ ] T006 [P] Price table: parse `data-model.md PriceTable` (exact or trailing-`*` prefix
+- [x] T006 [P] Price table: parse `data-model.md PriceTable` (exact or trailing-`*` prefix
   `match`), override file first, invalid override ignored with a log line, cost per record; fill
   `prices.toml` with current Anthropic, OpenAI (Codex) and Google (Gemini) model families from the
   providers' public price pages, each with `source` URL and `as_of`; tests: matching order, cost
   math, every shipped entry has `source` and `as_of` — `crates/divider-core/src/usage/prices.rs`,
   `crates/divider-core/src/usage/prices.toml`.
-- [ ] T007 [P] Files: allow-list per contracts/sources.md "Allowed paths" (canonicalise, then
+- [x] T007 [P] Files: allow-list per contracts/sources.md "Allowed paths" (canonicalise, then
   match; refuse before open), `data-model.md TrackedFile` tail reader (`TrackedFile.offset`,
   `TrackedFile.partial` ≤ 4 MiB with skip-to-newline, shrink or `TrackedFile.file_id` change →
   reset to 0 and signal dedupe reset); every open in the module goes through `files::open`; tests:
   allowed and refused paths (symlink escaping the home, `..`, decoy `auth.json`), partial lines,
   oversized line, truncation — `crates/divider-core/src/usage/files.rs`.
-- [ ] T008 [P] Store: `~/.divider/state/usage.json` per data-model.md "Stored file" (0600,
+- [x] T008 [P] Store: `~/.divider/state/usage.json` per data-model.md "Stored file" (0600,
   atomic write, ≤ 1 write / 10 s, `version`), load keeps accounts, keeps session entries only with
   the current `lineage`; tests: round trip, lineage filter, unknown version ignored, no token
   counts written — `crates/divider-core/src/usage/store.rs`.
-- [ ] T009 UsageHub: `data-model.md UsageHub.accounts`, `UsageHub.sessions`, `UsageHub.dirty`;
+- [x] T009 UsageHub: `data-model.md UsageHub.accounts`, `UsageHub.sessions`, `UsageHub.dirty`;
   publish under the status hub lock; `status.subscribe {usage}` flag per connection (only when
   negotiated) queues `status.snapshot`, `usage.snapshot`, response; `usage.changed` coalesced ≤ 1/s
   per connection with latest values; nothing computed for connections without the flag;
@@ -67,12 +67,12 @@ unfinished task. Field rules are cited as `data-model.md Entity.field`.
   with `status.removed`; tests: ordering (snapshot before changes, none lost), coalescing, no
   notification on a connection without the flag or without the capability —
   `crates/divider-core/src/usage/mod.rs`, `crates/divider-core/src/server.rs`.
-- [ ] T010 Client: `StatusOptions`, `subscribe_status_with`, `StatusEvent::Usage(UsageEvent)`,
+- [x] T010 Client: `StatusOptions`, `subscribe_status_with`, `StatusEvent::Usage(UsageEvent)`,
   re-subscribe with `usage: true` after reconnect, `Client::usage(refresh)` with
   `USAGE_UNSUPPORTED` without a request when not negotiated; capability listed in `hello`; update
   every `StatusEvent` match (desktop roster, TUI, `divider status`); tests with an in-process
   daemon: snapshot after reconnect, older daemon — `crates/divider-client/src/lib.rs`, callers.
-- [ ] T011 [P] `UsageBoard`, `MergedAccount`, `MergedWindow`, `usage_fmt` per
+- [x] T011 [P] `UsageBoard`, `MergedAccount`, `MergedWindow`, `usage_fmt` per
   contracts/client-api.md (`data-model.md UsageBoard.hosts`; freshest `LimitWindow.observed_ms`
   per `(minutes, scope)`, ties to the first host, never summed; ages from host `now_ms`); tests:
   two hosts same key, different windows, reset/stale flags, snapshot replace, session removal,
@@ -80,80 +80,80 @@ unfinished task. Field rules are cited as `data-model.md Entity.field`.
 
 ## Phase 3: User Story 1 — Subscription limits at a glance (P1)
 
-- [ ] T012 [US1] `usage.report` handling per contracts/rpc.md "validation" (16 KiB, ranges,
+- [x] T012 [US1] `usage.report` handling per contracts/rpc.md "validation" (16 KiB, ranges,
   ±1 year, `ClaudeReport.session_id` pattern, transcript path rule, `NO_SUCH_SESSION`):
   `rate_limits` → account windows (`five_hour` → 300, `seven_day` → 10080, source
   `claude_statusline`, `observed_ms` = arrival) of the session's Claude account (provisional host
   account until T013 identity), session billing `subscription`; tests per rule —
   `crates/divider-core/src/usage/mod.rs`.
-- [ ] T013 [P] [US1] `claude auth status --json` probe per contracts/sources.md (fields kept,
+- [x] T013 [P] [US1] `claude auth status --json` probe per contracts/sources.md (fields kept,
   others dropped at parse, `loggedIn: false`, billing mapping, due rule: first session per home then
   30 min while sessions exist); tests with a fake `claude` script on `PATH` —
   `crates/divider-core/src/usage/claude.rs`.
-- [ ] T014 [P] [US1] Codex rollout limits: `token_count.rate_limits` → windows by `window_minutes`,
+- [x] T014 [P] [US1] Codex rollout limits: `token_count.rate_limits` → windows by `window_minutes`,
   skip `premium`/null, `plan_type` → plan + billing; windows go to the `CODEX_HOME`'s provisional
   `merge: host` account until `account/read` (T015) gives the identity, then are rekeyed; tests on
   T002 (d) fixtures incl. weekly-only in `primary` — `crates/divider-core/src/usage/codex.rs`.
-- [ ] T015 [US1] `codex app-server` probe: exchange of contracts/sources.md, binary resolution,
+- [x] T015 [US1] `codex app-server` probe: exchange of contracts/sources.md, binary resolution,
   10 s limit and tree kill, back off 1 h on error/no account; tests with a fake `codex` script
   replaying T002 responses (signed in, API key, not signed in, hang) —
   `crates/divider-core/src/usage/codex.rs`.
-- [ ] T016 [P] [US1] omp probes: `omp usage accounts --json` → providers; live per non-Anthropic
+- [x] T016 [P] [US1] omp probes: `omp usage accounts --json` → providers; live per non-Anthropic
   provider; Anthropic only via `--history` with the identity join and email-only fold; tests with a
   fake `omp` script that records its argv: never bare `omp usage --json`, never `--provider
   anthropic` (FR-007), windows/scope/percent mapping — `crates/divider-core/src/usage/omp.rs`.
-- [ ] T017 [US1] Probe scheduler: `data-model.md ProbeState.last_run_ms`,
+- [x] T017 [US1] Probe scheduler: `data-model.md ProbeState.last_run_ms`,
   `ProbeState.running`, `ProbeState.backoff_until_ms`; due only with a usage subscriber or a pending
   `usage.get`; ≤ 1 per 5 min per home; one at a time per home; tests with a fake clock simulating
   24 h with and without subscribers (SC-005) — `crates/divider-core/src/usage/mod.rs`.
-- [ ] T018 [US1] Desktop data: watched hosts' feeds opened with `usage: true`; one `UsageBoard`
+- [x] T018 [US1] Desktop data: watched hosts' feeds opened with `usage: true`; one `UsageBoard`
   in the roster model; `remove_session` on removal; `data-model.md AccountChip.windows_shown`,
   `AccountChip.reset_text`, `AccountChip.stale_text`, `AccountChip.meter` view model; tests —
   `crates/divider-desktop/src/roster.rs`.
-- [ ] T019 [US1] Desktop Limits block per contracts/ui.md (position, 30 px lines, ≤ 3 visible,
+- [x] T019 [US1] Desktop Limits block per contracts/ui.md (position, 30 px lines, ≤ 3 visible,
   meter, truncation order, tooltip text, `*` legend line, no colour thresholds); GPUI headless test (1 and 4
   accounts, reset, stale); meter fill contrast ≥ 3:1 test — `crates/divider-desktop/src/ui/sidebar.rs`,
   `crates/divider-desktop/src/glass.rs`.
-- [ ] T020 [US1] Palette command "Show usage" with the read-only overlay (accounts with reading
+- [x] T020 [US1] Palette command "Show usage" with the read-only overlay (accounts with reading
   host, sessions) — `crates/divider-desktop/src/ui/palette_view.rs`.
 
 ## Phase 4: User Story 2 — What each session spends (P1)
 
-- [ ] T021 [US2] Claude transcripts per contracts/sources.md: dedupe key (fallback `uuid`), last
+- [x] T021 [US2] Claude transcripts per contracts/sources.md: dedupe key (fallback `uuid`), last
   wins, subagent files, model, conversation set from reports; tests on T002 (a) — totals equal the
   hand-computed fixture totals (SC-002) — `crates/divider-core/src/usage/claude.rs`.
-- [ ] T022 [US2] Codex tokens (cumulative mapping, input minus cached) and rollout discovery
+- [x] T022 [US2] Codex tokens (cumulative mapping, input minus cached) and rollout discovery
   (`/proc` fd scan on Linux; cwd/time rule; `ambiguous` → none; 5 s retry for 2 min); tests with
   temp homes and two simultaneous candidates — `crates/divider-core/src/usage/codex.rs`,
   `crates/divider-core/src/usage/files.rs`.
-- [ ] T023 [US2] omp logs: parser (each line once, agent cost), discovery in the cwd slug
+- [x] T023 [US2] omp logs: parser (each line once, agent cost), discovery in the cwd slug
   folder, single-account link rule; tests on T002 (b) — `crates/divider-core/src/usage/omp.rs`.
-- [ ] T024 [P] [US2] Gemini chats (only if T002 (e) confirmed the format): parser and discovery per
+- [x] T024 [P] [US2] Gemini chats (only if T002 (e) confirmed the format): parser and discovery per
   contracts/sources.md; tests; otherwise remove `gemini` from the tracked agents and note it in
   research.md R7 — `crates/divider-core/src/usage/gemini.rs`.
-- [ ] T025 [US2] Session tracking: `data-model.md SessionTracker.agent` from `SessionStatus.agent`,
+- [x] T025 [US2] Session tracking: `data-model.md SessionTracker.agent` from `SessionStatus.agent`,
   `SessionTracker.home` from the spawn environment, `SessionTracker.api_env` (spawn env names; 010
   `SessionInfo.keys[].env` when merged), tail scheduling (status change + every 5 s while
   `working`), `SessionUsage.cost_source` selection (agent → table → none with
   `SessionUsage.no_price_model`), `SessionUsage.billing`; tests — `crates/divider-core/src/usage/mod.rs`.
-- [ ] T026 [US2] Desktop row usage text and tooltip per contracts/ui.md "Session row"
+- [x] T026 [US2] Desktop row usage text and tooltip per contracts/ui.md "Session row"
   (`data-model.md Row.usage` with the `*` API-price mark, `Row.usage_tooltip`; none on needs-you rows); headless test —
   `crates/divider-desktop/src/roster.rs`, `crates/divider-desktop/src/ui/sidebar.rs`.
 
 ## Phase 5: User Story 3 — The owner's status line keeps working (P2)
 
-- [ ] T027 [US3] Settings files per contracts/claude-statusline.md: `claude-settings.json` with
+- [x] T027 [US3] Settings files per contracts/claude-statusline.md: `claude-settings.json` with
   `statusLine` (Unix quoted absolute path, Windows bare name), `claude-settings-hooks.json`;
   per-session choice from `[usage] claude_statusline`; `DIVIDER_CLAUDE_SETTINGS` in the session
   environment; wrapper uses `${DIVIDER_CLAUDE_SETTINGS:-…}`; Windows argv/PowerShell/`BASH_FUNC`
   use the chosen path; update existing hooks tests — `crates/divider-core/src/status/hooks.rs`,
   `crates/divider-core/src/server.rs`.
-- [ ] T028 [US3] `divider hook claude-statusline`: lookup order and loop guard, platform shell
+- [x] T028 [US3] `divider hook claude-statusline`: lookup order and loop guard, platform shell
   choice, stdin passthrough, stdout copy, 5 s kill (process group / job object), concurrent report
   with 500 ms budget, log once; hidden subcommand; unit tests for lookup (local > project > user,
   `CLAUDE_CONFIG_DIR`, invalid JSON skipped, guard) — `crates/divider-core/src/status/statusline.rs`,
   `crates/divider-cli/src/main.rs`.
-- [ ] T029 [US3] `divider hook claude` sends `usage.report {session_id, transcript_path}` on
+- [x] T029 [US3] `divider hook claude` sends `usage.report {session_id, transcript_path}` on
   `UserPromptSubmit`/`Stop` when `usage` is negotiated; test with the in-process daemon —
   `crates/divider-core/src/status/hooks.rs`.
 - [ ] T030 [US3] End to end: a fake `claude` that runs the configured status line with recorded
@@ -169,12 +169,12 @@ unfinished task. Field rules are cited as `data-model.md Entity.field`.
   answer ≤ 6 s with a slow fake probe (SC-007), outside a session without `--host` →
   exit 1 — `crates/divider-cli/src/usage.rs`, `crates/divider-cli/src/main.rs`,
   `crates/divider-cli/tests/usage.rs`.
-- [ ] T032 [P] [US4] Manual section "Usage and limits" (contracts/cli.md); existing size and
+- [x] T032 [P] [US4] Manual section "Usage and limits" (contracts/cli.md); existing size and
   command-parse tests pass (SC-008) — `crates/divider-proto/src/skill.md`.
 
 ## Phase 7: User Story 5 — Usage in the TUI (P3)
 
-- [ ] T033 [US5] TUI: feed with `usage: true` when offered; sidebar footer rows, legend row, pane
+- [x] T033 [US5] TUI: feed with `usage: true` when offered; sidebar footer rows, legend row, pane
   title suffix per contracts/ui.md "TUI"; `insta` snapshots (1 and 3 accounts, reset, stale, narrow,
   title with/without `*`) — `crates/divider-cli/src/tui/app.rs`, `crates/divider-cli/src/tui/view.rs`.
 
@@ -188,7 +188,7 @@ unfinished task. Field rules are cited as `data-model.md Entity.field`.
   from 0; test: after a 009 handover the snapshot shows the same session totals and accounts;
   after a fresh daemon only accounts remain (FR-019) — `crates/divider-core/src/usage/store.rs`,
   `crates/divider-core/tests/` (009 handover test harness).
-- [ ] T036 Security boundary (SC-006): fixture HOME with decoy `~/.claude/.credentials.json`,
+- [x] T036 Security boundary (SC-006): fixture HOME with decoy `~/.claude/.credentials.json`,
   `~/.claude.json`, `~/.codex/auth.json`, `~/.gemini/oauth_creds.json`; run every parser, probe
   (fake tools) and discovery; assert `files::open` never saw a decoy and the module created no
   socket other than the daemon's own IPC — `crates/divider-core/src/usage/files.rs` tests.

@@ -219,8 +219,8 @@ pub mod usage_fmt {
             10080 => "wk".to_owned(),
             1440 => "day".to_owned(),
             m if m < 60 => format!("{m}m"),
-            m if m % 60 == 0 && m < 2880 => format!("{}h", m / 60),
-            m if m % 1440 == 0 => format!("{}d", m / 1440),
+            m if m.is_multiple_of(60) && m < 2880 => format!("{}h", m / 60),
+            m if m.is_multiple_of(1440) => format!("{}d", m / 1440),
             m => format!("{}h", m.div_ceil(60)),
         };
         match scope {
@@ -321,7 +321,7 @@ pub mod usage_fmt {
         match m {
             0 => "now".into(),
             1..=59 => format!("{m}m"),
-            60..=1439 if m % 60 == 0 => format!("{}h", m / 60),
+            60..=1439 if m.is_multiple_of(60) => format!("{}h", m / 60),
             60..=1439 => format!("{}h{}m", m / 60, m % 60),
             _ => format!("{}d", m / 1440),
         }

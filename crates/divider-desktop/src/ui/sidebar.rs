@@ -26,6 +26,9 @@ const AGE_REFRESH_MS: u64 = 30_000;
 /// One Limits line, px; the block shows at most three before it scrolls.
 const LIMIT_LINE: f32 = 30.0;
 const LIMIT_LINES: usize = 3;
+
+/// A group's rows, each with its usage text (spec 014).
+type GroupRows = Vec<(Row, Option<RowUsage>)>;
 /// The width a Limits line has inside the card (8 px padding each side).
 const LIMIT_WIDTH: f32 = SIDEBAR_WIDTH - 16.0;
 
@@ -265,7 +268,7 @@ impl Render for Sidebar {
         let now = now_ms();
         let state = self.roster.read(cx);
         let selected = state.selected.clone();
-        let groups: Vec<(Group, Vec<(Row, Option<RowUsage>)>)> = state
+        let groups: Vec<(Group, GroupRows)> = state
             .roster
             .groups()
             .into_iter()

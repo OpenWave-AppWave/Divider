@@ -814,35 +814,10 @@ pub fn account_chip(a: &MergedAccount) -> AccountChip {
         .map(|m| m.age_ms)
         .min()
         .map(|age| format!("{} ago", usage_fmt::duration(age)));
-    let mut tooltip = vec![a.label.clone()];
-    for m in &a.windows {
-        let w = &m.window;
-        let label = usage_fmt::window_label(w.minutes, w.scope.as_deref());
-        let used = if m.is_reset {
-            "reset since the reading".to_owned()
-        } else {
-            format!("{} % used", w.used_pct.round() as u32)
-        };
-        let resets = match w.resets_ms {
-            Some(r) if !m.is_reset => format!(
-                " · resets {} (in {})",
-                crate::updater::clock(r),
-                usage_fmt::reset_in(now_of(m), r)
-            ),
-            _ => String::new(),
-        };
-        tooltip.push(format!(
-            "{label} · {used}{resets} · from {} on {} · {} ago",
-            source_text(w.source),
-            crate::remote::host_label(&m.host),
-            usage_fmt::duration(m.age_ms)
-        ));
-    }
-    tooltip.push(
-        "Readings come from the agents; usage elsewhere (claude.ai, other computers) appears \
-         after the next request."
-            .into(),
-    );
+    let tooltip = std::iter::once(a.label.clone())
+        .chain(window_lines(a))
+        .chain(std::iter::once(READINGS_NOTE.to_owned()))
+        .collect();
     let label = a.label.split(" · ").next().unwrap_or(&a.label).to_owned();
     let spoken = std::iter::once(label.clone())
         .chain(windows.iter().map(|w| {
@@ -866,6 +841,66 @@ pub fn account_chip(a: &MergedAccount) -> AccountChip {
         tooltip,
         spoken,
     }
+}
+
+/// The footer of the account tooltip and the usage overlay.
+pub const READINGS_NOTE: &str = "Readings come from the agents; usage elsewhere (claude.ai, \
+     other computers) appears after the next request.";
+
+/// One line per window of `a`, scoped ones included, with the source and host of the reading.
+fn window_lines(a: &MergedAccount) -> impl Iterator<Item = String> + '_ {
+    a.windows.iter().map(|m| {
+        let w = &m.window;
+        let now = w.observed_ms + m.age_ms;
+        let label = usage_fmt::window_label(w.minutes, w.scope.as_deref());
+        let used = if m.is_reset {
+            "reset since the reading".to_owned()
+        } else {
+            format!("{} % used", w.used_pct.round() as u32)
+        };
+        let resets = match w.resets_ms {
+            Some(r) if !m.is_reset => format!(
+                " · resets {} (in {})",
+                crate::updater::clock(r),
+                usage_fmt::reset_in(now, r)
+            ),
+            _ => String::new(),
+        };
+        format!(
+            "{label} · {used}{resets} · from {} on {} · {} ago",
+            source_text(w.source),
+            crate::remote::host_label(&m.host),
+            usage_fmt::duration(m.age_ms)
+        )
+    })
+}
+
+/// The "Show usage" overlay (contracts/ui.md "Palette"): what `divider usage` prints, for every
+/// watched host.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct UsageOverview {
+    pub accounts: Vec<OverviewAccount>,
+    pub sessions: Vec<OverviewSession>,
+    /// Some session amount is an API-price estimate (`*`).
+    pub legend: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct OverviewAccount {
+    /// The full label with plan and masked account name.
+    pub label: String,
+    /// One line per window with the host of the reading.
+    pub windows: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct OverviewSession {
+    /// `name · host`.
+    pub title: String,
+    /// `claude · claude-opus-5-5`.
+    pub detail: String,
+    /// `41k · ≈$1.20*`.
+    pub usage: String,
 }
 
 /// What one Limits line shows at `width_px` (contracts/ui.md truncation order: the resets go
@@ -1160,6 +1195,49 @@ impl Roster {
         self.rows
             .values()
             .any(|r| self.row_usage(r).is_some_and(|u| u.text.ends_with('*')))
+    }
+
+    /// The "Show usage" overlay: every merged account and every session with usage.
+    #[must_use]
+    pub fn usage_overview(&self) -> UsageOverview {
+        let accounts = self
+            .usage
+            .accounts()
+            .iter()
+            .map(|a| OverviewAccount {
+                label: a.label.clone(),
+                windows: window_lines(a).collect(),
+            })
+            .collect();
+        let mut legend = false;
+        let sessions = self
+            .usage
+            .sessions()
+            .map(|(host, u)| {
+                legend |= usage_fmt::api_price_mark(u);
+                let key = RowKey::Session {
+                    host: host.to_owned(),
+                    id: u.session,
+                };
+                let name = self
+                    .rows
+                    .get(&key)
+                    .map_or_else(|| format!("session {}", u.session), |r| r.name.clone());
+                OverviewSession {
+                    title: format!("{name} · {}", crate::remote::host_label(host)),
+                    detail: match &u.model {
+                        Some(m) => format!("{} · {m}", u.agent),
+                        None => u.agent.clone(),
+                    },
+                    usage: usage_fmt::session(u),
+                }
+            })
+            .collect();
+        UsageOverview {
+            accounts,
+            sessions,
+            legend,
+        }
     }
 
     /// Replaces the local-pane rows.
@@ -1876,5 +1954,196 @@ mod tests {
         let row = Row::from_session("gpu", "gpu", &s);
         assert_eq!(row.second_line(), "gpu · from vps/7 claude");
         assert_eq!(row.from_origin().unwrap(), "from vps/7 claude");
+    }
+
+    const NOW: u64 = 1_796_111_251_023;
+
+    fn window(
+        minutes: u32,
+        scope: Option<&str>,
+        pct: f32,
+        resets: u64,
+        age_min: u64,
+    ) -> divider_client::LimitWindow {
+        divider_client::LimitWindow {
+            minutes,
+            scope: scope.map(str::to_owned),
+            used_pct: pct,
+            resets_ms: Some(resets),
+            observed_ms: NOW - age_min * 60_000,
+            source: UsageSource::ClaudeStatusline,
+        }
+    }
+
+    fn usage(session: u64, cost: Option<f64>, billing: Billing) -> SessionUsage {
+        SessionUsage {
+            session,
+            agent: "claude".into(),
+            account: None,
+            model: Some("claude-opus-5-5".into()),
+            tokens: divider_client::Tokens {
+                output: 41_000,
+                ..Default::default()
+            },
+            cost_usd: cost,
+            cost_source: CostSource::Agent,
+            no_price_model: None,
+            billing,
+            observed_ms: NOW,
+        }
+    }
+
+    fn usage_snapshot(
+        windows: Vec<divider_client::LimitWindow>,
+        sessions: Vec<SessionUsage>,
+    ) -> StatusEvent {
+        StatusEvent::Usage(divider_client::UsageEvent::Snapshot(
+            divider_client::UsageSnapshot {
+                now_ms: NOW,
+                accounts: vec![divider_client::AccountUsage {
+                    key: "ak_3f9c0a1b2c3d4e5f".into(),
+                    provider: "anthropic".into(),
+                    label: "Claude Max 20x · m…@d…".into(),
+                    plan: Some("max_20x".into()),
+                    billing: Billing::Subscription,
+                    merge: divider_client::Merge::Global,
+                    windows,
+                    observed_ms: NOW,
+                }],
+                sessions,
+            },
+        ))
+    }
+
+    #[test]
+    fn usage_reaches_the_limits_block_rows_and_overview() {
+        let mut roster = Roster::default();
+        let mut working = session(7, "/srv/api", AgentState::Working, NOW);
+        working.name = "api".into();
+        working.status.agent = Some("claude".into());
+        let mut blocked = session(8, "/srv/web", AgentState::Blocked, NOW);
+        blocked.status.agent = Some("claude".into());
+        roster.apply_sessions("vps", &[working, blocked]);
+        roster.apply_status(
+            "vps",
+            &usage_snapshot(
+                vec![
+                    window(300, None, 62.4, NOW + 74 * 60_000, 2),
+                    window(10080, None, 40.0, NOW + 3 * 86_400_000, 2),
+                    window(10080, Some("fable"), 10.0, NOW + 3 * 86_400_000, 2),
+                ],
+                vec![
+                    usage(7, Some(1.2), Billing::Subscription),
+                    usage(8, None, Billing::Api),
+                ],
+            ),
+        );
+
+        let chips = roster.account_chips();
+        assert_eq!(chips.len(), 1);
+        let chip = &chips[0];
+        assert_eq!(chip.label, "Claude Max 20x");
+        let labels: Vec<&str> = chip.windows.iter().map(|w| w.label.as_str()).collect();
+        assert_eq!(labels, ["5h", "wk"], "scoped windows stay out of the line");
+        assert_eq!(chip.windows[0].percent.as_deref(), Some("62%"));
+        assert_eq!(chip.windows[0].reset_text.as_deref(), Some("↻ 1h14"));
+        assert_eq!(chip.stale_text, None);
+        assert_eq!(chip.tooltip.len(), 5, "label, three windows, footer");
+        assert!(chip.tooltip[1].contains("from Claude Code status line on vps"));
+        assert!(
+            chip.spoken
+                .starts_with("Claude Max 20x, 5 hours 62%, resets 1h14")
+        );
+
+        let row7 = roster
+            .get(&RowKey::Session {
+                host: "vps".into(),
+                id: 7,
+            })
+            .unwrap();
+        assert_eq!(roster.row_usage(row7).unwrap().text, "41k · ≈$1.20*");
+        let row8 = roster
+            .get(&RowKey::Session {
+                host: "vps".into(),
+                id: 8,
+            })
+            .unwrap();
+        assert_eq!(
+            roster.row_usage(row8),
+            None,
+            "needs-you rows carry no usage text"
+        );
+        assert!(roster.usage_legend());
+
+        let overview = roster.usage_overview();
+        assert_eq!(overview.accounts.len(), 1);
+        assert_eq!(overview.accounts[0].label, "Claude Max 20x · m…@d…");
+        assert_eq!(overview.accounts[0].windows.len(), 3);
+        assert!(overview.accounts[0].windows[2].starts_with("wk fable · 10 % used"));
+        assert!(overview.legend);
+        let api = overview
+            .sessions
+            .iter()
+            .find(|s| s.title == "api · vps")
+            .unwrap();
+        assert_eq!(api.detail, "claude · claude-opus-5-5");
+        assert_eq!(api.usage, "41k · ≈$1.20*");
+        assert_eq!(
+            overview.sessions.len(),
+            2,
+            "the overlay lists needs-you sessions too"
+        );
+
+        roster.apply_status("vps", &StatusEvent::Removed { session: 7 });
+        let overview = roster.usage_overview();
+        assert_eq!(overview.sessions.len(), 1);
+        assert!(
+            !overview.legend,
+            "the remaining session is billed by API key"
+        );
+        roster.forget_usage("vps");
+        assert!(roster.account_chips().is_empty());
+        assert_eq!(roster.usage_overview(), UsageOverview::default());
+    }
+
+    #[test]
+    fn stale_and_reset_windows_say_so_and_narrow_lines_drop_resets_first() {
+        let mut roster = Roster::default();
+        roster.apply_status(
+            "vps",
+            &usage_snapshot(
+                vec![
+                    window(300, None, 80.0, NOW - 60_000, 12),
+                    window(10080, None, 40.0, NOW + 3 * 86_400_000, 12),
+                ],
+                Vec::new(),
+            ),
+        );
+        let chip = &roster.account_chips()[0];
+        assert_eq!(
+            chip.windows[0].percent, None,
+            "a window past its reset shows no stale percent"
+        );
+        assert_eq!(chip.windows[0].meter, None);
+        assert_eq!(chip.stale_text.as_deref(), Some("12m ago"));
+        assert!(chip.tooltip[1].contains("reset since the reading"));
+
+        let wide = chip_layout(chip, 400.0);
+        assert_eq!(
+            wide,
+            ChipLayout {
+                resets: true,
+                second: true
+            }
+        );
+        let narrower = chip_layout(chip, 150.0);
+        assert!(!narrower.resets, "resets go before the second window");
+        assert_eq!(
+            chip_layout(chip, 40.0),
+            ChipLayout {
+                resets: false,
+                second: false
+            }
+        );
     }
 }

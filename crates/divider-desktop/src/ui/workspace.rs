@@ -1016,6 +1016,7 @@ impl Workspace {
                 self.open_updates(window, cx);
             }
             PaletteCommand::RestartToUpdate => self.restart_to_update(window, cx),
+            PaletteCommand::Usage => palette_view::open_usage(self.roster.clone(), window, cx),
             PaletteCommand::ImagePasteKeys => {
                 let on = !crate::paste::image_paste_keys();
                 crate::paste::set_image_paste_keys(on);
