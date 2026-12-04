@@ -4,6 +4,7 @@
 //! The GPUI views are in `ui::editor`.
 
 pub mod compare;
+pub mod edits;
 pub mod model;
 pub mod problems;
 pub mod sync;
