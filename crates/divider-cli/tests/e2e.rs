@@ -1608,3 +1608,277 @@ async fn paste_upload_keeps_echo_fast_and_small_pastes_quick() {
         assert!(small < Duration::from_millis(500), "{small:?}");
     }
 }
+
+/// Spec 015 T023, T033 (sshd variant), T039: `divider files ls|get|put`
+/// through ssh — ignored marks, a 64 MiB put killed at ~30 % and resumed by
+/// re-running it, folder round trip (empty folder kept, link skipped),
+/// existing folders refused, conflicting saves, nothing secret in the log.
+#[tokio::test(flavor = "multi_thread")]
+async fn files_over_ssh() {
+    use sha2::{Digest, Sha256};
+    let mut sshd = Sshd::start();
+    let h = sshd.home("files", &[], "", true);
+    cli(&sshd, &["connect", &h.alias]);
+    // A project on the host with ignore rules.
+    let proj = h.dir.join("proj");
+    std::fs::create_dir_all(proj.join(".git")).unwrap();
+    std::fs::create_dir_all(proj.join("target")).unwrap();
+    std::fs::write(proj.join(".gitignore"), "target/\n*.log\n").unwrap();
+    std::fs::write(
+        proj.join("main.rs"),
+        "SECRET_CONTENT_xyz zebra_unicorn_42\n",
+    )
+    .unwrap();
+    std::fs::write(proj.join("run.log"), "").unwrap();
+    let out = cli(&sshd, &["files", "ls", "--host", &h.alias, "proj"]);
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let ignored: Vec<(String, bool)> = v["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            (
+                e["name"].as_str().unwrap().to_owned(),
+                e["ignored"].as_bool().unwrap(),
+            )
+        })
+        .collect();
+    assert!(ignored.contains(&("target".into(), true)), "{ignored:?}");
+    assert!(ignored.contains(&("run.log".into(), true)));
+    assert!(ignored.contains(&("main.rs".into(), false)));
+    let (code, _, _) = cli_status(&sshd, &["files", "ls", "--host", &h.alias, "nope"]);
+    assert_eq!(code, 3, "missing remote path → not_found");
+
+    // A 64 MiB put stopped at ~30 %, then re-run: it continues.
+    let local = sshd.dir.join("local");
+    std::fs::create_dir_all(&local).unwrap();
+    let big = local.join("big.bin");
+    let body: Vec<u8> = (0..64u32 << 20).map(|i| (i % 251) as u8).collect();
+    std::fs::write(&big, &body).unwrap();
+    let mut resumed = None;
+    for attempt in 0..5 {
+        let drop_dir = h.dir.join(format!("drop{attempt}"));
+        std::fs::create_dir_all(&drop_dir).unwrap();
+        let remote_dir = format!("~/drop{attempt}");
+        let mut child = Command::new(divider_bin())
+            .arg("-F")
+            .arg(&sshd.ssh_config)
+            .arg("--host-binaries")
+            .arg(sshd.dir.join("hosts"))
+            .args([
+                "files",
+                "put",
+                "--host",
+                &h.alias,
+                big.to_str().unwrap(),
+                &remote_dir,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let upload = h.dir.join(".divider/upload");
+        let part_len = || {
+            std::fs::read_dir(&upload)
+                .ok()
+                .and_then(|d| {
+                    d.flatten()
+                        .find(|e| e.file_name().to_string_lossy().ends_with(".part"))
+                })
+                .and_then(|e| e.metadata().ok())
+                .map(|m| m.len())
+        };
+        let started = Instant::now();
+        let mut stopped = false;
+        while started.elapsed() < Duration::from_secs(60) {
+            if part_len().is_some_and(|n| n > (64 << 20) * 3 / 10) {
+                // SAFETY: signalling our own child.
+                unsafe { libc::kill(child.id() as i32, libc::SIGSTOP) };
+                stopped = part_len().is_some_and(|n| n < 64 << 20);
+                break;
+            }
+            if child.try_wait().unwrap().is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        kill_tree(child.id() as i32);
+        let _ = child.wait();
+        if !stopped {
+            let _ = std::fs::remove_dir_all(&drop_dir);
+            continue;
+        }
+        assert!(part_len().is_some(), "the part stays for the re-run");
+        let out = cli(
+            &sshd,
+            &[
+                "files",
+                "put",
+                "--host",
+                &h.alias,
+                big.to_str().unwrap(),
+                &remote_dir,
+            ],
+        );
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        resumed = v["items"][0]["resumed_from"].as_u64();
+        assert_eq!(
+            Sha256::digest(std::fs::read(drop_dir.join("big.bin")).unwrap()),
+            Sha256::digest(&body)
+        );
+        break;
+    }
+    let resumed = resumed.expect("one attempt was stopped mid-upload");
+    assert!(resumed > 0, "re-running continued from the host's bytes");
+
+    // Folder round trip: empty folder kept, link skipped, never merged.
+    let tree = local.join("tree");
+    std::fs::create_dir_all(tree.join("sub/empty")).unwrap();
+    std::fs::write(tree.join("sub/f.txt"), "f").unwrap();
+    std::os::unix::fs::symlink("/etc", tree.join("link")).unwrap();
+    let out = cli(
+        &sshd,
+        &[
+            "files",
+            "put",
+            "--host",
+            &h.alias,
+            tree.to_str().unwrap(),
+            "~",
+        ],
+    );
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["items"][0]["skipped_links"], 1);
+    assert!(h.dir.join("tree/sub/empty").is_dir());
+    assert!(!h.dir.join("tree/link").exists());
+    let (code, _, err) = cli_status(
+        &sshd,
+        &[
+            "files",
+            "put",
+            "--host",
+            &h.alias,
+            tree.to_str().unwrap(),
+            "~",
+        ],
+    );
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("exists"), "{err}");
+    let back = sshd.dir.join("back");
+    std::fs::create_dir_all(&back).unwrap();
+    let out = cli(
+        &sshd,
+        &[
+            "files",
+            "get",
+            "--host",
+            &h.alias,
+            "~/tree",
+            back.to_str().unwrap(),
+        ],
+    );
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["items"][0]["local"], back.join("tree").to_str().unwrap());
+    assert!(back.join("tree/sub/empty").is_dir());
+    assert_eq!(std::fs::read(back.join("tree/sub/f.txt")).unwrap(), b"f");
+    let (code, _, _) = cli_status(
+        &sshd,
+        &[
+            "files",
+            "get",
+            "--host",
+            &h.alias,
+            "~/tree",
+            back.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(code, 1, "existing local folder refused");
+    // Files: --force replaces.
+    let f = back.join("main.rs");
+    std::fs::write(&f, "old").unwrap();
+    let (code, _, _) = cli_status(
+        &sshd,
+        &[
+            "files",
+            "get",
+            "--host",
+            &h.alias,
+            "proj/main.rs",
+            f.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(code, 1);
+    cli(
+        &sshd,
+        &[
+            "files",
+            "get",
+            "--host",
+            &h.alias,
+            "--force",
+            "proj/main.rs",
+            f.to_str().unwrap(),
+        ],
+    );
+    assert!(std::fs::read_to_string(&f).unwrap().starts_with("SECRET"));
+
+    // Conflicting saves through ssh (US7): written, read at once (a racy
+    // tag), rewritten with the same size in the same second.
+    let client = connect(&sshd, &h).await;
+    std::fs::write(
+        proj.join("main.rs"),
+        "SECRET_CONTENT_xyz zebra_unicorn_42\n",
+    )
+    .unwrap();
+    let path = proj.join("main.rs").to_string_lossy().into_owned();
+    let divider_client::ReadFile::Content(read) = client.read_file(&path, 1 << 20).await.unwrap()
+    else {
+        panic!("text");
+    };
+    let mtime = std::fs::metadata(proj.join("main.rs"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    std::fs::write(
+        proj.join("main.rs"),
+        "SECRET_CONTENT_abc zebra_unicorn_42\n",
+    )
+    .unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(proj.join("main.rs"))
+        .unwrap()
+        .set_modified(mtime)
+        .unwrap();
+    let e = client
+        .write_file(&path, b"mine", Some(&read.etag))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&e, Error::Rpc(r) if r.code == divider_client::code::FS_CONFLICT),
+        "{e}"
+    );
+    // A search, then the log holds neither contents nor the query.
+    let mut s = client
+        .search(divider_client::SearchParams {
+            root: proj.to_string_lossy().into_owned(),
+            query: "zebra_unicorn_42".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    while let Some(item) = s.next().await {
+        item.unwrap();
+    }
+    let logs: String = std::fs::read_dir(h.dir.join(".divider/log"))
+        .unwrap()
+        .flatten()
+        .map(|e| std::fs::read_to_string(e.path()).unwrap_or_default())
+        .collect();
+    assert!(logs.contains("fs: "), "file operations are logged");
+    assert!(
+        !logs.contains("SECRET_CONTENT") && !logs.contains("zebra_unicorn"),
+        "{logs}"
+    );
+}

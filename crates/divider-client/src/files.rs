@@ -1325,6 +1325,109 @@ mod tests {
     }
 
     #[test]
+    fn stream_errors_become_error_objects() {
+        let obj = r#"{"code":73,"message":"changed","data":{"etag":null}}"#;
+        match stream_error(Error::Stream {
+            code: close::REFUSED,
+            message: obj.into(),
+        }) {
+            Error::Rpc(e) => assert_eq!(
+                (e.code, e.data),
+                (73, Some(serde_json::json!({"etag": null})))
+            ),
+            e => panic!("{e}"),
+        }
+        match stream_error(Error::Stream {
+            code: close::ERROR,
+            message: "plain".into(),
+        }) {
+            Error::Rpc(e) => assert_eq!((e.code, e.message.as_str()), (code::FS_IO_ERROR, "plain")),
+            e => panic!("{e}"),
+        }
+        assert!(matches!(
+            stream_error(Error::Disconnected),
+            Error::Disconnected
+        ));
+    }
+
+    /// A daemon without `files`: every call fails locally with
+    /// `FILES_UNSUPPORTED`; nothing but `hello` reaches it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn older_daemon_fails_locally() {
+        use divider_proto::rpc::{self as prpc, HelloResult};
+        use divider_proto::{Frame, Message};
+        use std::sync::Mutex as StdMutex;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let seen: Arc<StdMutex<Vec<String>>> = Arc::default();
+        let seen2 = seen.clone();
+        let client = Client::connect_with(move || {
+            let seen = seen2.clone();
+            async move {
+                let (ours, mut theirs) = tokio::io::duplex(1 << 16);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    while let Ok(n) = theirs.read(&mut chunk).await {
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        while let Ok(Some((frame, len))) = Frame::decode(&buf) {
+                            buf.drain(..len);
+                            let Frame::Control(json) = frame else {
+                                continue;
+                            };
+                            let Ok(Message::Request { id, method, .. }) = Message::decode(&json)
+                            else {
+                                continue;
+                            };
+                            seen.lock().unwrap().push(method.clone());
+                            let result = Ok(serde_json::json!(HelloResult {
+                                protocol: 2,
+                                daemon_version: "0.0.1".into(),
+                                instance: "0.0.1-0000000000000000".into(),
+                                pid: 1,
+                                lost_sessions: 0,
+                                other_daemons: Vec::new(),
+                                elevated: false,
+                                capabilities: vec!["streams".into()],
+                                lineage: "x".into(),
+                            }));
+                            let frame =
+                                prpc::control_frame(&Message::Response { id, result }).unwrap();
+                            if theirs.write_all(&frame).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                });
+                Ok(ours)
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!client.has_files());
+        let unsupported =
+            |e: Error| matches!(e, Error::Rpc(r) if r.code == code::FILES_UNSUPPORTED);
+        assert!(unsupported(client.fs_list("~", 0, 10).await.unwrap_err()));
+        assert!(unsupported(client.read_file("~/a", 10).await.unwrap_err()));
+        assert!(unsupported(
+            client.write_file("~/a", b"x", None).await.unwrap_err()
+        ));
+        assert!(unsupported(
+            client.search(SearchParams::default()).await.err().unwrap()
+        ));
+        assert!(unsupported(
+            client
+                .upload(Path::new("Cargo.toml"), "~", Conflict::Fail, |_| {})
+                .await
+                .unwrap_err()
+        ));
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(*seen.lock().unwrap(), ["hello"]);
+    }
+
+    #[test]
     fn remote_join_and_numbering() {
         assert_eq!(join_remote("/a", "b", HostPlatform::Unix), "/a/b");
         assert_eq!(join_remote("/", "b", HostPlatform::Unix), "/b");

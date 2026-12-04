@@ -9,6 +9,7 @@
 
 mod app;
 mod config;
+mod finder;
 mod keys;
 mod layout;
 mod pane;

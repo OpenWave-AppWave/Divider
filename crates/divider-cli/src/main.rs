@@ -4,6 +4,7 @@
 mod agent;
 mod attach;
 mod detach;
+mod files;
 mod hostaccess;
 #[cfg(unix)]
 mod keep;
@@ -130,6 +131,12 @@ enum Command {
     /// Paste an image or files into a session's prompt on a host, without Enter
     #[command(long_about = paste::LONG_ABOUT)]
     Paste(paste::PasteArgs),
+    /// Copy files between this machine and a host (ls, get, put; resumable)
+    #[command(long_about = files::LONG_ABOUT)]
+    Files {
+        #[command(subcommand)]
+        action: files::Action,
+    },
     /// Update Divider on this machine from the owner's release folder or address
     Update(update::UpdateArgs),
     /// Install the agent manual as a skill or an AGENTS.md section
@@ -540,6 +547,7 @@ async fn run(cli: &Cli) -> Result<ExitCode, Error> {
             return agent::send(&client, a).await;
         }
         Command::Paste(a) => return paste::run(&hosts, a).await,
+        Command::Files { action } => return files::run(&hosts, action).await,
         Command::Keys(a) => {
             let client = hosts.connect(a.host.host.clone()).await?;
             return agent::keys(&client, &a.session, a.keys.clone()).await;

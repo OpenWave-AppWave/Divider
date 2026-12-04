@@ -505,3 +505,108 @@ async fn pastes_survive_a_handover() {
     new.paste_upload(upload, |_, _| {}).await.unwrap();
     assert!(!folder.exists(), "removed an hour after the end");
 }
+
+/// Spec 015 T035: across a handover, watches are re-sent (a file created
+/// afterwards is notified), a running upload continues from the host's
+/// bytes and a running search runs again once.
+#[tokio::test(flavor = "multi_thread")]
+async fn files_survive_a_handover() {
+    use divider_client::{Conflict, SearchItem, SearchParams};
+    let mut sshd = Sshd::start();
+    let home = sshd.home("hfiles", &[], "", true);
+    let old = connect_build(&sshd, &home, "").await;
+    let lineage = old.lineage();
+    let watched = home.dir.join("watched");
+    std::fs::create_dir_all(&watched).unwrap();
+    let w = watched.to_string_lossy().into_owned();
+    let mut changes = old.fs_changes();
+    old.fs_watch(std::slice::from_ref(&w)).await.unwrap();
+    // A search whose results exceed the stream window, left unread.
+    let tree = home.dir.join("tree");
+    std::fs::create_dir_all(&tree).unwrap();
+    let line = format!("needle {}\n", "x".repeat(400));
+    for i in 0..300 {
+        std::fs::write(tree.join(format!("f{i}.txt")), line.repeat(30)).unwrap();
+    }
+    let mut search = old
+        .search(SearchParams {
+            root: tree.to_string_lossy().into_owned(),
+            query: "needle".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    // A 30 MiB upload, slowed down until the handover cuts it.
+    let src = sshd.dir.join("up.bin");
+    let body: Vec<u8> = (0..30u32 << 20).map(|i| (i % 253) as u8).collect();
+    std::fs::write(&src, &body).unwrap();
+    let (tx, started) = tokio::sync::oneshot::channel();
+    let handed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let uploader = {
+        let (old, handed, src) = (old.clone(), handed.clone(), src.clone());
+        tokio::spawn(async move {
+            let mut tx = Some(tx);
+            let (mut last, mut resumed_at) = (0, None);
+            let up = old
+                .upload(&src, "~", Conflict::Fail, |p| {
+                    if p.done < last && resumed_at.is_none() {
+                        resumed_at = Some(p.done);
+                    }
+                    last = p.done;
+                    if resumed_at.is_none() && p.done > 4 << 20 {
+                        if let Some(tx) = tx.take() {
+                            let _ = tx.send(());
+                        }
+                        if !handed.load(std::sync::atomic::Ordering::SeqCst) {
+                            std::thread::sleep(Duration::from_millis(30));
+                        }
+                    }
+                })
+                .await?;
+            Ok::<_, divider_client::Error>((up, resumed_at))
+        })
+    };
+    if started.await.is_err() {
+        panic!("the upload ended early: {:?}", uploader.await);
+    }
+    let new = connect_build(&sshd, &home, "b2").await;
+    handed.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(new.info().lineage, lineage, "handed over");
+    let (up, resumed_at) = uploader.await.unwrap().unwrap();
+    let resumed_at = resumed_at.expect("the upload was cut");
+    assert!(
+        resumed_at > 1 << 20,
+        "continued from the host's bytes: {resumed_at}"
+    );
+    assert_eq!(std::fs::read(home.dir.join("up.bin")).unwrap(), body);
+    assert_eq!(up.result.entry.size, body.len() as u64);
+    // Watches came back: a rescan, then a new file is notified.
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !changes.recv().await.unwrap().rescan {}
+    })
+    .await
+    .expect("a rescan after the reconnect");
+    std::fs::write(watched.join("after"), "x").unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !changes.recv().await.unwrap().paths.contains(&w) {}
+    })
+    .await
+    .expect("the watch was re-sent");
+    // The search ran again once and finished.
+    let mut restarted = false;
+    let done = tokio::time::timeout(Duration::from_secs(60), async {
+        while let Some(item) = search.next().await {
+            match item.unwrap() {
+                SearchItem::Restarted => restarted = true,
+                SearchItem::Done(s) => return Some(s),
+                SearchItem::File(_) => {}
+            }
+        }
+        None
+    })
+    .await
+    .unwrap()
+    .expect("a summary");
+    assert!(restarted, "re-run after the handover");
+    assert_eq!((done.files, done.truncated), (300, false));
+}

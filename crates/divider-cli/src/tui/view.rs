@@ -241,6 +241,7 @@ impl App {
         match &self.mode {
             Mode::Picker(_) => cursor = self.draw_picker(buf),
             Mode::Attach(_) => cursor = self.draw_attach(buf),
+            Mode::Finder(_) => cursor = self.draw_finder(buf),
             Mode::Help => self.draw_help(buf),
             Mode::Keys(_) => self.draw_checklist(buf),
             Mode::Grants(_) => self.draw_grants(buf),
@@ -767,6 +768,7 @@ impl App {
                 item(format!("{pre} c"), "new tab", act(Action::NewTab)),
                 item(format!("{pre} g"), "goto", act(Action::Goto)),
                 item(format!("{pre} i"), "inbox", act(Action::Inbox)),
+                item(format!("{pre} f"), "file", act(Action::Find)),
                 item(format!("{pre} ["), "scroll", act(Action::Copy)),
                 item(format!("{pre} ?"), "keys", act(Action::Help)),
                 item(format!("{pre} q"), "quit", act(Action::Quit)),
@@ -782,6 +784,7 @@ impl App {
                     Action::Zoom,
                     Action::Goto,
                     Action::Inbox,
+                    Action::Find,
                     Action::Attach,
                     Action::Sidebar,
                     Action::Copy,
@@ -807,6 +810,11 @@ impl App {
                 item("↑↓".into(), "move", None),
                 item("enter".into(), "open", None),
                 item("tab".into(), "filter", None),
+                item("esc".into(), "close", cancel.clone()),
+            ],
+            Mode::Finder(_) => vec![
+                item("↑↓".into(), "move", None),
+                item("enter".into(), "open in $EDITOR", None),
                 item("esc".into(), "close", cancel.clone()),
             ],
             Mode::Attach(_) => vec![
@@ -999,6 +1007,83 @@ impl App {
             self.session_rows(buf, list, &rows, cursor, |_, id| Click::Session(id));
         }
         Some((qx, inner.y + 1))
+    }
+
+    /// The find-file picker (spec 015 contracts/tui.md); returns where the
+    /// query cursor is.
+    fn draw_finder(&mut self, buf: &mut Buffer) -> Option<(u16, u16)> {
+        use super::finder::{footer, short_root};
+        let t = self.theme;
+        let Mode::Finder(f) = &self.mode else {
+            return None;
+        };
+        let root = f
+            .root
+            .as_deref()
+            .map(|r| short_root(r, f.home.as_deref()))
+            .unwrap_or_default();
+        let title = if root.is_empty() {
+            " Find file ".to_owned()
+        } else {
+            format!(" Find file · {root} ")
+        };
+        let (query, cursor, problem) = (f.query.clone(), f.cursor, f.problem.clone());
+        let items = f.result.items.clone();
+        let foot = footer(&f.result);
+        let waiting = f.shown == 0;
+        let inner = self.picker_box(buf, &title, items.len().max(1) as u16 + 2);
+        if inner.height < 3 {
+            return None;
+        }
+        if let Some(p) = problem {
+            buf.set_stringn(
+                inner.x,
+                inner.y,
+                fit(&p, usize::from(inner.width)),
+                usize::from(inner.width),
+                t.text(),
+            );
+            return None;
+        }
+        let qx = self.picker_query(buf, inner, inner.y, &query);
+        let list = Rect {
+            y: inner.y + 1,
+            height: inner.height.saturating_sub(2),
+            ..inner
+        };
+        let start = cursor.saturating_sub(usize::from(list.height).saturating_sub(1));
+        for (row, (i, item)) in items.iter().enumerate().skip(start).enumerate() {
+            let y = list.y + row as u16;
+            if y >= list.bottom() {
+                break;
+            }
+            let selected = i == cursor;
+            let base = if selected {
+                t.text().add_modifier(Modifier::REVERSED)
+            } else {
+                t.text()
+            };
+            let mut segs = vec![seg(if selected { "› " } else { "  " }, t.text())];
+            // Matched characters by weight, colour unchanged (DESIGN.md).
+            for (ci, ch) in item.rel.chars().enumerate() {
+                let style = if item.positions.contains(&(ci as u32)) {
+                    base.add_modifier(Modifier::BOLD)
+                } else {
+                    base
+                };
+                segs.push(seg(ch.to_string(), style));
+            }
+            self.segs(buf, list.x, y, list.right(), segs);
+        }
+        let shown_foot = if waiting { "…".to_owned() } else { foot };
+        buf.set_stringn(
+            inner.x,
+            inner.bottom() - 1,
+            fit(&shown_foot, usize::from(inner.width)),
+            usize::from(inner.width),
+            t.muted(),
+        );
+        Some((qx, inner.y))
     }
 
     /// Picker rows of sessions: mark, name, origin, agent, space, age; a

@@ -294,9 +294,9 @@ fn prefix_twice_reaches_the_program() {
 fn mouse_drives_tabs_rows_hints_and_dividers() {
     let (mut app, mut term) = workspace(120, 24, Depth::TrueColor);
     // A hint-bar item does its action.
-    let (x, y) = spot(&app, &Click::Action(Action::Help));
+    let (x, y) = spot(&app, &Click::Action(Action::Inbox));
     click(&mut app, x, y);
-    assert!(matches!(app.mode, Mode::Help));
+    assert!(matches!(app.mode, Mode::Picker(_)));
     click(&mut app, 60, 10);
     assert!(matches!(app.mode, Mode::Normal));
     draw(&mut app, &mut term);
@@ -1138,4 +1138,86 @@ mod usage {
         draw(&mut app, &mut term);
         insta::assert_snapshot!("usage_narrow_sidebar", term.backend());
     }
+}
+
+fn finder(result: divider_client::FindResult) -> crate::tui::finder::Finder {
+    crate::tui::finder::Finder {
+        root: Some("/home/ana/proj".into()),
+        home: Some("/home/ana".into()),
+        result,
+        shown: 1,
+        sent: 1,
+        ..Default::default()
+    }
+}
+
+/// Spec 015 T034: the find-file picker while indexing, with results (bold
+/// matched characters), and on an older host; `^B f` in the hint bar.
+#[test]
+fn find_file_picker() {
+    use divider_client::{FindItem, FindResult};
+    let (mut app, mut term) = workspace(120, 24, Depth::TrueColor);
+    assert!(line(&term, 23).contains("^B f file"), "{}", line(&term, 23));
+    app.on_key(key(KeyCode::Char('b'), KeyModifiers::CONTROL));
+    app.on_key(key(KeyCode::Char('f'), KeyModifiers::NONE));
+    assert!(
+        matches!(&app.mode, Mode::Finder(f) if f.problem.as_deref() == Some("not connected yet")),
+        "opened without a connection"
+    );
+    app.mode = Mode::Finder(finder(FindResult {
+        indexed: 12_345,
+        ..Default::default()
+    }));
+    draw(&mut app, &mut term);
+    insta::assert_snapshot!("finder_indexing", term.backend());
+    let item = |rel: &str, positions: Vec<u32>| FindItem {
+        rel: rel.into(),
+        path: format!("/home/ana/proj/{rel}"),
+        score: 1,
+        positions,
+    };
+    let mut f = finder(FindResult {
+        items: vec![
+            item("src/main.rs", vec![4, 5, 6, 7]),
+            item("docs/domain.md", vec![2, 9, 10, 11]),
+        ],
+        matched: 2,
+        indexed: 40,
+        complete: true,
+        capped: false,
+    });
+    f.query = "main".into();
+    app.mode = Mode::Finder(f);
+    draw(&mut app, &mut term);
+    insta::assert_snapshot!("finder_results", term.backend());
+    let b = term.backend().buffer();
+    let (row, col) = (0..b.area.height)
+        .find_map(|y| line(&term, y).find("src/main.rs").map(|x| (y, x)))
+        .expect("row drawn");
+    let col = line(&term, row)[..col].chars().count() as u16;
+    let bold = |x: u16| {
+        b[(x, row)]
+            .modifier
+            .contains(ratatui::style::Modifier::BOLD)
+    };
+    assert!(!bold(col) && bold(col + 4) && bold(col + 7) && !bold(col + 8));
+    assert_eq!(b[(col + 4, row)].fg, b[(col, row)].fg, "weight, not colour");
+    app.on_key(key(KeyCode::Down, KeyModifiers::NONE));
+    assert!(matches!(&app.mode, Mode::Finder(f) if f.cursor == 1));
+    app.mode = Mode::Finder(crate::tui::finder::Finder {
+        problem: Some(crate::tui::finder::OLDER.into()),
+        ..Default::default()
+    });
+    draw(&mut app, &mut term);
+    insta::assert_snapshot!("finder_older", term.backend());
+    app.on_key(key(KeyCode::Char('x'), KeyModifiers::NONE));
+    assert!(matches!(app.mode, Mode::Normal), "any key closes");
+    // Narrow terminals drop `^B f` before quit.
+    let mut small = Terminal::new(TestBackend::new(40, 10)).unwrap();
+    draw(&mut app, &mut small);
+    let hint = line(&small, 9);
+    assert!(
+        !hint.contains("^B f") && hint.trim_end().ends_with("^B q quit"),
+        "{hint}"
+    );
 }

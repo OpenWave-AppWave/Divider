@@ -82,6 +82,13 @@ pub enum Msg {
         host: String,
         result: Result<Vec<SessionInfo>, Error>,
     },
+    /// `fs.info` for the find-file picker.
+    FinderInfo(Result<divider_client::FsInfo, Error>),
+    /// An `fs.find` answer (`seq`: the request's number).
+    Found {
+        seq: u64,
+        result: Result<divider_client::FindResult, Error>,
+    },
     /// The attachment ended: the serving daemon lost its link to the
     /// session's host. `position` is where to resume.
     Unreachable {
@@ -111,6 +118,8 @@ pub enum Mode {
     Grants(GrantsView),
     /// `a`: a host, then one of its sessions (spec 011).
     Attach(AttachPicker),
+    /// `f`: find a file, open it in the host's editor (spec 015).
+    Finder(super::finder::Finder),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -419,6 +428,9 @@ impl App {
         if let Some(t) = self.idle_lock_at() {
             d = d.min(t);
         }
+        if let Some(t) = self.finder_deadline() {
+            d = d.min(t);
+        }
         d
     }
 
@@ -442,6 +454,7 @@ impl App {
             self.needs_draw = true;
         }
         self.idle_lock_check(now);
+        self.finder_tick(now);
         if self.save_at.is_some_and(|t| now >= t) {
             self.save_at = None;
             self.save();
@@ -541,6 +554,8 @@ impl App {
                 }
             }
             Msg::Vault(m) => self.on_vault(m),
+            Msg::FinderInfo(r) => self.on_finder_info(r),
+            Msg::Found { seq, result } => self.on_found(seq, result),
         }
     }
 
@@ -1228,6 +1243,7 @@ impl App {
             }
             Action::Goto => self.picker(Filter::All),
             Action::Inbox => self.picker(Filter::Inbox),
+            Action::Find => self.open_finder(),
             Action::Attach => self.open_attach(),
             Action::Reconnect => match self.client.clone() {
                 // The new state arrives through `Msg::Conn`, prompts as
@@ -1629,6 +1645,7 @@ impl App {
             Mode::Prompt(p) => p.text.push_str(&text.replace(['\r', '\n'], " ")),
             Mode::Picker(p) => p.query.push_str(text.lines().next().unwrap_or("")),
             Mode::Attach(p) => p.query.push_str(text.lines().next().unwrap_or("")),
+            Mode::Finder(f) => f.query.push_str(text.lines().next().unwrap_or("")),
             _ => {
                 let bytes = self
                     .focus()
@@ -1686,6 +1703,7 @@ impl App {
             Mode::Keys(c) => self.checklist_key(c, &ev),
             Mode::Grants(g) => self.grants_key(g, &ev),
             Mode::Attach(p) => self.attach_key(p, &ev),
+            Mode::Finder(f) => self.finder_key(f, &ev),
         }
     }
 
@@ -1971,6 +1989,7 @@ impl App {
                         | Mode::Keys(_)
                         | Mode::Grants(_)
                         | Mode::Attach(_)
+                        | Mode::Finder(_)
                 ) {
                     self.mode = Mode::Normal;
                     return;

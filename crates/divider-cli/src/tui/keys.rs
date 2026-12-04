@@ -106,6 +106,8 @@ pub enum Action {
     RenameSpace,
     Goto,
     Inbox,
+    /// Find a file and open it in the host's editor (spec 015).
+    Find,
     /// Sessions of any host the daemon reaches (spec 011).
     Attach,
     /// Reconnect the TUI's own connection now, prompts allowed (spec 011).
@@ -227,6 +229,13 @@ pub const BINDINGS: &[Binding] = &[
         key_label: "i",
         hint: "inbox",
         help: "inbox: blocked and done sessions",
+    },
+    Binding {
+        keys: &[c('f')],
+        action: Action::Find,
+        key_label: "f",
+        hint: "file",
+        help: "find a file and open it in $EDITOR",
     },
     Binding {
         keys: &[c('a')],
@@ -431,6 +440,7 @@ mod tests {
             Action::Help,
             Action::Goto,
             Action::Inbox,
+            Action::Find,
             Action::Attach,
             Action::Reconnect,
             Action::KeysTab,
