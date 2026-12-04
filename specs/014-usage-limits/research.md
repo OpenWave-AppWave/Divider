@@ -407,3 +407,29 @@ Drift found when implementing (2026-12-04, upstream pinned in fixture headers):
     rekeyed provisional host account, the folded email-only account) on every save and restart.
     The daemon now remembers the keys it removed and drops their stored copies when saving;
     email-only copies in a loaded file fold at start.
+
+## Live runs
+
+**2026-12-04, VPS (T039, reduced scope: one tiny Claude prompt, no 30-minute run).** The debug build
+of `divider` against a fresh local daemon in the owner's `~/.divider`; real `claude` and `omp`,
+no Codex or Gemini installed. Identifiers left out.
+
+- `divider usage --host local --json` before any session (refresh): answered in 1.2 s with one
+  Anthropic account from omp's local history (`Claude · <masked email>`): `wk` 9 % and `wk fable`
+  10 %, both resetting in about 123 h, read 4 min earlier. No session records.
+- One Claude Code session, one prompt ("reply ok"): the owner's own status line showed unchanged
+  inside Claude Code (chained). The counter then showed one account `Claude Max 20x` (plan from
+  `claude auth status`), `wk` 8 % from the Claude Code status line (fresher than omp's 9 %, not
+  summed) and `wk fable` 10 % from omp's history; the email-only omp account folded into it. The
+  status line input carried no 5-hour window at that moment. Session: `claude`, model
+  `claude-fable-5-2`, 54k tokens (32.1k cache write, 22.0k cache read), ≈$0.52 as Claude Code's own
+  estimate, billing subscription.
+- The first status line report came before the transcript file existed, so its path was refused
+  once (logged); later reports added it and the totals came from the file.
+- Divider's files (`state/usage.json`, settings files, logs) contain no email address and nothing
+  token-like; labels hold only the masked email.
+- Finding: the stored file kept the removed provisional and email-only accounts (decision 18).
+  Re-checked with the fix and no prompt (a Claude session only, for the identity probe): the
+  email-only copy folded at start, the provisional account went after the probe, and
+  `usage.json` then held the one real account. The daemon was stopped and the files of this run
+  removed from `~/.divider`.

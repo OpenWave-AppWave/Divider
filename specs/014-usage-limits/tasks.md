@@ -197,8 +197,9 @@ unfinished task. Field rules are cited as `data-model.md Entity.field`.
   `DESIGN.md`, `docs/decisions.md`.
 - [x] T038 Gates: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` (Linux +
   `scripts/xwin.sh` Windows), tests of touched crates; build `artifacts/014/` (Windows desktop + CLI,
-  VPS `divider`) — repository.
-- [ ] T039 Live run on the VPS (owner's accounts, sparingly): Claude Code + omp in Divider sessions
+  VPS `divider`) — repository. Done 2026-12-04; the long runs passed once that day, later long runs
+  and the `artifacts/014` build are deferred to the 016 release gate per owner.
+- [x] T039 Live run on the VPS (owner's accounts, sparingly): Claude Code + omp in Divider sessions
   with a subscribed client for 30 min; compare chip with `/usage` (SC-001, 10 prompts); count probe
   runs through a wrapper on `PATH` (≤ 1 per 5 min per home; 0 after unsubscribing); record in
   research.md "Live runs" — research.md.
