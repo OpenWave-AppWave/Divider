@@ -558,3 +558,32 @@ defaults.)
     cases document the gaps).
 19. ADR-026 records the lasting parts: capability and kinds, error codes, etag rule, ignored rule,
     resume identity, drag-out patch.
+
+## Decisions taken during implementation
+
+Re-check of the plan against the merged specs 009–014 (2026-12-04, before any code):
+
+1. **`RpcError.data` already exists** (spec 010 added it with the same serde rules). T002 reuses it;
+   015 changes nothing in `RpcError`.
+2. **Stream openers have no connection identity** (009 `Opener = Fn(Value, StreamIo)`). The
+   per-connection search limit (2) needs one: `streams::Table` takes the connection id and
+   `StreamIo::conn()` returns it. Openers keep their signature.
+3. **012's `upload.rs` and `paste.put` are merged.** `paste.put` commits with a plain `rename`
+   onto a content-addressed name (timestamp + SHA prefix); keeping its wire behaviour means keeping
+   that replace semantics (a same-second re-paste of identical bytes replaces identical bytes),
+   not switching it to "create only" as streams.md "Relation to paste.put" said. It runs on the
+   extended core with `Commit::Replace` and no resume.
+4. **Clients must ask for `files`**: the daemon intersects the client's hello capabilities with its
+   own (`conn.caps`); `fs.*` methods and `fs.changed` are gated on the negotiated set, so the client
+   adds `files` to its hello list. Stream kinds are registered daemon-wide (009); an `fs.*` stream
+   opened on a connection that did not negotiate `files` is refused like an unknown kind.
+5. **Relay and host links**: the daemon forwards only the session-scoped methods in `FORWARDED`
+   (`server.rs`); `fs.*` are not in it, so 009 instances and 011 host links never forward them by
+   construction. T037 pins this with tests.
+6. **Upload folder**: `~/.divider/upload/` = `Paths::root/upload`, created and checked with 012's
+   `paste::store::ensure_dir` (0700, owned, no symlink). The 24 h sweep runs in the daemon's
+   existing housekeeping loop (start, after `--resume`, hourly).
+7. **Process rule (owner, 2026-12-04)**: no release and no long ignored runs for this spec; they
+   move to the 016 gate. T028 (owner drag-out artifact), T029–T030 (spike result), T040 (musl
+   binary sizes), T041 (long ignored tests) and T043 (artifacts) are deferred to that gate; the
+   drag-out code ships compile- and clippy-verified only, its behaviour on Windows is an owner check.
