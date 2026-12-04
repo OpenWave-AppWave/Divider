@@ -1,0 +1,18 @@
+TEST KEYS — trusted only by tests and debug builds.
+
+`keys/*.pub` are throwaway minisign public keys (test-primary, test-backup,
+test-foreign). Their secret keys exist only while `make.sh` runs and are
+never stored. No release build trusts these keys (`keys.rs` holds the real
+public keys; a test checks they differ).
+
+`make.sh` regenerates the keys and every signed fixture:
+
+  feed/                     a good feed (stable 9.0.0, preview 9.1.0-preview.3),
+                            signed by test-primary; stable also by test-backup
+                            and test-foreign (`manifest.json.minisig.<key>`)
+  variants/<name>/stable/   signed manifests that break one rule each
+                            (format2, product, dotdot, backslash, comment)
+  release-feed/             a feed written by scripts/release.sh publish
+                            (scripts/release-test.sh --fixtures) and its key
+
+Run: crates/divider-client/src/update/testdata/make.sh (needs rsign, python3).

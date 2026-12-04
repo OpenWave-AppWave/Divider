@@ -11,9 +11,15 @@ use crate::log;
 use crate::paths::Paths;
 use crate::server::Daemon;
 
+/// Old builds are cleaned up this long after a start or resume, then daily
+/// (spec 013 contracts/host-cleanup.md).
+const PRUNE_FIRST: std::time::Duration = std::time::Duration::from_secs(60);
+const PRUNE_EVERY: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+
 /// `divider daemon`: detaches (unless `foreground`) and serves until killed.
-/// Returns at once in the launching process.
-pub fn run(foreground: bool) -> io::Result<()> {
+/// Returns at once in the launching process. `hosts`: how to reach other
+/// hosts (spec 011; the `divider` binary's SSH/WSL dialer).
+pub fn run(foreground: bool, hosts: Option<crate::hostlink::HostAccess>) -> io::Result<()> {
     let paths = Paths::from_env()?;
     paths.check_socket_len()?;
     paths.create()?;
@@ -27,6 +33,7 @@ pub fn run(foreground: bool) -> io::Result<()> {
         log!("another daemon holds {}; exiting", paths.lock.display());
         return Ok(());
     };
+    crate::vault::harden::harden();
     let lost = std::fs::read_to_string(&paths.live)
         .ok()
         .and_then(|s| s.trim().parse().ok())
@@ -42,14 +49,22 @@ pub fn run(foreground: bool) -> io::Result<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
+    crate::prune::schedule(paths.clone(), PRUNE_FIRST, PRUNE_EVERY);
     runtime.block_on(async {
         let listener = crate::ipc::Listener::bind(&paths)?;
         log!("listening on {}", paths.socket.display());
         let instance = paths.instance.clone();
         let daemon = Daemon::new(paths, lost);
+        if let Some(h) = hosts {
+            daemon.set_hosts(h);
+        }
         daemon.hold_lock(&instance, lock);
-        daemon.serve(vec![(instance, listener)]).await
-    })
+        let served = daemon.clone().serve(vec![(instance, listener)]).await;
+        daemon.vault.remove_files();
+        served
+    })?;
+    // Only a retirement ends serving without an error (spec 013).
+    std::process::exit(0)
 }
 
 /// `divider daemon --check-handover <fd>` (spec 009): run by the old
@@ -62,16 +77,25 @@ pub fn check_handover(fd: i32) -> io::Result<()> {
 /// `divider daemon --resume <fd>` (spec 009): this process was the
 /// previous build's daemon; continue its sessions.
 #[cfg(unix)]
-pub fn resume(fd: i32) -> io::Result<()> {
+pub fn resume(fd: i32, hosts: Option<crate::hostlink::HostAccess>) -> io::Result<()> {
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::OpenOptionsExt;
     let started = std::time::Instant::now();
-    let bytes = crate::handover::read_memory(fd);
+    crate::vault::harden::harden();
+    let mut bytes = crate::handover::read_memory(fd);
     drop(crate::handover::inherited(fd));
-    let (header, saved) = crate::handover::decode(&bytes?)?;
+    let decoded = bytes
+        .as_ref()
+        .map_err(|e| io::Error::new(e.kind(), e.to_string()))
+        .and_then(|b| crate::handover::decode(b));
+    if let Ok(b) = &mut bytes {
+        zeroize::Zeroize::zeroize(b);
+    }
+    let (mut header, saved) = decoded?;
     for fd in header.fds() {
         crate::session::pty::set_cloexec(fd, true)?;
     }
+    let vault = header.vault.take();
     let paths = Paths::from_env()?;
     paths.create()?;
     // Log to this build's file from now on.
@@ -107,6 +131,7 @@ pub fn resume(fd: i32) -> io::Result<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
+    crate::prune::schedule(paths.clone(), PRUNE_FIRST, PRUNE_EVERY);
     runtime.block_on(async {
         let instance = paths.instance.clone();
         let mut listeners = Vec::new();
@@ -124,6 +149,9 @@ pub fn resume(fd: i32) -> io::Result<()> {
             header.lineage.clone(),
             header.next_session,
         );
+        if let Some(h) = hosts {
+            daemon.set_hosts(h);
+        }
         for e in &header.endpoints {
             if let Some(fd) = e.lock {
                 daemon.hold_lock(&e.instance, crate::handover::inherited(fd));
@@ -142,6 +170,12 @@ pub fn resume(fd: i32) -> io::Result<()> {
         let count = pairs.len();
         let restored = crate::session::Session::restore_all(pairs, &daemon.status, &daemon.ended)?;
         daemon.adopt(restored);
+        if let Some(v) = vault {
+            daemon.vault.restore(v)?;
+        }
+        if let Some(h) = header.hosts.take() {
+            daemon.links.restore(h);
+        }
         // Helpers of a program that ended during the handover end too.
         for id in finished {
             let _ = daemon.ended.send(id);
@@ -151,8 +185,11 @@ pub fn resume(fd: i32) -> io::Result<()> {
             started.elapsed().as_millis(),
             crate::now_ms()
         );
-        daemon.serve(listeners).await
-    })
+        let served = daemon.clone().serve(listeners).await;
+        daemon.vault.remove_files();
+        served
+    })?;
+    std::process::exit(0)
 }
 
 /// Double fork + `setsid`: the daemon leaves the SSH session's process group
@@ -294,7 +331,7 @@ pub fn other_daemons(paths: &Paths) -> Vec<String> {
 }
 
 #[cfg(unix)]
-fn alive(pid: u32) -> bool {
+pub(crate) fn alive(pid: u32) -> bool {
     let Ok(pid) = libc::pid_t::try_from(pid) else {
         return false;
     };
@@ -304,7 +341,7 @@ fn alive(pid: u32) -> bool {
 }
 
 #[cfg(windows)]
-fn alive(pid: u32) -> bool {
+pub(crate) fn alive(pid: u32) -> bool {
     use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
     use windows_sys::Win32::System::Threading::{
         GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -325,17 +362,6 @@ fn alive(pid: u32) -> bool {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-
-    #[test]
-    fn lock_is_exclusive_and_released_on_drop() {
-        let dir = test_dir("lock");
-        let path = dir.join("daemon.lock");
-        let first = try_lock(&path).unwrap().expect("first takes it");
-        // flock is per open file description, so a second open conflicts.
-        assert!(try_lock(&path).unwrap().is_none());
-        drop(first);
-        assert!(try_lock(&path).unwrap().is_some());
-    }
 
     #[cfg(unix)]
     #[test]

@@ -383,3 +383,230 @@ async fn chained_handovers_keep_everything() {
         assert_eq!(ep.info().pid, daemon, "endpoint of {install}");
     }
 }
+
+/// Spec 012 T022 (SC-007): pasted files keep their paths and deadlines
+/// across a handover; an upload cut by it ends with one file, one paste.
+#[tokio::test(flavor = "multi_thread")]
+async fn pastes_survive_a_handover() {
+    use divider_client::PasteUpload;
+    let mut sshd = Sshd::start();
+    let home = sshd.home("hpaste", &[], "", true);
+    let old = connect_build(&sshd, &home, "").await;
+    let lineage = old.lineage();
+    let typed = home.dir.join("typed");
+    let rec = create(
+        &old,
+        "rec",
+        &[
+            "sh",
+            "-c",
+            r#"stty raw -echo; exec cat > "$1""#,
+            "sh",
+            typed.to_str().unwrap(),
+        ],
+    )
+    .await;
+    let folder = home
+        .dir
+        .join(format!(".divider/paste/{lineage}-{}", rec.id));
+    let mut img = b"\x89PNG\r\n\x1a\n".to_vec();
+    img.resize(50_000, 3);
+    let upload = PasteUpload {
+        session: "rec",
+        mime: "image/png",
+        name: None,
+        bytes: &img,
+    };
+    let first = old.paste_upload(upload, |_, _| {}).await.unwrap();
+    old.paste_text("rec", &first.text).await.unwrap();
+
+    // A 30 MiB upload, slowed down until the handover cuts it.
+    let (tx, started) = tokio::sync::oneshot::channel();
+    let handed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let uploader = {
+        let old = old.clone();
+        let handed = handed.clone();
+        tokio::spawn(async move {
+            let big = vec![9u8; 30 << 20];
+            let mut tx = Some(tx);
+            let (mut last, mut restarted) = (0, false);
+            let upload = PasteUpload {
+                session: "rec",
+                mime: "application/octet-stream",
+                name: Some("big.bin"),
+                bytes: &big,
+            };
+            let p = old
+                .paste_upload(upload, |sent, _| {
+                    restarted |= sent < last;
+                    last = sent;
+                    if !restarted && sent > 4 << 20 {
+                        if let Some(tx) = tx.take() {
+                            let _ = tx.send(());
+                        }
+                        if !handed.load(std::sync::atomic::Ordering::SeqCst) {
+                            std::thread::sleep(Duration::from_millis(30));
+                        }
+                    }
+                })
+                .await?;
+            old.paste_text("rec", &p.text).await?;
+            Ok::<_, divider_client::Error>((p, restarted))
+        })
+    };
+    started.await.unwrap();
+    let new = connect_build(&sshd, &home, "b2").await;
+    handed.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(new.info().lineage, lineage, "handed over");
+    let (big, restarted) = uploader.await.unwrap().unwrap();
+    assert!(restarted, "the upload was cut and restarted");
+    let mut names: Vec<String> = std::fs::read_dir(&folder)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names.len(), 2, "one image, one big file: {names:?}");
+    assert!(
+        std::path::Path::new(&first.path).exists(),
+        "same path after the handover"
+    );
+    assert_eq!(std::fs::metadata(&big.path).unwrap().len(), 30 << 20);
+    let tmp = home.dir.join(".divider/paste/.tmp");
+    assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0, "no .part left");
+    let want = format!("{}{}", first.text, big.text);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while std::fs::read(&typed).unwrap_or_default() != want.as_bytes() {
+        assert!(Instant::now() < deadline, "each path pasted exactly once");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let row = list_until(&new, "rec listed", |l| l.iter().any(|s| s.name == "rec")).await;
+    assert!(row.iter().find(|s| s.name == "rec").unwrap().last_input_ms > 0);
+
+    // Ended after the handover: the new build marks it; an hour later
+    // (the marker aged by hand) the next sweep removes the folder.
+    new.kill_session("rec").await.unwrap();
+    let marker = folder.join(".ended");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !marker.exists() {
+        assert!(Instant::now() < deadline, "end marker");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let f = std::fs::File::options().write(true).open(&marker).unwrap();
+    f.set_modified(std::time::SystemTime::now() - Duration::from_secs(3601))
+        .unwrap();
+    drop(f);
+    create(&new, "other", &["sleep", "600"]).await;
+    let upload = PasteUpload {
+        session: "other",
+        mime: "image/png",
+        name: None,
+        bytes: &img,
+    };
+    new.paste_upload(upload, |_, _| {}).await.unwrap();
+    assert!(!folder.exists(), "removed an hour after the end");
+}
+
+/// Spec 015 T035: across a handover, watches are re-sent (a file created
+/// afterwards is notified), a running upload continues from the host's
+/// bytes and a running search runs again once.
+#[tokio::test(flavor = "multi_thread")]
+async fn files_survive_a_handover() {
+    use divider_client::{Conflict, SearchItem, SearchParams};
+    let mut sshd = Sshd::start();
+    let home = sshd.home("hfiles", &[], "", true);
+    let old = connect_build(&sshd, &home, "").await;
+    let lineage = old.lineage();
+    let watched = home.dir.join("watched");
+    std::fs::create_dir_all(&watched).unwrap();
+    let w = watched.to_string_lossy().into_owned();
+    let mut changes = old.fs_changes();
+    old.fs_watch(std::slice::from_ref(&w)).await.unwrap();
+    // A search whose results exceed the stream window, left unread.
+    let tree = home.dir.join("tree");
+    std::fs::create_dir_all(&tree).unwrap();
+    let line = format!("needle {}\n", "x".repeat(400));
+    for i in 0..300 {
+        std::fs::write(tree.join(format!("f{i}.txt")), line.repeat(30)).unwrap();
+    }
+    let mut search = old
+        .search(SearchParams {
+            root: tree.to_string_lossy().into_owned(),
+            query: "needle".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    // A 30 MiB upload, slowed down until the handover cuts it.
+    let src = sshd.dir.join("up.bin");
+    let body: Vec<u8> = (0..30u32 << 20).map(|i| (i % 253) as u8).collect();
+    std::fs::write(&src, &body).unwrap();
+    let (tx, started) = tokio::sync::oneshot::channel();
+    let handed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let uploader = {
+        let (old, handed, src) = (old.clone(), handed.clone(), src.clone());
+        tokio::spawn(async move {
+            let mut tx = Some(tx);
+            let (mut last, mut resumed_at) = (0, None);
+            let up = old
+                .upload(&src, "~", Conflict::Fail, |p| {
+                    if p.done < last && resumed_at.is_none() {
+                        resumed_at = Some(p.done);
+                    }
+                    last = p.done;
+                    if resumed_at.is_none() && p.done > 4 << 20 {
+                        if let Some(tx) = tx.take() {
+                            let _ = tx.send(());
+                        }
+                        if !handed.load(std::sync::atomic::Ordering::SeqCst) {
+                            std::thread::sleep(Duration::from_millis(30));
+                        }
+                    }
+                })
+                .await?;
+            Ok::<_, divider_client::Error>((up, resumed_at))
+        })
+    };
+    if started.await.is_err() {
+        panic!("the upload ended early: {:?}", uploader.await);
+    }
+    let new = connect_build(&sshd, &home, "b2").await;
+    handed.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(new.info().lineage, lineage, "handed over");
+    let (up, resumed_at) = uploader.await.unwrap().unwrap();
+    let resumed_at = resumed_at.expect("the upload was cut");
+    assert!(
+        resumed_at > 1 << 20,
+        "continued from the host's bytes: {resumed_at}"
+    );
+    assert_eq!(std::fs::read(home.dir.join("up.bin")).unwrap(), body);
+    assert_eq!(up.result.entry.size, body.len() as u64);
+    // Watches came back: a rescan, then a new file is notified.
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !changes.recv().await.unwrap().rescan {}
+    })
+    .await
+    .expect("a rescan after the reconnect");
+    std::fs::write(watched.join("after"), "x").unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !changes.recv().await.unwrap().paths.contains(&w) {}
+    })
+    .await
+    .expect("the watch was re-sent");
+    // The search ran again once and finished.
+    let mut restarted = false;
+    let done = tokio::time::timeout(Duration::from_secs(60), async {
+        while let Some(item) = search.next().await {
+            match item.unwrap() {
+                SearchItem::Restarted => restarted = true,
+                SearchItem::Done(s) => return Some(s),
+                SearchItem::File(_) => {}
+            }
+        }
+        None
+    })
+    .await
+    .unwrap()
+    .expect("a summary");
+    assert!(restarted, "re-run after the handover");
+    assert_eq!((done.files, done.truncated), (300, false));
+}

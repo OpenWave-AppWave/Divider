@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Archiver for *-pc-windows-msvc cross builds (see scripts/zig-cc-msvc). cc-rs
+# calls it lib.exe-style (`-out:F` / `/OUT:F`) for MSVC targets: `zig lib`
+# (llvm-lib) then; `zig ar` (llvm-ar) otherwise.
+for a in "$@"; do
+  case "$a" in
+    -out:*|/OUT:*|/out:*|-OUT:*) exec "${ZIG:-zig}" lib "$@" ;;
+  esac
+done
+exec "${ZIG:-zig}" ar "$@"

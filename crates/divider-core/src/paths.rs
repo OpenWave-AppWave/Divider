@@ -150,12 +150,26 @@ impl Paths {
 /// The install directory name (`~/.divider/bin/<version>-<sha16>/divider`)
 /// when run from an install, else `<version>-dev`.
 pub fn instance_id() -> String {
-    let version = env!("CARGO_PKG_VERSION");
+    let version = divider_proto::VERSION;
     std::env::current_exe()
         .ok()
         .and_then(|exe| Some(exe.parent()?.file_name()?.to_str()?.to_owned()))
         .filter(|dir| dir.starts_with(&format!("{version}-")))
         .unwrap_or_else(|| format!("{version}-dev"))
+}
+
+/// Whether `name` is an installed build's instance: `<version>-<16 hex>`.
+pub fn valid_instance(name: &str) -> bool {
+    let Some((version, sha)) = name.rsplit_once('-') else {
+        return false;
+    };
+    sha.len() == 16 && sha.bytes().all(|b| b.is_ascii_hexdigit()) && version_of(version).is_some()
+}
+
+/// `1.2.3` → `[1, 2, 3]`; a pre-release suffix (`-rc1`) is ignored.
+pub(crate) fn version_of(v: &str) -> Option<Vec<u64>> {
+    let core = v.split('-').next()?;
+    core.split('.').map(|p| p.parse().ok()).collect()
 }
 
 /// An executable `name` (with its `.exe` on Windows) in a directory of
@@ -240,6 +254,6 @@ mod tests {
 
     #[test]
     fn dev_build_instance() {
-        assert_eq!(instance_id(), format!("{}-dev", env!("CARGO_PKG_VERSION")));
+        assert_eq!(instance_id(), format!("{}-dev", divider_proto::VERSION));
     }
 }

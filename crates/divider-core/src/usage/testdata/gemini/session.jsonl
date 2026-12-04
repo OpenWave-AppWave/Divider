@@ -1,0 +1,7 @@
+{"sessionId":"s-1","projectHash":"0000000000000000000000000000000000000000000000000000000000000000","startTime":"2026-12-04T10:00:00.000Z","lastUpdated":"2026-12-04T10:00:00.000Z","kind":"main","_fixture":"Written from google-gemini/gemini-cli packages/core/src/services/chatRecordingService.ts at d2d10b90a3213704c77c31b58cbb5669cfdadecd"}
+{"id":"u-1","timestamp":"2026-12-04T10:00:01.000Z","type":"user","content":"xxxx"}
+{"id":"m-1","timestamp":"2026-12-04T10:00:02.000Z","type":"gemini","content":"xx","model":"gemini-3.8-flash"}
+{"id":"m-1","timestamp":"2026-12-04T10:00:02.000Z","type":"gemini","content":"xx","model":"gemini-3.8-flash","tokens":{"input":1200,"output":50,"cached":1000,"thoughts":20,"tool":10,"total":1280}}
+{"$set":{"lastUpdated":"2026-12-04T10:00:03.000Z"}}
+{"id":"m-2","timestamp":"2026-12-04T10:00:04.000Z","type":"gemini","content":"xx","model":"gemini-3.8-flash","tokens":{"input":3000,"output":70,"cached":2000,"thoughts":0,"tool":0,"total":3070}}
+{"$set":{"messages":[{"id":"u-1","type":"user","content":"xxxx"},{"id":"m-1","type":"gemini","content":"xx","model":"gemini-3.8-flash","tokens":{"input":1200,"output":50,"cached":1000,"thoughts":20,"tool":10,"total":1280}}]}}
