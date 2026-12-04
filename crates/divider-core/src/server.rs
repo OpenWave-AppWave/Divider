@@ -9,22 +9,26 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use divider_proto::rpc::{
-    self, AttachParams, CreateOptions, CreateParams, DetachParams, FocusParams, HelloParams,
-    HelloResult, KeysParams, LayoutKey, LayoutParams, LayoutResult, ReadParams, RenameParams,
-    ReportParams, ResizeParams, RpcError, SendParams, SessionInfo, SessionRef, WaitParams,
-    WaitUntil, capability, code, method,
+    self, AttachParams, CreateOptions, CreateParams, DetachParams, FocusParams, GrantRow,
+    HelloParams, HelloResult, HostConnectParams, KeysParams, LayoutKey, LayoutParams, LayoutResult,
+    ListParams, ReadParams, RenameParams, ReportParams, ResizeParams, RpcError, SendParams,
+    SessionInfo, SessionPasteParams, SessionRef, VaultAuditParams, VaultAuditResult,
+    VaultGrantsParams, VaultGrantsResult, VaultResolveParams, VaultRevokeParams, VaultRevokeResult,
+    WaitParams, WaitUntil, capability, code, method,
 };
 use divider_proto::{Frame, Message, Priority, SendQueue};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Notify, mpsc, watch};
 
+use crate::hostlink::{HostAccess, HostLinks};
 use crate::paths::Paths;
 use crate::relay::Relay;
 use crate::session::{Attach, Cmd, Helper, Reply, Session, Spawn};
 use crate::status::hooks::{self, HookFiles};
 use crate::status::hub::Hub;
 use crate::streams::{self, Kinds};
+use crate::vault::Vault;
 use crate::{Outbox, log};
 
 /// Largest terminal accepted from a client.
@@ -49,6 +53,11 @@ pub const CAPABILITIES: &[&str] = &[
     #[cfg(unix)]
     capability::HANDOVER,
     capability::INSTANCES,
+    capability::VAULT,
+    capability::HOSTS,
+    capability::PASTE,
+    capability::RETIRE,
+    capability::USAGE,
 ];
 
 /// What connections and accept loops do (a handover pauses, then closes).
@@ -82,7 +91,7 @@ pub struct Daemon {
     /// Sessions whose program ended: their helpers end too.
     pub(crate) ended: mpsc::UnboundedSender<u64>,
     ended_rx: Mutex<Option<mpsc::UnboundedReceiver<u64>>>,
-    /// Stream kinds offered (none in production in spec 009).
+    /// Stream kinds offered (`paste.put`, and test kinds).
     stream_kinds: Mutex<Kinds>,
     /// Other daemons shown through this one, by instance.
     pub(crate) relays: Mutex<BTreeMap<String, Arc<Relay>>>,
@@ -98,6 +107,21 @@ pub struct Daemon {
     /// One handover at a time (Unix).
     #[cfg_attr(windows, allow(dead_code))]
     pub(crate) handing_over: AtomicBool,
+    /// Keys granted to sessions (spec 010).
+    pub(crate) vault: Arc<Vault>,
+    /// Links to other hosts' daemons and cross-host helpers (spec 011).
+    pub(crate) links: HostLinks,
+    /// The host's paste folder (spec 012).
+    pub(crate) paste: crate::paste::store::Store,
+    /// A newer daemon asked this one to exit (spec 013): new connections
+    /// are closed at once.
+    pub(crate) retiring: AtomicBool,
+    /// Open connections that negotiated `retire` (other daemons' relays).
+    pub(crate) retire_conns: AtomicUsize,
+    /// Serving ends: the daemon retired.
+    pub(crate) retired: Notify,
+    /// Usage and subscription limits (spec 014).
+    pub(crate) usage: Arc<crate::usage::Usage>,
 }
 
 impl Daemon {
@@ -126,7 +150,16 @@ impl Daemon {
             .inspect_err(|e| log!("divider is not on sessions' PATH: {e}"))
             .ok();
         let (ended, ended_rx) = mpsc::unbounded_channel();
-        Arc::new(Daemon {
+        let vault = Vault::new(&paths, &lineage);
+        let paste = crate::paste::store::Store::new(paths.root.join("paste"), &lineage);
+        let status = Arc::new(Hub::default());
+        let usage = crate::usage::Usage::new(
+            paths.state.join("usage.json"),
+            lineage.clone(),
+            status.clone(),
+        );
+        status.set_usage(usage.sender());
+        Arc::new_cyclic(|me| Daemon {
             paths,
             lost_sessions,
             lineage,
@@ -135,12 +168,15 @@ impl Daemon {
             next_session: Arc::new(AtomicU64::new(next_session)),
             next_sub: AtomicU64::new(1),
             next_conn: AtomicU64::new(1),
-            status: Arc::new(Hub::default()),
+            status,
             hooks,
             bin,
             ended,
             ended_rx: Mutex::new(Some(ended_rx)),
-            stream_kinds: Mutex::new(Kinds::new()),
+            stream_kinds: Mutex::new(Kinds::from([(
+                rpc::STREAM_PASTE_PUT.to_owned(),
+                crate::paste::opener(me.clone()),
+            )])),
             relays: Mutex::new(BTreeMap::new()),
             locks: Mutex::new(Vec::new()),
             #[cfg(unix)]
@@ -149,7 +185,20 @@ impl Daemon {
             live_conns: AtomicUsize::new(0),
             conn_ended: Notify::new(),
             handing_over: AtomicBool::new(false),
+            vault,
+            links: HostLinks::new(me.clone()),
+            paste,
+            retiring: AtomicBool::new(false),
+            retire_conns: AtomicUsize::new(0),
+            retired: Notify::new(),
+            usage,
         })
+    }
+
+    /// Lets the daemon reach other hosts (spec 011): the `divider` binary
+    /// passes its SSH/WSL dialer; without it `on`/`host` requests fail.
+    pub fn set_hosts(&self, access: HostAccess) {
+        self.links.set_access(access);
     }
 
     /// Keeps instance `instance`'s lock for the daemon's lifetime (and
@@ -161,7 +210,7 @@ impl Daemon {
             .push((instance.to_owned(), lock));
     }
 
-    /// Offers stream kind `kind` (tests; the first production kind comes with spec 012).
+    /// Offers stream kind `kind` (tests; production kinds are added in `build`).
     #[cfg(any(test, feature = "testkit"))]
     pub fn register_stream_kind(&self, kind: &str, opener: streams::Opener) {
         self.stream_kinds
@@ -171,7 +220,7 @@ impl Daemon {
     }
 
     /// Serves every endpoint (this daemon's and inherited ones) until the
-    /// process ends.
+    /// process ends or the daemon retires (`Ok`).
     pub async fn serve(
         self: Arc<Self>,
         listeners: Vec<(String, crate::ipc::Listener)>,
@@ -180,11 +229,15 @@ impl Daemon {
             let daemon = self.clone();
             tokio::spawn(async move {
                 while let Some(id) = rx.recv().await {
+                    daemon.vault.session_ended(id, true);
+                    daemon.paste.mark_ended(id);
                     daemon.end_helpers(id);
                 }
             });
         }
         tokio::spawn(self.clone().discover());
+        tokio::spawn(self.clone().housekeeping());
+        self.usage.start();
         let mut accepts = tokio::task::JoinSet::new();
         for (instance, listener) in listeners {
             #[cfg(unix)]
@@ -196,10 +249,13 @@ impl Daemon {
             let _ = &instance;
             accepts.spawn(self.clone().accept_loop(listener));
         }
-        match accepts.join_next().await {
-            Some(Ok(r)) => r,
-            Some(Err(e)) => Err(std::io::Error::other(e)),
-            None => std::future::pending().await,
+        tokio::select! {
+            joined = accepts.join_next() => match joined {
+                Some(Ok(r)) => r,
+                Some(Err(e)) => Err(std::io::Error::other(e)),
+                None => std::future::pending().await,
+            },
+            () = self.retired.notified() => Ok(()),
         }
     }
 
@@ -216,7 +272,10 @@ impl Daemon {
             }
             tokio::select! {
                 stream = listener.accept() => {
-                    tokio::spawn(self.clone().connection(stream?));
+                    let stream = stream?;
+                    if !self.retiring.load(Ordering::Acquire) {
+                        tokio::spawn(self.clone().connection(stream));
+                    }
                 }
                 _ = phase.changed() => {}
             }
@@ -265,6 +324,14 @@ impl Daemon {
 
     async fn connection(self: Arc<Self>, stream: crate::ipc::Stream) {
         self.live_conns.fetch_add(1, Ordering::AcqRel);
+        // Who is calling: a handover asked for from inside a session is
+        // refused while keys are live (spec 010).
+        #[cfg(unix)]
+        let peer = stream
+            .peer_cred()
+            .ok()
+            .and_then(|c| c.pid())
+            .and_then(|p| u32::try_from(p).ok());
         let (mut rd, mut wr) = crate::ipc::split(stream);
         let (out, mut queue_rx) = mpsc::unbounded_channel::<(Priority, Vec<u8>)>();
         let mut writer = tokio::spawn(async move {
@@ -299,6 +366,10 @@ impl Daemon {
             hello: false,
             protocol: 1,
             caps: HashSet::new(),
+            client_version: String::new(),
+            link: false,
+            #[cfg(unix)]
+            peer,
             channels: HashMap::new(),
         };
         let mut phase = self.phase.subscribe();
@@ -351,6 +422,9 @@ impl Daemon {
                     relay.channel_request(method::SESSION_DETACH, json!({}), channel);
                 }
             }
+        }
+        if conn.caps.contains(capability::RETIRE) {
+            self.retire_conns.fetch_sub(1, Ordering::AcqRel);
         }
         drop(conn);
         if closing {
@@ -480,7 +554,7 @@ impl Daemon {
 
     /// The relay and its daemon's id for session `r`, when `r` is not one
     /// of this daemon's own sessions.
-    fn foreign(&self, r: &str) -> Option<(Arc<Relay>, u64)> {
+    pub(crate) fn foreign(&self, r: &str) -> Option<(Arc<Relay>, u64)> {
         if self
             .find(&self.sessions.lock().expect("sessions"), r)
             .is_ok()
@@ -509,42 +583,127 @@ impl Daemon {
                 "send hello first",
             )));
         }
+        // Requests about a session of another host (spec 011): over the link.
+        let own = FORWARDED.contains(&name)
+            && params["session"].as_str().is_some_and(|r| {
+                self.find(&self.sessions.lock().expect("sessions"), r)
+                    .is_ok()
+            });
+        if FORWARDED.contains(&name)
+            && !own
+            && let Some(r) = params["session"].as_str()
+            && let Some((link, local)) = self.links.find(r)
+        {
+            if name != method::SESSION_ATTACH {
+                self.links.forward(link, local, &conn.out, id, name, params);
+                return None;
+            }
+            if params.get("grants").is_some() {
+                return Some(Err(RpcError::new(
+                    code::KEYS_NOT_FORWARDED,
+                    "keys cannot travel over a host link",
+                )));
+            }
+            return match link
+                .relay_now(local)
+                .and_then(|(relay, far)| self.attach_relayed(conn, id, params, relay, far))
+            {
+                Ok(()) => None,
+                Err(e) => Some(Err(e)),
+            };
+        }
         // Requests about another daemon's session go to that daemon.
         if FORWARDED.contains(&name)
             && let Some(r) = params["session"].as_str()
             && let Some((relay, foreign)) = self.foreign(r)
         {
             if name == method::SESSION_ATTACH {
-                return match rpc::params::<AttachParams>(params.clone()) {
-                    Ok(p) if p.channel == 0 || conn.channels.contains_key(&p.channel) => {
-                        Some(Err(RpcError::new(
-                            code::CHANNEL_IN_USE,
-                            format!("channel {} is in use", p.channel),
-                        )))
-                    }
-                    Ok(p) => {
-                        let priority = if p.visible {
-                            Priority::Visible
-                        } else {
-                            Priority::Background
-                        };
-                        let channel =
-                            relay.attach(&conn.out, id, params, foreign, p.channel, priority);
-                        conn.channels
-                            .insert(p.channel, Route::Relayed { relay, channel });
-                        None
-                    }
-                    Err(e) => Some(Err(e)),
-                };
+                return self
+                    .attach_relayed(conn, id, params, relay, foreign)
+                    .err()
+                    .map(Err);
             }
             relay.forward(&conn.out, id, name, params, foreign);
             return None;
         }
         Some(match name {
             method::HELLO => self.hello(conn, params),
-            method::SESSION_LIST => Ok(json!(self.list())),
+            method::SESSION_LIST => match rpc::params::<ListParams>(params) {
+                Ok(ListParams { host: Some(host) }) => {
+                    let (daemon, out) = (self.clone(), conn.out.clone());
+                    tokio::spawn(async move {
+                        let r = match daemon.links.list_on(&host).await {
+                            Ok(Some(list)) => Ok(json!(list)),
+                            Ok(None) => Ok(json!(daemon.own_list())),
+                            Err(e) => Err(e),
+                        };
+                        answer(&out, id, r);
+                    });
+                    return None;
+                }
+                Ok(ListParams { host: None }) => Ok(json!(self.list())),
+                Err(e) => Err(e),
+            },
+            method::HOST_LIST => {
+                let (daemon, out) = (self.clone(), conn.out.clone());
+                tokio::spawn(async move {
+                    let list = daemon.links.host_list().await;
+                    answer(&out, id, Ok(json!(list)));
+                });
+                return None;
+            }
+            method::HOST_CONNECT => match rpc::params::<HostConnectParams>(params) {
+                Ok(p) => match self.links.canonical(&p.host) {
+                    Ok(host) if host == "local" => Ok(json!(rpc::LinkInfo::connected())),
+                    Ok(host) => {
+                        let link = self.links.link(&host);
+                        let out = conn.out.clone();
+                        tokio::spawn(async move {
+                            let info = link.connect_once().await;
+                            answer(&out, id, Ok(json!(info)));
+                        });
+                        return None;
+                    }
+                    Err(e) => Err(e),
+                },
+                Err(e) => Err(e),
+            },
             method::SESSION_CREATE => {
-                rpc::params(params.clone()).and_then(|p| self.create(p, rpc::params(params)?))
+                // Grants hold values: parse errors never echo the request.
+                let quiet = params.get("grants").is_some();
+                let parsed = rpc::params::<CreateParams>(params.clone())
+                    .and_then(|p| Ok((p, rpc::params::<CreateOptions>(params)?)));
+                match parsed {
+                    Ok((p, mut o)) => {
+                        // `origin` is a host link's label (spec 011).
+                        if !conn.link {
+                            o.origin = None;
+                        }
+                        match o.on.take() {
+                            Some(on) => {
+                                let (daemon, out) = (self.clone(), conn.out.clone());
+                                tokio::spawn(async move {
+                                    let r = match daemon
+                                        .links
+                                        .create(p.clone(), o.clone(), quiet, &on)
+                                        .await
+                                    {
+                                        Some(r) => r,
+                                        None => daemon.create(p, o),
+                                    };
+                                    answer(&out, id, r);
+                                });
+                                return None;
+                            }
+                            None => self.create(p, o),
+                        }
+                    }
+                    Err(_) if quiet => Err(RpcError::new(
+                        code::INVALID_PARAMS,
+                        "session.create: malformed parameters",
+                    )),
+                    Err(e) => Err(e),
+                }
             }
             method::SESSION_RENAME => rpc::params(params).and_then(|p| self.rename(p)),
             method::SESSION_KILL => rpc::params(params).and_then(|p| self.kill(p)),
@@ -586,8 +745,37 @@ impl Daemon {
                 json!({})
             }),
             method::STATUS_SUBSCRIBE => {
-                self.status.subscribe(conn.id, &conn.out);
+                let p: rpc::StatusSubscribeParams =
+                    serde_json::from_value(params).unwrap_or_default();
+                let usage = (p.usage && conn.caps.contains(capability::USAGE))
+                    .then_some(self.usage.as_ref());
+                self.status.subscribe(conn.id, &conn.out, usage);
                 Ok(json!({}))
+            }
+            method::USAGE_GET if conn.caps.contains(capability::USAGE) => {
+                match rpc::params::<rpc::UsageGetParams>(if params.is_null() {
+                    json!({})
+                } else {
+                    params
+                }) {
+                    Ok(p) => {
+                        let (rx, out) = (self.usage.get(p.refresh), conn.out.clone());
+                        let fallback = self.usage.clone();
+                        tokio::spawn(async move {
+                            let snap = match tokio::time::timeout(Duration::from_secs(6), rx).await
+                            {
+                                Ok(Ok(s)) => s,
+                                _ => fallback.snapshot(),
+                            };
+                            answer(&out, id, Ok(json!(snap)));
+                        });
+                        return None;
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            method::USAGE_REPORT if conn.caps.contains(capability::USAGE) => {
+                self.usage_report(params)
             }
             method::STATUS_UNSUBSCRIBE => {
                 self.status.unsubscribe(conn.id);
@@ -602,6 +790,14 @@ impl Daemon {
             method::STATUS_REPORT => rpc::params(params).and_then(|p| self.report(p)),
             method::SESSION_SEND => {
                 match rpc::params::<SendParams>(params).and_then(|p| self.send_text(conn, id, p)) {
+                    Ok(()) => return None,
+                    Err(e) => Err(e),
+                }
+            }
+            method::SESSION_PASTE => {
+                match rpc::params::<SessionPasteParams>(params)
+                    .and_then(|p| self.paste_text(conn, id, p))
+                {
                     Ok(()) => return None,
                     Err(e) => Err(e),
                 }
@@ -644,12 +840,39 @@ impl Daemon {
                         RpcError::new(code::INTERNAL, format!("cannot save the layout: {e}"))
                     })
             }),
+            method::VAULT_AUDIT => rpc::params::<VaultAuditParams>(params).map(|p| {
+                json!(VaultAuditResult {
+                    entries: self.vault.audit_log().read(p.limit, p.before),
+                })
+            }),
+            method::VAULT_RESOLVE => rpc::params::<VaultResolveParams>(params).and_then(|p| {
+                crate::vault::project::resolve(&p.path)
+                    .map(|r| json!(r))
+                    .map_err(invalid)
+            }),
+            method::VAULT_GRANTS => match rpc::params::<VaultGrantsParams>(params) {
+                Ok(p) => {
+                    tokio::spawn(self.clone().vault_grants(conn.out.clone(), id, p));
+                    return None;
+                }
+                Err(e) => Err(e),
+            },
+            method::VAULT_REVOKE => match rpc::params::<VaultRevokeParams>(params) {
+                Ok(p) => {
+                    tokio::spawn(self.clone().vault_revoke(conn.out.clone(), id, p));
+                    return None;
+                }
+                Err(e) => Err(e),
+            },
             #[cfg(unix)]
             method::DAEMON_HANDOVER if conn.caps.contains(capability::HANDOVER) => {
-                match rpc::params(params).and_then(|p| self.handover(&conn.out, id, p)) {
+                match rpc::params(params).and_then(|p| self.handover(&conn.out, id, p, conn.peer)) {
                     Ok(()) => return None,
                     Err(e) => Err(e),
                 }
+            }
+            method::DAEMON_RETIRE if conn.caps.contains(capability::RETIRE) => {
+                Ok(self.retire_daemon(&conn.client_version))
             }
             _ => Err(RpcError::new(
                 code::METHOD_NOT_FOUND,
@@ -675,6 +898,16 @@ impl Daemon {
             text: p.text,
             force: p.force,
             timeout: Duration::from_millis(timeout),
+        })
+    }
+
+    fn paste_text(&self, conn: &Conn, id: u64, p: SessionPasteParams) -> Result<(), RpcError> {
+        if p.text.is_empty() || p.text.len() > rpc::PASTE_TEXT_MAX {
+            return Err(invalid(format!("text has 1-{} bytes", rpc::PASTE_TEXT_MAX)));
+        }
+        self.to_owner(conn, id, &p.session, |reply| Cmd::Paste {
+            reply,
+            text: p.text,
         })
     }
 
@@ -755,8 +988,12 @@ impl Daemon {
                 ),
             ));
         };
+        if conn.caps.contains(capability::RETIRE) {
+            self.retire_conns.fetch_sub(1, Ordering::AcqRel);
+        }
         conn.hello = true;
         conn.protocol = protocol;
+        conn.link = p.client_version.starts_with(crate::relay::LINK_CLIENT);
         conn.caps = if protocol >= 2 {
             p.capabilities
                 .into_iter()
@@ -765,13 +1002,17 @@ impl Daemon {
         } else {
             HashSet::new()
         };
+        if conn.caps.contains(capability::RETIRE) {
+            self.retire_conns.fetch_add(1, Ordering::AcqRel);
+        }
+        conn.client_version = p.client_version.clone();
         log!(
             "client {} connected (protocol {protocol})",
             p.client_version
         );
         Ok(json!(HelloResult {
             protocol,
-            daemon_version: env!("CARGO_PKG_VERSION").into(),
+            daemon_version: divider_proto::VERSION.into(),
             instance: self.paths.instance.clone(),
             pid: std::process::id(),
             lost_sessions: self.lost_sessions,
@@ -786,18 +1027,113 @@ impl Daemon {
         }))
     }
 
-    fn list(&self) -> Vec<SessionInfo> {
-        let mut list: Vec<SessionInfo> = self
-            .sessions
+    /// `daemon.retire` (spec 013 contracts/rpc.md "Callee"): exits when
+    /// the caller is newer, nothing runs here and only other daemons are
+    /// connected.
+    fn retire_daemon(self: &Arc<Self>, caller: &str) -> Value {
+        let refuse = |reason: String| {
+            json!(rpc::RetireResult {
+                retired: false,
+                reason: Some(reason),
+            })
+        };
+        // This instance's version (equals `VERSION` for installed builds).
+        let own = divider_proto::version::of_instance(&self.paths.instance);
+        if !divider_proto::version::newer(caller, own) {
+            return refuse("caller is not newer".into());
+        }
+        let helpers = self.links.helper_infos().len();
+        let sessions = self.sessions.lock().expect("sessions");
+        let n = sessions.len()
+            + self
+                .dying
+                .lock()
+                .expect("dying")
+                .iter()
+                .filter(|s| s.info().state == divider_proto::rpc::SessionState::Running)
+                .count()
+            + helpers;
+        if n > 0 {
+            return refuse(format!("{n} session{}", if n == 1 { "" } else { "s" }));
+        }
+        if self.live_conns.load(Ordering::Acquire) != self.retire_conns.load(Ordering::Acquire) {
+            return refuse("a client is connected".into());
+        }
+        if self.handing_over.load(Ordering::Acquire) {
+            return refuse("handover in progress".into());
+        }
+        self.retiring.store(true, Ordering::Release);
+        drop(sessions);
+        log!("retired: asked by {caller}");
+        let daemon = self.clone();
+        tokio::spawn(async move {
+            // The answer goes out first, then every connection ends (1 s).
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let _ = daemon.phase.send(Phase::Closing);
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+            while daemon.live_conns.load(Ordering::Acquire) > 0
+                && tokio::time::Instant::now() < deadline
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let ours = std::fs::read_to_string(&daemon.paths.pid)
+                .is_ok_and(|p| p.trim() == std::process::id().to_string());
+            if ours {
+                let _ = std::fs::remove_file(&daemon.paths.pid);
+            }
+            daemon.retired.notify_one();
+        });
+        json!(rpc::RetireResult {
+            retired: true,
+            reason: None,
+        })
+    }
+
+    pub(crate) fn list(&self) -> Vec<SessionInfo> {
+        let mut list = self.own_list();
+        for relay in self.relays.lock().expect("relays").values() {
+            list.extend(relay.sessions());
+        }
+        list.extend(self.links.helper_infos());
+        list
+    }
+
+    /// This daemon's own sessions.
+    fn own_list(&self) -> Vec<SessionInfo> {
+        self.sessions
             .lock()
             .expect("sessions")
             .values()
             .map(Session::info)
-            .collect();
-        for relay in self.relays.lock().expect("relays").values() {
-            list.extend(relay.sessions());
+            .collect()
+    }
+
+    /// `session.attach` of a session behind `relay` (its id `foreign`).
+    fn attach_relayed(
+        &self,
+        conn: &mut Conn,
+        id: u64,
+        params: Value,
+        relay: Arc<Relay>,
+        foreign: u64,
+    ) -> Result<(), RpcError> {
+        let p = rpc::params::<AttachParams>(params.clone())?;
+        if p.channel == 0 || conn.channels.contains_key(&p.channel) {
+            return Err(RpcError::new(
+                code::CHANNEL_IN_USE,
+                format!("channel {} is in use", p.channel),
+            ));
         }
-        list
+        let priority = if p.visible {
+            Priority::Visible
+        } else {
+            Priority::Background
+        };
+        let hosts = conn.caps.contains(capability::HOSTS);
+        let channel = relay.attach(&conn.out, id, params, foreign, p.channel, priority, hosts);
+        conn.channels
+            .insert(p.channel, Route::Relayed { relay, channel });
+        Ok(())
     }
 
     pub(crate) fn find(&self, sessions: &BTreeMap<u64, Session>, r: &str) -> Result<u64, RpcError> {
@@ -813,12 +1149,18 @@ impl Daemon {
             .ok_or_else(|| RpcError::new(code::NO_SUCH_SESSION, format!("no session {r:?}")))
     }
 
-    fn create(&self, p: CreateParams, opts: CreateOptions) -> Result<Value, RpcError> {
+    pub(crate) fn create(&self, p: CreateParams, opts: CreateOptions) -> Result<Value, RpcError> {
         check_size(p.cols, p.rows)?;
         check_create_limits(&p)?;
         let mut sessions = self.sessions.lock().expect("sessions");
         if let Some(name) = &p.name {
             check_name(&sessions, name)?;
+            if self.links.name_taken(name) {
+                return Err(RpcError::new(
+                    code::NAME_TAKEN,
+                    format!("a session named {name:?} exists"),
+                ));
+            }
         }
         let settings = crate::settings::load();
         let helper = match opts.parent {
@@ -838,7 +1180,12 @@ impl Daemon {
         };
         let id = self.next_session.fetch_add(1, Ordering::Relaxed);
         let hooks_on = opts.hooks && settings.status.claude_hooks;
-        let (mut env, exec) = hooks::session_setup(self.hooks.as_ref(), hooks_on, &p.command);
+        let (mut env, exec) = hooks::session_setup(
+            self.hooks.as_ref(),
+            hooks_on,
+            settings.usage.claude_statusline,
+            &p.command,
+        );
         if let Some(bin) = &self.bin {
             // `divider` and `dv` first on PATH, hooks or not.
             match env.iter_mut().find(|(k, _)| k == "PATH") {
@@ -853,6 +1200,24 @@ impl Daemon {
             "DIVIDER_SOCKET".into(),
             self.paths.socket.to_string_lossy().into_owned(),
         ));
+        // Keys (spec 010 contracts/rpc.md steps 2-5): nothing is retained
+        // when a step fails.
+        let project = crate::session::start_dir(p.cwd.as_deref())
+            .map(|d| crate::session::project_of(&d))
+            .unwrap_or_default();
+        let attached = self.vault.attach(id, &project, opts.grants, opts.parent)?;
+        let keys = match attached {
+            Some(a) => {
+                env.extend(a.env);
+                a.keys
+            }
+            None => Vec::new(),
+        };
+        let has_keys = !keys.is_empty();
+        let usage_cwd = crate::session::start_dir(p.cwd.as_deref())
+            .map(|d| d.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let usage_meta = crate::usage::Meta::new(usage_cwd, None, &env);
         self.status.add(id);
         let session = Session::spawn(
             Spawn {
@@ -866,17 +1231,149 @@ impl Daemon {
                 exec,
                 helper,
                 ended: Some(self.ended.clone()),
+                keys,
             },
             self.status.clone(),
         )
         .map_err(|e| {
             self.status.remove(id);
+            self.vault.session_ended(id, false);
             RpcError::new(code::SPAWN_FAILED, format!("cannot start the program: {e}"))
         })?;
+        if has_keys {
+            self.vault.started(id, &project);
+        }
+        self.usage.session_started(
+            id,
+            crate::usage::Meta {
+                pid: session.pid,
+                ..usage_meta
+            },
+        );
         let info = session.info();
+        if let Some(origin) = &opts.origin {
+            session.set_origin(origin);
+        }
+        let info = SessionInfo {
+            origin: opts.origin.as_deref().map(rpc::clean_origin),
+            ..info
+        };
         sessions.insert(id, session);
         self.save_live(&sessions);
         Ok(json!(info))
+    }
+
+    /// `vault.grants`: this daemon's rows, and those of relayed daemons
+    /// that offer `vault` (spec 009 instances, ids mapped).
+    async fn vault_grants(self: Arc<Self>, out: Outbox, id: u64, p: VaultGrantsParams) {
+        let result = async {
+            let grants: Vec<GrantRow> = match &p.session {
+                Some(r) => {
+                    let local = {
+                        let sessions = self.sessions.lock().expect("sessions");
+                        self.find(&sessions, r).ok()
+                    };
+                    match local {
+                        Some(s) => self.vault.rows(Some(s)),
+                        None => {
+                            let (relay, foreign) = self.foreign(r).ok_or_else(|| {
+                                RpcError::new(code::NO_SUCH_SESSION, format!("no session {r:?}"))
+                            })?;
+                            relay.vault_grants(Some(foreign)).await?
+                        }
+                    }
+                }
+                None => {
+                    let mut grants = self.vault.rows(None);
+                    for relay in self.vault_relays() {
+                        match relay.vault_grants(None).await {
+                            Ok(rows) => grants.extend(rows),
+                            Err(e) => log!("grants of daemon {}: {e}", relay.instance),
+                        }
+                    }
+                    grants
+                }
+            };
+            Ok(json!(VaultGrantsResult { grants }))
+        }
+        .await;
+        answer(&out, id, result);
+    }
+
+    /// `vault.revoke` in its three forms, here and in relayed daemons.
+    async fn vault_revoke(self: Arc<Self>, out: Outbox, id: u64, p: VaultRevokeParams) {
+        let result = async {
+            let local = match &p.session {
+                Some(r) => {
+                    let sessions = self.sessions.lock().expect("sessions");
+                    match self.find(&sessions, r) {
+                        Ok(s) => Some(Some(s)),
+                        Err(_) => None,
+                    }
+                }
+                None => Some(None),
+            };
+            let mut result = VaultRevokeResult::default();
+            let mut found = false;
+            if let Some(session) = local {
+                match self.vault.revoke(session, p.item.as_deref()) {
+                    Ok((r, touched)) => {
+                        found = true;
+                        result = r;
+                        let sessions = self.sessions.lock().expect("sessions");
+                        for s in touched {
+                            if let Some(session) = sessions.get(&s) {
+                                session.set_keys(self.vault.keys_of(s));
+                            }
+                        }
+                    }
+                    Err(e) if e.code == code::NO_SUCH_GRANT => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            let relayed: Vec<(Arc<Relay>, Option<u64>)> = match &p.session {
+                Some(r) if local.is_none() => {
+                    let (relay, foreign) = self.foreign(r).ok_or_else(|| {
+                        RpcError::new(code::NO_SUCH_SESSION, format!("no session {r:?}"))
+                    })?;
+                    vec![(relay, Some(foreign))]
+                }
+                Some(_) => Vec::new(),
+                None => self.vault_relays().into_iter().map(|r| (r, None)).collect(),
+            };
+            for (relay, foreign) in relayed {
+                match relay.vault_revoke(foreign, p.item.as_deref()).await {
+                    Ok(r) => {
+                        found = true;
+                        result.revoked.extend(r.revoked);
+                        for name in r.exposed {
+                            if !result.exposed.contains(&name) {
+                                result.exposed.push(name);
+                            }
+                        }
+                    }
+                    Err(e) if e.code == code::NO_SUCH_GRANT => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            if !found {
+                return Err(RpcError::new(code::NO_SUCH_GRANT, "no live grant matches"));
+            }
+            Ok(json!(result))
+        }
+        .await;
+        answer(&out, id, result);
+    }
+
+    /// Relayed daemons that offer `vault`.
+    fn vault_relays(&self) -> Vec<Arc<Relay>> {
+        self.relays
+            .lock()
+            .expect("relays")
+            .values()
+            .filter(|r| r.has_vault() && !r.is_dead())
+            .cloned()
+            .collect()
     }
 
     /// `status.get`: the session's owner answers (it holds the records).
@@ -888,6 +1385,25 @@ impl Daemon {
             out: conn.out.clone(),
         });
         Ok(())
+    }
+
+    /// `usage.report` (spec 014 contracts/rpc.md): checked at the trust
+    /// boundary; the transcript path is checked by the usage worker.
+    fn usage_report(&self, params: Value) -> Result<Value, RpcError> {
+        let size = serde_json::to_vec(&params)
+            .map(|v| v.len())
+            .unwrap_or(usize::MAX);
+        if size > rpc::USAGE_REPORT_MAX {
+            return Err(invalid(format!(
+                "usage.report is larger than {} bytes",
+                rpc::USAGE_REPORT_MAX
+            )));
+        }
+        let p: rpc::UsageReportParams = rpc::params(params)?;
+        crate::usage::validate(&p.claude, crate::now_ms()).map_err(invalid)?;
+        let id = self.find(&self.sessions.lock().expect("sessions"), &p.session)?;
+        self.usage.report(id, p.claude);
+        Ok(json!({}))
     }
 
     /// `status.report`: a hook event, checked at the trust boundary.
@@ -930,7 +1446,7 @@ impl Daemon {
         Ok(json!(sessions[&id].info()))
     }
 
-    fn kill(&self, p: SessionRef) -> Result<Value, RpcError> {
+    pub(crate) fn kill(&self, p: SessionRef) -> Result<Value, RpcError> {
         let mut sessions = self.sessions.lock().expect("sessions");
         let id = self.find(&sessions, &p.session)?;
         let session = sessions.remove(&id).expect("found");
@@ -938,6 +1454,8 @@ impl Daemon {
         log!("session {id} killed");
         self.end_helpers_locked(&mut sessions, id);
         self.save_live(&sessions);
+        drop(sessions);
+        self.links.parent_ended(id);
         Ok(json!({}))
     }
 
@@ -945,7 +1463,9 @@ impl Daemon {
     /// handover until its owner is gone.
     fn retire(&self, session: Session) {
         session.send(Cmd::Kill);
+        self.paste.mark_ended(session.id);
         self.status.remove(session.id);
+        self.vault.session_ended(session.id, true);
         let mut dying = self.dying.lock().expect("dying");
         dying.retain(|s| s.info().state == divider_proto::rpc::SessionState::Running);
         dying.push(session);
@@ -958,6 +1478,8 @@ impl Daemon {
         if self.end_helpers_locked(&mut sessions, root) {
             self.save_live(&sessions);
         }
+        drop(sessions);
+        self.links.parent_ended(root);
     }
 
     fn end_helpers_locked(&self, sessions: &mut BTreeMap<u64, Session>, root: u64) -> bool {
@@ -968,6 +1490,8 @@ impl Daemon {
                 self.retire(s);
                 log!("session {id} ended with its parent");
             }
+            // Local helpers of ours may have helpers on other hosts.
+            self.links.parent_ended(*id);
         }
         !doomed.is_empty()
     }
@@ -1039,6 +1563,16 @@ impl Daemon {
     pub(crate) fn adopt(&self, restored: Vec<Session>) {
         let mut sessions = self.sessions.lock().expect("sessions");
         for s in restored {
+            let info = s.info();
+            let cwd = crate::session::start_dir(
+                Some(&info.cwd)
+                    .filter(|c| !c.is_empty())
+                    .map(String::as_str),
+            )
+            .map(|d| d.to_string_lossy().into_owned())
+            .unwrap_or_default();
+            self.usage
+                .session_started(s.id, crate::usage::Meta::new(cwd, s.pid, &[]));
             self.status.add(s.id);
             self.status.publish(s.id, &s.info().status);
             sessions.insert(s.id, s);
@@ -1056,6 +1590,7 @@ const FORWARDED: &[&str] = &[
     method::STATUS_GET,
     method::STATUS_REPORT,
     method::SESSION_SEND,
+    method::SESSION_PASTE,
     method::SESSION_KEYS,
     method::SESSION_READ,
     method::SESSION_WAIT,
@@ -1125,6 +1660,13 @@ fn place(exe: &Path, at: &Path) -> std::io::Result<()> {
     std::fs::hard_link(exe, at).or_else(|_| std::fs::copy(exe, at).map(drop))
 }
 
+/// Sends the response to request `id` on a connection.
+pub(crate) fn answer(out: &Outbox, id: u64, result: Result<Value, RpcError>) {
+    if let Ok(frame) = rpc::control_frame(&Message::Response { id, result }) {
+        let _ = out.send((Priority::Control, frame));
+    }
+}
+
 pub(crate) fn invalid(message: impl Into<String>) -> RpcError {
     RpcError::new(code::INVALID_PARAMS, message)
 }
@@ -1153,6 +1695,12 @@ struct Conn {
     protocol: u32,
     /// Negotiated capabilities.
     caps: HashSet<String>,
+    /// The peer is another daemon's host link (`hello.client_version`).
+    link: bool,
+    /// `hello.client_version` (a relaying daemon's version, spec 013).
+    client_version: String,
+    #[cfg(unix)]
+    peer: Option<u32>,
     channels: HashMap<u32, Route>,
     streams: streams::Table,
 }

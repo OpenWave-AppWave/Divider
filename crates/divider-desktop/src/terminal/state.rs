@@ -13,6 +13,7 @@ use gpui_kit::{
     Task, Window,
 };
 
+use crate::paste::{self, ClipEntry, ClipboardContent, ImgFormat, KeyMods};
 use crate::terminal::appearance::TerminalAppearance;
 use crate::terminal::clipboard::{MouseRoute, PointerButton, route_press};
 use crate::terminal::cursor::Blink;
@@ -53,6 +54,10 @@ pub enum TerminalEvent {
     /// The font size changed through the zoom actions or
     /// [`TerminalState::set_font_size`]; read it with `font_size`.
     FontSizeChanged,
+    /// A paste gesture found an image or files: the host uploads them (spec 012).
+    PasteUpload(ClipboardContent),
+    /// Esc while the host shows a paste's progress.
+    PasteCancel,
 }
 
 /// Colors and appearance a terminal starts with.
@@ -128,6 +133,8 @@ pub struct TerminalState {
     pub(crate) row_cache: crate::terminal::element::RowCache,
     pub(crate) image_cache: crate::terminal::images::ImageCache,
     pressed_keys: HashSet<String>,
+    /// The host shows a paste's progress: Esc cancels it instead of reaching the program.
+    paste_busy: bool,
     hovered_link: Option<(u16, Link)>,
     scroll: ScrollAccumulator,
     pub(crate) cursor: Blink,
@@ -176,6 +183,7 @@ impl TerminalState {
             row_cache: crate::terminal::element::RowCache::default(),
             image_cache: crate::terminal::images::ImageCache::default(),
             pressed_keys: HashSet::new(),
+            paste_busy: false,
             hovered_link: None,
             scroll: ScrollAccumulator::default(),
             cursor: Blink::new(),
@@ -573,11 +581,22 @@ impl TerminalState {
         self.send(TerminalInput::Text("\u{c}".to_owned()), cx);
     }
 
-    /// Paste the clipboard text.
+    /// Paste the clipboard: text as today, an image or copied files through the host's upload
+    /// (spec 012 FR-010).
     pub fn paste(&mut self, cx: &mut Context<Self>) {
-        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-            self.paste_text(text, cx);
+        match clipboard_content(cx) {
+            ClipboardContent::Text(text) => self.paste_text(text, cx),
+            ClipboardContent::Nothing => {}
+            upload => {
+                self.selection = None;
+                cx.emit(TerminalEvent::PasteUpload(upload));
+            }
         }
+    }
+
+    /// Whether Esc cancels a paste (the host shows its progress).
+    pub fn set_paste_busy(&mut self, busy: bool) {
+        self.paste_busy = busy;
     }
 
     /// Paste text, bracketed when the program asked for it.
@@ -703,12 +722,37 @@ impl TerminalState {
             return;
         }
         let keystroke = &event.keystroke;
+        if keystroke.key == "escape" && keystroke.modifiers == Default::default() && self.paste_busy
+        {
+            cx.emit(TerminalEvent::PasteCancel);
+            cx.stop_propagation();
+            return;
+        }
         if keystroke.key == "escape"
             && keystroke.modifiers == Default::default()
             && self.clear_selection(cx)
         {
             cx.stop_propagation();
             return;
+        }
+        // Ctrl+V / Alt+V with an image or files (no text) upload them; otherwise the key goes
+        // to the program exactly as before (spec 012 FR-009).
+        let m = &keystroke.modifiers;
+        let mods = KeyMods {
+            control: m.control,
+            alt: m.alt,
+            shift: m.shift,
+            platform: m.platform,
+        };
+        let macos = cfg!(target_os = "macos");
+        if paste::image_paste_keys() && paste::is_image_paste_key(&keystroke.key, mods, macos) {
+            let content = clipboard_content(cx);
+            if paste::takes_key(&keystroke.key, mods, macos, true, &content) {
+                self.selection = None;
+                cx.emit(TerminalEvent::PasteUpload(content));
+                cx.stop_propagation();
+                return;
+            }
         }
         if let Some(key) = keys::key(keystroke, keys::key_action(event.is_held)) {
             self.selection = None;
@@ -1003,6 +1047,33 @@ impl TerminalState {
             TerminalStatus::Starting | TerminalStatus::Live => None,
         }
     }
+}
+
+/// What the clipboard holds (entries read directly: `ClipboardItem::text` would turn copied
+/// files into text).
+fn clipboard_content(cx: &App) -> ClipboardContent {
+    use gpui_kit::{ClipboardEntry, ImageFormat};
+    let Some(item) = cx.read_from_clipboard() else {
+        return ClipboardContent::Nothing;
+    };
+    paste::classify(item.entries().iter().map(|e| match e {
+        ClipboardEntry::String(s) => ClipEntry::Text(s.text().clone()),
+        ClipboardEntry::ExternalPaths(p) => ClipEntry::Paths(p.paths().to_vec()),
+        ClipboardEntry::Image(image) => ClipEntry::Image {
+            format: match image.format {
+                ImageFormat::Png => ImgFormat::Png,
+                ImageFormat::Jpeg => ImgFormat::Jpeg,
+                ImageFormat::Webp => ImgFormat::Webp,
+                ImageFormat::Gif => ImgFormat::Gif,
+                ImageFormat::Svg => ImgFormat::Svg,
+                ImageFormat::Bmp => ImgFormat::Bmp,
+                ImageFormat::Tiff => ImgFormat::Tiff,
+                ImageFormat::Ico => ImgFormat::Ico,
+                ImageFormat::Pnm => ImgFormat::Pnm,
+            },
+            bytes: image.bytes.clone(),
+        },
+    }))
 }
 
 fn finish(text: &str, trim: bool) -> String {

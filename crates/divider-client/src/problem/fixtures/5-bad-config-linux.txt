@@ -1,0 +1,2 @@
+/home/kc/.ssh/config: line 2: Bad configuration option: foo
+/home/kc/.ssh/config: terminating, 1 bad configuration options

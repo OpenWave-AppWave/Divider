@@ -106,6 +106,14 @@ pub enum Action {
     RenameSpace,
     Goto,
     Inbox,
+    /// Sessions of any host the daemon reaches (spec 011).
+    Attach,
+    /// Reconnect the TUI's own connection now, prompts allowed (spec 011).
+    Reconnect,
+    /// New tab with keys from the vault (spec 010).
+    KeysTab,
+    /// Grants on this host, revoke, audit, lock (spec 010).
+    KeysView,
     Sidebar,
     Copy,
     Help,
@@ -221,6 +229,20 @@ pub const BINDINGS: &[Binding] = &[
         help: "inbox: blocked and done sessions",
     },
     Binding {
+        keys: &[c('a')],
+        action: Action::Attach,
+        key_label: "a",
+        hint: "attach",
+        help: "attach: sessions of any host",
+    },
+    Binding {
+        keys: &[c('R')],
+        action: Action::Reconnect,
+        key_label: "R",
+        hint: "reconnect",
+        help: "reconnect now (may ask for a password)",
+    },
+    Binding {
         keys: &[c('b')],
         action: Action::Sidebar,
         key_label: "b",
@@ -296,6 +318,20 @@ pub const BINDINGS: &[Binding] = &[
         key_label: "",
         hint: "",
         help: "",
+    },
+    Binding {
+        keys: &[c('S')],
+        action: Action::KeysTab,
+        key_label: "S",
+        hint: "keys tab",
+        help: "new tab with keys from the vault",
+    },
+    Binding {
+        keys: &[c('V')],
+        action: Action::KeysView,
+        key_label: "V",
+        hint: "keys",
+        help: "keys on this host: revoke, audit, lock",
     },
     Binding {
         keys: &[c('?')],
@@ -395,6 +431,10 @@ mod tests {
             Action::Help,
             Action::Goto,
             Action::Inbox,
+            Action::Attach,
+            Action::Reconnect,
+            Action::KeysTab,
+            Action::KeysView,
         ] {
             assert!(binding(action).is_some_and(|b| !b.hint.is_empty()));
         }

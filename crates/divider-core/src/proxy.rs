@@ -195,7 +195,8 @@ fn connect_or_start<S>(mut connect: impl FnMut(&Path) -> io::Result<S>) -> io::R
 /// one agreed (it is executing this build now).
 #[cfg(unix)]
 fn try_handover(paths: &Paths) -> bool {
-    use crate::handover::{may_hand_over, valid_instance};
+    use crate::handover::may_hand_over;
+    use crate::paths::valid_instance;
     if !valid_instance(&paths.instance) {
         return false; // a development build is not installed
     }
@@ -217,7 +218,7 @@ fn ask_handover(paths: &Paths, name: &str, exe: &Path) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     let hello = HelloParams {
         protocol: divider_proto::PROTOCOL_VERSION,
-        client_version: env!("CARGO_PKG_VERSION").into(),
+        client_version: divider_proto::VERSION.into(),
         capabilities: vec![capability::HANDOVER.into()],
     };
     let info: HelloResult =
@@ -229,6 +230,10 @@ fn ask_handover(paths: &Paths, name: &str, exe: &Path) -> Result<(), String> {
     let p = HandoverParams {
         exe: exe.to_string_lossy().into_owned(),
         instance: paths.instance.clone(),
+        capabilities: crate::server::CAPABILITIES
+            .iter()
+            .map(|c| (*c).to_owned())
+            .collect(),
     };
     crate::ipc::call(&mut s, 2, method::DAEMON_HANDOVER, p).map(drop)
 }

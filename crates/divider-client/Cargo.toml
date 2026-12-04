@@ -7,10 +7,16 @@ license.workspace = true
 
 [dependencies]
 divider-proto = { path = "../divider-proto" }
+# The key vault file (spec 010 research R2): X25519 recipients, scrypt passphrase, armor.
+age = { version = "0.11", features = ["armor"] }
 getrandom = "0.2"
 serde = "1"
 serde_json = "1"
 sha2 = "0.10"
+uuid = { version = "1", features = ["v4", "serde"] }
+zeroize = "1"
+# Update manifest signatures (spec 013 research R3): minisign Ed25519, no dependencies.
+minisign-verify = "0.3"
 thiserror = "2"
 tokio = { version = "1", features = ["rt", "process", "io-util", "net", "sync", "time", "macros"] }
 
@@ -20,7 +26,12 @@ windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_System_Threading",
+    "Win32_System_Time",
 ] }
+
+# The local time zone of reset times (spec 014); already in the build through tokio.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "test-util"] }

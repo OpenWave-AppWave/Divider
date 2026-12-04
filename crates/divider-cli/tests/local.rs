@@ -13,6 +13,12 @@ mod sshd;
 #[cfg(unix)]
 #[path = "local/tui.rs"]
 mod tui_suite;
+#[cfg(unix)]
+#[path = "local/usage.rs"]
+mod usage_suite;
+#[cfg(unix)]
+#[path = "local/vault.rs"]
+mod vault_suite;
 
 #[cfg(not(unix))]
 fn main() {}
@@ -38,7 +44,9 @@ mod suite {
     };
     use divider_core::vt::new_terminal;
 
-    use super::common::{COLS, ROWS, Screen, create, next_status, reconnected};
+    use super::common::{
+        COLS, ROWS, Screen, children_of, create, next_status, reconnected, second_build, serving,
+    };
     use super::sshd::{daemon_pids, divider_bin, kill_tree, no_prompts};
 
     struct Env {
@@ -83,9 +91,19 @@ mod suite {
                 Box::pin(local_lost_sessions()),
             ),
             (
+                "local_handover_keeps_sessions",
+                false,
+                Box::pin(local_handover_keeps_sessions()),
+            ),
+            (
                 "local_status_and_hooks",
                 false,
                 Box::pin(local_status_and_hooks()),
+            ),
+            (
+                "divider_update_installs_hands_over_and_prunes",
+                false,
+                Box::pin(divider_update()),
             ),
             (
                 "default_host_inside_a_session",
@@ -108,6 +126,32 @@ mod suite {
                 Box::pin(agent_helpers_and_reports()),
             ),
             ("agent_skill", false, Box::pin(agent_skill())),
+            (
+                "vault_cli_and_sessions",
+                false,
+                Box::pin(vault(VaultTest::CliAndSessions)),
+            ),
+            (
+                "vault_handover",
+                false,
+                Box::pin(vault(VaultTest::Handover)),
+            ),
+            (
+                "usage_statusline_and_cli",
+                false,
+                Box::pin(usage(UsageTest::StatuslineAndCli)),
+            ),
+            (
+                "usage_statusline_switch",
+                false,
+                Box::pin(usage(UsageTest::Switch)),
+            ),
+            ("usage_relay", false, Box::pin(usage(UsageTest::Relay))),
+            (
+                "usage_handover_and_restart",
+                false,
+                Box::pin(usage(UsageTest::Handover)),
+            ),
             (
                 "tui_workspace_survives_quit",
                 false,
@@ -237,6 +281,15 @@ printf '%s\n' "$1"
         };
         let fake = script(base.join("wsl.exe"), FAKE_WSL);
         script(wsl.join("bin/wslpath"), FAKE_WSLPATH);
+        // Probes (spec 014) find these before the owner's real tools.
+        let fakes = base.join("fakes");
+        std::fs::create_dir_all(&fakes).unwrap();
+        script(fakes.join("claude"), super::usage_suite::FAKE_CLAUDE);
+        script(fakes.join("codex"), super::usage_suite::FAKE_OTHER);
+        script(fakes.join("omp"), super::usage_suite::FAKE_OTHER);
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let path = std::env::join_paths(std::iter::once(fakes).chain(std::env::split_paths(&path)))
+            .unwrap();
         let list = format!("{DISTRO}\r\n{DISTRO2}\r\ndocker-desktop\r\ndocker-desktop-data\r\n");
         let mut utf16 = vec![0xFF, 0xFE];
         utf16.extend(list.encode_utf16().flat_map(u16::to_le_bytes));
@@ -244,10 +297,13 @@ printf '%s\n' "$1"
         // SAFETY: no other thread exists yet.
         unsafe {
             std::env::set_var("HOME", &home);
+            std::env::set_var("PATH", path);
             std::env::set_var("DIVIDER_WSL", &fake);
             std::env::set_var("FAKE_WSL_ROOT", &wsl);
             std::env::remove_var("DIVIDER_SOCKET");
             std::env::remove_var("DIVIDER_SESSION");
+            std::env::remove_var("XDG_CONFIG_HOME");
+            std::env::remove_var("CLAUDE_CONFIG_DIR");
         }
         let _ = ENV.set(Env {
             base,
@@ -255,6 +311,7 @@ printf '%s\n' "$1"
             hosts,
             wsl,
         });
+        super::vault_suite::setup(&env().base);
     }
 
     fn homes() -> Vec<PathBuf> {
@@ -519,6 +576,343 @@ printf '%s\n' "$1"
         }
     }
 
+    /// Spec 009 on the local host: a daemon with sessions hands them to the
+    /// next build (the same binary with bytes appended) when that build's
+    /// client connects; ids, pids and screens stay, the attached client of
+    /// the old build resumes by replay.
+    /// Spec 013 T038: build B (this binary plus bytes) in a signed folder
+    /// feed; `divider update` installs it beside A, the session moves to it
+    /// with the same id and program, `~/.local/bin` follows, old builds go.
+    async fn divider_update() {
+        reset_home();
+        let home = &env().home;
+        let old = connect("local").await;
+        let daemon = old.info().pid;
+        let a_id = old.info().instance.clone();
+        let s = create(
+            &old,
+            "count",
+            &[
+                "sh",
+                "-c",
+                "i=0; while :; do i=$((i+1)); echo $i; sleep 0.2; done",
+            ],
+        )
+        .await;
+        let programs = children_of(daemon);
+        // An old build outside the keep rules, and a link into A.
+        let stale = home.join(".divider/bin/0.0.0-0123456789abcdef");
+        std::fs::create_dir_all(&stale).unwrap();
+        std::fs::write(stale.join("divider"), "old").unwrap();
+        let hour_ago = std::time::SystemTime::now() - Duration::from_secs(3600);
+        std::fs::File::open(&stale)
+            .unwrap()
+            .set_modified(hour_ago)
+            .unwrap();
+        let local_bin = home.join(".local/bin");
+        std::fs::create_dir_all(&local_bin).unwrap();
+        let _ = std::fs::remove_file(local_bin.join("divider"));
+        std::os::unix::fs::symlink(
+            home.join(".divider/bin").join(&a_id).join("divider"),
+            local_bin.join("divider"),
+        )
+        .unwrap();
+
+        // The feed: B = this binary + bytes, signed with a throwaway key.
+        let feed = env().base.join("update-feed");
+        let _ = std::fs::remove_dir_all(&feed);
+        let platform = divider_client::bootstrap::local_platform().unwrap();
+        let files = feed.join("files/0.0.1").join(format!("host-{platform}"));
+        std::fs::create_dir_all(&files).unwrap();
+        let mut b = std::fs::read(divider_bin()).unwrap();
+        b.extend_from_slice(b"\ndivider-update-test build B\n");
+        std::fs::write(files.join("divider"), &b).unwrap();
+        let sha: String = {
+            use sha2::Digest;
+            sha2::Sha256::digest(&b)
+                .iter()
+                .map(|x| format!("{x:02x}"))
+                .collect()
+        };
+        let b_id = format!("0.0.1-{}", &sha[..16]);
+        std::fs::create_dir_all(feed.join("stable")).unwrap();
+        let manifest = serde_json::json!({
+            "format": 1, "product": "divider", "channel": "stable", "version": "0.0.1",
+            "commit": "0".repeat(40), "published": "2026-12-01T12:00:00Z",
+            "protocol": divider_proto::PROTOCOL_VERSION, "min_protocol": divider_proto::MIN_PROTOCOL,
+            "notes": "test: build B",
+            "packages": [{"kind": "host", "platform": platform, "files": [{
+                "path": "divider", "url": format!("../files/0.0.1/host-{platform}/divider"),
+                "size": b.len(), "sha256": sha,
+            }]}],
+        });
+        std::fs::write(
+            feed.join("stable/manifest.json"),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        let keys = env().base.join("update-keys");
+        std::fs::create_dir_all(&keys).unwrap();
+        let rsign = |args: &[&std::ffi::OsStr]| {
+            let ok = Command::new("rsign")
+                .args(args)
+                .stdout(Stdio::null())
+                .status();
+            assert!(
+                ok.is_ok_and(|s| s.success()),
+                "rsign (cargo install --root .dev/cargo-home rsign2) failed: {args:?}"
+            );
+        };
+        let (pubf, key) = (keys.join("k.pub"), keys.join("k.key"));
+        rsign(&[
+            "generate".as_ref(),
+            "-W".as_ref(),
+            "-f".as_ref(),
+            "-p".as_ref(),
+            pubf.as_os_str(),
+            "-s".as_ref(),
+            key.as_os_str(),
+        ]);
+        rsign(&[
+            "sign".as_ref(),
+            "-W".as_ref(),
+            "-s".as_ref(),
+            key.as_os_str(),
+            "-t".as_ref(),
+            "divider stable 0.0.1 2026-12-01T12:00:00Z".as_ref(),
+            "-x".as_ref(),
+            feed.join("stable/manifest.json.minisig").as_os_str(),
+            feed.join("stable/manifest.json").as_os_str(),
+        ]);
+        let pubkey = std::fs::read_to_string(&pubf)
+            .unwrap()
+            .lines()
+            .nth(1)
+            .unwrap()
+            .to_owned();
+        let update = |from: &Path, extra: &[&str]| {
+            let mut args = vec!["update", "--json", "--from", from.to_str().unwrap()];
+            args.extend_from_slice(extra);
+            Command::new(divider_bin())
+                .args(&args)
+                .env("DIVIDER_UPDATE_TEST_KEY", &pubkey)
+                .env("DIVIDER_UPDATE_TEST_RUNNING", "0.0.0")
+                .stdin(Stdio::null())
+                .output()
+                .unwrap()
+        };
+        let json = |o: &Output| -> serde_json::Value {
+            serde_json::from_slice(&o.stdout).unwrap_or_else(|e| {
+                panic!(
+                    "{e}: {} / {}",
+                    String::from_utf8_lossy(&o.stdout),
+                    String::from_utf8_lossy(&o.stderr)
+                )
+            })
+        };
+
+        let out = update(&feed, &["--check"]);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let v = json(&out);
+        assert_eq!(
+            (v["available"].as_bool(), v["latest"].as_str()),
+            (Some(true), Some("0.0.1"))
+        );
+        assert!(v.get("installed").is_none());
+        assert!(
+            !home.join(".divider/bin").join(&b_id).exists(),
+            "--check installs nothing"
+        );
+        let cache: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(home.join(".divider/update/check.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(cache["latest"], "0.0.1");
+
+        // A tampered copy: rejected with 50, nothing installed.
+        let bad = env().base.join("update-feed-bad");
+        let _ = std::fs::remove_dir_all(&bad);
+        std::fs::create_dir_all(bad.join("files/0.0.1")).unwrap();
+        Command::new("cp")
+            .args(["-r"])
+            .arg(feed.join("stable"))
+            .arg(&bad)
+            .status()
+            .unwrap();
+        let mut tampered = b.clone();
+        let last = tampered.len() - 2;
+        tampered[last] ^= 1;
+        let bad_files = bad.join("files/0.0.1").join(format!("host-{platform}"));
+        std::fs::create_dir_all(&bad_files).unwrap();
+        std::fs::write(bad_files.join("divider"), &tampered).unwrap();
+        let before = installed(home);
+        let out = update(&bad, &[]);
+        assert_eq!(
+            out.status.code(),
+            Some(50),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(String::from_utf8_lossy(&out.stderr).contains("update rejected"));
+        assert_eq!(
+            installed(home),
+            before,
+            "nothing installed from a tampered feed"
+        );
+
+        let out = update(&feed, &[]);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let v = json(&out);
+        assert_eq!(v["installed"], true);
+        assert_eq!(v["install_id"], b_id.as_str());
+        assert_eq!(v["older"], 0);
+        assert!(v["moved"].as_u64().unwrap() >= 1);
+        assert!(
+            home.join(".divider/bin")
+                .join(&b_id)
+                .join("divider")
+                .is_file()
+        );
+        // B's daemon (the same process) holds the session: same id, same program.
+        let b_client =
+            super::common::endpoint_client(home.join(".divider/run").join(&b_id).join("d.sock"))
+                .await
+                .unwrap();
+        assert_eq!(b_client.info().instance, b_id);
+        assert_eq!(b_client.info().pid, daemon);
+        let list = b_client.list_sessions().await.unwrap();
+        assert!(
+            list.iter()
+                .any(|x| x.id == s.id && x.name == "count" && x.instance.is_none())
+        );
+        assert_eq!(children_of(daemon), programs, "program pids unchanged");
+        assert_eq!(
+            std::fs::read_link(local_bin.join("divider")).unwrap(),
+            home.join(".divider/bin").join(&b_id).join("divider")
+        );
+        assert!(!stale.exists(), "the stale build was pruned");
+        assert_eq!(v["removed"], serde_json::json!(["0.0.0-0123456789abcdef"]));
+        assert!(
+            home.join(".divider/bin").join(&a_id).exists(),
+            "A is kept (its endpoint is served)"
+        );
+        // Up to date afterwards (running = 0.0.1 now).
+        let out = Command::new(divider_bin())
+            .args(["update", "--from", feed.to_str().unwrap()])
+            .env("DIVIDER_UPDATE_TEST_KEY", &pubkey)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        assert!(String::from_utf8_lossy(&out.stdout).contains("\"available\":false"));
+        let _ = std::fs::remove_file(local_bin.join("divider"));
+        drop((old, b_client));
+    }
+
+    async fn local_handover_keeps_sessions() {
+        reset_home();
+        let home = &env().home;
+        let old = connect("local").await;
+        let daemon = old.info().pid;
+        let lineage = old.info().lineage.clone();
+        let data = with_probes(&workload(Workload::ALL[2], 21, 300, COLS, ROWS), 21);
+        let shown = visible(&data);
+        let mut reference = new_terminal(COLS, ROWS).unwrap();
+        reference.vt_write(&shown);
+        let fifo = home.join("h.fifo");
+        let _ = std::fs::remove_file(&fifo);
+        assert!(
+            Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let cmd = format!("stty raw -echo; cat {}; exec sleep 600", fifo.display());
+        create(&old, "w", &["sh", "-c", &cmd]).await;
+        create(
+            &old,
+            "shell",
+            &["sh", "-c", "echo ready-$((6*7)); exec sleep 600"],
+        )
+        .await;
+        let mut att = old.attach("w", COLS, ROWS).await.unwrap();
+        let mut screen = Screen::new();
+        let writer_data = data.clone();
+        let writer = std::thread::spawn(move || {
+            let mut f = std::fs::OpenOptions::new().write(true).open(&fifo).unwrap();
+            for c in writer_data.chunks(writer_data.len().div_ceil(30)) {
+                f.write_all(c).unwrap();
+                std::thread::sleep(Duration::from_millis(40));
+            }
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !old
+            .read_session("shell", None)
+            .await
+            .is_ok_and(|r| r.text.contains("ready-42"))
+        {
+            assert!(Instant::now() < deadline, "shell output");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let until = tokio::time::Instant::now() + Duration::from_millis(400);
+        while let Ok(Some(ev)) = tokio::time::timeout_at(until, att.next()).await {
+            screen.apply(&ev);
+        }
+        let ids = |l: &[divider_client::SessionInfo]| {
+            let mut v: Vec<_> = l
+                .iter()
+                .map(|s| (s.id, s.name.clone(), s.created_ms))
+                .collect();
+            v.sort();
+            v
+        };
+        let before = old.list_sessions().await.unwrap();
+        let programs = children_of(daemon);
+        assert_eq!(programs.len(), before.len(), "one program per session");
+        let shell_before = old.read_session("shell", None).await.unwrap().text;
+
+        let mut opts = ConnectOptions::new("local");
+        opts.host_binaries = Some(second_build(&env().base, "b2"));
+        let new = Client::connect(opts, no_prompts()).await.expect("build 2");
+        let new_install = new.connect_report().unwrap().install_id;
+        assert_eq!(new.info().instance, new_install, "build 2's daemon answers");
+        assert_eq!(new.info().pid, daemon, "the same process, now build 2");
+        assert_eq!(new.info().lineage, lineage, "the same sessions");
+        assert!(new.info().other_daemons.is_empty());
+        assert_eq!(daemon_pids(home), vec![daemon as i32]);
+        let after = new.list_sessions().await.unwrap();
+        assert_eq!(ids(&after), ids(&before));
+        assert_eq!(children_of(daemon), programs, "program pids unchanged");
+        assert_eq!(
+            new.read_session("shell", None).await.unwrap().text,
+            shell_before
+        );
+
+        serving(&old, &new_install).await;
+        writer.join().unwrap();
+        screen.follow_to(&mut att, shown.len() as u64).await;
+        assert_same(
+            &state(&screen.term),
+            &state(&reference),
+            "client attached across the handover vs reference",
+        );
+        assert_eq!(screen.snapshots, 1, "resumed by replay, no new snapshot");
+        let next = create(&new, "fresh", &["sleep", "600"]).await;
+        assert!(next.id > before.iter().map(|s| s.id).max().unwrap());
+        for name in ["w", "shell", "fresh"] {
+            new.kill_session(name).await.unwrap();
+        }
+    }
+
     /// A killed local daemon (as at logout or reboot) is reported on the
     /// next connect.
     async fn local_lost_sessions() {
@@ -771,6 +1165,60 @@ printf '%s\n' "$1"
             TuiTest::Workspace => t::workspace_survives_quit(ctx()).await,
             TuiTest::Latency => t::typing_latency(ctx()).await,
             TuiTest::Cpu => t::cpu_20_sessions_6_panes(ctx()).await,
+        }
+        reset_home();
+    }
+
+    enum VaultTest {
+        CliAndSessions,
+        Handover,
+    }
+
+    /// Spec 010: the key vault against a fresh local daemon.
+    async fn vault(test: VaultTest) {
+        use super::vault_suite as v;
+        reset_home();
+        let ctx = || v::Ctx {
+            base: env().base.clone(),
+            home: env().home.clone(),
+            hosts: env().hosts.clone(),
+        };
+        match test {
+            VaultTest::CliAndSessions => v::cli_and_sessions(ctx()).await,
+            VaultTest::Handover => v::handover(ctx()).await,
+        }
+        reset_home();
+    }
+
+    enum UsageTest {
+        StatuslineAndCli,
+        Switch,
+        Relay,
+        Handover,
+    }
+
+    /// Spec 014 against a fresh local daemon.
+    async fn usage(test: UsageTest) {
+        use super::usage_suite as u;
+        reset_home();
+        let ctx = |client: Client| u::Ctx {
+            base: env().base.clone(),
+            home: env().home.clone(),
+            fakes: env().base.join("fakes"),
+            hosts: env().hosts.clone(),
+            socket: super::agent_suite::socket(&env().home),
+            client,
+        };
+        let client = connect("local").await;
+        match test {
+            UsageTest::StatuslineAndCli => u::statusline_and_cli(ctx(client)).await,
+            UsageTest::Switch => u::statusline_switch(ctx(client)).await,
+            UsageTest::Relay => u::relay(ctx(client)).await,
+            UsageTest::Handover => {
+                let pid = u::handover(ctx(client), second_build(&env().base, "u2")).await;
+                kill_tree(pid as i32);
+                u::after_restart(ctx(connect("local").await)).await;
+            }
         }
         reset_home();
     }

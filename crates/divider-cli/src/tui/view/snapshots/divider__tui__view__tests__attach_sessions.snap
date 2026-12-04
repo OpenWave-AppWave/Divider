@@ -1,0 +1,28 @@
+---
+source: crates/divider-cli/src/tui/view/tests.rs
+expression: term.backend()
+---
+" ≡ vps · divider  ◆ web  +                                                                        ◆ 1  ✓ 1  connecting… "
+"╭ Sessions ──────────────────╮╭ ◆ api · claude · Waiting for you · 2m ────╮╭ ◔ web · codex · Working · 4m ─────────────╮"
+"│divider                    ◆││claude                                     ││$ npm run dev                              │"
+"│◆ api claude              2m││Allow Bash(ls)? [y/n]                      ││ready on :3000                             │"
+"│◔ web codex               4m││                                           ││$                                          │"
+"│└ ✓ tests claude          1m││                                           ││                                           │"
+"│~                          ○││                                           ││                                           │"
+"│○ shell                   1h││                                           ││                                           │"
+"│◌ old                  ╭ Attach · build ──────────────────────────────────────────────────────╮                       │"
+"│                       │inbox  all  blocked  done  working  idle                              │                       │"
+"│                       │/ type to filter                                                      │                       │"
+"│                       │› ◔ deploy · claude · build:app                                    now│                       │"
+"│                       │  ○ logs ← vps/1 api · build:app                                    1h│                       │"
+"│                       │                                                                      │                       │"
+"│                       │                                                                      │                       │"
+"│                       ╰──────────────────────────────────────────────────────────────────────╯                       │"
+"│                            ││                                           ││                                           │"
+"│                            ││                                           ││                                           │"
+"│                            ││                                           ││                                           │"
+"│                            ││                                           ││                                           │"
+"│                            ││                                           ││                                           │"
+"│                            ││                                           ││                                           │"
+"╰────────────────────────────╯╰───────────────────────────────────────────╯╰───────────────────────────────────────────╯"
+" ↑↓ move   enter open   ⌫ back   tab filter                                                                   esc close "

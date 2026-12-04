@@ -1,0 +1,4 @@
+{"_fixture":"Answers of codex app-server (app-server-protocol v2: GetAccountResponse, GetAccountRateLimitsResponse) at openai/codex 6943c606257ab7c04937708cbd88bfc47fc725ef"}
+{"id":1,"result":{"userAgent":"codex_cli_rs/0.99.0"}}
+{"id":2,"result":{"account":{"type":"chatgpt","email":"j@example.com","planType":"plus","workspaceName":null},"userId":"user-x","requiresOpenaiAuth":true,"workspaceRouting":null}}
+{"id":3,"result":{"ordinaryUsageAllowed":true,"rateLimits":{"limitId":"codex","limitName":null,"normalModelSlug":null,"primary":{"usedPercent":13,"windowDurationMins":300,"resetsAt":1796115691},"secondary":{"usedPercent":41,"windowDurationMins":10080,"resetsAt":1796500000},"credits":null,"individualLimit":null,"spendControlReached":null,"planType":"plus","rateLimitReachedType":null},"rateLimitsByLimitId":null,"rateLimitResetCredits":null,"accountId":null,"rateLimitUpsell":null}}

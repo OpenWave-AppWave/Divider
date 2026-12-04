@@ -10,6 +10,9 @@ Minimal functional change; the visual redesign is separate.
 
 ## Host dialog
 
+> Superseded by spec 011 (`specs/011-hosts-attach/`): the Hosts view replaces this dialog and
+> attaching to existing sessions replaces "Reopen".
+
 Rows, in order (from `divider_client::hosts()`):
 
 1. **This computer** — macOS/Linux: "New terminal" and "Reopen"; Windows: one button
