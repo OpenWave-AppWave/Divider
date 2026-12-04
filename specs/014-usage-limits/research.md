@@ -333,11 +333,27 @@ age (the desktop shows cached rows of offline hosts too, spec 011). Session reco
 
 | Spec | Point used | Status |
 |---|---|---|
-| 009 | `HelloParams/HelloResult.capabilities` and the capability rule (`contracts/protocol-v2.md`); `lineage`; handover keeps ids and lineage (`contracts/handover.md` step 8.4); `instances` relay forwarding table (`contracts/instances.md`) | published on branch, implemented |
-| 010 | `SessionInfo.keys[].env` (`data-model.md` "Key badge") to classify API billing | spec final, not implemented; absent → spawn environment only |
-| 011 | desktop `HostState`, startup watch set and cached rows (`contracts/desktop.md`, `contracts/hosts.md` "Startup policy"); host links reuse the 009 relay (research R9) | spec in progress; only the watched-host set is needed |
-| 003 | settings file and wrapper (`contracts/claude-hooks.md`), `status.subscribe` ordering (`contracts/status-rpc.md`) | on main |
+| 009 | `HelloParams/HelloResult.capabilities` and the capability rule (`contracts/protocol-v2.md`); `lineage`; handover keeps ids and lineage (`contracts/handover.md` step 8.4); `instances` relay forwarding table (`contracts/instances.md`) | merged; `capability::{STREAMS,HANDOVER,INSTANCES}`, `HelloResult.lineage` (`Daemon::build` keeps it on `--resume`), `relay.rs` republishes status with mapped ids through the status hub |
+| 010 | `SessionInfo.keys[].env` (`data-model.md` "Key badge") to classify API billing | merged; key env values are part of the spawn environment `Daemon::create` builds, so the spawn-environment check sees them — no separate badge lookup |
+| 011 | desktop `HostState`, startup watch set and cached rows (`contracts/desktop.md`, `contracts/hosts.md` "Startup policy"); host links reuse the 009 relay (research R9) | merged; the desktop's `remote::watch_host` feeds every watched host (local, pinned, recent, opened) — usage rides on that feed; host links are `relay::Mode::Link` |
+| 003 | settings file and wrapper (`contracts/claude-hooks.md`), `status.subscribe` ordering (`contracts/status-rpc.md`) | on main; `status/hooks.rs` `install`/`setup_for`/`windows_setup` (argv, PowerShell function, `BASH_FUNC_claude%%`) |
 | 004 | `--host` rule, error output, exit codes (`contracts/cli.md`), manual limits (`contracts/skill.md`) | on main |
+| 012/013 | error codes 40 (paste) used; 50–59 unused; 60 free | `USAGE_UNSUPPORTED = 60` |
+
+Drift found when implementing (2026-12-04, upstream pinned in fixture headers):
+
+- Codex `codex-rs` at `6943c606257ab7c04937708cbd88bfc47fc725ef`: rollout `TokenUsage` gained
+  `cache_write_input_tokens`; app-server v2 `account/rateLimits/read` returns
+  `{rateLimits: {primary, secondary, planType, limitId…}, rateLimitsByLimitId}` with windows
+  `{usedPercent, windowDurationMins, resetsAt}`; `account/read` returns `{account: {type: "chatgpt",
+  email, planType} | {type: "apiKey"} | null, requiresOpenaiAuth}`. Upstream's own clients send
+  JSON-RPC messages without the `jsonrpc` member; Divider does the same.
+- Gemini CLI at `d2d10b90a3213704c77c31b58cbb5669cfdadecd`: chats are now JSONL
+  (`<home>/tmp/<project id>/chats/session-*.jsonl`), the project folder is a registry short id
+  instead of the path hash, the first record carries `projectHash` = sha256(project root), and a
+  message is appended again (same `id`) when its `tokens` arrive; `$set.messages` rewrites the list.
+  Parser and discovery follow this (decision 13 below).
+- omp session folders: `--<cwd without the leading "/", "/" → "-">--` (verified on the VPS).
 
 ## Decisions taken while the owner was away
 
@@ -355,3 +371,26 @@ age (the desktop shows cached rows of offline hosts too, spec 011). Session reco
 8. Error code range 60–69; capability `usage`; ADR-025.
 9. Prices are not written into the spec; the table is filled from providers' pages at
    implementation time with source and date per entry.
+
+## Decisions taken during implementation
+
+10. Removing an account (rekey of a provisional account, 8-day expiry) makes the next coalesced
+    push a full `usage.snapshot` instead of `usage.changed`; clients already replace a host's
+    records on a snapshot, so a provisional chip never lingers. No protocol change.
+11. Codex `cache_write_input_tokens` is treated as part of `input_tokens` (input price), like
+    upstream's `non_cached_input()`; cache_write stays 0 for Codex.
+12. The `codex app-server` exchange omits the `jsonrpc` member (upstream clients do); it reads
+    `rateLimits` (the single-bucket view) and ignores `rateLimitsByLimitId`.
+13. Gemini: only the JSONL chat format is read (legacy whole-file `.json` chats are closed
+    files of older versions); discovery = newest `session-*.jsonl` under `<home>/tmp/*/chats/`
+    modified after the agent was first seen whose first record's `projectHash` equals
+    sha256(session cwd); dedupe by message `id`, last wins; tokens: input = `input − cached +
+    tool`, cache_read = `cached`, output = `output + thoughts`.
+14. The process start time of the cwd/time discovery rule is the time Divider first saw the agent
+    in the session minus 5 s (the foreground poll runs every second); Linux tries the `/proc` fd
+    scan of the session's process tree first.
+15. Binaries for probes: `claude` — daemon `PATH`, else `~/.local/bin/claude` (Claude Code's
+    native install); `codex` and `omp` — the executable of the last agent process seen in a
+    session (Linux `/proc/<pid>/exe`), else daemon `PATH`, else `~/.local/bin`.
+16. The usage worker is one daemon thread (file reads and probe bookkeeping never run on the async
+    runtime); probes run on their own threads and report back to it.

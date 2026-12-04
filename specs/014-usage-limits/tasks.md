@@ -10,7 +10,7 @@ unfinished task. Field rules are cited as `data-model.md Entity.field`.
 
 ## Phase 1: Setup
 
-- [ ] T001 Confirm preconditions: spec 009 merged (`capability::{STREAMS,HANDOVER,INSTANCES}`,
+- [x] T001 Confirm preconditions: spec 009 merged (`capability::{STREAMS,HANDOVER,INSTANCES}`,
   `HelloResult.lineage`, `relay.rs` forwarding); note whether 010 (`SessionInfo.keys`) and 011
   (desktop watch set, host links) are merged; record drift in research.md R16 — read only.
 - [ ] T002 [P] Fixtures in `crates/divider-core/src/usage/testdata/`: (a) Claude transcript with

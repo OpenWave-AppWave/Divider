@@ -24,7 +24,7 @@ A session is tracked when its `SessionStatus.agent` (spec 003) is `claude`, `cod
 | claude | `<home>/projects/*/*.jsonl`, `<home>/projects/*/*/subagents/*.jsonl`; settings lookup files of contracts/claude-statusline.md (read by the hook command, not the daemon) |
 | codex | `<home>/sessions/*/*/*/rollout-*.jsonl` |
 | omp | `<home>/sessions/*/*.jsonl`, `<home>/sessions/*/*/*.jsonl` |
-| gemini | `<home>/tmp/*/chats/session-*.json` |
+| gemini | `<home>/tmp/*/chats/session-*.jsonl` |
 | Divider | `~/.divider/state/usage.json`, `<config>/divider/prices.toml` |
 
 Any other path is refused before opening. Never opened: `.credentials.json`, `~/.claude.json`,
@@ -74,12 +74,15 @@ Any other path is refused before opening. Never opened: `.credentials.json`, `~/
 - Account: the session links to an omp account only when omp has exactly one account for
   `message.provider`.
 
-## Gemini CLI chats [format verified in T002 before implementation]
+## Gemini CLI chats [format verified 2026-12-04 against upstream `d2d10b90`, research R16]
 
-- Discovery: newest `<home>/tmp/*/chats/session-*.json` modified after the gemini process start
-  whose project folder matches the session cwd hash; ambiguous → none.
-- Whole-file JSON (re-read on change, ≤ 32 MiB): messages with `tokens {input, output, cached}` and
-  `model`. Tokens: input = `input − cached`, cache_read = `cached`, output = `output` (+ `thoughts`).
+- Discovery: newest `<home>/tmp/*/chats/session-*.jsonl` modified after the gemini process start
+  whose first record's `projectHash` equals sha256(session cwd); ambiguous → none.
+- JSONL, read incrementally like the other logs: message records (`type == "gemini"`, `id`,
+  `model`, `tokens {input, output, cached, thoughts, tool}`) — a message is appended again with
+  the same `id` when its tokens arrive, so key = `id`, last wins; `$set.messages` records carry
+  messages the same way. Tokens: input = `input − cached + tool`, cache_read = `cached`, output =
+  `output + thoughts`.
 - Cost: price table. No account.
 
 ## Probes (run tools; never for Claude limits)
@@ -101,13 +104,13 @@ every 30 min while Claude sessions of that home exist.
 
 Binary: the executable of the last Codex foreground process seen on this host (when it still
 exists), else `codex` on the daemon's `PATH`; none → never due. Exchange (newline-delimited
-JSON-RPC 2.0 on stdin/stdout):
+JSON-RPC on stdin/stdout, without the `jsonrpc` member as upstream clients send it):
 
-1. → `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"divider","version":"<ver>"}}}`
-2. → `{"jsonrpc":"2.0","method":"initialized"}`
+1. → `{"id":1,"method":"initialize","params":{"clientInfo":{"name":"divider","version":"<ver>"}}}`
+2. → `{"method":"initialized"}`
 3. → `account/read` (id 2) → identity (`email`), plan, billing (`chatgpt` → subscription,
    `apiKey` → api).
-4. → `account/rateLimits/read` (id 3) → windows (same rules as rollouts; source
+4. → `account/rateLimits/read` (id 3) → `rateLimits` windows `{usedPercent, windowDurationMins, resetsAt}` (same rules as rollouts; source
    `codex_app_server`, `observed_ms` = arrival).
 5. Close stdin; wait ≤ 2 s for exit, then kill.
 
