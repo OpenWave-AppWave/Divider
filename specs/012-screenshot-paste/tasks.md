@@ -109,18 +109,18 @@ unfinished task.
 
 ## Phase 5: US3 — `divider paste` and the TUI hint (P2)
 
-- [ ] T017 [US3] `divider paste [--host HOST] [--to SESSION] [FILE]...` per contracts/cli.md:
+- [X] T017 [US3] `divider paste [--host HOST] [--to SESSION] [FILE]...` per contracts/cli.md:
   inputs (files; else arboard file list; else image → PNG via `png`), limits before connecting,
   host rule (spec 004), target (`--to` or max `last_input_ms`), capability check, upload + paste
   per item, stderr progress after 1 s, Ctrl+C → cancel + exit 130, human/JSON output, exit codes,
   help text with the retention and privacy note; unit tests: target selection (ties, zero values,
   exited sessions skipped), folder argument → exit 2, clipboard classification on a fake source —
   `crates/divider-cli/src/paste.rs`, `crates/divider-cli/src/main.rs`.
-- [ ] T018 [P] [US3] TUI paste hint: path recogniser (Windows drive, UNC, POSIX; quotes; mixed text
+- [X] T018 [P] [US3] TUI paste hint: path recogniser (Windows drive, UNC, POSIX; quotes; mixed text
   → none), existence check per contracts/tui.md rows, 10 s hint in the hint bar, dismissed by a key;
   paste still forwarded unchanged; tests + insta snapshots of both hint rows —
   `crates/divider-cli/src/tui/app.rs`.
-- [ ] T019 [US3] e2e over the throwaway sshd: sessions `cat -v` and a fake agent reporting
+- [X] T019 [US3] e2e over the throwaway sshd: sessions `cat -v` and a fake agent reporting
   `agent: omp`; `divider paste --host <sshd> --to … shot.png notes.txt` → two files with names per
   contracts/storage.md, modes 0600/0700, nothing under the session cwd (SC-005), the screen shows
   each path once (`@` for omp), JSON output when piped, `last_input_ms` set; `--to` unknown → exit 3;
@@ -130,19 +130,19 @@ unfinished task.
 
 ## Phase 6: US4 — Private, temporary, out of the repository; survives updates (P2)
 
-- [ ] T020 [US4] Store housekeeping: `sweep(now, live_ids)` (age 24 h, `.part` 1 h, own-lineage
+- [X] T020 [US4] Store housekeeping: `sweep(now, live_ids)` (age 24 h, `.part` 1 h, own-lineage
   markers and 1 h folder deletion, unknown own-lineage folders get a marker, other-lineage empty
   folders ≥ 24 h), `mark_ended(id)`, `purge_own_temps()`, cap: reservation of in-progress sizes,
   eviction oldest-first across lineages, refusal when it cannot fit; missing files ignored; tests
   with injected clock and `File::set_modified`: every rule and boundary (SC-004), two stores
   sweeping the same root concurrently, cap never exceeded after an upload —
   `crates/divider-core/src/paste/store.rs` (depends on T004).
-- [ ] T021 [US4] Wire housekeeping: sweep at start and at handover resume (with
+- [X] T021 [US4] Wire housekeeping: sweep at start and at handover resume (with
   `purge_own_temps`), every 10 minutes, cap check in the `paste.put` handler before credit,
   `mark_ended` when a program's exit is seen or a session is removed (first of both); test: an
   exited session's folder disappears 1 h after exit with the fake clock —
   `crates/divider-core/src/server.rs`, `crates/divider-core/src/session.rs`, `crates/divider-core/src/paste/mod.rs`.
-- [ ] T022 [US4] Handover e2e (SC-007): paste a file with build 1, hand over to build 2: file and
+- [X] T022 [US4] Handover e2e (SC-007): paste a file with build 1, hand over to build 2: file and
   path unchanged, `last_input_ms` kept, ending the session afterwards removes the folder on
   schedule (fake clock via the daemon's test hook); a 30 MiB upload interrupted by the handover
   ends with exactly one file and one paste and no `.part` left — `crates/divider-cli/tests/e2e.rs`
@@ -152,7 +152,7 @@ unfinished task.
 
 ## Phase 7: Polish & verification
 
-- [ ] T023 [P] Ignored long test: 100 MiB upload while another session echoes keys; echo within
+- [X] T023 [P] Ignored long test: 100 MiB upload while another session echoes keys; echo within
   2× of its median (SC-003); 1 MiB upload under 500 ms through the local sshd in optimised builds
   (SC-001 test part) — `crates/divider-cli/tests/e2e.rs`.
 - [ ] T024 `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, tests of the touched

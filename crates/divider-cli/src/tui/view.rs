@@ -709,10 +709,19 @@ impl App {
         let width = |(k, l, _): &(String, String, Option<Click>)| {
             k.width() + if l.is_empty() { 0 } else { 1 + l.width() }
         };
-        let note = self.note.as_ref().map(|(n, _)| n.clone());
+        let note = self
+            .note
+            .as_ref()
+            .map(|(n, _)| (n.clone(), t.error()))
+            .or_else(|| {
+                self.paste_hint
+                    .as_ref()
+                    .map(|(h, _)| (h.clone(), t.muted()))
+            });
         let room = usize::from(r.width).saturating_sub(1);
         let (first, last) = (&items[0], &items[items.len() - 1]);
-        let mut used = width(first) + 3 + width(last) + note.as_ref().map_or(0, |n| n.width() + 3);
+        let mut used =
+            width(first) + 3 + width(last) + note.as_ref().map_or(0, |(n, _)| n.width() + 3);
         let mut keep = vec![first.clone()];
         if note.is_none() {
             for it in &items[1..items.len() - 1] {
@@ -738,9 +747,9 @@ impl App {
                 segs.push(piece(format!(" {l}"), t.muted(), c));
             }
         }
-        if let Some(n) = note {
+        if let Some((n, style)) = note {
             segs.push(seg("   ", t.text()));
-            segs.push(seg(n, t.error()));
+            segs.push(seg(n, style));
         }
         // "quit" (or its mode's way out) is always shown, at the right.
         let (k, l, c) = last.clone();

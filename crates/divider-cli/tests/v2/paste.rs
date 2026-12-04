@@ -264,7 +264,7 @@ async fn paste_put_stores_pastes_and_refuses() {
         .await
         .unwrap();
     st.send(&half[..100_000]).await.unwrap();
-    let mut att = client.attach("short", 80, 24).await.unwrap();
+    let att = client.attach("short", 80, 24).await.unwrap();
     att.send_input(b"\r");
     let end = Instant::now() + Duration::from_secs(20);
     while !client

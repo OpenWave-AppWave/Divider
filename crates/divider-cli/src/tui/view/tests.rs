@@ -887,3 +887,65 @@ fn connection_chip_texts() {
         line(&term, 23)
     );
 }
+
+#[test]
+fn paste_hints_for_files_of_the_other_computer() {
+    use crate::tui::app::{paste_hint, pasted_paths};
+    // The recogniser: Windows, UNC, POSIX, quoted, several lines; mixed text is not a paste of paths.
+    assert_eq!(
+        pasted_paths(r"C:\Users\ana\a.png"),
+        Some(vec![r"C:\Users\ana\a.png"])
+    );
+    assert_eq!(
+        pasted_paths("\"C:/a b/c.pdf\"\n"),
+        Some(vec!["C:/a b/c.pdf"])
+    );
+    assert_eq!(
+        pasted_paths(r"\\nas\share\x.png"),
+        Some(vec![r"\\nas\share\x.png"])
+    );
+    assert_eq!(
+        pasted_paths("'/tmp/a b'\n/tmp/c"),
+        Some(vec!["/tmp/a b", "/tmp/c"])
+    );
+    assert_eq!(pasted_paths("look at /tmp/a"), None);
+    assert_eq!(pasted_paths("C:relative"), None);
+    assert_eq!(pasted_paths("/tmp/a\nhello"), None);
+    assert_eq!(pasted_paths("  \n"), None);
+    // Rows of contracts/tui.md.
+    let yes = |_: &str| true;
+    let no = |_: &str| false;
+    assert_eq!(
+        paste_hint("vps", r"C:\a.png", yes, "pc").as_deref(),
+        Some(
+            r#"That file is on this computer. Paste it with: divider paste --host vps "C:\a.png""#
+        )
+    );
+    assert_eq!(paste_hint("vps", r"C:\a.png", no, "pc"), None);
+    assert_eq!(
+        paste_hint("local", r"C:\a.png", no, "vps1").as_deref(),
+        Some(r#"That file is on your computer. Run there: divider paste --host vps1 "C:\a.png""#)
+    );
+    assert_eq!(paste_hint("local", "/etc/hostname", yes, "vps1"), None);
+    assert_eq!(paste_hint("vps", "plain text", yes, "pc"), None);
+
+    // Drawn in the hint bar, muted, for 10 s or until a key.
+    let (mut app, mut term) = workspace(140, 24, Depth::TrueColor);
+    let hint = paste_hint("vps", r"C:\Users\ana\shot.png", yes, "pc").unwrap();
+    app.paste_hint = Some((hint, std::time::Instant::now()));
+    draw(&mut app, &mut term);
+    insta::assert_snapshot!("paste_hint_remote", term.backend());
+    let bar = line(&term, 23);
+    let x = bar.find("That file").unwrap() as u16;
+    assert_eq!(
+        term.backend().buffer()[(x, 23)].fg,
+        app.theme.muted().fg.unwrap(),
+        "muted text, not an error"
+    );
+    app.on_key(key(KeyCode::Char('x'), KeyModifiers::NONE));
+    assert!(app.paste_hint.is_none(), "a key dismisses it");
+    let hint = paste_hint("local", r"C:\Users\ana\shot.png", no, "vps1").unwrap();
+    app.paste_hint = Some((hint, std::time::Instant::now()));
+    draw(&mut app, &mut term);
+    insta::assert_snapshot!("paste_hint_on_the_host", term.backend());
+}

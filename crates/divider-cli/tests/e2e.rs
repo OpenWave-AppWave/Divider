@@ -1359,3 +1359,252 @@ fn hosts_cross_host_helpers() {
     cli(&sshd, &["kill", &b.alias, "keeper"]);
     assert!(!sentinel.exists(), "a background connect ran askpass");
 }
+
+/// `divider` with the sshd's config: (exit code, stdout, stderr).
+fn cli_status(sshd: &Sshd, args: &[&str]) -> (i32, String, String) {
+    let out = Command::new(divider_bin())
+        .arg("-F")
+        .arg(&sshd.ssh_config)
+        .arg("--host-binaries")
+        .arg(sshd.dir.join("hosts"))
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// Spec 012 T019: `divider paste --host H FILE…` through ssh.
+#[test]
+fn paste_files_over_ssh() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut sshd = Sshd::start();
+    let h = sshd.home("paste", &[], "", true);
+    cli(&sshd, &["connect", &h.alias]);
+    let cwd = h.dir.join("proj");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let typed = sshd.dir.join("omp-typed");
+    // A fake omp (bracketed paste on) recording what it receives.
+    cli(
+        &sshd,
+        &[
+            "new",
+            &h.alias,
+            "--name",
+            "omp",
+            "--cwd",
+            cwd.to_str().unwrap(),
+            "-d",
+            "--",
+            "sh",
+            "-c",
+            r#"printf '\033]7501;state=idle:app=omp\007\033[?2004h'; stty raw -echo; exec cat > "$1""#,
+            "sh",
+            typed.to_str().unwrap(),
+        ],
+    );
+    let list = |sshd: &Sshd| -> serde_json::Value {
+        serde_json::from_str(&cli(sshd, &["list", &h.alias])).unwrap()
+    };
+    until("agent identified", 10, || {
+        named(&list(&sshd), "omp").is_some_and(|s| s["status"]["agent"] == "omp")
+    });
+    // Nobody typed anywhere yet: a target is needed.
+    let shot = sshd.dir.join("shot.png");
+    let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+    png.extend((0..50_000u32).map(|i| (i % 253) as u8));
+    std::fs::write(&shot, &png).unwrap();
+    let notes = sshd.dir.join("notes.txt");
+    std::fs::write(&notes, b"remember this\n").unwrap();
+    let shot_s = shot.to_str().unwrap();
+    let (code, out, _) = cli_status(&sshd, &["paste", "--host", &h.alias, shot_s]);
+    assert_eq!(code, 7, "{out}");
+    let (code, _, err) = cli_status(
+        &sshd,
+        &["paste", "--host", &h.alias, "--to", "nope", shot_s],
+    );
+    assert_eq!(code, 3, "{err}");
+    let (code, _, err) = cli_status(
+        &sshd,
+        &[
+            "paste",
+            "--host",
+            &h.alias,
+            "--to",
+            "omp",
+            sshd.dir.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(code, 2, "{err}");
+
+    // Two files, in order; JSON when piped.
+    let out = cli(
+        &sshd,
+        &[
+            "paste",
+            "--host",
+            &h.alias,
+            "--to",
+            "omp",
+            shot_s,
+            notes.to_str().unwrap(),
+        ],
+    );
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["name"], "omp");
+    let files = v["files"].as_array().unwrap();
+    assert_eq!(files.len(), 2);
+    assert_eq!(
+        (files[0]["label"].as_str(), files[0]["size"].as_u64()),
+        (Some("shot.png"), Some(png.len() as u64))
+    );
+    let p1 = files[0]["path"].as_str().unwrap().to_owned();
+    let p2 = files[1]["path"].as_str().unwrap().to_owned();
+    let folder = std::path::Path::new(&p1).parent().unwrap().to_owned();
+    assert_eq!(folder.parent().unwrap(), h.dir.join(".divider/paste"));
+    let id = v["session"].as_u64().unwrap();
+    assert!(
+        folder
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .ends_with(&format!("-{id}"))
+    );
+    let n1 = std::path::Path::new(&p1)
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    // `<UTC time>-<sha8>-<name>`.
+    assert!(
+        n1.len() == 34 && n1.ends_with("-shot.png") && n1.as_bytes()[8] == b'T',
+        "{n1}"
+    );
+    assert!(p2.ends_with("-notes.txt"), "{p2}");
+    assert_eq!(std::fs::read(&p1).unwrap(), png);
+    let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!((mode(p1.as_ref()), mode(p2.as_ref())), (0o600, 0o600));
+    assert_eq!(
+        (mode(&folder), mode(&h.dir.join(".divider/paste"))),
+        (0o700, 0o700)
+    );
+    assert_eq!(
+        std::fs::read_dir(&cwd).unwrap().count(),
+        0,
+        "nothing in the cwd (SC-005)"
+    );
+    // Each path once, as `@path `, bracketed, never with Enter.
+    let want = format!("\x1b[200~@{p1} \x1b[201~\x1b[200~@{p2} \x1b[201~");
+    until("pastes recorded", 10, || {
+        std::fs::read(&typed).unwrap_or_default() == want.as_bytes()
+    });
+    let row = named(&list(&sshd), "omp").unwrap().clone();
+    assert!(row["last_input_ms"].as_u64().unwrap() > 0);
+    // Now the default target is the session last typed into.
+    let out = cli(
+        &sshd,
+        &["paste", "--host", &h.alias, notes.to_str().unwrap()],
+    );
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["session"].as_u64(), Some(id));
+}
+
+/// Spec 012 T023 (SC-001, SC-003): a 100 MiB upload while another session
+/// echoes keys; a 1 MiB paste end to end, through the local sshd.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "long: run with --ignored"]
+async fn paste_upload_keeps_echo_fast_and_small_pastes_quick() {
+    let mut sshd = Sshd::start();
+    let home = sshd.home("pastelong", &[], "", true);
+    let client = connect(&sshd, &home).await;
+    create(&client, "cat", &["sh", "-c", "stty raw -echo; exec cat"]).await;
+    create(
+        &client,
+        "sink",
+        &["sh", "-c", "stty raw -echo; exec cat > /dev/null"],
+    )
+    .await;
+    let mut att = client.attach("cat", COLS, ROWS).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    async fn echo_ms(att: &mut Attachment, n: usize) -> f64 {
+        let mut v = Vec::new();
+        for _ in 0..n {
+            let t = Instant::now();
+            att.send_input(b"k");
+            loop {
+                match tokio::time::timeout(Duration::from_secs(10), att.next()).await {
+                    Ok(Some(AttachEvent::Output { bytes, .. })) if bytes.contains(&b'k') => break,
+                    Ok(Some(_)) => {}
+                    other => panic!("no echo: {other:?}"),
+                }
+            }
+            v.push(t.elapsed().as_secs_f64() * 1000.0);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        common::median_p95(v).0
+    }
+    let quiet = echo_ms(&mut att, 20).await;
+    let big = vec![7u8; 100 << 20];
+    let (tx, flowing) = tokio::sync::oneshot::channel();
+    let up = {
+        let client = client.clone();
+        tokio::spawn(async move {
+            let upload = divider_client::PasteUpload {
+                session: "sink",
+                mime: "application/octet-stream",
+                name: Some("big.bin"),
+                bytes: &big,
+            };
+            let mut tx = Some(tx);
+            let mut done = 0;
+            let r = client
+                .paste_upload(upload, |sent, _| {
+                    done = sent;
+                    if sent > 4 << 20
+                        && let Some(tx) = tx.take()
+                    {
+                        let _ = tx.send(());
+                    }
+                })
+                .await;
+            r.map(|p| (p.path, done))
+        })
+    };
+    flowing.await.unwrap();
+    let busy = echo_ms(&mut att, 20).await;
+    let (path, _) = up.await.unwrap().unwrap();
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 100 << 20);
+    let mut img = b"\x89PNG\r\n\x1a\n".to_vec();
+    img.resize(1 << 20, 1);
+    let t = Instant::now();
+    let p = client
+        .paste_upload(
+            divider_client::PasteUpload {
+                session: "sink",
+                mime: "image/png",
+                name: None,
+                bytes: &img,
+            },
+            |_, _| {},
+        )
+        .await
+        .unwrap();
+    client.paste_text("sink", &p.text).await.unwrap();
+    let small = t.elapsed();
+    println!(
+        "SC-003: echo median {quiet:.2} ms quiet, {busy:.2} ms during a 100 MiB paste; SC-001: 1 MiB pasted in {small:?}"
+    );
+    if !cfg!(debug_assertions) {
+        assert!(
+            busy <= (quiet * 2.0).max(quiet + 5.0),
+            "{busy:.2} vs {quiet:.2} ms"
+        );
+        assert!(small < Duration::from_millis(500), "{small:?}");
+    }
+}

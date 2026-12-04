@@ -592,7 +592,8 @@ pub fn placeholder(value: &str) -> Secret {
     Secret::new(out)
 }
 
-pub(crate) fn hostname() -> String {
+/// This machine's name (`gethostname`, `COMPUTERNAME` on Windows).
+pub fn hostname() -> String {
     #[cfg(unix)]
     {
         let mut buf = [0u8; 256];

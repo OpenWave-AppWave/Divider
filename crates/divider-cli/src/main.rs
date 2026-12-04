@@ -9,6 +9,7 @@ mod hostaccess;
 mod keep;
 #[cfg(unix)]
 mod links;
+mod paste;
 mod skill;
 mod status;
 mod target;
@@ -124,6 +125,9 @@ enum Command {
     Wait(agent::WaitArgs),
     /// Print a session's screen, or its last lines, as plain text
     Read(agent::ReadArgs),
+    /// Paste an image or files into a session's prompt on a host, without Enter
+    #[command(long_about = paste::LONG_ABOUT)]
+    Paste(paste::PasteArgs),
     /// Install the agent manual as a skill or an AGENTS.md section
     Skill {
         #[command(subcommand)]
@@ -513,6 +517,7 @@ async fn run(cli: &Cli) -> Result<ExitCode, Error> {
             let client = hosts.connect(a.host.host.clone()).await?;
             return agent::send(&client, a).await;
         }
+        Command::Paste(a) => return paste::run(&hosts, a).await,
         Command::Keys(a) => {
             let client = hosts.connect(a.host.host.clone()).await?;
             return agent::keys(&client, &a.session, a.keys.clone()).await;

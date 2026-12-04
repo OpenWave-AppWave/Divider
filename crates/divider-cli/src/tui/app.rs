@@ -33,6 +33,8 @@ const LAYOUT_KEY: &str = "tui";
 const SAVE_AFTER: Duration = Duration::from_millis(500);
 const REFRESH_EVERY: Duration = Duration::from_secs(2);
 const NOTE_FOR: Duration = Duration::from_secs(5);
+/// A paste hint (spec 012 contracts/tui.md) stays this long.
+const HINT_FOR: Duration = Duration::from_secs(10);
 const WHEEL_LINES: isize = 3;
 
 /// Everything the loop feeds the App.
@@ -283,6 +285,8 @@ pub struct App {
     pub(super) window_focused: bool,
     pub(super) now_ms: u64,
     pub(super) note: Option<(String, Instant)>,
+    /// How to paste a file that is not on the session's host (spec 012).
+    pub(super) paste_hint: Option<(String, Instant)>,
     /// The unlocked vault (only in this process; spec 010).
     pub(super) vault: Option<Unlocked>,
     /// The host address vault project locations use (`local`, an SSH name).
@@ -366,6 +370,7 @@ impl App {
             window_focused: true,
             now_ms: now_ms(),
             note: None,
+            paste_hint: None,
             vault: None,
             vault_host: "local".into(),
             idle_lock: Duration::from_secs(15 * 60),
@@ -397,6 +402,9 @@ impl App {
         if let Some((_, t)) = &self.note {
             d = d.min(*t + NOTE_FOR);
         }
+        if let Some((_, t)) = &self.paste_hint {
+            d = d.min(*t + HINT_FOR);
+        }
         if let Some(t) = self.idle_lock_at() {
             d = d.min(t);
         }
@@ -412,6 +420,14 @@ impl App {
             .is_some_and(|(_, t)| now >= *t + NOTE_FOR)
         {
             self.note = None;
+            self.needs_draw = true;
+        }
+        if self
+            .paste_hint
+            .as_ref()
+            .is_some_and(|(_, t)| now >= *t + HINT_FOR)
+        {
+            self.paste_hint = None;
             self.needs_draw = true;
         }
         self.idle_lock_check(now);
@@ -1603,6 +1619,12 @@ impl App {
                     .map(|p| p.encode_paste(text))
                     .unwrap_or_default();
                 self.type_into(bytes);
+                let here = divider_core::vault::hostname();
+                let exists = |p: &str| std::path::Path::new(p).exists();
+                if let Some(hint) = paste_hint(&self.host, text, exists, &here) {
+                    self.paste_hint = Some((hint, Instant::now()));
+                    self.needs_draw = true;
+                }
             }
         }
     }
@@ -1610,6 +1632,9 @@ impl App {
     pub fn on_key(&mut self, ev: KeyEvent) {
         if ev.kind == KeyEventKind::Release {
             return;
+        }
+        if self.paste_hint.take().is_some() {
+            self.needs_draw = true;
         }
         match std::mem::replace(&mut self.mode, Mode::Normal) {
             Mode::Normal => {
@@ -2428,4 +2453,56 @@ mod live {
         .await;
         app.shutdown().await;
     }
+}
+
+/// The absolute paths a paste consists of: one per line, trimmed and
+/// unquoted (`X:\…`, `X:/…`, `\\server\…`, `/…`); `None` for anything else.
+pub(super) fn pasted_paths(text: &str) -> Option<Vec<&str>> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let l = line.trim();
+        if l.is_empty() {
+            continue;
+        }
+        let l = ['\'', '"']
+            .iter()
+            .find_map(|q| l.strip_prefix(*q).and_then(|r| r.strip_suffix(*q)))
+            .unwrap_or(l);
+        let b = l.as_bytes();
+        let drive = b.len() >= 3
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && (b[2] == b'\\' || b[2] == b'/');
+        if !(drive || l.starts_with("\\\\") || l.starts_with('/')) {
+            return None;
+        }
+        out.push(l);
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// The hint for a paste into a TUI connected to `host` (contracts/tui.md):
+/// files of this computer pasted to a remote host, or files of the owner's
+/// computer pasted on the host itself (`here`: this machine's name).
+pub(super) fn paste_hint(
+    host: &str,
+    text: &str,
+    exists: impl Fn(&str) -> bool,
+    here: &str,
+) -> Option<String> {
+    let paths = pasted_paths(text)?;
+    let local = host == "local" || host == "this host";
+    let first = paths[0];
+    if !local && paths.iter().all(|p| exists(p)) {
+        return Some(format!(
+            "That file is on this computer. Paste it with: divider paste --host {host} \"{first}\""
+        ));
+    }
+    if local && !paths.iter().any(|p| exists(p)) {
+        let host = if here.is_empty() { "<host>" } else { here };
+        return Some(format!(
+            "That file is on your computer. Run there: divider paste --host {host} \"{first}\""
+        ));
+    }
+    None
 }
