@@ -25,4 +25,4 @@ expression: term.backend()
 "│claude 5h 62% ↻1h14m        │                                                 │"
 "│* ≈$ at API price           │                                                 │"
 "╰────────────────────────────╯─────────────────────────────────────────────────╯"
-" ^B prefix   ^B v split   ^B ←→ move   ^B c new tab   ^B g goto       ^B q quit "
+" ^B prefix   ^B v split   ^B ←→ move   ^B c new tab   ^B ? keys       ^B q quit "

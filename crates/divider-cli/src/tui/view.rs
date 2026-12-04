@@ -862,17 +862,31 @@ impl App {
             });
         let room = usize::from(r.width).saturating_sub(1);
         let (first, last) = (&items[0], &items[items.len() - 1]);
-        let mut used =
-            width(first) + 3 + width(last) + note.as_ref().map_or(0, |(n, _)| n.width() + 3);
+        // Spec 005: the keys hint stays like the way out; other hints go from the right.
+        let pinned = |it: &(String, String, Option<Click>)| {
+            matches!(it.2, Some(Click::Action(Action::Help)))
+        };
+        let middle = &items[1..items.len() - 1];
+        let mut used = width(first)
+            + 3
+            + width(last)
+            + note.as_ref().map_or(0, |(n, _)| n.width() + 3)
+            + middle
+                .iter()
+                .filter(|it| pinned(it))
+                .map(|it| width(it) + 3)
+                .sum::<usize>();
+        let mut full = note.is_some();
         let mut keep = vec![first.clone()];
-        if note.is_none() {
-            for it in &items[1..items.len() - 1] {
-                if used + width(it) + 3 > room {
-                    break;
+        for it in middle {
+            if !pinned(it) {
+                if full || used + width(it) + 3 > room {
+                    full = true;
+                    continue;
                 }
                 used += width(it) + 3;
-                keep.push(it.clone());
             }
+            keep.push(it.clone());
         }
         // The update notice goes first when the bar is too narrow.
         let update = match (&self.mode, &note, &self.update_notice) {

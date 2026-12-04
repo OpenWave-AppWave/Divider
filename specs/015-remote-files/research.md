@@ -615,6 +615,7 @@ Re-check of the plan against the merged specs 009–014 (2026-12-04, before any 
     waits. The window's own drop target uses the known paths instead of `GetData`. A drag ending
     elsewhere inside the window cannot be told apart from a finished platform drag, so only a
     drop on a tree row cancels its copy; other copies finish and are swept after 24 h.
-12. **Shared hint for the TUI**: spec 005 requires the hint bar to keep quit and the keys hint;
-    hints are dropped from the middle (lowest priority first) when the bar is too narrow, so
-    `^B f file` never pushes `^B ? keys` off.
+12. **TUI hint bar priority**: spec 005 requires the hint bar to keep quit and the keys hint. The
+    keys hint (`^B ?`) is now pinned like the way out (also while a note is shown); the other
+    hints are dropped from the right when the bar is too narrow, so `^B f file` never pushes
+    `^B ? keys` off (it pushed it off at 120 columns before).

@@ -2,4 +2,4 @@
 source: crates/divider-cli/src/tui/view/tests.rs
 expression: bar.trim_end()
 ---
- ^B prefix   ^B v split   ^B ←→ move   ^B c new tab   ^B g goto       ^B q quit
+ ^B prefix   ^B v split   ^B ←→ move   ^B c new tab   ^B ? keys       ^B q quit

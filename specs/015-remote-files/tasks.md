@@ -262,7 +262,7 @@ unfinished task.
   ≤ 1 s, cancel ≤ 200 ms (SC-003, SC-004); daemon RSS growth < 60 MB and return within 15 min with
   an injected clock for idle drop (SC-010); record numbers in research.md R7/R20 —
   `crates/divider-cli/tests/e2e.rs`, `specs/015-remote-files/research.md`.
-- [ ] T042 `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, tests of the touched
+- [x] T042 `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, tests of the touched
   crates (quickstart §1), `scripts/xwin.sh clippy` — (no file).
 - [ ] T043 **Deferred to the 016 gate** (owner process rule, research implementation decision 7). Artifacts for the owner: Windows desktop and CLI (`scripts/xwin.sh build --release -p
   divider-desktop -p divider-cli`), Linux musl `divider` (aarch64, x86_64) into `artifacts/015/`;

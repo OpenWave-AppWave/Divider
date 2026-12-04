@@ -552,11 +552,7 @@ async fn crafted_archives_are_refused() {
     t.extend(tar_entry(b"hard", b'1', b""));
     t.extend_from_slice(&end);
     let out = raw(&c, "fs.write", write("good"), &t).await.unwrap();
-    let last = out
-        .split(|b| *b == b'\n')
-        .filter(|l| !l.is_empty())
-        .last()
-        .unwrap();
+    let last = out.split(|b| *b == b'\n').rfind(|l| !l.is_empty()).unwrap();
     let res: divider_client::WriteResult = serde_json::from_slice(last).unwrap();
     assert_eq!(res.skipped_links, 2);
     assert_eq!(names(&dest.join("good")), ["ok.txt"]);

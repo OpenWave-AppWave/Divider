@@ -25,4 +25,4 @@ expression: term.backend()
 "│                            ││                                                     ││                                                     │"
 "│                            ││                                                     ││                                                     │"
 "╰────────────────────────────╯╰─────────────────────────────────────────────────────╯╰─────────────────────────────────────────────────────╯"
-" ^B prefix   That file is on this computer. Paste it with: divider paste --host vps "C:\Users\ana\shot.png"                       ^B q quit "
+" ^B prefix   ^B ? keys   That file is on this computer. Paste it with: divider paste --host vps "C:\Users\ana\shot.png"           ^B q quit "
