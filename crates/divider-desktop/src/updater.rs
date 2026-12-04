@@ -290,7 +290,7 @@ pub fn run(job: &Job, progress: &mut dyn FnMut(&str, u64, u64)) -> Outcome {
         Ok(CheckOutcome::UpToDate { .. } | CheckOutcome::Skipped { .. }) => {
             return Outcome::UpToDate;
         }
-        Ok(CheckOutcome::Available(r)) => r,
+        Ok(CheckOutcome::Available(r)) => *r,
         Err(e) => return Outcome::Failed(e.to_string()),
     };
     let notes = release.manifest.notes_shown();

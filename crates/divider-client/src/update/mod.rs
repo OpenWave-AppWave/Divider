@@ -145,12 +145,10 @@ pub struct CheckRequest<'a> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-// One value per check, moved straight to the caller: boxing `Release` buys nothing.
-#[allow(clippy::large_enum_variant)]
 pub enum CheckOutcome {
     UpToDate { latest: String },
     Skipped { version: String },
-    Available(Release),
+    Available(Box<Release>),
 }
 
 /// A verified, newer release with this machine's package.
@@ -304,12 +302,12 @@ pub fn check_with(req: &CheckRequest, keys: &[String]) -> Result<CheckOutcome, U
             version: manifest.version,
         });
     }
-    Ok(CheckOutcome::Available(Release {
+    Ok(CheckOutcome::Available(Box::new(Release {
         manifest,
         package,
         id,
         base: location,
-    }))
+    })))
 }
 
 fn release_id(version: &str, package: &Package) -> Option<String> {

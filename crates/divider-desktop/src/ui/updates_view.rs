@@ -198,7 +198,7 @@ impl Render for UpdatesView {
                     .child(
                         h_flex()
                             .gap(px(6.))
-                            .text_size(px(13.))
+                            .text_size(px(TEXT_BODY))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(format!("Divider {}", divider_client::version::VERSION))
                             .child(

@@ -195,7 +195,8 @@ fn connect_or_start<S>(mut connect: impl FnMut(&Path) -> io::Result<S>) -> io::R
 /// one agreed (it is executing this build now).
 #[cfg(unix)]
 fn try_handover(paths: &Paths) -> bool {
-    use crate::handover::{may_hand_over, valid_instance};
+    use crate::handover::may_hand_over;
+    use crate::paths::valid_instance;
     if !valid_instance(&paths.instance) {
         return false; // a development build is not installed
     }

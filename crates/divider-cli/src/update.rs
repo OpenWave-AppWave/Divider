@@ -156,7 +156,7 @@ async fn update(args: &UpdateArgs) -> Result<Report, Failure> {
             write_cache(&report.latest, channel);
             return Ok(report);
         }
-        CheckOutcome::Available(r) => r,
+        CheckOutcome::Available(r) => *r,
     };
     report.latest = release.version().to_owned();
     report.available = true;

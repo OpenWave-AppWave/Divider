@@ -5,9 +5,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use crate::handover::valid_instance;
 use crate::log;
-use crate::paths::Paths;
+use crate::paths::{Paths, valid_instance};
 
 /// A build touched this recently may be between a client's "PRESENT" and
 /// its proxy's start.

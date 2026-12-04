@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use divider_proto::rpc::{HandoverParams, RpcError, capability, code};
 use serde::{Deserialize, Serialize};
 
+use crate::paths::{valid_instance, version_of};
 use crate::ring::RING_BYTES;
 use crate::server::{Daemon, Phase, answer};
 use crate::session::{Cmd, Frozen, Handed, Saved, pty};
@@ -257,20 +258,6 @@ pub fn check(fd: RawFd) -> io::Result<()> {
         }
     }
     Ok(())
-}
-
-/// Whether `name` is an installed build's instance: `<version>-<16 hex>`.
-pub fn valid_instance(name: &str) -> bool {
-    let Some((version, sha)) = name.rsplit_once('-') else {
-        return false;
-    };
-    sha.len() == 16 && sha.bytes().all(|b| b.is_ascii_hexdigit()) && version_of(version).is_some()
-}
-
-/// `1.2.3` → `[1, 2, 3]`; a pre-release suffix (`-rc1`) is ignored.
-fn version_of(v: &str) -> Option<Vec<u64>> {
-    let core = v.split('-').next()?;
-    core.split('.').map(|p| p.parse().ok()).collect()
 }
 
 /// A daemon of build `from` may hand over to build `to`: `to`'s version is

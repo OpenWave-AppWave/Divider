@@ -40,7 +40,7 @@ fn folder(p: &Path) -> UpdateSource {
 
 fn available(r: Result<CheckOutcome, UpdateError>) -> Release {
     match r {
-        Ok(CheckOutcome::Available(r)) => r,
+        Ok(CheckOutcome::Available(r)) => *r,
         other => panic!("not available: {other:?}"),
     }
 }
