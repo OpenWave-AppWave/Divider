@@ -34,6 +34,10 @@ pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 /// failure comes classified (`divider_client::problem`).
 pub type Dial =
     Arc<dyn Fn(String) -> BoxFuture<Result<(BoxRead, BoxWrite), Problem>> + Send + Sync>;
+/// Lists this machine's hosts (see [`HostAccess::list`]).
+pub type ListHosts = Arc<dyn Fn() -> BoxFuture<Vec<HostInfo>> + Send + Sync>;
+/// Parses a host address (see [`HostAccess::parse`]).
+pub type ParseHost = Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>;
 
 /// What the `divider` binary gives the daemon to reach other hosts.
 #[derive(Clone)]
@@ -41,10 +45,10 @@ pub struct HostAccess {
     pub dial: Dial,
     /// This machine's hosts with targets resolved within 3 s (`link` is
     /// filled in by the daemon).
-    pub list: Arc<dyn Fn() -> BoxFuture<Vec<HostInfo>> + Send + Sync>,
+    pub list: ListHosts,
     /// The canonical address of `text` (`local` for this machine), or why
     /// it is not an address.
-    pub parse: Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>,
+    pub parse: ParseHost,
     /// How sessions started from here are labelled on other hosts
     /// (`SessionInfo.origin`): this machine's name.
     pub label: String,
@@ -348,6 +352,7 @@ impl HostLinks {
     }
 
     /// The handover state (spec 009 header field `hosts`).
+    #[cfg(unix)]
     pub(crate) fn handed(&self) -> Option<Handed> {
         let mut h = Handed {
             format: 1,
@@ -366,6 +371,7 @@ impl HostLinks {
     }
 
     /// Records from a handover; links redial on demand (helpers want them).
+    #[cfg(unix)]
     pub(crate) fn restore(&self, handed: Handed) {
         if handed.format != 1 {
             log!("host links: unknown handover format {}", handed.format);
@@ -396,6 +402,7 @@ impl HostLinks {
     }
 
     /// Closes every link (handover commit): their transports end here.
+    #[cfg(unix)]
     pub(crate) fn stop_all(&self) {
         for l in self.all() {
             let relay = l.st.lock().expect("link").relay.take();

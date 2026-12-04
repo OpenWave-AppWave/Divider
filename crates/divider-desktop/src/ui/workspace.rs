@@ -306,7 +306,7 @@ impl Workspace {
     }
 
     /// Roster keys of the sessions this window's panes show.
-    pub fn open_keys(&self, cx: &App) -> Vec<RowKey> {
+    pub fn shown_keys(&self, cx: &App) -> Vec<RowKey> {
         self.panes.iter().map(|p| Self::key_of(p, cx)).collect()
     }
 
@@ -516,7 +516,7 @@ impl Workspace {
     /// (live) or its demo screen opened (demo). A cached row of a host that is not connected
     /// opens the host's attach picker with that session preselected.
     pub fn open_row(&mut self, key: &RowKey, window: &mut Window, cx: &mut Context<Self>) {
-        let open = self.open_keys(cx);
+        let open = self.shown_keys(cx);
         match hosts_flow::open_target(&open, key) {
             OpenTarget::Focus(index) => {
                 let pane = self.panes[index].clone();

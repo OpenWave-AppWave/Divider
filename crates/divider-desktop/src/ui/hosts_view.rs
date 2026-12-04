@@ -90,6 +90,7 @@ fn state_buttons(
             )
         })
         .map(|action| {
+            let fix = state.fix().map(str::to_owned);
             let (workspace, address, state) =
                 (workspace.clone(), address.to_owned(), state.clone());
             let button = Button::new(ElementId::Name(format!("{id}-{action:?}").into()))
@@ -98,8 +99,8 @@ fn state_buttons(
                 .on_click(move |_, window, cx| {
                     run_action(&workspace, action, &address, &state, window, cx);
                 });
-            match (action, state.fix()) {
-                (HostAction::CopyFix, Some(fix)) => button.ghost().tooltip(fix.to_owned()),
+            match (action, fix) {
+                (HostAction::CopyFix, Some(fix)) => button.ghost().tooltip(fix),
                 (HostAction::SignIn, _) => button.primary(),
                 _ => button.ghost(),
             }
@@ -324,6 +325,7 @@ impl HostsView {
         let buttons: Vec<AnyElement> = visible
             .into_iter()
             .map(|action| {
+                let fix = state.fix().map(str::to_owned);
                 let (workspace, address, state) =
                     (workspace.clone(), row.address.clone(), state.clone());
                 let mut button = Button::new(id(&format!("{action:?}")))
@@ -334,8 +336,8 @@ impl HostsView {
                         cx.stop_propagation();
                         run_action(&workspace, action, &address, &state, window, cx);
                     });
-                if let (HostAction::CopyFix, Some(fix)) = (action, state.fix()) {
-                    button = button.tooltip(fix.to_owned());
+                if let (HostAction::CopyFix, Some(fix)) = (action, fix) {
+                    button = button.tooltip(fix);
                 }
                 button.into_any_element()
             })
@@ -732,7 +734,7 @@ impl Render for PickerView {
         let open: Vec<RowKey> = self
             .workspace
             .upgrade()
-            .map(|ws| ws.read(cx).open_keys(cx))
+            .map(|ws| ws.read(cx).shown_keys(cx))
             .unwrap_or_default();
         let (state, listed, groups) = {
             let roster = &self.roster.read(cx).roster;
