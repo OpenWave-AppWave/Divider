@@ -269,7 +269,14 @@ pub fn check(req: &CheckRequest) -> Result<CheckOutcome, UpdateError> {
     check_with(req, &keys::trusted())
 }
 
-pub(crate) fn check_with(req: &CheckRequest, keys: &[String]) -> Result<CheckOutcome, UpdateError> {
+/// The public keys this build trusts (two built in; debug builds also
+/// `DIVIDER_UPDATE_TEST_KEY`).
+pub fn trusted_keys() -> Vec<String> {
+    keys::trusted()
+}
+
+/// [`check`] with the given trusted keys (base64 minisign public keys).
+pub fn check_with(req: &CheckRequest, keys: &[String]) -> Result<CheckOutcome, UpdateError> {
     let location = req.source.manifest(req.channel);
     let sig = fetch::small(&location.with_suffix(".minisig"), feed::MAX_SIGNATURE)?;
     let bytes = fetch::small(&location, feed::MAX_MANIFEST)?;

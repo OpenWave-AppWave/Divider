@@ -12,7 +12,9 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dock::{
     DockArea, DockLayout, DockPlacement, DockSkin, InsertTarget, NodeId, PanelId, panel_handle,
 };
+use gpui_kit::component::notification::Notification;
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{IconName, Sizable as _, TitleBar, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -24,8 +26,8 @@ use crate::hostprefs::{self, PrefsFile};
 use crate::hosts_flow::{self, OpenTarget, OwnerStep};
 use crate::palette::Mode;
 use crate::remote::{HostCommand, HostEvent, RemoteSource, host_label};
-use crate::roster::{Mark, Roster, Row, RowKey};
-use crate::settings::Settings;
+use crate::roster::{HostState, Mark, Roster, Row, RowKey};
+use crate::settings::{Settings, UpdateSettings};
 use crate::terminal::TerminalEvent;
 use crate::ui::hosts_view;
 use crate::ui::marks::status_mark;
@@ -35,8 +37,12 @@ use crate::ui::sidebar::{RosterState, Sidebar, SidebarEvent, now_ms};
 use crate::ui::theme::{
     self, GAP, Look, RADIUS_SM, TEXT_BODY, TEXT_SMALL, UI_FAMILY, overlay_dialog,
 };
+use crate::ui::updates_view;
 use crate::ui::vault::{self as vault_ui, VaultState};
 use crate::ui::{platform, prompt};
+use crate::updater::{
+    self, HostRisk, HostView, Install, Outcome, Restore, Schedule, State as UpdateState,
+};
 use crate::vault_flow::DEFAULT_IDLE_LOCK_MINUTES;
 
 /// Unsaved `hosts.json` changes are written this often (and at exit).
@@ -137,9 +143,33 @@ pub struct Workspace {
     vault: Entity<VaultState>,
     /// `hosts.json`: pins, last use, cached session lists (spec 011).
     prefs: PrefsFile,
+    /// Automatic updates (spec 013).
+    updates: Updates,
     _tasks: Vec<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
+
+/// The window's update state (spec 013): what the Updates panel and the status line show.
+pub struct Updates {
+    pub state: UpdateState,
+    /// `desktop.json` `updates`, as last saved.
+    settings: UpdateSettings,
+    schedule: Schedule,
+    /// The launcher's install this process runs from (`None`: not managed).
+    pub install: Option<Install>,
+    /// The version whose ready prompt was shown this run.
+    notified: Option<String>,
+    /// The serving daemon of each connected host.
+    hosts: HashMap<String, HostView>,
+    /// Panes of the previous run waiting for their hosts.
+    restore: Option<Restore>,
+    /// Started by the launcher after a rollback from this version.
+    rolled_back: Option<String>,
+    job: Option<Task<()>>,
+}
+
+/// How often the update schedule is looked at.
+const UPDATE_TICK: std::time::Duration = std::time::Duration::from_secs(5);
 
 impl Workspace {
     pub fn new(
@@ -227,10 +257,10 @@ impl Workspace {
             }
         });
         let (host_events, events) = smol::channel::unbounded();
-        let hosts = cx.spawn(async move |this, cx| {
+        let hosts = cx.spawn_in(window, async move |this, cx| {
             while let Ok(event) = events.recv().await {
                 if this
-                    .update(cx, |ws, cx| ws.apply_host_event(event, cx))
+                    .update_in(cx, |ws, window, cx| ws.apply_host_event(event, window, cx))
                     .is_err()
                 {
                     break;
@@ -250,6 +280,30 @@ impl Workspace {
         } else {
             None
         });
+        let update_settings = if kind == Kind::Live {
+            Settings::load().updates
+        } else {
+            UpdateSettings::default()
+        };
+        let updates = Updates {
+            state: if update_settings.source.is_some() {
+                UpdateState::Idle { last: None }
+            } else {
+                UpdateState::NoSource
+            },
+            settings: update_settings,
+            schedule: Schedule::default(),
+            install: if kind == Kind::Live {
+                Install::current()
+            } else {
+                None
+            },
+            notified: None,
+            hosts: HashMap::new(),
+            restore: None,
+            rolled_back: None,
+            job: None,
+        };
         let mut workspace = Self {
             kind,
             dock,
@@ -273,9 +327,13 @@ impl Workspace {
             prompter,
             vault,
             prefs,
+            updates,
             _tasks: vec![prompts, hosts, saver],
             _subscriptions: subscriptions,
         };
+        if kind == Kind::Live {
+            cx.on_next_frame(window, |ws, window, cx| ws.first_frame(window, cx));
+        }
         if kind == Kind::Demo {
             let first = workspace
                 .roster
@@ -417,7 +475,8 @@ impl Workspace {
         cx.notify();
     }
 
-    fn apply_host_event(&mut self, event: HostEvent, cx: &mut Context<Self>) {
+    fn apply_host_event(&mut self, event: HostEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.note_daemon(&event);
         if let HostEvent::Sessions { host, sessions } = &event
             && self.prefs.prefs.record_sessions(host, sessions, now_ms())
         {
@@ -427,7 +486,7 @@ impl Workspace {
             let before = state.roster.clone();
             match &event {
                 HostEvent::State { host, state: s } => state.roster.set_state(host, s.clone()),
-                HostEvent::Lineage { host, lineage } => state.roster.set_lineage(host, lineage),
+                HostEvent::Lineage { host, lineage, .. } => state.roster.set_lineage(host, lineage),
                 HostEvent::Sessions { host, sessions } => {
                     state.roster.apply_sessions(host, sessions);
                 }
@@ -439,6 +498,9 @@ impl Workspace {
         });
         // A pane's session id may have become known since the last change.
         self.sync(cx);
+        if let HostEvent::Sessions { host, .. } = &event {
+            self.restore_listed(host, window, cx);
+        }
     }
 
     /// The roster key of `pane`.
@@ -946,6 +1008,12 @@ impl Workspace {
             PaletteCommand::Glass => self.open_glass_dialog(window, cx),
             PaletteCommand::Keys => self.open_keys(window, cx),
             PaletteCommand::NewInProject => self.open_new_in_project(window, cx),
+            PaletteCommand::Updates => self.open_updates(window, cx),
+            PaletteCommand::CheckUpdates => {
+                self.check_for_updates(window, cx);
+                self.open_updates(window, cx);
+            }
+            PaletteCommand::RestartToUpdate => self.restart_to_update(window, cx),
             PaletteCommand::ImagePasteKeys => {
                 let on = !crate::paste::image_paste_keys();
                 crate::paste::set_image_paste_keys(on);
@@ -997,7 +1065,24 @@ impl Workspace {
                 .collect();
             (hosts, key_hosts)
         };
-        palette_view::open(cx.entity().downgrade(), rows, hosts, key_hosts, window, cx);
+        let mut updates = vec![("Updates…", PaletteCommand::Updates)];
+        if self.kind == Kind::Live {
+            if self.updates.settings.source.is_some() {
+                updates.push(("Check for updates", PaletteCommand::CheckUpdates));
+            }
+            if matches!(self.updates.state, UpdateState::Ready { .. }) {
+                updates.push(("Restart to update", PaletteCommand::RestartToUpdate));
+            }
+        }
+        palette_view::open(
+            cx.entity().downgrade(),
+            rows,
+            hosts,
+            key_hosts,
+            updates,
+            window,
+            cx,
+        );
     }
 
     // ----- key vault (spec 010) ---------------------------------------------------------------
@@ -1119,6 +1204,447 @@ impl Workspace {
                         ),
                 )
         });
+    }
+
+    // ----- updates (spec 013) -------------------------------------------------------------------
+
+    pub fn updates(&self) -> &Updates {
+        &self.updates
+    }
+
+    pub fn update_settings(&self) -> &UpdateSettings {
+        &self.updates.settings
+    }
+
+    /// Started by the launcher after it rolled back from `version`.
+    pub fn set_rolled_back(&mut self, version: Option<String>) {
+        self.updates.rolled_back = version;
+    }
+
+    /// After the main window's first frame: confirm this start to the launcher, clean up old
+    /// versions in the background, report a rollback, start the update schedule.
+    fn first_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.updates.schedule.first_frame(now_ms());
+        if let Some(install) = self.updates.install.clone() {
+            updater::confirm(&install);
+            cx.background_spawn(async move { updater::cleanup(&install) })
+                .detach();
+        }
+        if let Some(failed) = self.updates.rolled_back.take() {
+            let workspace = cx.entity().downgrade();
+            let note = Notification::new()
+                .message(updater::rolled_back_notification(
+                    &failed,
+                    divider_client::version::VERSION,
+                ))
+                .action(move |_, _, _| {
+                    let workspace = workspace.clone();
+                    Button::new("update-rolled-back")
+                        .label("Updates…")
+                        .on_click(move |_, window, cx| {
+                            let _ = workspace.update(cx, |ws, cx| ws.open_updates(window, cx));
+                        })
+                });
+            window.push_notification(note, cx);
+        }
+        let tick = cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(UPDATE_TICK).await;
+                let alive = this.update_in(cx, |ws, window, cx| {
+                    let s = &ws.updates.settings;
+                    if ws
+                        .updates
+                        .schedule
+                        .due(now_ms(), s.auto_check, s.source.is_some())
+                    {
+                        ws.check_for_updates(window, cx);
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        });
+        self._tasks.push(tick);
+    }
+
+    /// The Updates panel.
+    pub fn open_updates(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        updates_view::open(cx.entity(), window, cx);
+    }
+
+    /// Saves `desktop.json` with `change` applied to `updates`.
+    fn save_update_settings(
+        &mut self,
+        change: impl FnOnce(&mut UpdateSettings),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        change(&mut self.updates.settings);
+        if self.kind == Kind::Live {
+            let settings = Settings {
+                updates: self.updates.settings.clone(),
+                ..Settings::load()
+            };
+            if let Err(error) = settings.save() {
+                window.push_notification(format!("Update setting not saved: {error}"), cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// The panel's source field was committed.
+    pub fn set_update_source(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let source = (!text.is_empty()).then(|| text.to_owned());
+        let changed = source != self.updates.settings.source;
+        let saved = source.clone();
+        self.save_update_settings(|s| s.source = saved, window, cx);
+        match source {
+            None => {
+                if !self.updates.state.busy()
+                    && !matches!(self.updates.state, UpdateState::Ready { .. })
+                {
+                    self.updates.state = UpdateState::NoSource;
+                }
+            }
+            Some(_) if changed => self.check_for_updates(window, cx),
+            Some(_) => {}
+        }
+        cx.notify();
+    }
+
+    pub fn set_update_channel(
+        &mut self,
+        channel: divider_client::update::Channel,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if channel == self.updates.settings.channel {
+            return;
+        }
+        self.save_update_settings(|s| s.channel = channel, window, cx);
+        if self.updates.settings.source.is_some() {
+            self.check_for_updates(window, cx);
+        }
+    }
+
+    pub fn set_auto_check(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.save_update_settings(|s| s.auto_check = on, window, cx);
+    }
+
+    /// One check (and on a managed install download and apply) on a background thread;
+    /// "Check now", the schedule and source or channel changes start it.
+    pub fn check_for_updates(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.kind != Kind::Live || self.updates.state.busy() {
+            return;
+        }
+        let settings = self.updates.settings.clone();
+        let Some(text) = settings.source.clone() else {
+            self.updates.state = UpdateState::NoSource;
+            cx.notify();
+            return;
+        };
+        self.updates.schedule.started(now_ms());
+        let previous = self.updates.state.clone();
+        let source = match text.parse::<divider_client::update::UpdateSource>() {
+            Ok(source) => source,
+            Err(error) => {
+                self.finish_check(Outcome::Failed(error.to_string()), previous, window, cx);
+                return;
+            }
+        };
+        let Some(platform) = divider_client::bootstrap::local_platform() else {
+            return;
+        };
+        let ready = match &previous {
+            UpdateState::Ready { id, .. } => Some(id.clone()),
+            _ => None,
+        };
+        let job = updater::Job {
+            source,
+            channel: settings.channel,
+            platform: platform.to_owned(),
+            running: divider_client::version::running(),
+            install: self.updates.install.clone(),
+            ready,
+            keys: divider_client::update::trusted_keys(),
+        };
+        self.updates.state = UpdateState::Checking;
+        cx.notify();
+        let (tx, rx) = smol::channel::unbounded::<(String, u64, u64)>();
+        let work = cx.background_spawn(async move {
+            updater::run(&job, &mut |version, done, total| {
+                let _ = tx.try_send((version.to_owned(), done, total));
+            })
+        });
+        let progress = cx.spawn(async move |this, cx| {
+            while let Ok((version, done, total)) = rx.recv().await {
+                let alive = this.update(cx, |ws, cx| {
+                    if ws.updates.state.busy() {
+                        ws.updates.state = UpdateState::Downloading {
+                            version,
+                            done,
+                            total,
+                        };
+                        cx.notify();
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        });
+        self.updates.job = Some(cx.spawn_in(window, async move |this, cx| {
+            let outcome = work.await;
+            drop(progress);
+            let _ = this.update_in(cx, |ws, window, cx| {
+                ws.finish_check(outcome, previous, window, cx);
+            });
+        }));
+    }
+
+    /// A check ended: the new state; a ready release is announced once per version per run.
+    /// A release already applied stays ready whatever a later check says.
+    fn finish_check(
+        &mut self,
+        outcome: Outcome,
+        previous: UpdateState,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let next = outcome.state(now_ms());
+        self.updates.state = match (&previous, &next) {
+            (UpdateState::Ready { .. }, n) if !matches!(n, UpdateState::Ready { .. }) => previous,
+            _ => next,
+        };
+        if let UpdateState::Ready { version, .. } = &self.updates.state
+            && self.updates.notified.as_ref() != Some(version)
+        {
+            self.updates.notified = Some(version.clone());
+            let workspace = cx.entity().downgrade();
+            let note = Notification::new()
+                .message(updater::ready_notification(version))
+                .action(move |_, _, _| {
+                    let workspace = workspace.clone();
+                    Button::new("update-ready-restart")
+                        .primary()
+                        .label("Restart")
+                        .on_click(move |_, window, cx| {
+                            let _ = workspace.update(cx, |ws, cx| ws.restart_to_update(window, cx));
+                        })
+                });
+            window.push_notification(note, cx);
+        }
+        cx.notify();
+    }
+
+    /// Remembers the serving daemon and the last session list of every connected host.
+    fn note_daemon(&mut self, event: &HostEvent) {
+        match event {
+            HostEvent::Lineage {
+                host,
+                lineage,
+                instance,
+                daemon_version,
+                handover,
+            } => {
+                let view = self.updates.hosts.entry(host.clone()).or_default();
+                view.lineage.clone_from(lineage);
+                view.instance.clone_from(instance);
+                view.daemon_version.clone_from(daemon_version);
+                view.handover = *handover;
+            }
+            HostEvent::Sessions { host, sessions } => {
+                if let Some(view) = self.updates.hosts.get_mut(host) {
+                    view.sessions.clone_from(sessions);
+                }
+            }
+            HostEvent::State { host, state } => {
+                if !matches!(state, HostState::Connected) {
+                    self.updates.hosts.remove(host);
+                }
+            }
+            HostEvent::Status { .. } => {}
+        }
+    }
+
+    /// The Hosts view's build suffix of a connected `host` (empty otherwise).
+    pub fn build_suffix(&self, host: &str) -> String {
+        self.updates
+            .hosts
+            .get(host)
+            .map(|v| updater::build_suffix(&v.daemon_version, &v.sessions))
+            .unwrap_or_default()
+    }
+
+    /// "Restart to update": the confirm when the vault is open or the new version cannot show
+    /// some running sessions, then the restart.
+    pub fn restart_to_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let UpdateState::Ready {
+            version,
+            min_protocol,
+            ..
+        } = self.updates.state.clone()
+        else {
+            return;
+        };
+        let risks: Vec<HostRisk> = self
+            .updates
+            .hosts
+            .iter()
+            .map(|(host, v)| HostRisk {
+                label: host_label(host),
+                handover: v.handover,
+                own: v
+                    .sessions
+                    .iter()
+                    .filter(|s| s.instance.is_none() && s.remote.is_none())
+                    .count(),
+                relayed: v.sessions.iter().filter(|s| s.instance.is_some()).count(),
+            })
+            .collect();
+        let vault_open = self.vault.read(cx).is_unlocked();
+        match updater::restart_confirm(
+            &version,
+            divider_client::version::VERSION,
+            vault_open,
+            min_protocol,
+            &risks,
+        ) {
+            None => self.restart(window, cx),
+            Some((title, lines)) => {
+                let workspace = cx.entity().downgrade();
+                updates_view::confirm(
+                    title,
+                    lines,
+                    "Restart now",
+                    move |window, cx| {
+                        let _ = workspace.update(cx, |ws, cx| ws.restart(window, cx));
+                    },
+                    window,
+                    cx,
+                );
+            }
+        }
+    }
+
+    /// "Use previous version": confirm, switch the install back, restart.
+    pub fn use_previous_version(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(install) = self.updates.install.clone() else {
+            return;
+        };
+        let Some(previous) = install.previous() else {
+            return;
+        };
+        let question = updater::use_previous_question(&updater::folder_version(&previous));
+        let workspace = cx.entity().downgrade();
+        updates_view::confirm(
+            question,
+            Vec::new(),
+            "Restart now",
+            move |window, cx| {
+                let _ = workspace.update(cx, |ws, cx| match updater::use_previous(&install) {
+                    Ok(_) => ws.restart(window, cx),
+                    Err(error) => {
+                        window.push_notification(format!("Cannot go back: {error}"), cx);
+                    }
+                });
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// Writes `restart.json` with the open panes, starts the launcher detached and quits;
+    /// sessions and agents keep running in their daemons.
+    pub fn restart(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(install) = self.updates.install.clone() else {
+            return;
+        };
+        let panes: Vec<updater::PaneRef> = self
+            .panes
+            .iter()
+            .filter_map(|pane| {
+                let RowKey::Session { host, id } = pane.read(cx).session_key()? else {
+                    return None;
+                };
+                let view = self.updates.hosts.get(&host)?;
+                updater::pane_ref(&host, view, id, self.selected == Some(pane.entity_id()))
+            })
+            .collect();
+        let record = updater::RestartRecord {
+            written_ms: now_ms(),
+            from_version: divider_client::version::VERSION.to_owned(),
+            panes,
+        };
+        if let Some(path) = updater::restart_path()
+            && let Err(error) = updater::write_restart(&path, &record)
+        {
+            window.push_notification(format!("Panes will not reopen: {error}"), cx);
+        }
+        match updater::spawn_launcher(&install.root) {
+            Ok(()) => cx.quit(),
+            Err(error) => {
+                window.push_notification(format!("Divider could not restart: {error}"), cx);
+            }
+        }
+    }
+
+    /// After a restart: the previous run's panes reopen as their hosts list their sessions
+    /// (hosts outside the startup policy connect as an owner action).
+    pub fn restore(
+        &mut self,
+        record: updater::RestartRecord,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let restore = Restore::new(record);
+        for host in restore.hosts() {
+            self.watch(&host, PromptPolicy::Initial, cx);
+        }
+        self.updates.restore = Some(restore);
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(updater::RESTORE_WAIT).await;
+            let _ = this.update_in(cx, |ws, window, cx| {
+                if let Some(mut restore) = ws.updates.restore.take() {
+                    restore.give_up();
+                    ws.restore_done(&restore, window, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// `host`'s session list arrived: its waiting panes open (record order, focus kept).
+    fn restore_listed(&mut self, host: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(mut restore) = self.updates.restore.take() else {
+            return;
+        };
+        let open = match self.updates.hosts.get(host) {
+            Some(view) if restore.hosts().iter().any(|h| h == host) => restore.listed(host, view),
+            _ => Vec::new(),
+        };
+        let mut focused = None;
+        for (host, id, focus) in open {
+            self.add_attached(&host, &id.to_string(), window, cx);
+            if focus {
+                focused = self.panes.last().cloned();
+            }
+        }
+        if let Some(pane) = focused {
+            self.focus_pane(&pane, window, cx);
+        }
+        if restore.done() {
+            self.restore_done(&restore, window, cx);
+        } else {
+            self.updates.restore = Some(restore);
+        }
+    }
+
+    fn restore_done(&mut self, restore: &Restore, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(notice) = restore.notice(&host_label) {
+            window.push_notification(notice, cx);
+        }
     }
 
     // ----- look -------------------------------------------------------------------------------
@@ -1330,6 +1856,25 @@ impl Workspace {
                     .child(format!("{n} {label}"))
             })
         };
+        let update = match &self.updates.state {
+            UpdateState::Ready { version, .. } => {
+                let tip = format!("Divider {version} is ready");
+                Some(
+                    h_flex()
+                        .id("status-update")
+                        .gap(px(6.))
+                        .items_center()
+                        .cursor_pointer()
+                        .text_color(look.muted)
+                        .hover(move |s| s.text_color(hover))
+                        .child(gpui_kit::component::Icon::new(IconName::ArrowUp).xsmall())
+                        .child("Restart to update")
+                        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                        .on_click(cx.listener(|this, _, window, cx| this.open_updates(window, cx))),
+                )
+            }
+            _ => None,
+        };
         h_flex()
             .flex_none()
             .h(px(36.))
@@ -1343,6 +1888,7 @@ impl Workspace {
             .child(
                 h_flex()
                     .gap(px(18.))
+                    .children(update)
                     .children(item(
                         Mark::Diamond,
                         counts.needs_you,

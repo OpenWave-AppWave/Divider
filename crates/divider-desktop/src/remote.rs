@@ -300,10 +300,14 @@ pub enum HostEvent {
         host: String,
         state: HostState,
     },
-    /// The host daemon's lineage (spec 009), on every connection.
+    /// The host daemon's lineage (spec 009), instance, version and whether it hands over
+    /// (spec 013 Hosts view suffix, restart confirm), on every connection.
     Lineage {
         host: String,
         lineage: String,
+        instance: String,
+        daemon_version: String,
+        handover: bool,
     },
     Sessions {
         host: String,
@@ -433,9 +437,13 @@ pub async fn watch_host(
     loop {
         if current == ConnectionState::Connected {
             changed();
+            let info = client.info();
             if !send(HostEvent::Lineage {
                 host: host.clone(),
                 lineage: client.lineage(),
+                instance: info.instance.clone(),
+                daemon_version: info.daemon_version.clone(),
+                handover: info.has(divider_client::capability::HANDOVER),
             }) {
                 return;
             }

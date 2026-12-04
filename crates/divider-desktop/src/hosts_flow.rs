@@ -201,6 +201,8 @@ pub enum HostAction {
     NewTerminal,
     /// Remove what `hosts.json` remembers (rows not in ssh config).
     Forget,
+    /// The host runs a newer Divider than this app (spec 013 FR-023): open the Updates panel.
+    Updates,
 }
 
 impl HostAction {
@@ -213,6 +215,7 @@ impl HostAction {
             HostAction::Attach => "Attach…",
             HostAction::NewTerminal => "New terminal",
             HostAction::Forget => "Forget",
+            HostAction::Updates => "Updates…",
         }
     }
 }
@@ -227,6 +230,9 @@ pub const VISIBLE_ACTIONS: usize = 3;
 pub fn actions(state: &HostState, listed: bool) -> (Vec<HostAction>, Vec<HostAction>) {
     let mut all = match state {
         HostState::SignIn { .. } => vec![HostAction::SignIn, HostAction::CopyFix],
+        HostState::Error { fix, .. } if fix == "divider update" => {
+            vec![HostAction::Updates, HostAction::RetryNow]
+        }
         HostState::Error { .. } => vec![HostAction::CopyFix, HostAction::RetryNow],
         HostState::Offline { .. } | HostState::Reconnecting { .. } => vec![HostAction::RetryNow],
         HostState::Idle | HostState::Connecting | HostState::Connected => Vec::new(),
@@ -461,6 +467,20 @@ mod tests {
         SignInKind,
     };
     use tokio::sync::watch;
+
+    /// Spec 013 FR-023: a host too new for this app offers "Updates…" instead of the fix.
+    #[test]
+    fn a_too_new_host_offers_updates() {
+        let state = HostState::Error {
+            message: "vps runs a newer Divider (9.0.0) that this version cannot talk to; update this computer".into(),
+            fix: "divider update".into(),
+            next_at_ms: None,
+        };
+        let (visible, _) = super::actions(&state, true);
+        assert_eq!(visible[0], super::HostAction::Updates);
+        assert_eq!(super::HostAction::Updates.label(), "Updates…");
+        assert!(!visible.contains(&super::HostAction::CopyFix));
+    }
 
     use super::*;
     use crate::glass::{Glass, Ink, Surface, TEXT_MIN, recency_floor, worst_contrast};

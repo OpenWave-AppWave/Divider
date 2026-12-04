@@ -69,6 +69,10 @@ fn run_action(
         HostAction::Forget => {
             let _ = workspace.update(cx, |ws, cx| ws.forget_host(address, window, cx));
         }
+        HostAction::Updates => {
+            window.close_dialog(cx);
+            let _ = workspace.update(cx, |ws, cx| ws.open_updates(window, cx));
+        }
     }
 }
 
@@ -86,7 +90,10 @@ fn state_buttons(
         .filter(|a| {
             matches!(
                 a,
-                HostAction::SignIn | HostAction::RetryNow | HostAction::CopyFix
+                HostAction::SignIn
+                    | HostAction::RetryNow
+                    | HostAction::CopyFix
+                    | HostAction::Updates
             )
         })
         .map(|action| {
@@ -306,10 +313,16 @@ impl HostsView {
         } else {
             look.text
         };
+        let suffix = self
+            .workspace
+            .upgrade()
+            .map(|ws| ws.read(cx).build_suffix(&row.address))
+            .unwrap_or_default();
         let first = self
             .targets
             .get(&row.address)
-            .map_or_else(|| row.kind_text().to_owned(), ToString::to_string);
+            .map_or_else(|| row.kind_text().to_owned(), ToString::to_string)
+            + &suffix;
         let label = state.label(now);
         let label_color = if state.label_is_text() {
             look.text

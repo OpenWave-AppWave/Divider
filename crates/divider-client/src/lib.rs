@@ -35,7 +35,8 @@ use divider_proto::rpc::{
     VaultAuditParams, VaultAuditResult, VaultGrantsParams, VaultGrantsResult, VaultResolveParams,
     VaultRevokeParams, method,
 };
-use divider_proto::{Frame, PROTOCOL_VERSION, Priority};
+use divider_proto::{Frame, Priority};
+pub use divider_proto::{MIN_PROTOCOL, PROTOCOL_VERSION};
 use serde_json::{Value, json};
 use tokio::io::BufReader;
 use tokio::sync::{mpsc, watch};

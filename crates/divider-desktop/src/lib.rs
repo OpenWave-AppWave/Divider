@@ -19,6 +19,7 @@ pub mod replay;
 pub mod roster;
 pub mod settings;
 pub mod terminal;
+pub mod updater;
 pub mod vault_flow;
 pub mod workloads;
 

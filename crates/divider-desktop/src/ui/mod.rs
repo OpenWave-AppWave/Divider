@@ -8,6 +8,7 @@ pub mod platform;
 pub mod prompt;
 pub mod sidebar;
 pub mod theme;
+pub mod updates_view;
 pub mod vault;
 pub mod workspace;
 
@@ -102,12 +103,24 @@ pub fn run(options: Options) {
                 let bench = options.bench.clone();
                 let replays = options.replays.clone();
                 let remote = options.remote.clone();
+                let rolled_back = options.rolled_back.clone();
                 let workspace = cx.new(|cx| {
                     let mut workspace = Workspace::new(kind, opaque, level, window, cx);
                     if kind == Kind::Live {
+                        workspace.set_rolled_back(rolled_back);
+                        // After "Restart to update": the previous run's panes (spec 013).
+                        let restart = crate::updater::restart_path().and_then(|p| {
+                            crate::updater::take_restart(&p, crate::roster::now_ms())
+                        });
                         if replays.is_empty() && remote.is_none() {
-                            // This computer: its daemon's sessions outlive the app (spec 006).
-                            workspace.reopen("local", window, cx);
+                            match restart {
+                                Some(record) if !record.panes.is_empty() => {
+                                    workspace.watch_local(cx);
+                                    workspace.restore(record, window, cx);
+                                }
+                                // This computer: its daemon's sessions outlive the app (spec 006).
+                                _ => workspace.reopen("local", window, cx),
+                            }
                         } else {
                             workspace.watch_local(cx);
                         }

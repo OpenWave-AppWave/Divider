@@ -35,6 +35,12 @@ pub enum PaletteCommand {
     NewInProject,
     /// Image paste on Ctrl+V / Alt+V on or off (spec 012).
     ImagePasteKeys,
+    /// The Updates panel (spec 013).
+    Updates,
+    /// Start a check and open the Updates panel.
+    CheckUpdates,
+    /// Restart into the downloaded version.
+    RestartToUpdate,
 }
 
 const COMMANDS: [(&str, PaletteCommand); 9] = [
@@ -55,6 +61,7 @@ enum Section {
     Agents,
     Hosts,
     Commands,
+    Updates,
     NewOn,
     KeyHosts,
 }
@@ -136,12 +143,14 @@ fn host_item(entry: &HostEntry, state: &HostState, look: &Look) -> CommandItem {
 }
 
 /// Opens the palette over `workspace` with these agents and hosts (with their states);
-/// `key_hosts` (address, label) are the connected hosts offered as `Session keys on <host>…`.
+/// `key_hosts` (address, label) are the connected hosts offered as `Session keys on <host>…`;
+/// `updates` are the update commands available now (spec 013).
 pub fn open(
     workspace: WeakEntity<Workspace>,
     rows: Vec<Row>,
     hosts: Vec<(HostEntry, HostState)>,
     key_hosts: Vec<(String, String)>,
+    updates: Vec<(&'static str, PaletteCommand)>,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -177,6 +186,12 @@ pub fn open(
                 .map(|(label, _)| CommandItem::new().label(*label))
                 .chain(std::iter::once(CommandItem::new().label(toggle))),
         );
+        let update_group = CommandGroup::new().label("Updates").items(
+            updates
+                .iter()
+                .map(|(label, _)| CommandItem::new().label(*label)),
+        );
+        let update_commands: Vec<PaletteCommand> = updates.iter().map(|(_, c)| *c).collect();
         let new_on = CommandGroup::new().label("New terminal").items(
             hosts
                 .iter()
@@ -210,6 +225,10 @@ pub fn open(
         }
         command = command.group(commands);
         sections.push(Section::Commands);
+        if !update_commands.is_empty() {
+            command = command.group(update_group);
+            sections.push(Section::Updates);
+        }
         if !hosts.is_empty() {
             command = command.group(new_on);
             sections.push(Section::NewOn);
@@ -243,6 +262,11 @@ pub fn open(
                                     .get(path.row)
                                     .map_or(PaletteCommand::ImagePasteKeys, |(_, c)| *c);
                                 ws.run_command(command, window, cx);
+                            }
+                            Some(Section::Updates) => {
+                                if let Some(command) = update_commands.get(path.row) {
+                                    ws.run_command(*command, window, cx);
+                                }
                             }
                             Some(Section::NewOn) => {
                                 if let Some(address) = addresses.get(path.row) {
