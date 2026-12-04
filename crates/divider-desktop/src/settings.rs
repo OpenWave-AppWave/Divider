@@ -26,6 +26,50 @@ pub struct Settings {
     /// Where and how the app looks for updates.
     #[serde(default)]
     pub updates: UpdateSettings,
+    /// The explorer card (spec 015).
+    #[serde(default)]
+    pub explorer: ExplorerSettings,
+}
+
+/// `explorer` (spec 015 data-model.md "Settings").
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExplorerSettings {
+    #[serde(default = "default_true")]
+    pub visible: bool,
+    /// Card width in pixels (200–480).
+    #[serde(default = "default_explorer_width")]
+    pub width: u16,
+    /// Recently opened roots per host, newest first (≤ 10 each).
+    #[serde(default)]
+    pub recent_roots: std::collections::BTreeMap<String, Vec<String>>,
+}
+
+pub const EXPLORER_WIDTH_MIN: u16 = 200;
+pub const EXPLORER_WIDTH_MAX: u16 = 480;
+const RECENT_ROOTS: usize = 10;
+
+fn default_explorer_width() -> u16 {
+    280
+}
+
+impl Default for ExplorerSettings {
+    fn default() -> Self {
+        Self {
+            visible: true,
+            width: default_explorer_width(),
+            recent_roots: Default::default(),
+        }
+    }
+}
+
+impl ExplorerSettings {
+    /// Puts `root` first in `host`'s recent roots (≤ 10).
+    pub fn remember_root(&mut self, host: &str, root: &str) {
+        let list = self.recent_roots.entry(host.to_owned()).or_default();
+        list.retain(|r| r != root);
+        list.insert(0, root.to_owned());
+        list.truncate(RECENT_ROOTS);
+    }
 }
 
 /// `updates` (spec 013): no source by default, so nothing is checked.
@@ -77,6 +121,7 @@ impl Default for Settings {
             vault_idle_lock_minutes: default_idle_lock(),
             image_paste_keys: true,
             updates: UpdateSettings::default(),
+            explorer: ExplorerSettings::default(),
         }
     }
 }
@@ -90,6 +135,10 @@ impl Settings {
             .terminal_opacity
             .clamp(percent(TERMINAL_MIN), percent(TERMINAL_MAX));
         settings.vault_idle_lock_minutes = settings.vault_idle_lock_minutes.clamp(1, 1440);
+        settings.explorer.width = settings
+            .explorer
+            .width
+            .clamp(EXPLORER_WIDTH_MIN, EXPLORER_WIDTH_MAX);
         settings
     }
 
@@ -159,6 +208,24 @@ pub fn path() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explorer_settings_default_clamp_and_round_trip() {
+        let old = Settings::parse(r#"{"terminal_opacity": 80}"#);
+        assert_eq!(old.explorer, ExplorerSettings::default());
+        assert!(old.explorer.visible && old.explorer.width == 280);
+        let wide = Settings::parse(r#"{"explorer": {"width": 2000}}"#);
+        assert_eq!(wide.explorer.width, EXPLORER_WIDTH_MAX);
+        let mut s = Settings::default();
+        for i in 0..12 {
+            s.explorer.remember_root("vps", &format!("/p{i}"));
+        }
+        s.explorer.remember_root("vps", "/p5");
+        let roots = &s.explorer.recent_roots["vps"];
+        assert_eq!((roots.len(), roots[0].as_str()), (10, "/p5"));
+        let text = serde_json::to_string(&s).unwrap();
+        assert_eq!(Settings::parse(&text), s);
+    }
 
     #[test]
     fn idle_lock_defaults_clamps_and_survives_the_slider() {

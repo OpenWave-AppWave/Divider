@@ -781,8 +781,18 @@ impl Render for TerminalPane {
                     ))
                     .on_drop(cx.listener(|pane, paths: &ExternalPaths, window, cx| {
                         pane.drop_files = None;
-                        let files = ClipboardContent::Files(paths.paths().to_vec());
-                        pane.request_paste(files, window, cx);
+                        // Our own drag-out copies coming back are not pasted (spec 015).
+                        let base = crate::files::drag_out::base();
+                        let paths: Vec<_> = paths
+                            .paths()
+                            .iter()
+                            .filter(|p| !crate::files::drag_out::is_own(p, &base))
+                            .cloned()
+                            .collect();
+                        if paths.is_empty() {
+                            return;
+                        }
+                        pane.request_paste(ClipboardContent::Files(paths), window, cx);
                     }))
                     .child(
                         Terminal::new("terminal", &self.terminal)
