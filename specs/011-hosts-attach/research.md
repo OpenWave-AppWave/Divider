@@ -469,3 +469,12 @@ last mark. The status line adds host problems: "5 hosts · 1 offline · 1 sign-i
     T018/T025 are these model tests. "Next try in" uses "N s" under a minute, "M:SS" above. A
     client's `Disconnected` shows as `Error` with no next attempt. Cross-host helpers are not
     cached in hosts.json. `reopen` runs only at startup.
+14. Windows build (T037): the handover-only `HostLinks` methods are `cfg(unix)` like the
+    handover itself; the desktop's roster-key accessor is `Workspace::shown_keys` (it clashed with
+    the `Keys…` action `open_keys`).
+15. E2E (T032): OpenSSH reads `~/.ssh/config` from the passwd entry, not `$HOME`, so home `a`
+    gets an `ssh` wrapper on its PATH that adds `-F $HOME/.ssh/config`. The link outage is 25 s
+    of repeated kills (the helper finishes inside it), not 60 s; "no prompt" is an `SSH_ASKPASS`
+    sentinel in `a`'s login environment plus a passphrase-protected host `c` that must end in
+    exit 12. `v2::streams_flow_yield_to_terminals_and_cancel` (spec 009 SC-004 timing) can fail
+    when the whole e2e suite runs in parallel; it passes alone.

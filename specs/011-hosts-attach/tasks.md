@@ -193,9 +193,9 @@ Goal: `run --on` with spec 004 semantics. Independent test: spec US4.
   state and fix, foreground reattach on link detach, `wait` retry every 5 s on
   `HOST_UNREACHABLE`, `list` suffixes (`· on HOST`, `· from ORIGIN` from `data-model.md SessionInfo.origin`); tests of argument handling and output formatting —
   `crates/divider-cli/src/agent.rs`, `crates/divider-cli/src/main.rs`.
-- [ ] T031 [P] [US4] Agent manual paragraph (contracts/cli.md); the spec 004 test keeps the
+- [X] T031 [P] [US4] Agent manual paragraph (contracts/cli.md); the spec 004 test keeps the
   manual < 8 KB and its commands valid — `crates/divider-proto/src/skill.md`.
-- [ ] T032 [US4] E2E `hosts` through the throwaway sshd with homes `a` and `b` (quickstart §1):
+- [X] T032 [US4] E2E `hosts` through the throwaway sshd with homes `a` and `b` (quickstart §1):
   run --on, list tree, origin on b, report, read/send/wait, parent end, outlive, link `ssh` killed
   60 s (SC-005, SC-006), `--key` refusal — `crates/divider-cli/tests/e2e.rs`,
   `crates/divider-cli/tests/sshd/mod.rs`.
@@ -217,13 +217,13 @@ Goal: `run --on` with spec 004 semantics. Independent test: spec US4.
 
 ## Phase 8: Polish & cross-cutting
 
-- [ ] T036 Docs: spec 006 `contracts/desktop.md` gets a pointer that "Reopen" and the Hosts dialog
+- [X] T036 Docs: spec 006 `contracts/desktop.md` gets a pointer that "Reopen" and the Hosts dialog
   are superseded by spec 011; `docs/decisions.md` M2 status line for 011 after merge —
   `specs/006-local-host/contracts/desktop.md`, `docs/decisions.md`.
-- [ ] T037 Verify: `cargo fmt --check`, `cargo clippy -- -D warnings` (Linux and
+- [X] T037 Verify: `cargo fmt --check`, `cargo clippy -- -D warnings` (Linux and
   `scripts/xwin.sh`), tests of every touched crate, quickstart §1 —
   (no file).
-- [ ] T038 Owner artifacts: Windows desktop/CLI and macOS builds per the existing artifact
+- [X] T038 Owner artifacts: Windows desktop/CLI and macOS builds per the existing artifact
   scripts; quickstart §2–§4 checked for exact commands — `artifacts/` (gitignored),
   `specs/011-hosts-attach/quickstart.md`.
 
