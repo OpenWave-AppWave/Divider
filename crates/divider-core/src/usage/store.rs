@@ -2,7 +2,7 @@
 //! readings and, per session, where its usage is read from. No token
 //! counts, no secrets; shared by every daemon of the host.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
 use divider_proto::rpc::AccountUsage;
@@ -69,16 +69,22 @@ pub fn load(path: &Path, lineage: &str, now_ms: u64) -> (Vec<AccountState>, Vec<
 
 /// Writes this daemon's accounts and sessions, keeping other daemons'
 /// sessions and merging their accounts by the window rule (0600, atomic).
+/// Keys in `gone` — accounts this daemon removed (rekeyed provisional,
+/// folded email-only, expired) — are not taken back from the old file.
 pub fn save(
     path: &Path,
     lineage: &str,
     accounts: &BTreeMap<String, AccountState>,
+    gone: &HashSet<String>,
     sessions: Vec<StoredSession>,
     now_ms: u64,
 ) -> std::io::Result<()> {
     let old = read(path);
     let mut merged = accounts.clone();
     for a in old.accounts {
+        if gone.contains(&a.usage.key) {
+            continue;
+        }
         if let Some(a) = AccountState::from_usage(a.usage, a.email_key) {
             match merged.get_mut(&a.id.key) {
                 Some(mine) => {
@@ -159,13 +165,22 @@ mod tests {
         let path = t.path().join("state/usage.json");
         let a = state("e@x", 10.0, 1_000);
         let mine: BTreeMap<_, _> = [(a.id.key.clone(), a.clone())].into();
-        save(&path, "L1", &mine, vec![session("L1", 7)], 2_000).unwrap();
+        save(
+            &path,
+            "L1",
+            &mine,
+            &HashSet::new(),
+            vec![session("L1", 7)],
+            2_000,
+        )
+        .unwrap();
         // Another daemon (lineage L2) writes a newer reading of the account.
         let newer = state("e@x", 20.0, 1_500);
         save(
             &path,
             "L2",
             &[(newer.id.key.clone(), newer)].into(),
+            &HashSet::new(),
             vec![session("L2", 3)],
             2_000,
         )
@@ -195,6 +210,10 @@ mod tests {
         // Nothing token-like or readable identity in the file.
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(!text.contains("e@x") && !text.contains("input"), "{text}");
+        // An account this daemon removed is not taken back from the file.
+        let gone: HashSet<String> = [a.id.key.clone()].into();
+        save(&path, "L1", &BTreeMap::new(), &gone, Vec::new(), 2_000).unwrap();
+        assert!(load(&path, "L1", 2_000).0.is_empty());
     }
 
     #[test]
@@ -204,7 +223,7 @@ mod tests {
         std::fs::write(&path, r#"{"version": 9, "accounts": [{"bad": 1}]}"#).unwrap();
         assert_eq!(load(&path, "L", 0).0.len(), 0);
         std::fs::write(&path, "garbage").unwrap();
-        save(&path, "L", &BTreeMap::new(), Vec::new(), 0).unwrap();
+        save(&path, "L", &BTreeMap::new(), &HashSet::new(), Vec::new(), 0).unwrap();
         assert!(
             std::fs::read_to_string(&path)
                 .unwrap()

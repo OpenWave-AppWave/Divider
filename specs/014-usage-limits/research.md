@@ -402,3 +402,8 @@ Drift found when implementing (2026-12-04, upstream pinned in fixture headers):
     clippy-checked through `scripts/xwin.sh`. The overlay lists every session with usage, needs-you
     ones included (the row hides its text, the overlay is the full table), and follows the roster
     while open.
+18. Found in the live run (T039): `usage.json` is shared by the host's daemons, so saving merges
+    the accounts already in the file — which brought back accounts this daemon had removed (the
+    rekeyed provisional host account, the folded email-only account) on every save and restart.
+    The daemon now remembers the keys it removed and drops their stored copies when saving;
+    email-only copies in a loaded file fold at start.

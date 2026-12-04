@@ -195,7 +195,7 @@ unfinished task. Field rules are cited as `data-model.md Entity.field`.
 - [x] T037 [P] Docs: DESIGN.md "Components" gains "Limits block" and the row usage text;
   docs/decisions.md ADR-025 (already written with the spec; update if implementation changed it) —
   `DESIGN.md`, `docs/decisions.md`.
-- [ ] T038 Gates: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` (Linux +
+- [x] T038 Gates: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` (Linux +
   `scripts/xwin.sh` Windows), tests of touched crates; build `artifacts/014/` (Windows desktop + CLI,
   VPS `divider`) — repository.
 - [ ] T039 Live run on the VPS (owner's accounts, sparingly): Claude Code + omp in Divider sessions

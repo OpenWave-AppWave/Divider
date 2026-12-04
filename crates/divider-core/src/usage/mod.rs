@@ -493,6 +493,8 @@ struct Worker {
     last_save: Option<Instant>,
     last_expiry_ms: u64,
     logged_paths: HashSet<String>,
+    /// Accounts removed here; the stored file's copies are dropped on save.
+    gone: HashSet<String>,
 }
 
 impl Worker {
@@ -500,6 +502,14 @@ impl Worker {
         let tx = usage.upgrade().map(|u| u.sender()).expect("usage alive");
         let now = crate::now_ms();
         let (accounts, sessions) = store::load(&store, &lineage, now);
+        let mut accounts: BTreeMap<String, AccountState> = accounts
+            .into_iter()
+            .map(|a| (a.id.key.clone(), a))
+            .collect();
+        // Email-only copies another daemon stored fold at once.
+        let gone = account::fold_email_only(&mut accounts)
+            .into_iter()
+            .collect();
         Worker {
             usage,
             rx,
@@ -509,10 +519,7 @@ impl Worker {
             host: host_name(),
             user: crate::paths::home_dir().unwrap_or_default(),
             prices: Prices::load(),
-            accounts: accounts
-                .into_iter()
-                .map(|a| (a.id.key.clone(), a))
-                .collect(),
+            accounts,
             metas: HashMap::new(),
             statuses: HashMap::new(),
             trackers: BTreeMap::new(),
@@ -533,6 +540,7 @@ impl Worker {
             last_save: None,
             last_expiry_ms: now,
             logged_paths: HashSet::new(),
+            gone,
         }
     }
 
@@ -785,6 +793,7 @@ impl Worker {
 
     fn publish_account(&mut self, key: &str) {
         self.store_dirty = true;
+        self.gone.remove(key);
         let Some(a) = self.accounts.get(key) else {
             return;
         };
@@ -798,6 +807,7 @@ impl Worker {
     fn remove_account(&mut self, key: &str) -> Option<AccountState> {
         let a = self.accounts.remove(key)?;
         self.store_dirty = true;
+        self.gone.insert(key.to_owned());
         if let Some(u) = self.usage.upgrade() {
             let mut sh = u.lock();
             sh.accounts.remove(key);
@@ -850,6 +860,8 @@ impl Worker {
         if removed.is_empty() {
             return;
         }
+        self.store_dirty = true;
+        self.gone.extend(removed.iter().cloned());
         if let Some(u) = self.usage.upgrade() {
             let mut sh = u.lock();
             for k in &removed {
@@ -909,7 +921,14 @@ impl Worker {
             })
             .chain(self.stored.values().cloned())
             .collect();
-        if let Err(e) = store::save(&self.store, &self.lineage, &self.accounts, sessions, now) {
+        if let Err(e) = store::save(
+            &self.store,
+            &self.lineage,
+            &self.accounts,
+            &self.gone,
+            sessions,
+            now,
+        ) {
             log!("cannot write {}: {e}", self.store.display());
         }
     }

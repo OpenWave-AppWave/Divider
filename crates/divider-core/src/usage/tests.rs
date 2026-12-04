@@ -551,6 +551,24 @@ fn readings_survive_a_restart_and_sessions_a_handover() {
     e.w.read_session(7, NOW);
     assert!(e.record(7).is_none());
     assert!(root.join("state/usage.json").is_file());
+    // Identity arrives: the provisional account is rekeyed, and the stored
+    // file's old copy does not bring it back after the next restart.
+    e.w.probe_done(
+        ProbeKey::ClaudeAuth(cfg),
+        ProbeResult::Claude(Ok(Some(auth("m@example.com")))),
+        NOW,
+    );
+    assert!(e.account(&provisional).is_none());
+    e.w.save(NOW);
+    let t = e.t;
+    drop((e.hub, e.usage, e.w));
+    let e = env_in(t, "L3");
+    assert!(
+        e.account(&provisional).is_none(),
+        "a rekeyed account never returns from the file"
+    );
+    let org = account::anthropic("org-1", "m@example.com", None, Billing::Unknown).key;
+    assert_eq!(e.account(&org).unwrap().windows[0].used_pct, 50.0);
 }
 
 #[cfg(unix)]
