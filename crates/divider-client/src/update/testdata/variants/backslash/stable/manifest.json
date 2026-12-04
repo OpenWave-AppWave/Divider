@@ -1,0 +1,136 @@
+{
+  "format": 1,
+  "product": "divider",
+  "channel": "stable",
+  "version": "9.0.0",
+  "commit": "0123456789abcdef0123456789abcdef01234567",
+  "published": "2026-12-01T12:00:00Z",
+  "protocol": 2,
+  "min_protocol": 1,
+  "notes": "feat: release 9.0.0\nfix: something",
+  "packages": [
+    {
+      "kind": "desktop",
+      "platform": "windows-x86_64",
+      "files": [
+        {
+          "path": "Divider.exe",
+          "url": "../files/9.0.0/desktop-windows-x86_64/Divider.exe",
+          "size": 46,
+          "sha256": "d7e7524c7f82d46a397146882df3551de7c9fe8cd9b1c7ba4c0a3f22d13d7fa1"
+        },
+        {
+          "path": "divider-desktop.exe",
+          "url": "../files/9.0.0/desktop-windows-x86_64/divider-desktop.exe",
+          "size": 54,
+          "sha256": "5dc31285f0f25dc48480e047b29c99ea65f3e6a471a3a6f8cd96450e222e3ffc"
+        },
+        {
+          "path": "divider.exe",
+          "url": "../files/9.0.0/host-windows-x86_64/divider.exe",
+          "size": 43,
+          "sha256": "235df572f57dbd98935ec554d57c716508c269f680c09fa65d111deb98cfc293"
+        },
+        {
+          "path": "conpty.dll",
+          "url": "../files/9.0.0/host-windows-x86_64/conpty.dll",
+          "size": 42,
+          "sha256": "fc8d6cf8196795085e034344bfafd63c28323f977141cd16afbb1ae4bf5193c9"
+        },
+        {
+          "path": "OpenConsole.exe",
+          "url": "../files/9.0.0/host-windows-x86_64/OpenConsole.exe",
+          "size": 47,
+          "sha256": "711db436191b003ff877c50f9840bf3361571ea57140fa453fdab72f5e0d0ba9"
+        },
+        {
+          "path": "divider-hosts/linux-x86_64/divider",
+          "url": "../files/9.0.0/host-linux-x86_64/divider",
+          "size": 37,
+          "sha256": "4b6a3b0e3e871d8f8ce2e6ce5c21eec520a359e12816a18cf506de99d9278f81"
+        }
+      ]
+    },
+    {
+      "kind": "desktop",
+      "platform": "linux-x86_64",
+      "files": [
+        {
+          "path": "Divider",
+          "url": "../files/9.0.0/desktop-linux-x86_64/Divider",
+          "size": 40,
+          "sha256": "8c05ada697509c90e78382b0def548726da1f0411216aaa67f949b6602758871"
+        },
+        {
+          "path": "divider-desktop",
+          "url": "../files/9.0.0/desktop-linux-x86_64/divider-desktop",
+          "size": 48,
+          "sha256": "4997f41e1c4b7c8330d3f9a9a1a381c12636a0155aaeff31b585b62fcca99327"
+        },
+        {
+          "path": "divider",
+          "url": "../files/9.0.0/host-linux-x86_64/divider",
+          "size": 37,
+          "sha256": "4b6a3b0e3e871d8f8ce2e6ce5c21eec520a359e12816a18cf506de99d9278f81"
+        }
+      ]
+    },
+    {
+      "kind": "host",
+      "platform": "linux-x86_64",
+      "files": [
+        {
+          "path": "a\\divider",
+          "url": "../files/9.0.0/host-linux-x86_64/divider",
+          "size": 37,
+          "sha256": "4b6a3b0e3e871d8f8ce2e6ce5c21eec520a359e12816a18cf506de99d9278f81"
+        }
+      ]
+    },
+    {
+      "kind": "host",
+      "platform": "windows-x86_64",
+      "files": [
+        {
+          "path": "divider.exe",
+          "url": "../files/9.0.0/host-windows-x86_64/divider.exe",
+          "size": 43,
+          "sha256": "235df572f57dbd98935ec554d57c716508c269f680c09fa65d111deb98cfc293"
+        },
+        {
+          "path": "conpty.dll",
+          "url": "../files/9.0.0/host-windows-x86_64/conpty.dll",
+          "size": 42,
+          "sha256": "fc8d6cf8196795085e034344bfafd63c28323f977141cd16afbb1ae4bf5193c9"
+        },
+        {
+          "path": "OpenConsole.exe",
+          "url": "../files/9.0.0/host-windows-x86_64/OpenConsole.exe",
+          "size": 47,
+          "sha256": "711db436191b003ff877c50f9840bf3361571ea57140fa453fdab72f5e0d0ba9"
+        }
+      ]
+    },
+    {
+      "kind": "plugin",
+      "platform": "linux-x86_64",
+      "files": [
+        {
+          "future": true
+        }
+      ]
+    },
+    {
+      "kind": "host",
+      "platform": "plan9-mips",
+      "files": [
+        {
+          "path": "divider",
+          "url": "../files/9.0.0/host-linux-x86_64/divider",
+          "size": 37,
+          "sha256": "4b6a3b0e3e871d8f8ce2e6ce5c21eec520a359e12816a18cf506de99d9278f81"
+        }
+      ]
+    }
+  ]
+}

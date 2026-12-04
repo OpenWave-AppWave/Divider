@@ -112,9 +112,19 @@ pub async fn run(opts: Options) -> Result<ExitCode, Error> {
 
     let mut terminal =
         Terminal::new(CrosstermBackend::new(std::io::stdout())).map_err(Error::Io)?;
+    let app_tx = tx.clone();
     let mut app = App::new(opts.host_label, theme, prefix, tx);
     app.vault_host = vault_host;
     app.idle_lock = idle_lock;
+    app.update_notice = crate::update::notice(crate::update::read_cache().as_ref());
+    {
+        let tx = app_tx.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Some(cache) = crate::update::refresh_cache_if_stale() {
+                let _ = tx.send(Msg::UpdateNotice(crate::update::notice(Some(&cache))));
+            }
+        });
+    }
     let mut last_frame = Instant::now() - FRAME;
     let result = loop {
         let typing = app.last_input.elapsed() < TYPING;

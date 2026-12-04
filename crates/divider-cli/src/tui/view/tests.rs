@@ -949,3 +949,23 @@ fn paste_hints_for_files_of_the_other_computer() {
     draw(&mut app, &mut term);
     insta::assert_snapshot!("paste_hint_on_the_host", term.backend());
 }
+
+/// Spec 013: the update notice ends the hint bar, muted, and is dropped
+/// first on a narrow bar.
+#[test]
+fn hint_bar_update_notice() {
+    let (mut app, mut term) = workspace(160, 24, Depth::TrueColor);
+    let without = line(&term, 23);
+    app.update_notice = Some(" · update 0.3.0: divider update".into());
+    draw(&mut app, &mut term);
+    let with = line(&term, 23);
+    assert!(with.contains("· update 0.3.0: divider update"), "{with}");
+    assert!(!without.contains("update 0.3.0"));
+    insta::assert_snapshot!("hint_update_wide", with.trim_end());
+    let (mut narrow, mut term) = workspace(80, 24, Depth::TrueColor);
+    narrow.update_notice = Some(" · update 0.3.0: divider update".into());
+    draw(&mut narrow, &mut term);
+    let bar = line(&term, 23);
+    assert!(!bar.contains("divider update"), "{bar}");
+    insta::assert_snapshot!("hint_update_narrow", bar.trim_end());
+}

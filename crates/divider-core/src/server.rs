@@ -56,6 +56,7 @@ pub const CAPABILITIES: &[&str] = &[
     capability::VAULT,
     capability::HOSTS,
     capability::PASTE,
+    capability::RETIRE,
 ];
 
 /// What connections and accept loops do (a handover pauses, then closes).
@@ -111,6 +112,13 @@ pub struct Daemon {
     pub(crate) links: HostLinks,
     /// The host's paste folder (spec 012).
     pub(crate) paste: crate::paste::store::Store,
+    /// A newer daemon asked this one to exit (spec 013): new connections
+    /// are closed at once.
+    pub(crate) retiring: AtomicBool,
+    /// Open connections that negotiated `retire` (other daemons' relays).
+    pub(crate) retire_conns: AtomicUsize,
+    /// Serving ends: the daemon retired.
+    pub(crate) retired: Notify,
 }
 
 impl Daemon {
@@ -170,6 +178,9 @@ impl Daemon {
             vault,
             links: HostLinks::new(me.clone()),
             paste,
+            retiring: AtomicBool::new(false),
+            retire_conns: AtomicUsize::new(0),
+            retired: Notify::new(),
         })
     }
 
@@ -198,7 +209,7 @@ impl Daemon {
     }
 
     /// Serves every endpoint (this daemon's and inherited ones) until the
-    /// process ends.
+    /// process ends or the daemon retires (`Ok`).
     pub async fn serve(
         self: Arc<Self>,
         listeners: Vec<(String, crate::ipc::Listener)>,
@@ -226,10 +237,13 @@ impl Daemon {
             let _ = &instance;
             accepts.spawn(self.clone().accept_loop(listener));
         }
-        match accepts.join_next().await {
-            Some(Ok(r)) => r,
-            Some(Err(e)) => Err(std::io::Error::other(e)),
-            None => std::future::pending().await,
+        tokio::select! {
+            joined = accepts.join_next() => match joined {
+                Some(Ok(r)) => r,
+                Some(Err(e)) => Err(std::io::Error::other(e)),
+                None => std::future::pending().await,
+            },
+            () = self.retired.notified() => Ok(()),
         }
     }
 
@@ -246,7 +260,10 @@ impl Daemon {
             }
             tokio::select! {
                 stream = listener.accept() => {
-                    tokio::spawn(self.clone().connection(stream?));
+                    let stream = stream?;
+                    if !self.retiring.load(Ordering::Acquire) {
+                        tokio::spawn(self.clone().connection(stream));
+                    }
                 }
                 _ = phase.changed() => {}
             }
@@ -337,6 +354,7 @@ impl Daemon {
             hello: false,
             protocol: 1,
             caps: HashSet::new(),
+            client_version: String::new(),
             link: false,
             #[cfg(unix)]
             peer,
@@ -392,6 +410,9 @@ impl Daemon {
                     relay.channel_request(method::SESSION_DETACH, json!({}), channel);
                 }
             }
+        }
+        if conn.caps.contains(capability::RETIRE) {
+            self.retire_conns.fetch_sub(1, Ordering::AcqRel);
         }
         drop(conn);
         if closing {
@@ -809,6 +830,9 @@ impl Daemon {
                     Err(e) => Err(e),
                 }
             }
+            method::DAEMON_RETIRE if conn.caps.contains(capability::RETIRE) => {
+                Ok(self.retire_daemon(&conn.client_version))
+            }
             _ => Err(RpcError::new(
                 code::METHOD_NOT_FOUND,
                 format!("unknown method {name}"),
@@ -923,6 +947,9 @@ impl Daemon {
                 ),
             ));
         };
+        if conn.caps.contains(capability::RETIRE) {
+            self.retire_conns.fetch_sub(1, Ordering::AcqRel);
+        }
         conn.hello = true;
         conn.protocol = protocol;
         conn.link = p.client_version.starts_with(crate::relay::LINK_CLIENT);
@@ -934,13 +961,17 @@ impl Daemon {
         } else {
             HashSet::new()
         };
+        if conn.caps.contains(capability::RETIRE) {
+            self.retire_conns.fetch_add(1, Ordering::AcqRel);
+        }
+        conn.client_version = p.client_version.clone();
         log!(
             "client {} connected (protocol {protocol})",
             p.client_version
         );
         Ok(json!(HelloResult {
             protocol,
-            daemon_version: env!("CARGO_PKG_VERSION").into(),
+            daemon_version: divider_proto::VERSION.into(),
             instance: self.paths.instance.clone(),
             pid: std::process::id(),
             lost_sessions: self.lost_sessions,
@@ -953,6 +984,68 @@ impl Daemon {
             },
             lineage: self.lineage.clone(),
         }))
+    }
+
+    /// `daemon.retire` (spec 013 contracts/rpc.md "Callee"): exits when
+    /// the caller is newer, nothing runs here and only other daemons are
+    /// connected.
+    fn retire_daemon(self: &Arc<Self>, caller: &str) -> Value {
+        let refuse = |reason: String| {
+            json!(rpc::RetireResult {
+                retired: false,
+                reason: Some(reason),
+            })
+        };
+        // This instance's version (equals `VERSION` for installed builds).
+        let own = divider_proto::version::of_instance(&self.paths.instance);
+        if !divider_proto::version::newer(caller, own) {
+            return refuse("caller is not newer".into());
+        }
+        let helpers = self.links.helper_infos().len();
+        let sessions = self.sessions.lock().expect("sessions");
+        let n = sessions.len()
+            + self
+                .dying
+                .lock()
+                .expect("dying")
+                .iter()
+                .filter(|s| s.info().state == divider_proto::rpc::SessionState::Running)
+                .count()
+            + helpers;
+        if n > 0 {
+            return refuse(format!("{n} session{}", if n == 1 { "" } else { "s" }));
+        }
+        if self.live_conns.load(Ordering::Acquire) != self.retire_conns.load(Ordering::Acquire) {
+            return refuse("a client is connected".into());
+        }
+        if self.handing_over.load(Ordering::Acquire) {
+            return refuse("handover in progress".into());
+        }
+        self.retiring.store(true, Ordering::Release);
+        drop(sessions);
+        log!("retired: asked by {caller}");
+        let daemon = self.clone();
+        tokio::spawn(async move {
+            // The answer goes out first, then every connection ends (1 s).
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let _ = daemon.phase.send(Phase::Closing);
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+            while daemon.live_conns.load(Ordering::Acquire) > 0
+                && tokio::time::Instant::now() < deadline
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let ours = std::fs::read_to_string(&daemon.paths.pid)
+                .is_ok_and(|p| p.trim() == std::process::id().to_string());
+            if ours {
+                let _ = std::fs::remove_file(&daemon.paths.pid);
+            }
+            daemon.retired.notify_one();
+        });
+        json!(rpc::RetireResult {
+            retired: true,
+            reason: None,
+        })
     }
 
     pub(crate) fn list(&self) -> Vec<SessionInfo> {
@@ -1518,6 +1611,8 @@ struct Conn {
     caps: HashSet<String>,
     /// The peer is another daemon's host link (`hello.client_version`).
     link: bool,
+    /// `hello.client_version` (a relaying daemon's version, spec 013).
+    client_version: String,
     #[cfg(unix)]
     peer: Option<u32>,
     channels: HashMap<u32, Route>,

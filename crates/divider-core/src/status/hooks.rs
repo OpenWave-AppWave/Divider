@@ -357,7 +357,7 @@ fn hook(agent: &str) -> Result<(), String> {
         .map_err(|e| format!("connect {socket}: {e}"))?;
     let hello = HelloParams {
         protocol: PROTOCOL_VERSION,
-        client_version: env!("CARGO_PKG_VERSION").into(),
+        client_version: divider_proto::VERSION.into(),
         capabilities: Vec::new(),
     };
     call(&mut s, 1, method::HELLO, hello)?;

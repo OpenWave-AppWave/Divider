@@ -217,7 +217,7 @@ fn ask_handover(paths: &Paths, name: &str, exe: &Path) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     let hello = HelloParams {
         protocol: divider_proto::PROTOCOL_VERSION,
-        client_version: env!("CARGO_PKG_VERSION").into(),
+        client_version: divider_proto::VERSION.into(),
         capabilities: vec![capability::HANDOVER.into()],
     };
     let info: HelloResult =

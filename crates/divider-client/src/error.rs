@@ -34,6 +34,16 @@ pub enum Error {
     /// server refused every key (spec 011).
     #[error("sign-in needed ({})", .0.label())]
     SignIn(SignInKind),
+    /// The daemon speaks only newer protocols, even after the protocol-1
+    /// fallback (spec 013 FR-023); `version` from the daemon's message.
+    #[error(
+        "{host} runs a newer Divider{} that this version cannot talk to; update this computer",
+        .version.as_deref().map(|v| format!(" ({v})")).unwrap_or_default()
+    )]
+    TooOld {
+        host: String,
+        version: Option<String>,
+    },
     #[error("client closed")]
     Closed,
     #[error(transparent)]

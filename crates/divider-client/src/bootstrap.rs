@@ -64,7 +64,7 @@ fn is_windows(platform: &str) -> bool {
 }
 
 /// This process's platform, if it can be a host.
-pub(crate) fn local_platform() -> Option<&'static str> {
+pub fn local_platform() -> Option<&'static str> {
     let os = match std::env::consts::OS {
         "linux" => "Linux",
         "macos" => "Darwin",
@@ -72,6 +72,13 @@ pub(crate) fn local_platform() -> Option<&'static str> {
         _ => return None,
     };
     platform(os, std::env::consts::ARCH)
+}
+
+/// The install id of a build: `<version>-<first 16 hex of its SHA-256>`
+/// (spec 002; the Windows bundle's hash, spec 007). Shared with the updater
+/// so `divider update` installs where the bootstrap looks.
+pub fn install_id(version: &str, sha256_hex: &str) -> String {
+    format!("{version}-{}", &sha256_hex[..16.min(sha256_hex.len())])
 }
 
 /// A binary (on Windows: the bundle) to install, with its install id.
@@ -100,7 +107,7 @@ impl HostBinary {
             .map(|b| format!("{b:02x}"))
             .collect();
         HostBinary {
-            id: format!("{}-{}", env!("CARGO_PKG_VERSION"), &sha256[..16]),
+            id: install_id(divider_proto::VERSION, &sha256),
             sha256,
             bytes,
             path,
@@ -506,10 +513,7 @@ mod tests {
             b.sha256,
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
-        assert_eq!(
-            b.id,
-            format!("{}-ba7816bf8f01cfea", env!("CARGO_PKG_VERSION"))
-        );
+        assert_eq!(b.id, format!("{}-ba7816bf8f01cfea", divider_proto::VERSION));
     }
 
     #[test]

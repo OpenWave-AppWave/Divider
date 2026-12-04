@@ -150,7 +150,7 @@ impl Paths {
 /// The install directory name (`~/.divider/bin/<version>-<sha16>/divider`)
 /// when run from an install, else `<version>-dev`.
 pub fn instance_id() -> String {
-    let version = env!("CARGO_PKG_VERSION");
+    let version = divider_proto::VERSION;
     std::env::current_exe()
         .ok()
         .and_then(|exe| Some(exe.parent()?.file_name()?.to_str()?.to_owned()))
@@ -240,6 +240,6 @@ mod tests {
 
     #[test]
     fn dev_build_instance() {
-        assert_eq!(instance_id(), format!("{}-dev", env!("CARGO_PKG_VERSION")));
+        assert_eq!(instance_id(), format!("{}-dev", divider_proto::VERSION));
     }
 }

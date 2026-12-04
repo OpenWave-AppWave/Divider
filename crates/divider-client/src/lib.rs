@@ -16,6 +16,7 @@ mod problem;
 mod ssh;
 pub mod sshconfig;
 mod stream;
+pub mod update;
 pub mod vault;
 mod wsl;
 
@@ -52,6 +53,7 @@ pub use divider_proto::rpc::{
     short_duration,
 };
 pub use divider_proto::skill;
+pub use divider_proto::version;
 pub use error::Error;
 pub use hosts::{HostAddress, HostEntry, elevated, hosts, resolve, ssh_config_uses_match_exec};
 pub use link::{BoxRead, BoxWrite};
@@ -1345,7 +1347,7 @@ impl Shared {
     async fn hello(link: &Link) -> Result<HelloResult, Error> {
         let hello = |protocol: u32, capabilities: Vec<String>| HelloParams {
             protocol,
-            client_version: env!("CARGO_PKG_VERSION").into(),
+            client_version: divider_proto::VERSION.into(),
             capabilities,
         };
         let caps = [
@@ -1375,6 +1377,13 @@ impl Shared {
                 return Err(Error::Protocol(format!(
                     "connection lost during hello: {why}"
                 )));
+            }
+            Err(Error::Rpc(e)) if e.code == code::PROTOCOL_MISMATCH => {
+                link.kill("hello failed");
+                return Err(Error::TooOld {
+                    host: self.dialer.address().to_string(),
+                    version: too_old_version(&e.message),
+                });
             }
             Err(e) => {
                 link.kill("hello failed");
@@ -1659,6 +1668,14 @@ async fn supervise(shared: Arc<Shared>, mut link: Arc<Link>) {
         shared.reattach_all(&link).await;
         shared.resubscribe(&link);
     }
+}
+
+/// The version of the daemon named in a `PROTOCOL_MISMATCH` message
+/// ("daemon <instance> speaks protocols …", spec 009 `server.rs`).
+fn too_old_version(message: &str) -> Option<String> {
+    let instance = message.strip_prefix("daemon ")?.split_whitespace().next()?;
+    let v = divider_proto::version::of_instance(instance);
+    divider_proto::version::cmp(v, v).map(|_| v.to_owned())
 }
 
 #[cfg(test)]
@@ -2167,5 +2184,70 @@ mod retry_tests {
             client.retry_now(PromptPolicy::Never).await,
             ConnectionState::Connected
         );
+    }
+}
+
+#[cfg(test)]
+mod too_old_tests {
+    use super::*;
+    use divider_proto::{Message, rpc};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// A daemon that refuses protocol 2 and the protocol-1 fallback (FR-023).
+    #[tokio::test]
+    async fn a_daemon_speaking_only_newer_protocols_says_update_this_computer() {
+        let (near, mut far) = tokio::io::duplex(64 * 1024);
+        let near = Arc::new(Mutex::new(Some(near)));
+        tokio::spawn(async move {
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let n = match far.read(&mut chunk).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => n,
+                };
+                buf.extend_from_slice(&chunk[..n]);
+                while let Ok(Some((frame, used))) = Frame::decode(&buf) {
+                    buf.drain(..used);
+                    let Frame::Control(json) = frame else {
+                        continue;
+                    };
+                    let Ok(Message::Request { id, .. }) = Message::decode(&json) else {
+                        continue;
+                    };
+                    let err = RpcError::new(
+                        code::PROTOCOL_MISMATCH,
+                        "daemon 9.1.0-0123456789abcdef speaks protocols 3-3, client 0.0.1 speaks 1",
+                    );
+                    let reply = rpc::control_frame(&Message::Response {
+                        id,
+                        result: Err(err),
+                    })
+                    .unwrap();
+                    if far.write_all(&reply).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+        let e = Client::connect_with(move || {
+            let s = near.lock().unwrap().take();
+            async move { s.ok_or_else(|| std::io::Error::other("one connection")) }
+        })
+        .await
+        .err()
+        .unwrap();
+        assert!(
+            matches!(&e, Error::TooOld { version: Some(v), .. } if v == "9.1.0"),
+            "{e}"
+        );
+        assert_eq!(
+            e.to_string(),
+            "local runs a newer Divider (9.1.0) that this version cannot talk to; update this computer"
+        );
+        let p = problem(&HostAddress::Local, &e);
+        assert_eq!((p.class, p.fatal), (ProblemClass::Error, false));
+        assert_eq!(p.fix, "divider update");
+        assert_eq!(too_old_version("garbage"), None);
     }
 }

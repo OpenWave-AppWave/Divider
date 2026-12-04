@@ -15,6 +15,7 @@ mod status;
 mod target;
 mod term;
 mod tui;
+mod update;
 mod vault;
 
 use std::ffi::OsString;
@@ -37,7 +38,7 @@ use crate::term::{Band, Input};
 #[derive(Parser)]
 #[command(
     name = "divider",
-    version,
+    version = divider_client::version::VERSION,
     about = "Divider: terminal sessions that survive disconnects, on this computer, in WSL or over plain SSH",
     after_help = "HOST is `local` (this computer), `wsl:<distro>` (Windows), or an SSH host \
                   (`ssh:<name>` forces SSH). Inside a Divider session it may be omitted: \
@@ -128,6 +129,8 @@ enum Command {
     /// Paste an image or files into a session's prompt on a host, without Enter
     #[command(long_about = paste::LONG_ABOUT)]
     Paste(paste::PasteArgs),
+    /// Update Divider on this machine from the owner's release folder or address
+    Update(update::UpdateArgs),
     /// Install the agent manual as a skill or an AGENTS.md section
     Skill {
         #[command(subcommand)]
@@ -372,6 +375,9 @@ async fn run(cli: &Cli) -> Result<ExitCode, Error> {
         })
         .await;
     }
+    if let Command::Update(args) = command {
+        return Ok(update::run(args).await);
+    }
     let input = Input::start();
     let hosts = Connector {
         ssh_config: cli.ssh_config.clone(),
@@ -577,7 +583,7 @@ async fn run(cli: &Cli) -> Result<ExitCode, Error> {
             };
             status::run(&client, rest.first().map(String::as_str), *follow, *json).await?;
         }
-        Command::Tui { .. } => unreachable!("handled above"),
+        Command::Tui { .. } | Command::Update(_) => unreachable!("handled above"),
         Command::Daemon { .. } | Command::Proxy { .. } | Command::Hook { .. } => {
             unreachable!("handled in main")
         }

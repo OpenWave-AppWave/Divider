@@ -7,6 +7,8 @@ pub mod rpc;
 pub mod skill;
 pub mod stream;
 pub mod vault;
+pub mod version;
 
 pub use frame::{CHUNK, Frame, FrameError, HEADER_LEN, MAX_PAYLOAD, Priority, SendQueue};
 pub use rpc::{MIN_PROTOCOL, Message, PROTOCOL_VERSION, RpcError};
+pub use version::VERSION;

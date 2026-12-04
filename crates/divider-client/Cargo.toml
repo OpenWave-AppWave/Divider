@@ -15,6 +15,8 @@ serde_json = "1"
 sha2 = "0.10"
 uuid = { version = "1", features = ["v4", "serde"] }
 zeroize = "1"
+# Update manifest signatures (spec 013 research R3): minisign Ed25519, no dependencies.
+minisign-verify = "0.3"
 thiserror = "2"
 tokio = { version = "1", features = ["rt", "process", "io-util", "net", "sync", "time", "macros"] }
 

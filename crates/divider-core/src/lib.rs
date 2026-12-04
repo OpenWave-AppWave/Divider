@@ -16,6 +16,7 @@ pub mod layout;
 pub mod paste;
 pub mod paths;
 pub mod proxy;
+pub mod prune;
 pub mod relay;
 pub mod ring;
 pub mod server;

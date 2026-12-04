@@ -11,6 +11,11 @@ use crate::log;
 use crate::paths::Paths;
 use crate::server::Daemon;
 
+/// Old builds are cleaned up this long after a start or resume, then daily
+/// (spec 013 contracts/host-cleanup.md).
+const PRUNE_FIRST: std::time::Duration = std::time::Duration::from_secs(60);
+const PRUNE_EVERY: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+
 /// `divider daemon`: detaches (unless `foreground`) and serves until killed.
 /// Returns at once in the launching process. `hosts`: how to reach other
 /// hosts (spec 011; the `divider` binary's SSH/WSL dialer).
@@ -44,6 +49,7 @@ pub fn run(foreground: bool, hosts: Option<crate::hostlink::HostAccess>) -> io::
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
+    crate::prune::schedule(paths.clone(), PRUNE_FIRST, PRUNE_EVERY);
     runtime.block_on(async {
         let listener = crate::ipc::Listener::bind(&paths)?;
         log!("listening on {}", paths.socket.display());
@@ -56,7 +62,9 @@ pub fn run(foreground: bool, hosts: Option<crate::hostlink::HostAccess>) -> io::
         let served = daemon.clone().serve(vec![(instance, listener)]).await;
         daemon.vault.remove_files();
         served
-    })
+    })?;
+    // Only a retirement ends serving without an error (spec 013).
+    std::process::exit(0)
 }
 
 /// `divider daemon --check-handover <fd>` (spec 009): run by the old
@@ -123,6 +131,7 @@ pub fn resume(fd: i32, hosts: Option<crate::hostlink::HostAccess>) -> io::Result
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
+    crate::prune::schedule(paths.clone(), PRUNE_FIRST, PRUNE_EVERY);
     runtime.block_on(async {
         let instance = paths.instance.clone();
         let mut listeners = Vec::new();
@@ -179,7 +188,8 @@ pub fn resume(fd: i32, hosts: Option<crate::hostlink::HostAccess>) -> io::Result
         let served = daemon.clone().serve(listeners).await;
         daemon.vault.remove_files();
         served
-    })
+    })?;
+    std::process::exit(0)
 }
 
 /// Double fork + `setsid`: the daemon leaves the SSH session's process group
@@ -321,7 +331,7 @@ pub fn other_daemons(paths: &Paths) -> Vec<String> {
 }
 
 #[cfg(unix)]
-fn alive(pid: u32) -> bool {
+pub(crate) fn alive(pid: u32) -> bool {
     let Ok(pid) = libc::pid_t::try_from(pid) else {
         return false;
     };
@@ -331,7 +341,7 @@ fn alive(pid: u32) -> bool {
 }
 
 #[cfg(windows)]
-fn alive(pid: u32) -> bool {
+pub(crate) fn alive(pid: u32) -> bool {
     use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
     use windows_sys::Win32::System::Threading::{
         GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,

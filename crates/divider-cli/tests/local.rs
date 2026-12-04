@@ -98,6 +98,11 @@ mod suite {
                 Box::pin(local_status_and_hooks()),
             ),
             (
+                "divider_update_installs_hands_over_and_prunes",
+                false,
+                Box::pin(divider_update()),
+            ),
+            (
                 "default_host_inside_a_session",
                 false,
                 Box::pin(default_host_inside_a_session()),
@@ -544,6 +549,243 @@ printf '%s\n' "$1"
     /// next build (the same binary with bytes appended) when that build's
     /// client connects; ids, pids and screens stay, the attached client of
     /// the old build resumes by replay.
+    /// Spec 013 T038: build B (this binary plus bytes) in a signed folder
+    /// feed; `divider update` installs it beside A, the session moves to it
+    /// with the same id and program, `~/.local/bin` follows, old builds go.
+    async fn divider_update() {
+        reset_home();
+        let home = &env().home;
+        let old = connect("local").await;
+        let daemon = old.info().pid;
+        let a_id = old.info().instance.clone();
+        let s = create(
+            &old,
+            "count",
+            &[
+                "sh",
+                "-c",
+                "i=0; while :; do i=$((i+1)); echo $i; sleep 0.2; done",
+            ],
+        )
+        .await;
+        let programs = children_of(daemon);
+        // An old build outside the keep rules, and a link into A.
+        let stale = home.join(".divider/bin/0.0.0-0123456789abcdef");
+        std::fs::create_dir_all(&stale).unwrap();
+        std::fs::write(stale.join("divider"), "old").unwrap();
+        let hour_ago = std::time::SystemTime::now() - Duration::from_secs(3600);
+        std::fs::File::open(&stale)
+            .unwrap()
+            .set_modified(hour_ago)
+            .unwrap();
+        let local_bin = home.join(".local/bin");
+        std::fs::create_dir_all(&local_bin).unwrap();
+        let _ = std::fs::remove_file(local_bin.join("divider"));
+        std::os::unix::fs::symlink(
+            home.join(".divider/bin").join(&a_id).join("divider"),
+            local_bin.join("divider"),
+        )
+        .unwrap();
+
+        // The feed: B = this binary + bytes, signed with a throwaway key.
+        let feed = env().base.join("update-feed");
+        let _ = std::fs::remove_dir_all(&feed);
+        let platform = divider_client::bootstrap::local_platform().unwrap();
+        let files = feed.join("files/0.0.1").join(format!("host-{platform}"));
+        std::fs::create_dir_all(&files).unwrap();
+        let mut b = std::fs::read(divider_bin()).unwrap();
+        b.extend_from_slice(b"\ndivider-update-test build B\n");
+        std::fs::write(files.join("divider"), &b).unwrap();
+        let sha: String = {
+            use sha2::Digest;
+            sha2::Sha256::digest(&b)
+                .iter()
+                .map(|x| format!("{x:02x}"))
+                .collect()
+        };
+        let b_id = format!("0.0.1-{}", &sha[..16]);
+        std::fs::create_dir_all(feed.join("stable")).unwrap();
+        let manifest = serde_json::json!({
+            "format": 1, "product": "divider", "channel": "stable", "version": "0.0.1",
+            "commit": "0".repeat(40), "published": "2026-12-01T12:00:00Z",
+            "protocol": divider_proto::PROTOCOL_VERSION, "min_protocol": divider_proto::MIN_PROTOCOL,
+            "notes": "test: build B",
+            "packages": [{"kind": "host", "platform": platform, "files": [{
+                "path": "divider", "url": format!("../files/0.0.1/host-{platform}/divider"),
+                "size": b.len(), "sha256": sha,
+            }]}],
+        });
+        std::fs::write(
+            feed.join("stable/manifest.json"),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        let keys = env().base.join("update-keys");
+        std::fs::create_dir_all(&keys).unwrap();
+        let rsign = |args: &[&std::ffi::OsStr]| {
+            let ok = Command::new("rsign")
+                .args(args)
+                .stdout(Stdio::null())
+                .status();
+            assert!(
+                ok.is_ok_and(|s| s.success()),
+                "rsign (cargo install --root .dev/cargo-home rsign2) failed: {args:?}"
+            );
+        };
+        let (pubf, key) = (keys.join("k.pub"), keys.join("k.key"));
+        rsign(&[
+            "generate".as_ref(),
+            "-W".as_ref(),
+            "-f".as_ref(),
+            "-p".as_ref(),
+            pubf.as_os_str(),
+            "-s".as_ref(),
+            key.as_os_str(),
+        ]);
+        rsign(&[
+            "sign".as_ref(),
+            "-W".as_ref(),
+            "-s".as_ref(),
+            key.as_os_str(),
+            "-t".as_ref(),
+            "divider stable 0.0.1 2026-12-01T12:00:00Z".as_ref(),
+            "-x".as_ref(),
+            feed.join("stable/manifest.json.minisig").as_os_str(),
+            feed.join("stable/manifest.json").as_os_str(),
+        ]);
+        let pubkey = std::fs::read_to_string(&pubf)
+            .unwrap()
+            .lines()
+            .nth(1)
+            .unwrap()
+            .to_owned();
+        let update = |from: &Path, extra: &[&str]| {
+            let mut args = vec!["update", "--json", "--from", from.to_str().unwrap()];
+            args.extend_from_slice(extra);
+            Command::new(divider_bin())
+                .args(&args)
+                .env("DIVIDER_UPDATE_TEST_KEY", &pubkey)
+                .env("DIVIDER_UPDATE_TEST_RUNNING", "0.0.0")
+                .stdin(Stdio::null())
+                .output()
+                .unwrap()
+        };
+        let json = |o: &Output| -> serde_json::Value {
+            serde_json::from_slice(&o.stdout).unwrap_or_else(|e| {
+                panic!(
+                    "{e}: {} / {}",
+                    String::from_utf8_lossy(&o.stdout),
+                    String::from_utf8_lossy(&o.stderr)
+                )
+            })
+        };
+
+        let out = update(&feed, &["--check"]);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let v = json(&out);
+        assert_eq!(
+            (v["available"].as_bool(), v["latest"].as_str()),
+            (Some(true), Some("0.0.1"))
+        );
+        assert!(v.get("installed").is_none());
+        assert!(
+            !home.join(".divider/bin").join(&b_id).exists(),
+            "--check installs nothing"
+        );
+        let cache: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(home.join(".divider/update/check.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(cache["latest"], "0.0.1");
+
+        // A tampered copy: rejected with 50, nothing installed.
+        let bad = env().base.join("update-feed-bad");
+        let _ = std::fs::remove_dir_all(&bad);
+        std::fs::create_dir_all(bad.join("files/0.0.1")).unwrap();
+        Command::new("cp")
+            .args(["-r"])
+            .arg(feed.join("stable"))
+            .arg(&bad)
+            .status()
+            .unwrap();
+        let mut tampered = b.clone();
+        let last = tampered.len() - 2;
+        tampered[last] ^= 1;
+        let bad_files = bad.join("files/0.0.1").join(format!("host-{platform}"));
+        std::fs::create_dir_all(&bad_files).unwrap();
+        std::fs::write(bad_files.join("divider"), &tampered).unwrap();
+        let before = installed(home);
+        let out = update(&bad, &[]);
+        assert_eq!(
+            out.status.code(),
+            Some(50),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(String::from_utf8_lossy(&out.stderr).contains("update rejected"));
+        assert_eq!(
+            installed(home),
+            before,
+            "nothing installed from a tampered feed"
+        );
+
+        let out = update(&feed, &[]);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let v = json(&out);
+        assert_eq!(v["installed"], true);
+        assert_eq!(v["install_id"], b_id.as_str());
+        assert_eq!(v["older"], 0);
+        assert!(v["moved"].as_u64().unwrap() >= 1);
+        assert!(
+            home.join(".divider/bin")
+                .join(&b_id)
+                .join("divider")
+                .is_file()
+        );
+        // B's daemon (the same process) holds the session: same id, same program.
+        let b_client =
+            super::common::endpoint_client(home.join(".divider/run").join(&b_id).join("d.sock"))
+                .await
+                .unwrap();
+        assert_eq!(b_client.info().instance, b_id);
+        assert_eq!(b_client.info().pid, daemon);
+        let list = b_client.list_sessions().await.unwrap();
+        assert!(
+            list.iter()
+                .any(|x| x.id == s.id && x.name == "count" && x.instance.is_none())
+        );
+        assert_eq!(children_of(daemon), programs, "program pids unchanged");
+        assert_eq!(
+            std::fs::read_link(local_bin.join("divider")).unwrap(),
+            home.join(".divider/bin").join(&b_id).join("divider")
+        );
+        assert!(!stale.exists(), "the stale build was pruned");
+        assert_eq!(v["removed"], serde_json::json!(["0.0.0-0123456789abcdef"]));
+        assert!(
+            home.join(".divider/bin").join(&a_id).exists(),
+            "A is kept (its endpoint is served)"
+        );
+        // Up to date afterwards (running = 0.0.1 now).
+        let out = Command::new(divider_bin())
+            .args(["update", "--from", feed.to_str().unwrap()])
+            .env("DIVIDER_UPDATE_TEST_KEY", &pubkey)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        assert!(String::from_utf8_lossy(&out.stdout).contains("\"available\":false"));
+        let _ = std::fs::remove_file(local_bin.join("divider"));
+        drop((old, b_client));
+    }
+
     async fn local_handover_keeps_sessions() {
         reset_home();
         let home = &env().home;

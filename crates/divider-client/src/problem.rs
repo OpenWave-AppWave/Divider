@@ -95,6 +95,13 @@ pub fn problem(host: &HostAddress, error: &Error) -> Problem {
         )
     } else {
         match (error, host) {
+            (Error::TooOld { .. }, _) => (
+                ProblemClass::Error,
+                None,
+                false,
+                error.to_string(),
+                "divider update".to_owned(),
+            ),
             (Error::UnsupportedPlatform { .. }, _) => (
                 ProblemClass::Error,
                 None,

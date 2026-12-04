@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use divider_proto::rpc::{
     self, DetachReason, GrantRow, HelloParams, HelloResult, RemovedNotice, RpcError, SessionInfo,
@@ -37,6 +37,19 @@ const REFRESH_DEBOUNCE: Duration = Duration::from_millis(100);
 const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 /// `client_version` prefix of a daemon's host link (spec 011 data-model).
 pub const LINK_CLIENT: &str = "divider-link/";
+/// An older relayed daemon empty this long is asked to retire, and asked
+/// again this often (spec 013 contracts/rpc.md "Caller").
+static RETIRE_AFTER_MS: AtomicU64 = AtomicU64::new(60_000);
+
+/// Shortens the retire delay (tests).
+#[cfg(any(test, feature = "testkit"))]
+pub fn set_retire_after(after: Duration) {
+    RETIRE_AFTER_MS.store(after.as_millis() as u64, Ordering::Relaxed);
+}
+
+fn retire_after() -> Duration {
+    Duration::from_millis(RETIRE_AFTER_MS.load(Ordering::Relaxed))
+}
 
 /// What a host link does with the far daemon's sessions and events.
 pub(crate) trait LinkHooks: Send + Sync {
@@ -121,6 +134,12 @@ pub struct Relay {
     far_streams: Mutex<HashMap<u32, Arc<FarEntry>>>,
     next_stream: AtomicU32,
     mode: Mode,
+    /// The other daemon negotiated `retire` and is older than this build.
+    retire: AtomicBool,
+    /// Since when the other daemon has had no own sessions.
+    empty_since: Mutex<Option<Instant>>,
+    /// The last `daemon.retire` request.
+    retire_asked: Mutex<Option<Instant>>,
 }
 
 impl Relay {
@@ -165,6 +184,9 @@ impl Relay {
             far_streams: Mutex::new(HashMap::new()),
             next_stream: AtomicU32::new(1),
             mode,
+            retire: AtomicBool::new(false),
+            empty_since: Mutex::new(None),
+            retire_asked: Mutex::new(None),
         });
         let writer = tokio::spawn(async move {
             let mut queue = SendQueue::default();
@@ -226,6 +248,15 @@ impl Relay {
             hello.has(capability::PASTE) && hello.has(capability::STREAMS),
             Ordering::Release,
         );
+        relay.retire.store(
+            matches!(relay.mode, Mode::Instance)
+                && hello.has(capability::RETIRE)
+                && divider_proto::version::newer(
+                    divider_proto::VERSION,
+                    divider_proto::version::of_instance(instance),
+                ),
+            Ordering::Release,
+        );
         relay.request(method::STATUS_SUBSCRIBE, json!({}), Pending::Ignore);
         if matches!(relay.mode, Mode::Instance) {
             relay.refresh();
@@ -239,6 +270,7 @@ impl Relay {
                         if r.wants_list() {
                             r.refresh();
                         }
+                        r.maybe_retire();
                     }
                     _ => return,
                 }
@@ -273,9 +305,9 @@ impl Relay {
             let params = HelloParams {
                 protocol,
                 client_version: if link {
-                    format!("{LINK_CLIENT}{}", env!("CARGO_PKG_VERSION"))
+                    format!("{LINK_CLIENT}{}", divider_proto::VERSION)
                 } else {
-                    env!("CARGO_PKG_VERSION").into()
+                    divider_proto::VERSION.into()
                 },
                 capabilities: match (protocol >= 2, link) {
                     (false, _) => Vec::new(),
@@ -284,6 +316,7 @@ impl Relay {
                         capability::VAULT,
                         capability::STREAMS,
                         capability::PASTE,
+                        capability::RETIRE,
                     ]
                     .map(String::from)
                     .to_vec(),
@@ -480,6 +513,44 @@ impl Relay {
     }
 
     /// Stops the relay (handover commit, shutdown).
+    /// Asks an older daemon that has been empty for the retire delay to
+    /// exit (spec 013), again after each delay while it stays.
+    fn maybe_retire(self: &Arc<Self>) {
+        if !self.retire.load(Ordering::Acquire) {
+            return;
+        }
+        let after = retire_after();
+        if !self
+            .empty_since
+            .lock()
+            .expect("empty")
+            .is_some_and(|t| t.elapsed() >= after)
+        {
+            return;
+        }
+        {
+            let mut asked = self.retire_asked.lock().expect("asked");
+            if asked.is_some_and(|t| t.elapsed() < after) {
+                return;
+            }
+            *asked = Some(Instant::now());
+        }
+        let (tx, rx) = oneshot::channel();
+        self.request(method::DAEMON_RETIRE, json!({}), Pending::Own(tx));
+        let instance = self.instance.clone();
+        tokio::spawn(async move {
+            match rx.await {
+                Ok(Ok(v)) => match serde_json::from_value::<rpc::RetireResult>(v) {
+                    Ok(r) if r.retired => log!("daemon {instance} retires (empty and older)"),
+                    Ok(r) => log!("daemon {instance} stays: {}", r.reason.unwrap_or_default()),
+                    Err(e) => log!("daemon {instance}: bad retire answer: {e}"),
+                },
+                Ok(Err(e)) => log!("daemon {instance}: retire failed: {e}"),
+                Err(_) => {}
+            }
+        });
+    }
+
     pub fn stop(&self) {
         for t in self.tasks.lock().expect("tasks").drain(..) {
             t.abort();
@@ -807,6 +878,14 @@ impl Relay {
         for local in gone {
             st.sessions.remove(&local);
             self.hub.remove(local);
+        }
+        {
+            let mut since = self.empty_since.lock().expect("empty");
+            match (own.is_empty(), *since) {
+                (true, None) => *since = Some(Instant::now()),
+                (false, Some(_)) => *since = None,
+                _ => {}
+            }
         }
         for mut info in own {
             let fresh = !st.local_of.contains_key(&info.id);

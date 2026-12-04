@@ -732,6 +732,11 @@ impl App {
                 keep.push(it.clone());
             }
         }
+        // The update notice goes first when the bar is too narrow.
+        let update = match (&self.mode, &note, &self.update_notice) {
+            (Mode::Normal, None, Some(n)) if used + n.width() <= room => Some(n.clone()),
+            _ => None,
+        };
         let piece = |text: String, style: Style, click: &Option<Click>| Seg {
             text,
             style,
@@ -750,6 +755,9 @@ impl App {
         if let Some((n, style)) = note {
             segs.push(seg("   ", t.text()));
             segs.push(seg(n, style));
+        }
+        if let Some(n) = update {
+            segs.push(seg(n, t.muted()));
         }
         // "quit" (or its mode's way out) is always shown, at the right.
         let (k, l, c) = last.clone();

@@ -37,6 +37,9 @@ pub mod capability {
     /// Screenshot and file paste (spec 012): stream kind `paste.put`,
     /// `session.paste`, `SessionInfo.last_input_ms`. Needs `streams`.
     pub const PASTE: &str = "paste";
+    /// `daemon.retire`: a newer daemon stops this older, empty one (spec
+    /// 013). Announced by daemons and by their relay connections only.
+    pub const RETIRE: &str = "retire";
 }
 
 /// Method and notification names.
@@ -93,6 +96,8 @@ pub mod method {
     pub const HOST_CONNECT: &str = "host.connect";
     /// Paste text into a session without Enter (spec 012).
     pub const SESSION_PASTE: &str = "session.paste";
+    /// Ask an older, empty daemon to exit (spec 013 contracts/rpc.md).
+    pub const DAEMON_RETIRE: &str = "daemon.retire";
 }
 
 /// Error codes: JSON-RPC's own, then Divider's (positive).
@@ -361,6 +366,15 @@ impl HelloResult {
         }
         previous.pid == self.pid && previous.instance == self.instance
     }
+}
+
+/// Result of `daemon.retire` (spec 013 contracts/rpc.md).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetireResult {
+    pub retired: bool,
+    /// Why not, when `retired` is false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// Params of `daemon.handover` (spec 009 contracts/handover.md).
@@ -1207,6 +1221,32 @@ pub struct VaultResolveResult {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn retire_result_round_trips_and_omits_absent_reason() {
+        let yes = RetireResult {
+            retired: true,
+            reason: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&yes).unwrap(),
+            json!({"retired": true})
+        );
+        let no: RetireResult =
+            serde_json::from_value(json!({"retired": false, "reason": "2 sessions"})).unwrap();
+        assert_eq!(no.reason.as_deref(), Some("2 sessions"));
+        assert_eq!(
+            serde_json::from_value::<RetireResult>(serde_json::to_value(&no).unwrap()).unwrap(),
+            no
+        );
+        // A protocol-1 hello result (no capabilities) still decodes.
+        let old: HelloResult = serde_json::from_value(json!({
+            "protocol": 1, "daemon_version": "0.0.1", "instance": "0.0.1-0123456789abcdef",
+            "pid": 1, "lost_sessions": 0, "other_daemons": []
+        }))
+        .unwrap();
+        assert!(!old.has(capability::RETIRE));
+    }
 
     #[test]
     fn hello_result_elevated_is_additive() {

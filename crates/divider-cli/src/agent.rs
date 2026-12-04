@@ -149,6 +149,8 @@ pub mod exit {
     pub const EXITED: u8 = 11;
     /// `--on`: the host cannot be reached (spec 011).
     pub const UNREACHABLE: u8 = 12;
+    /// `divider update`: the release failed verification (spec 013, 50–59).
+    pub const UNTRUSTED: u8 = 50;
     pub const TIMEOUT: u8 = 124;
 
     pub fn name(code: u8) -> &'static str {
@@ -162,6 +164,7 @@ pub mod exit {
             AGENT_ERROR => "agent_error",
             EXITED => "exited",
             UNREACHABLE => "unreachable",
+            UNTRUSTED => "untrusted",
             TIMEOUT => "timeout",
             _ => "error",
         }
@@ -201,6 +204,7 @@ pub fn error_message(e: &Error) -> String {
             unreachable_message(r, "the serving daemon's host")
         }
         Error::Rpc(r) => r.message.clone(),
+        Error::TooOld { .. } => format!("{e} (divider update)"),
         other => other.to_string(),
     }
 }

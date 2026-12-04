@@ -40,6 +40,8 @@ const WHEEL_LINES: isize = 3;
 /// Everything the loop feeds the App.
 pub enum Msg {
     Term(TermEvent),
+    /// The hint bar's update notice after a background check (spec 013).
+    UpdateNotice(Option<String>),
     Connected(Result<Client, Error>),
     /// The host's saved layout and sessions, once after connecting.
     Initial {
@@ -287,6 +289,8 @@ pub struct App {
     pub(super) note: Option<(String, Instant)>,
     /// How to paste a file that is not on the session's host (spec 012).
     pub(super) paste_hint: Option<(String, Instant)>,
+    /// ` · update <version>: divider update` (spec 013 cli.md "TUI notice").
+    pub(super) update_notice: Option<String>,
     /// The unlocked vault (only in this process; spec 010).
     pub(super) vault: Option<Unlocked>,
     /// The host address vault project locations use (`local`, an SSH name).
@@ -371,6 +375,7 @@ impl App {
             now_ms: now_ms(),
             note: None,
             paste_hint: None,
+            update_notice: None,
             vault: None,
             vault_host: "local".into(),
             idle_lock: Duration::from_secs(15 * 60),
@@ -458,6 +463,10 @@ impl App {
         self.needs_draw = true;
         match msg {
             Msg::Term(ev) => self.on_term(ev),
+            Msg::UpdateNotice(n) => {
+                self.update_notice = n;
+                self.needs_draw = true;
+            }
             Msg::Connected(Ok(client)) => self.connected(client),
             Msg::Connected(Err(e)) => self.failed = Some(e),
             Msg::Initial { layout, sessions } => self.initial(layout, sessions),

@@ -431,3 +431,133 @@ async fn a_protocol_one_daemon_is_shown() {
     // SAFETY: ends the daemon this test started.
     unsafe { libc::kill(pid, libc::SIGKILL) };
 }
+
+/// A raw `hello` with `capabilities`, then `daemon.retire` (spec 013 rpc.md).
+fn ask_retire(
+    socket: &std::path::Path,
+    version: &str,
+    capabilities: &[&str],
+) -> Result<serde_json::Value, String> {
+    let mut s = divider_core::ipc::connect_blocking(socket, Some(Duration::from_secs(10)))
+        .map_err(|e| e.to_string())?;
+    let hello = divider_proto::rpc::HelloParams {
+        protocol: divider_proto::PROTOCOL_VERSION,
+        client_version: version.into(),
+        capabilities: capabilities.iter().map(|c| (*c).to_owned()).collect(),
+    };
+    divider_core::ipc::call(&mut s, 1, "hello", hello)?;
+    divider_core::ipc::call(&mut s, 2, "daemon.retire", serde_json::json!({}))
+}
+
+async fn retire_answer(
+    socket: &std::path::Path,
+    version: &str,
+    caps: &[&str],
+) -> Result<serde_json::Value, String> {
+    let (socket, version) = (socket.to_owned(), version.to_owned());
+    let caps: Vec<String> = caps.iter().map(|c| (*c).to_owned()).collect();
+    tokio::task::spawn_blocking(move || {
+        let caps: Vec<&str> = caps.iter().map(String::as_str).collect();
+        ask_retire(&socket, &version, &caps)
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn retire_refusals() {
+    let r = root("rr");
+    let (_old, old_socket) = daemon(&r, "0.0.0-aaaaaaaaaaaaaaaa").await;
+    // Without the capability the method does not exist.
+    let e = retire_answer(&old_socket, "9.0.0", &[]).await.unwrap_err();
+    assert!(e.contains("unknown method"), "{e}");
+    // A caller of the same version is never obeyed.
+    let v = retire_answer(&old_socket, "0.0.0", &["retire"])
+        .await
+        .unwrap();
+    assert_eq!(
+        v,
+        serde_json::json!({"retired": false, "reason": "caller is not newer"})
+    );
+    // An exited session is still the owner's.
+    let a = common::endpoint_client(&old_socket).await.unwrap();
+    let s = create(&a, "done", &["true"]).await;
+    let v = retire_answer(&old_socket, "9.0.0", &["retire"])
+        .await
+        .unwrap();
+    assert_eq!(
+        v,
+        serde_json::json!({"retired": false, "reason": "1 session"})
+    );
+    a.kill_session(&s.id.to_string()).await.unwrap();
+    // A plain client is connected.
+    let v = retire_answer(&old_socket, "9.0.0", &["retire"])
+        .await
+        .unwrap();
+    assert_eq!(
+        v,
+        serde_json::json!({"retired": false, "reason": "a client is connected"})
+    );
+    drop(a);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let v = retire_answer(&old_socket, "9.0.0", &["retire"])
+        .await
+        .unwrap();
+    assert_eq!(v, serde_json::json!({"retired": true}));
+}
+
+/// A newer daemon showing an older one's sessions asks it to exit once it
+/// has been empty (and unattended) for the retire delay (SC-007 logic).
+#[tokio::test(flavor = "multi_thread")]
+async fn an_older_empty_daemon_retires_when_a_newer_one_shows_it() {
+    divider_core::relay::set_retire_after(Duration::from_millis(500));
+    let r = root("rn");
+    let old_id = "0.0.0-aaaaaaaaaaaaaaaa";
+    let (_old, old_socket) = daemon(&r, old_id).await;
+    let old_pid = r.join("run").join(old_id).join("daemon.pid");
+    let a = common::endpoint_client(&old_socket).await.unwrap();
+    let s = create(&a, "old", &["sleep", "600"]).await;
+    let (_new, new_socket) = daemon(&r, "0.0.1-bbbbbbbbbbbbbbbb").await;
+    let b = common::endpoint_client(&new_socket).await.unwrap();
+    let shown = |list: &[divider_client::SessionInfo]| {
+        list.iter().any(|x| x.instance.as_deref() == Some(old_id))
+    };
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !shown(&b.list_sessions().await.unwrap()) {
+        assert!(Instant::now() < deadline, "old daemon not shown");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // With a session, and then with a client attached, it stays.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(old_pid.exists());
+    a.kill_session(&s.id.to_string()).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert!(old_pid.exists(), "a connected client keeps it");
+    drop(a);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while old_pid.exists() {
+        assert!(Instant::now() < deadline, "the old daemon never retired");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // Its endpoint is closed; the newer daemon no longer lists it.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while divider_core::ipc::connect(&old_socket).await.is_ok() {
+        assert!(Instant::now() < deadline, "old endpoint still served");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(!shown(&b.list_sessions().await.unwrap()));
+}
+
+/// Daemons of equal versions never retire each other.
+#[tokio::test(flavor = "multi_thread")]
+async fn equal_versions_never_retire() {
+    divider_core::relay::set_retire_after(Duration::from_millis(500));
+    let r = root("re");
+    let (_a, a_socket) = daemon(&r, "0.0.1-aaaaaaaaaaaaaaaa").await;
+    let (_b, b_socket) = daemon(&r, "0.0.1-bbbbbbbbbbbbbbbb").await;
+    let b = common::endpoint_client(&b_socket).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(r.join("run/0.0.1-aaaaaaaaaaaaaaaa/daemon.pid").exists());
+    assert!(divider_core::ipc::connect(&a_socket).await.is_ok());
+    drop(b);
+}
