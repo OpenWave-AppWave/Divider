@@ -10,7 +10,10 @@ contracts/streams.md.
 `fs.search`, field `RpcError.data`. Announced by every 015 daemon (Linux, macOS, Windows) together
 with `streams`. A client uses any of them only when both `files` and `streams` are in the
 negotiated set; otherwise `divider-client` fails with `FILES_UNSUPPORTED` (70, client-side)
-without sending anything. `PROTOCOL_VERSION` is not bumped (009 versioning rule).
+without sending anything. `PROTOCOL_VERSION` is not bumped (009 versioning rule). On the daemon
+the `fs.*` methods (hence watches and `fs.changed`) answer `METHOD_NOT_FOUND` unless `files` was
+negotiated; the stream kinds are registered daemon-wide (009) and not gated per connection
+(research implementation decision 4).
 
 ## Paths (all methods and kinds)
 

@@ -127,7 +127,8 @@ On a disconnect or `HANDOVER`: after reconnecting (≤ 30 s), reopen with the sa
 
 `paste.put` keeps its own params, refusal messages (plain text) and result. Its handler runs on the
 same receive-verify-commit code (`upload.rs`) with: fixed destination in the paste folder,
-condition `Create`, no `upload_id` (never resumable; temp removed on every failure), image magic
+012's plain replace (`rename` onto its content-addressed name; research implementation decision 3),
+no `upload_id` (never resumable; temp removed on every failure), image magic
 check, no free-space reserve beyond 012's cap. A `paste.put` is thereby an `fs.write` subset.
 
 ## `fs.search` — content search (daemon → client)

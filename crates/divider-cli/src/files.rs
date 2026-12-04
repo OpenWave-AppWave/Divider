@@ -442,8 +442,12 @@ async fn put(client: &Client, host: &str, a: &CopyArgs) -> Result<ExitCode, Erro
         let up = match r {
             Ok(u) => u,
             Err(Error::Rpc(e)) if e.code == code::FS_EXISTS => {
-                let what =
-                    divider_client::join_remote(&dest, &label, divider_client::HostPlatform::Unix);
+                let platform = if dest.contains('\\') {
+                    divider_client::HostPlatform::Windows
+                } else {
+                    divider_client::HostPlatform::Unix
+                };
+                let what = divider_client::join_remote(&dest, &label, platform);
                 let message = if meta.is_dir() {
                     format!("{what} exists on {host}")
                 } else {

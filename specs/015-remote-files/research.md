@@ -501,12 +501,13 @@ as `symlink`, free space via `GetDiskFreeSpaceExW`, long paths via std. `windows
 | `nucleo-matcher` 0.3 | core | new | MPL-2.0 | fuzzy path matching (Helix) |
 | `tar` 0.4 | core, client | in lock (0.4.46) | MIT/Apache-2.0 | folder archives |
 | `windows-sys` features | core | existing crate | MIT/Apache-2.0 | file identity, ReplaceFileW, free space |
-| `windows` features (`Win32_System_Ole`, `Win32_System_Com`, `Win32_System_Memory`, `Win32_UI_Shell`) | vendored gpui-pre-windows | existing crate | MIT/Apache-2.0 | DoDragDrop |
+| `windows` feature `Win32_System_Com_Marshal` (the other drag-out features were already enabled) | vendored gpui-pre-windows | existing crate | MIT/Apache-2.0 | `IMarshal` forwarding in the drag source |
 
 MPL-2.0 is file-level copyleft: using `nucleo-matcher` unmodified as a dependency is compatible
-with distributing Divider under Apache-2.0 (its source stays available from crates.io); `cargo deny
-check licenses` must allow MPL-2.0 (T001 records it). The server binary grows by the search and
-matcher crates [INFERENCE: ~1 MB; measured in T040].
+with distributing Divider under Apache-2.0 (its source stays available from crates.io). T001
+outcome: the repository has no `deny.toml` and `cargo-deny` is not installed, so there is no
+licence gate to extend; MPL-2.0 is accepted on the reasoning above. The server binary grows by
+the search and matcher crates [INFERENCE: ~1 MB; measured in T040, deferred to the 016 gate].
 
 ## R20 — Budgets
 
@@ -525,8 +526,8 @@ defaults.)
 
 1. Capability `files`; RPCs for bounded operations, stream kinds `fs.read`, `fs.write`,
    `fs.search` for unbounded ones; `fs.changed` notifications (R1).
-2. Absolute host paths or `~`; names, not paths, for create/rename; no client-side path
-   composition; `.`/`..` refused (R2).
+2. Absolute host paths or `~`; names, not paths, for create/rename; `.`/`..` refused (R2). (The
+   "no client-side path composition" part is superseded by implementation decision 9.)
 3. `ignored` = all entries minus git-filtered entries at depth 1; `.git` ignored; hidden files are
    not ignored (R3).
 4. Etag with stat + SHA-256 prefix, git's racy rule; equal content matches (R4).
@@ -541,8 +542,9 @@ defaults.)
    device only), 24 h sweep; downloads resumable with `offset` + `if_match`; folders as tar,
    never replaced or merged, links skipped on extraction; 64 MiB free-space reserve (R9).
 10. Error codes 70–79 and `RpcError.data`; JSON error objects in fs stream close messages (R10).
-11. Explorer as a Left dock card on the sidebar surface; one reused read-only file card;
-    Ctrl+P outside terminals + Ctrl+Shift+P everywhere, Ctrl+Shift+F, Ctrl+Shift+E (R11).
+11. One reused read-only file card; Ctrl+P outside terminals + Ctrl+Shift+P everywhere,
+    Ctrl+Shift+F, Ctrl+Shift+E (R11). (The explorer is a plain card, not a Left dock panel:
+    implementation decision 8.)
 12. Explorer root follows the focused session's project; "Open folder…" pins (Clarifications).
 13. Permanent delete with confirmation; home and filesystem roots protected (Clarifications).
 14. Drag-out: download to `%TEMP%\Divider\drag` from drag start, `SHDoDragDrop` posted outside
@@ -574,9 +576,13 @@ Re-check of the plan against the merged specs 009–014 (2026-12-04, before any 
    not switching it to "create only" as streams.md "Relation to paste.put" said. It runs on the
    extended core with `Commit::Replace` and no resume.
 4. **Clients must ask for `files`**: the daemon intersects the client's hello capabilities with its
-   own (`conn.caps`); `fs.*` methods and `fs.changed` are gated on the negotiated set, so the client
-   adds `files` to its hello list. Stream kinds are registered daemon-wide (009); an `fs.*` stream
-   opened on a connection that did not negotiate `files` is refused like an unknown kind.
+   own (`conn.caps`); the `fs.*` methods (and therefore `fs.watch` and the `fs.changed`
+   notifications it produces) are gated on the negotiated set, so the client adds `files` to its
+   hello list. The stream kinds `fs.read`, `fs.write`, `fs.search` are **not** gated per
+   connection: 009 registers kinds daemon-wide and its opener has no access to the negotiated set.
+   That is harmless — the capability is a compatibility signal, not an authorisation boundary
+   (every connection is the same user over SSH), and `divider-client` never opens them without
+   `files` (`FILES_UNSUPPORTED` locally).
 5. **Relay and host links**: the daemon forwards only the session-scoped methods in `FORWARDED`
    (`server.rs`); `fs.*` are not in it, so 009 instances and 011 host links never forward them by
    construction. T037 pins this with tests.
@@ -587,3 +593,28 @@ Re-check of the plan against the merged specs 009–014 (2026-12-04, before any 
    move to the 016 gate. T028 (owner drag-out artifact), T029–T030 (spike result), T040 (musl
    binary sizes), T041 (long ignored tests) and T043 (artifacts) are deferred to that gate; the
    drag-out code ships compile- and clippy-verified only, its behaviour on Windows is an owner check.
+8. **The explorer is a plain card next to the sidebar**, not a gpui-kit `DockArea` Left panel:
+   the workspace's dock holds the panes and file cards with its own layout persistence and pane
+   focus rules, which the explorer must not take part in (it is toggled with Ctrl+Shift+E, keeps
+   its own width in `explorer.width`, and is never closed or moved like a pane). The look
+   (sidebar glass surface, card radius) is the same as planned.
+9. **The client composes child paths with the host's separator** (`divider_client::join_remote`:
+   `\` on Windows hosts, `/` elsewhere and under `~`; desktop and CLI infer a Windows host from a
+   `\` in the folder path the daemon returned), for upload targets, the desktop's pre-upload
+   conflict check and messages. The daemon still validates every path (absolute or `~`, no
+   `.`/`..`), and create/rename still take a folder + name, so a wrong separator can only be
+   refused, not escape. Asking the daemon to join would cost a round trip per entry.
+10. **`paste.put` keeps its replace commit** (decision 3 above): streams.md "Relation to
+    `paste.put`" is corrected accordingly.
+11. **Drag-out patch details** (contracts/drag-out-windows.md, vendor/README.md patch 3):
+    windows-rs has no COM aggregation, so the data object implements `IMarshal` by forwarding to
+    a free-threaded marshaler created with it as the outer unknown. A refused synchronous drop is
+    reported through a `.late` marker written by the patch (a window message cannot reach the
+    application through GPUI); the desktop polls for it, cancels the copy and shows the "Download
+    to…" notice. An async `GetData` that still arrives on the UI thread pumps messages while it
+    waits. The window's own drop target uses the known paths instead of `GetData`. A drag ending
+    elsewhere inside the window cannot be told apart from a finished platform drag, so only a
+    drop on a tree row cancels its copy; other copies finish and are swept after 24 h.
+12. **Shared hint for the TUI**: spec 005 requires the hint bar to keep quit and the keys hint;
+    hints are dropped from the middle (lowest priority first) when the bar is too narrow, so
+    `^B f file` never pushes `^B ? keys` off.
