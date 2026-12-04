@@ -192,7 +192,7 @@ unfinished task. Field rules are cited as `data-model.md Entity.field`.
   `~/.claude.json`, `~/.codex/auth.json`, `~/.gemini/oauth_creds.json`; run every parser, probe
   (fake tools) and discovery; assert `files::open` never saw a decoy and the module created no
   socket other than the daemon's own IPC — `crates/divider-core/src/usage/files.rs` tests.
-- [ ] T037 [P] Docs: DESIGN.md "Components" gains "Limits block" and the row usage text;
+- [x] T037 [P] Docs: DESIGN.md "Components" gains "Limits block" and the row usage text;
   docs/decisions.md ADR-025 (already written with the spec; update if implementation changed it) —
   `DESIGN.md`, `docs/decisions.md`.
 - [ ] T038 Gates: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` (Linux +

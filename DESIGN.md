@@ -158,6 +158,17 @@ legibility. Needs-you and done rows never dim; exited rows sit on the floor.
   (muted) · age (right, muted). Line 2: host · question / task / "exited" (muted; needs-you rows
   in text). Hover: text 4 %; selected: text 7 %, plus a 2 × 22 px red-light tick when it needs you.
   Ellipsis truncation, full text in a tooltip, never a fade mask.
+- **Row usage text** (spec 014): agent rows with usage end line 2 with `41k · ≈$1.20*` (12 px muted,
+  tabular, never truncated; the host · message part truncates first). `*` = API-price estimate on a
+  subscription or unknown billing. Needs-you rows show none. Tooltip: token split, model, what the
+  amount is (agent's estimate, price table, or "estimate").
+- **Limits block** (spec 014): bottom of the sidebar card under a hairline; one 30 px line per
+  account, at most 3 (then it scrolls): label (12 px SemiBold) · window (`5h`, `wk`, muted) ·
+  percent (text, tabular) · meter 24 × 3 px (track faint 40 %, fill text) · reset `↻ 1h14` (muted).
+  Stale readings end with `· 12m ago`; a passed reset reads `5h reset` without a meter. Narrow:
+  resets go first, then the second window, the label ellipsises last. A muted legend line
+  `* ≈$ at API list price, not a bill` when a row shows `*`. No thresholds, no warm colour, not
+  focusable; the tooltip lists every window with its source, host and age.
 - **Jump field**: an input-shaped button ("Jump to agent or host…", "Ctrl Shift K" / "⌘ K")
   opening the palette. Plain Ctrl K always goes to the focused terminal.
 - **Tab**: 28 px, mark + label, max 200 px; active = raised chip with hairline and catch-light and
@@ -166,6 +177,8 @@ legibility. Needs-you and done rows never dim; exited rows sit on the floor.
   in red-light, "Working · 4m", "Done · 1m", connection states; disconnected in error colour).
 - **Command palette** (Ctrl Shift K, ⌘ K on macOS): gpui-kit `Command`, 600 px, overlay glass; Agents (needs you →
   working → done → idle, two-line rows with mark and host), Hosts, Commands; footer key hint.
+  "Show usage" opens a read-only 600 px overlay: accounts (label, one muted line per window with
+  the host of the reading), then sessions (two-line rows, usage text right), legend and footer note.
 - **Glass dialog**: gpui-kit `Slider` 70–100 % for the terminal layer; disabled with an
   explanation when glass is unavailable; persisted in `desktop.json`.
 - **Empty state**: inside the content card — "No sessions yet", one sentence, primary "Open a
