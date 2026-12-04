@@ -47,6 +47,9 @@ pub mod capability {
     /// Remote files (spec 015): `fs.*` methods, notification `fs.changed`,
     /// stream kinds `fs.read`, `fs.write`, `fs.search`. Needs `streams`.
     pub const FILES: &str = "files";
+    /// Language servers on the host (spec 016): `lsp.*` methods and stream
+    /// kind `lsp`. Used only together with `files` and `streams`.
+    pub const LSP: &str = "lsp";
 }
 
 /// Method and notification names.
@@ -126,6 +129,10 @@ pub mod method {
     pub const FS_FIND: &str = "fs.find";
     /// Notification: watched paths changed (spec 015).
     pub const FS_CHANGED: &str = "fs.changed";
+    pub const LSP_RESOLVE: &str = "lsp.resolve";
+    pub const LSP_LIST: &str = "lsp.list";
+    pub const LSP_STOP: &str = "lsp.stop";
+    pub const LSP_LINES: &str = "lsp.lines";
 }
 
 /// Error codes: JSON-RPC's own, then Divider's (positive).
@@ -190,6 +197,18 @@ pub mod code {
     /// In use by another program, or too many searches.
     pub const FS_BUSY: i64 = 78;
     pub const FS_IO_ERROR: i64 = 79;
+    /// Client side only: the host offers no language features (spec 016).
+    pub const LSP_UNSUPPORTED: i64 = 100;
+    /// `data: {language?, tried}`.
+    pub const LSP_NO_SERVER: i64 = 101;
+    /// `data: {server, reason, stderr}`.
+    pub const LSP_START_FAILED: i64 = 102;
+    pub const LSP_SERVER_EXITED: i64 = 103;
+    /// `data: {max}`.
+    pub const LSP_LIMIT: i64 = 104;
+    /// `data: {server?}`.
+    pub const LSP_DISABLED: i64 = 105;
+    // 106–109 reserved for later language-feature work.
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1048,6 +1067,8 @@ pub struct SendParams {
 
 /// Stream kind of a paste upload (spec 012 contracts/protocol.md).
 pub const STREAM_PASTE_PUT: &str = "paste.put";
+/// Language servers (spec 016 contracts/lsp-stream.md).
+pub use crate::lsp::STREAM_LSP;
 /// Largest pasted image and other file (spec 012 FR-002).
 pub const PASTE_IMAGE_MAX: u64 = 20 * 1024 * 1024;
 pub const PASTE_FILE_MAX: u64 = 100 * 1024 * 1024;

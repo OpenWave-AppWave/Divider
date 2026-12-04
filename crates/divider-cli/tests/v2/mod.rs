@@ -17,6 +17,7 @@ use divider_core::streams::{Opener, StreamIo};
 use super::common::{self, COLS, ROWS, create, next_status};
 
 mod files;
+mod lsp;
 mod paste;
 
 fn root(name: &str) -> std::path::PathBuf {

@@ -2,6 +2,7 @@
 //! recorded-style workloads and a comparable view of terminal state.
 //! Compiled only with the `testkit` feature or in this crate's tests.
 
+pub mod fake_lsp;
 pub mod tls;
 
 use ghostty_vt::Terminal;

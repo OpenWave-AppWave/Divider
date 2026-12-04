@@ -18,7 +18,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] }
-tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "io-std", "sync", "time", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "io-std", "sync", "time", "macros", "process"] }
 # Key vault session proxy (spec 010 research R6, R17): HTTP/1.1 both ways, TLS with ring (no
 # C/C++ toolchain for the static musl build), the host trust store, minting the in-memory CA.
 bytes = "1"
@@ -42,6 +42,8 @@ grep-searcher = "0.1"
 grep-regex = "0.1"
 grep-matcher = "0.1"
 nucleo-matcher = "0.3"
+# Language servers (spec 016 research R21): PATH + PATHEXT lookup with the login PATH.
+which = "8"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -58,5 +60,6 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_JobObjects",
     "Win32_System_Pipes",
+    "Win32_System_Registry",
     "Win32_System_Threading",
 ] }

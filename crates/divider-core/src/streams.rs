@@ -20,8 +20,10 @@ pub type Handler = std::pin::Pin<Box<dyn Future<Output = ()> + Send>>;
 /// Starts a stream kind's handler for one accepted stream.
 pub type Opener = Arc<dyn Fn(serde_json::Value, StreamIo) -> Handler + Send + Sync>;
 
-/// Stream kinds a daemon offers, by name.
-pub type Kinds = HashMap<String, Opener>;
+/// Stream kinds a daemon offers, by name, with the priority of their data
+/// and END frames (spec 016: `Bulk` unless the kind chooses another; local to
+/// this sender, nothing on the wire).
+pub type Kinds = HashMap<String, (Opener, Priority)>;
 
 /// What reaches a handler.
 enum Event {
@@ -126,7 +128,7 @@ impl Table {
             Ok(h) => h,
             Err(e) => return refuse(&format!("bad stream header: {e}")),
         };
-        let Some(opener) = kinds.get(&header.kind) else {
+        let Some((opener, priority)) = kinds.get(&header.kind) else {
             return refuse(&format!("unknown stream kind {:?}", header.kind));
         };
         let mut credit = SendCredit::default();
@@ -147,6 +149,7 @@ impl Table {
             rx,
             shared: shared.clone(),
             accepted: false,
+            priority: *priority,
         };
         let task = tokio::spawn(opener(header.params, io));
         self.entries.insert(
@@ -234,6 +237,8 @@ pub struct StreamIo {
     rx: mpsc::UnboundedReceiver<Event>,
     shared: Arc<Shared>,
     accepted: bool,
+    /// Data and END frames' priority (the kind's).
+    priority: Priority,
 }
 
 impl StreamIo {
@@ -312,7 +317,7 @@ impl StreamIo {
             }
             send(
                 &self.out,
-                Priority::Bulk,
+                self.priority,
                 Frame::StreamData {
                     stream: self.id,
                     data: data[..n].to_vec(),
@@ -353,7 +358,7 @@ impl StreamIo {
         }
         send(
             &self.out,
-            Priority::Bulk,
+            self.priority,
             close_frame(self.id, close::END, ""),
         );
     }
@@ -405,7 +410,10 @@ mod tests {
                 io.finish();
             })
         });
-        HashMap::from([("test.echo".to_owned(), echo)])
+        HashMap::from([
+            ("test.echo".to_owned(), (echo.clone(), Priority::Bulk)),
+            ("test.lsp".to_owned(), (echo, Priority::Background)),
+        ])
     }
 
     fn header(kind: &str) -> Vec<u8> {
@@ -513,5 +521,44 @@ mod tests {
                 }
             )));
         assert!(t.is_empty(), "both directions ended");
+    }
+
+    #[tokio::test]
+    async fn a_kind_chooses_its_data_priority() {
+        let (out, mut rx) = mpsc::unbounded_channel();
+        let mut t = Table::new(out, 1);
+        let k = kinds();
+        t.open(&k, 1, stream::DEFAULT_WINDOW, &header("test.echo"));
+        t.open(&k, 2, stream::DEFAULT_WINDOW, &header("test.lsp"));
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        frames(&mut rx);
+        t.data(1, b"bulk".to_vec());
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        t.data(2, b"lsp".to_vec());
+        t.close(2, close::END);
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let got = frames(&mut rx);
+        // Same frames as before; only the sender's queue priority differs.
+        let mut queue = divider_proto::SendQueue::default();
+        for (p, f) in &got {
+            let want = match f {
+                Frame::StreamData { stream: 1, .. } => Priority::Bulk,
+                Frame::StreamData { stream: 2, .. } => Priority::Background,
+                Frame::StreamClose {
+                    stream: 2,
+                    code: close::END,
+                    ..
+                } => Priority::Background,
+                _ => *p,
+            };
+            assert_eq!(*p, want, "{f:?}");
+            queue.push(*p, f.to_bytes().unwrap());
+        }
+        // The `lsp`-priority data overtakes the queued `Bulk` data.
+        let first_data = std::iter::from_fn(|| queue.pop())
+            .map(|b| Frame::decode(&b).unwrap().unwrap().0)
+            .find(|f| matches!(f, Frame::StreamData { .. }))
+            .unwrap();
+        assert!(matches!(first_data, Frame::StreamData { stream: 2, .. }));
     }
 }

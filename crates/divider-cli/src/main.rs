@@ -10,6 +10,7 @@ mod hostaccess;
 mod keep;
 #[cfg(unix)]
 mod links;
+mod lsp;
 mod paste;
 mod skill;
 mod status;
@@ -136,6 +137,11 @@ enum Command {
     Files {
         #[command(subcommand)]
         action: files::Action,
+    },
+    /// Language servers a host runs for the editor (ls, stop)
+    Lsp {
+        #[command(subcommand)]
+        action: lsp::Action,
     },
     /// Update Divider on this machine from the owner's release folder or address
     Update(update::UpdateArgs),
@@ -548,6 +554,7 @@ async fn run(cli: &Cli) -> Result<ExitCode, Error> {
         }
         Command::Paste(a) => return paste::run(&hosts, a).await,
         Command::Files { action } => return files::run(&hosts, action).await,
+        Command::Lsp { action } => return lsp::run(&hosts, action).await,
         Command::Keys(a) => {
             let client = hosts.connect(a.host.host.clone()).await?;
             return agent::keys(&client, &a.session, a.keys.clone()).await;

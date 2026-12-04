@@ -4,6 +4,7 @@
 pub mod frame;
 pub mod fs;
 pub mod hosts;
+pub mod lsp;
 pub mod rpc;
 pub mod skill;
 pub mod stream;

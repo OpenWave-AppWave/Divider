@@ -14,6 +14,7 @@ pub mod handover;
 pub mod hostlink;
 pub mod ipc;
 pub mod layout;
+pub mod lsp;
 pub mod paste;
 pub mod paths;
 pub mod proxy;

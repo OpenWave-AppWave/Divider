@@ -7,6 +7,9 @@ mod handover;
 mod sshd;
 mod v2;
 
+// The fake language server of the spec 016 tests (runs instead of the tests).
+divider_core::fake_lsp_hook!();
+
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};

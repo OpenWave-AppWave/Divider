@@ -29,6 +29,20 @@ pub struct Settings {
     /// The explorer card (spec 015).
     #[serde(default)]
     pub explorer: ExplorerSettings,
+    /// The editor (spec 016).
+    #[serde(default)]
+    pub editor: EditorSettings,
+}
+
+/// `editor` (spec 016 data-model.md "Settings").
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EditorSettings {
+    /// Format with the language server before saving.
+    #[serde(default)]
+    pub format_on_save: bool,
+    /// Wrap long lines (Alt+Z).
+    #[serde(default)]
+    pub soft_wrap: bool,
 }
 
 /// `explorer` (spec 015 data-model.md "Settings").
@@ -122,6 +136,7 @@ impl Default for Settings {
             image_paste_keys: true,
             updates: UpdateSettings::default(),
             explorer: ExplorerSettings::default(),
+            editor: EditorSettings::default(),
         }
     }
 }
@@ -208,6 +223,18 @@ pub fn path() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn editor_settings_default_and_round_trip() {
+        let old = Settings::parse(r#"{"terminal_opacity": 80, "explorer": {"visible": false}}"#);
+        assert_eq!(old.editor, EditorSettings::default());
+        assert!(!old.editor.format_on_save && !old.editor.soft_wrap);
+        let mut s = old.clone();
+        s.editor.soft_wrap = true;
+        let back = Settings::parse(&serde_json::to_string(&s).unwrap());
+        assert_eq!(back, s);
+        assert!(!back.explorer.visible, "other fields kept");
+    }
 
     #[test]
     fn explorer_settings_default_clamp_and_round_trip() {

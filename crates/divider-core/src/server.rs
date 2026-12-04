@@ -59,6 +59,7 @@ pub const CAPABILITIES: &[&str] = &[
     capability::RETIRE,
     capability::USAGE,
     capability::FILES,
+    capability::LSP,
 ];
 
 /// What connections and accept loops do (a handover pauses, then closes).
@@ -125,6 +126,8 @@ pub struct Daemon {
     pub(crate) usage: Arc<crate::usage::Usage>,
     /// Remote files (spec 015).
     pub(crate) files: Arc<crate::fs::FsService>,
+    /// Language servers (spec 016).
+    pub(crate) lsp: Arc<crate::lsp::LspService>,
 }
 
 impl Daemon {
@@ -168,8 +171,20 @@ impl Daemon {
         );
         let mut kinds = Kinds::new();
         for (kind, opener) in files.kinds() {
-            kinds.insert(kind.to_owned(), opener);
+            kinds.insert(kind.to_owned(), (opener, Priority::Bulk));
         }
+        let grants_of = vault.clone();
+        let lsp = crate::lsp::LspService::new(
+            crate::paths::home_dir().unwrap_or_else(|| paths.root.clone()),
+            paths.root.join("log").join("lsp"),
+            crate::settings::path(),
+            Box::new(move || grants_of.rows(None).into_iter().map(|r| r.env).collect()),
+        );
+        // Language servers' data travels above transfers (spec 016).
+        kinds.insert(
+            rpc::STREAM_LSP.to_owned(),
+            (lsp.opener(), Priority::Background),
+        );
         Arc::new_cyclic(|me| Daemon {
             paths,
             lost_sessions,
@@ -187,7 +202,7 @@ impl Daemon {
             stream_kinds: Mutex::new({
                 kinds.insert(
                     rpc::STREAM_PASTE_PUT.to_owned(),
-                    crate::paste::opener(me.clone()),
+                    (crate::paste::opener(me.clone()), Priority::Bulk),
                 );
                 kinds
             }),
@@ -207,6 +222,7 @@ impl Daemon {
             retired: Notify::new(),
             usage,
             files,
+            lsp,
         })
     }
 
@@ -225,6 +241,12 @@ impl Daemon {
             .push((instance.to_owned(), lock));
     }
 
+    /// The language-server service (tests: settings and test options).
+    #[cfg(any(test, feature = "testkit"))]
+    pub fn lsp(&self) -> &Arc<crate::lsp::LspService> {
+        &self.lsp
+    }
+
     /// The file service (tests: free-space injection).
     #[cfg(any(test, feature = "testkit"))]
     pub fn files(&self) -> &Arc<crate::fs::FsService> {
@@ -237,7 +259,7 @@ impl Daemon {
         self.stream_kinds
             .lock()
             .expect("kinds")
-            .insert(kind.to_owned(), opener);
+            .insert(kind.to_owned(), (opener, Priority::Bulk));
     }
 
     /// Serves every endpoint (this daemon's and inherited ones) until the
@@ -900,6 +922,11 @@ impl Daemon {
             }
             // Remote files (spec 015): only with `files` negotiated, never
             // forwarded to other daemons or host links.
+            // Language servers (spec 016): the same rule.
+            m if m.starts_with("lsp.") && conn.caps.contains(capability::LSP) => {
+                self.lsp.request(&conn.out, id, m, params);
+                return None;
+            }
             m if m.starts_with("fs.") && conn.caps.contains(capability::FILES) => {
                 self.files.request(conn.id, &conn.out, id, m, params);
                 return None;

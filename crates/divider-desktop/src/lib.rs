@@ -8,6 +8,7 @@
 pub mod bench;
 pub mod cli;
 pub mod demo;
+pub mod editor;
 pub mod files;
 pub mod glass;
 pub mod hostprefs;

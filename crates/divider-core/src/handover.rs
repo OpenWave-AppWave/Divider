@@ -453,6 +453,9 @@ impl Daemon {
         }
         // Host links: their transports (`ssh`) end before the exec.
         self.links.stop_all();
+        // Language servers stop at the point of no return (spec 016): B
+        // inherits no server pipe and no unreaped child.
+        rt.block_on(self.lsp.stop_all("handover"));
         self.phase.send_replace(Phase::Closing);
         rt.block_on(async {
             let deadline = tokio::time::Instant::now() + DRAIN_TIMEOUT;
@@ -482,6 +485,7 @@ impl Daemon {
         }
         let _ = std::fs::write(&self.paths.pid, std::process::id().to_string());
         self.save_live(&self.sessions.lock().expect("sessions"));
+        self.lsp.thaw();
         resume(self);
         Ok(())
     }
