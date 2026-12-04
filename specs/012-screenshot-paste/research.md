@@ -328,3 +328,7 @@ Assumptions re-checked against the merged 009/010/011 code before writing any co
     the jobs, the header progress and the drop target, on the pane body's `on_drop` and
     `on_drag_move::<ExternalPaths>` (the terminal element is a custom element without div
     listeners). The overlay shows only while a drag is active.
+17. **Artifacts** rebuilt for 012 in place: `artifacts/002` (Linux musl x86_64/aarch64, macOS
+    x86_64/aarch64 with the framework stubs, `divider.exe` x64 and `arm64/divider.exe` beside the
+    existing ConPTY pairs, `divider-hosts/`, `SHA256SUMS`) and `artifacts/001`
+    (`divider-desktop.exe` x64, ConPTY, `divider-hosts/`); each release dir deleted after copying.

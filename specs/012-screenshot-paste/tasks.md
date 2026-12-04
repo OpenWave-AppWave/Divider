@@ -11,7 +11,7 @@ unfinished task.
 
 ## Phase 1: Setup
 
-- [ ] T001 Dependencies: `divider-cli` gains `arboard` 3 (features `wayland-data-control`; confirm
+- [X] T001 Dependencies: `divider-cli` gains `arboard` 3 (features `wayland-data-control`; confirm
   `Get::file_list` exists on Windows, macOS and Linux in the pinned version — if not, record in
   research.md "Decisions" that copied files need FILE arguments on that platform), `png` (version
   already in Cargo.lock), `sha2 = "0.10"`; `divider-desktop`'s `image` gains features `png`, `bmp`,
@@ -155,9 +155,9 @@ unfinished task.
 - [X] T023 [P] Ignored long test: 100 MiB upload while another session echoes keys; echo within
   2× of its median (SC-003); 1 MiB upload under 500 ms through the local sshd in optimised builds
   (SC-001 test part) — `crates/divider-cli/tests/e2e.rs`.
-- [ ] T024 `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, tests of the touched
+- [X] T024 `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, tests of the touched
   crates (quickstart §1), `scripts/xwin.sh clippy` for Windows.
-- [ ] T025 Artifacts for the owner, refreshed in place as 010/011 did: `artifacts/002` (`divider`
+- [X] T025 Artifacts for the owner, refreshed in place as 010/011 did: `artifacts/002` (`divider`
   for Linux x86_64/aarch64 musl, macOS x86_64/aarch64, Windows x64 and arm64 with ConPTY,
   `divider-hosts`, `SHA256SUMS`) and `artifacts/001` (`divider-desktop.exe`, ConPTY,
   `divider-hosts`); hand quickstart §2–§6 to the owner.
