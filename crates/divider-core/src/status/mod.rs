@@ -9,6 +9,7 @@ pub mod osc7501;
 pub mod records;
 pub mod rules;
 pub mod scan;
+pub mod statusline;
 
 use divider_proto::rpc::{
     AgentState, BlockedKind, ReportState, SessionStatus, StatusRecord, StatusSource,

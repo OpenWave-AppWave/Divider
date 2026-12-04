@@ -40,6 +40,10 @@ pub mod capability {
     /// `daemon.retire`: a newer daemon stops this older, empty one (spec
     /// 013). Announced by daemons and by their relay connections only.
     pub const RETIRE: &str = "retire";
+    /// Usage and subscription limits (spec 014): `status.subscribe
+    /// {usage}`, `usage.get`, `usage.report`, `usage.snapshot`,
+    /// `usage.changed`.
+    pub const USAGE: &str = "usage";
 }
 
 /// Method and notification names.
@@ -98,6 +102,14 @@ pub mod method {
     pub const SESSION_PASTE: &str = "session.paste";
     /// Ask an older, empty daemon to exit (spec 013 contracts/rpc.md).
     pub const DAEMON_RETIRE: &str = "daemon.retire";
+    /// One-shot usage of the host (spec 014).
+    pub const USAGE_GET: &str = "usage.get";
+    /// Claude Code status line and hook figures (spec 014).
+    pub const USAGE_REPORT: &str = "usage.report";
+    /// Notification: every account and session usage (spec 014).
+    pub const USAGE_SNAPSHOT: &str = "usage.snapshot";
+    /// Notification: changed accounts and session usage (spec 014).
+    pub const USAGE_CHANGED: &str = "usage.changed";
 }
 
 /// Error codes: JSON-RPC's own, then Divider's (positive).
@@ -142,6 +154,8 @@ pub mod code {
     /// Client side: the daemon did not negotiate `paste` and `streams`
     /// (spec 012).
     pub const PASTE_UNSUPPORTED: i64 = 40;
+    /// Client side: the daemon did not negotiate `usage` (spec 014).
+    pub const USAGE_UNSUPPORTED: i64 = 60;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -745,6 +759,237 @@ pub struct ReportParams {
     pub message: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
+}
+
+/// Params of `status.subscribe` (spec 003, extended by spec 014).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatusSubscribeParams {
+    /// Also deliver `usage.snapshot` / `usage.changed` (only where `usage`
+    /// is negotiated).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub usage: bool,
+}
+
+/// Params of `usage.get`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageGetParams {
+    /// Run due refreshes first (answer within 5 s).
+    #[serde(default = "yes")]
+    pub refresh: bool,
+}
+
+impl Default for UsageGetParams {
+    fn default() -> Self {
+        Self { refresh: true }
+    }
+}
+
+/// How a session or account pays.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Billing {
+    Subscription,
+    Api,
+    #[default]
+    Unknown,
+}
+
+/// Whether an account key is valid across hosts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Merge {
+    /// Identity known: the same key on every host.
+    Global,
+    /// Fallback key scoped to one host and config folder.
+    #[default]
+    Host,
+}
+
+/// Where a session's dollar figure comes from.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CostSource {
+    /// The agent's own figure.
+    Agent,
+    /// Tokens × the price table.
+    Table,
+    /// No price known.
+    #[default]
+    None,
+}
+
+/// Where a limit reading came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageSource {
+    ClaudeStatusline,
+    CodexRollout,
+    CodexAppServer,
+    Omp,
+    OmpHistory,
+}
+
+/// One limit window of an account (data-model.md LimitWindow).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LimitWindow {
+    /// Window length, 1–525600.
+    pub minutes: u32,
+    /// Model-specific window (`fable`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    /// 0–100.
+    pub used_pct: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_ms: Option<u64>,
+    /// Time of the reading.
+    pub observed_ms: u64,
+    pub source: UsageSource,
+}
+
+impl LimitWindow {
+    /// Identity of the window within an account.
+    pub fn id(&self) -> (u32, Option<&str>) {
+        (self.minutes, self.scope.as_deref())
+    }
+}
+
+/// One subscription or API account (data-model.md AccountUsage).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AccountUsage {
+    /// `ak_` + 16 lowercase hex digits.
+    pub key: String,
+    pub provider: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
+    #[serde(default)]
+    pub billing: Billing,
+    #[serde(default)]
+    pub merge: Merge,
+    /// Ordered by `minutes`, then `scope`.
+    #[serde(default)]
+    pub windows: Vec<LimitWindow>,
+    pub observed_ms: u64,
+}
+
+/// Token counts by kind.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tokens {
+    #[serde(default)]
+    pub input: u64,
+    #[serde(default)]
+    pub output: u64,
+    #[serde(default)]
+    pub cache_write: u64,
+    #[serde(default)]
+    pub cache_read: u64,
+}
+
+impl Tokens {
+    pub fn total(&self) -> u64 {
+        self.input
+            .saturating_add(self.output)
+            .saturating_add(self.cache_write)
+            .saturating_add(self.cache_read)
+    }
+}
+
+impl std::ops::AddAssign for Tokens {
+    fn add_assign(&mut self, o: Self) {
+        self.input = self.input.saturating_add(o.input);
+        self.output = self.output.saturating_add(o.output);
+        self.cache_write = self.cache_write.saturating_add(o.cache_write);
+        self.cache_read = self.cache_read.saturating_add(o.cache_read);
+    }
+}
+
+/// What one agent session used (data-model.md SessionUsage).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionUsage {
+    pub session: u64,
+    pub agent: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub tokens: Tokens,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
+    #[serde(default)]
+    pub cost_source: CostSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_price_model: Option<String>,
+    #[serde(default)]
+    pub billing: Billing,
+    pub observed_ms: u64,
+}
+
+/// `usage.snapshot` params and `usage.get` result.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct UsageSnapshot {
+    /// The daemon's clock when built: ages are computed against it.
+    pub now_ms: u64,
+    #[serde(default)]
+    pub accounts: Vec<AccountUsage>,
+    #[serde(default)]
+    pub sessions: Vec<SessionUsage>,
+}
+
+/// `usage.changed` params: each record replaces the one with the same key
+/// or session.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct UsageChanged {
+    pub now_ms: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accounts: Vec<AccountUsage>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sessions: Vec<SessionUsage>,
+}
+
+/// Largest `usage.report` params, bytes.
+pub const USAGE_REPORT_MAX: usize = 16 * 1024;
+
+/// Params of `usage.report` (Claude Code status line and hooks).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UsageReportParams {
+    /// Session id or name.
+    pub session: String,
+    pub claude: ClaudeReport,
+}
+
+/// The figures of one Claude Code status line or hook input.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ClaudeReport {
+    /// Claude Code's conversation id, ≤ 64 of `[A-Za-z0-9-]`.
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limits: Option<ClaudeRateLimits>,
+}
+
+/// Claude Code's `rate_limits` (each window optional).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ClaudeRateLimits {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub five_hour: Option<ClaudeLimit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seven_day: Option<ClaudeLimit>,
+}
+
+/// One Claude Code limit window.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ClaudeLimit {
+    /// 0–100.
+    pub used_percentage: f64,
+    /// Unix seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at: Option<u64>,
 }
 
 /// Params of `session.focus`.
@@ -1697,5 +1942,88 @@ mod tests {
         })
         .unwrap();
         assert_eq!(v["last_input_ms"], 5);
+    }
+
+    #[test]
+    fn usage_types_round_trip_and_omit_absent_fields() {
+        let snap = UsageSnapshot {
+            now_ms: 10,
+            accounts: vec![AccountUsage {
+                key: "ak_0123456789abcdef".into(),
+                provider: "anthropic".into(),
+                label: "Claude Max 20x".into(),
+                plan: None,
+                billing: Billing::Subscription,
+                merge: Merge::Global,
+                windows: vec![LimitWindow {
+                    minutes: 300,
+                    scope: None,
+                    used_pct: 62.0,
+                    resets_ms: None,
+                    observed_ms: 9,
+                    source: UsageSource::ClaudeStatusline,
+                }],
+                observed_ms: 9,
+            }],
+            sessions: vec![SessionUsage {
+                session: 7,
+                agent: "claude".into(),
+                account: None,
+                model: None,
+                tokens: Tokens {
+                    input: 1,
+                    output: 2,
+                    cache_write: 3,
+                    cache_read: 4,
+                },
+                cost_usd: None,
+                cost_source: CostSource::None,
+                no_price_model: None,
+                billing: Billing::Unknown,
+                observed_ms: 9,
+            }],
+        };
+        let v = serde_json::to_value(&snap).unwrap();
+        assert_eq!(
+            v["accounts"][0]["windows"][0]["source"],
+            "claude_statusline"
+        );
+        assert!(v["accounts"][0].get("plan").is_none());
+        assert!(v["accounts"][0]["windows"][0].get("resets_ms").is_none());
+        assert!(v["sessions"][0].get("cost_usd").is_none());
+        assert_eq!(v["sessions"][0]["cost_source"], "none");
+        assert_eq!(serde_json::from_value::<UsageSnapshot>(v).unwrap(), snap);
+        assert_eq!(snap.sessions[0].tokens.total(), 10);
+        let changed = serde_json::to_value(UsageChanged {
+            now_ms: 1,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(changed, json!({"now_ms": 1}));
+    }
+
+    #[test]
+    fn status_subscribe_without_usage_still_decodes_and_encodes_as_before() {
+        let p: StatusSubscribeParams = serde_json::from_value(json!({})).unwrap();
+        assert!(!p.usage);
+        assert_eq!(serde_json::to_value(p).unwrap(), json!({}));
+        let p: StatusSubscribeParams = serde_json::from_value(json!({"usage": true})).unwrap();
+        assert!(p.usage);
+        let g: UsageGetParams = serde_json::from_value(json!({})).unwrap();
+        assert!(g.refresh);
+        let r: UsageReportParams = serde_json::from_value(json!({
+            "session": "7",
+            "claude": {"session_id": "abc", "rate_limits": {"five_hour": {"used_percentage": 3.5}}}
+        }))
+        .unwrap();
+        assert_eq!(
+            r.claude
+                .rate_limits
+                .unwrap()
+                .five_hour
+                .unwrap()
+                .used_percentage,
+            3.5
+        );
     }
 }

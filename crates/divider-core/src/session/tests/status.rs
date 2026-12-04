@@ -111,7 +111,7 @@ fn states(
 fn subscribed(id: u64, command: &[&str]) -> (Session, UnboundedReceiver<(Priority, Vec<u8>)>) {
     let hub = Arc::new(Hub::default());
     let (out, rx) = unbounded_channel();
-    hub.subscribe(1, &out);
+    hub.subscribe(1, &out, None);
     std::mem::forget(out);
     (spawn_with(id, command, Vec::new(), hub), rx)
 }
@@ -384,7 +384,7 @@ fn claude_gets_session_only_hooks_from_path_bash_and_argv() {
     ];
     for (i, (command, enabled, want)) in cases.into_iter().enumerate() {
         let argv: Vec<String> = command.iter().map(|s| s.to_string()).collect();
-        let (mut env, exec) = hooks::session_setup(Some(&files), enabled, &argv);
+        let (mut env, exec) = hooks::session_setup(Some(&files), enabled, true, &argv);
         let path = format!("{}:{system_path}", fake.display());
         match env.iter_mut().find(|(k, _)| k == "PATH") {
             Some((_, v)) => *v = format!("{}:{path}", files.bin_dir.display()),

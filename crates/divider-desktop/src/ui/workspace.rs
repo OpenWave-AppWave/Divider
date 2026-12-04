@@ -468,6 +468,8 @@ impl Workspace {
     /// "Forget": drops what `hosts.json` remembers of `host`.
     pub fn forget_host(&mut self, host: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.prefs.prefs.forget(host);
+        self.roster
+            .update(cx, |state, _| state.roster.forget_usage(host));
         self.prefs.changed();
         if let Err(error) = self.prefs.flush(now_ms()) {
             window.push_notification(format!("hosts.json not saved: {error}"), cx);
@@ -1014,6 +1016,7 @@ impl Workspace {
                 self.open_updates(window, cx);
             }
             PaletteCommand::RestartToUpdate => self.restart_to_update(window, cx),
+            PaletteCommand::Usage => palette_view::open_usage(self.roster.clone(), window, cx),
             PaletteCommand::ImagePasteKeys => {
                 let on = !crate::paste::image_paste_keys();
                 crate::paste::set_image_paste_keys(on);

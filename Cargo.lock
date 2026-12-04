@@ -1772,6 +1772,7 @@ dependencies = [
  "age",
  "divider-proto",
  "getrandom 0.2.17",
+ "libc",
  "minisign-verify",
  "serde",
  "serde_json",

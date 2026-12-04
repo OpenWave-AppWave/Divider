@@ -58,6 +58,9 @@ pub(crate) trait LinkHooks: Send + Sync {
     /// A far session as this daemon shows it (ids mapped, `remote` set).
     fn localize(&self, info: &mut SessionInfo);
     fn status(&self, entry: StatusEntry);
+    /// This daemon's id for the far session `far` when it shows it (a
+    /// cross-host helper).
+    fn shown(&self, far: u64) -> Option<u64>;
     fn removed(&self, far: u64);
     fn listed(&self, list: Vec<SessionInfo>);
     /// The far list is wanted every few seconds (cross-host helpers).
@@ -257,7 +260,13 @@ impl Relay {
                 ),
             Ordering::Release,
         );
-        relay.request(method::STATUS_SUBSCRIBE, json!({}), Pending::Ignore);
+        // Usage of the other daemon's sessions (spec 014 contracts/rpc.md "Relay").
+        let usage = hello.has(capability::USAGE);
+        relay.request(
+            method::STATUS_SUBSCRIBE,
+            json!(divider_proto::rpc::StatusSubscribeParams { usage }),
+            Pending::Ignore,
+        );
         if matches!(relay.mode, Mode::Instance) {
             relay.refresh();
         }
@@ -317,6 +326,7 @@ impl Relay {
                         capability::STREAMS,
                         capability::PASTE,
                         capability::RETIRE,
+                        capability::USAGE,
                     ]
                     .map(String::from)
                     .to_vec(),
@@ -325,6 +335,7 @@ impl Relay {
                         capability::HOSTS,
                         capability::STREAMS,
                         capability::PASTE,
+                        capability::USAGE,
                     ]
                     .map(String::from)
                     .to_vec(),
@@ -785,6 +796,11 @@ impl Relay {
                     }
                 }
             }
+            method::USAGE_SNAPSHOT | method::USAGE_CHANGED => {
+                if let Ok(c) = serde_json::from_value::<divider_proto::rpc::UsageChanged>(params) {
+                    self.usage(link.as_deref(), c);
+                }
+            }
             method::SESSION_RESIZED | method::SESSION_EXITED | method::SESSION_DETACHED => {
                 let channel = params["channel"].as_u64().unwrap_or(0) as u32;
                 let mut st = self.state.lock().expect("relay");
@@ -831,6 +847,38 @@ impl Relay {
         if let Some(info) = st.sessions.get_mut(&local) {
             info.status = e.status.clone();
             self.hub.publish(local, &e.status);
+        }
+    }
+
+    /// Usage records of the other daemon: sessions with ids mapped (only
+    /// those this daemon shows); accounts only from a same-host instance.
+    fn usage(&self, link: Option<&dyn LinkHooks>, c: divider_proto::rpc::UsageChanged) {
+        let mut sessions = Vec::new();
+        {
+            let st = self.state.lock().expect("relay");
+            for mut s in c.sessions {
+                let local = match link {
+                    Some(l) => l.shown(s.session),
+                    None => st
+                        .local_of
+                        .get(&s.session)
+                        .copied()
+                        .filter(|l| st.sessions.contains_key(l)),
+                };
+                if let Some(local) = local {
+                    s.session = local;
+                    sessions.push(s);
+                }
+            }
+        }
+        let accounts = if link.is_some() {
+            Vec::new()
+        } else {
+            c.accounts
+        };
+        if !sessions.is_empty() || !accounts.is_empty() {
+            self.hub
+                .usage_event(crate::usage::Event::Relayed { sessions, accounts });
         }
     }
 

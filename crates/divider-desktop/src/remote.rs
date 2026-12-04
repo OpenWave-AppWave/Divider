@@ -448,7 +448,10 @@ pub async fn watch_host(
                 return;
             }
             if feed.is_none() {
-                feed = client.subscribe_status().await.ok();
+                feed = client
+                    .subscribe_status_with(divider_client::StatusOptions::with_usage())
+                    .await
+                    .ok();
             }
         }
         if !emit(HostState::from_connection(&current, &address, now_ms())) {

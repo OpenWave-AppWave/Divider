@@ -969,3 +969,173 @@ fn hint_bar_update_notice() {
     assert!(!bar.contains("divider update"), "{bar}");
     insta::assert_snapshot!("hint_update_narrow", bar.trim_end());
 }
+
+mod usage {
+    use divider_client::{
+        AccountUsage, Billing, CostSource, LimitWindow, Merge, SessionUsage, Tokens, UsageEvent,
+        UsageSnapshot, UsageSource,
+    };
+
+    use super::*;
+    use crate::tui::app::USAGE_HOST;
+    use crate::tui::view::{title_usage, usage_rows};
+
+    fn win(minutes: u32, pct: f32, resets_in_min: i64, age_min: u64) -> LimitWindow {
+        LimitWindow {
+            minutes,
+            scope: None,
+            used_pct: pct,
+            resets_ms: Some((NOW as i64 + resets_in_min * 60_000) as u64),
+            observed_ms: NOW - age_min * 60_000,
+            source: UsageSource::ClaudeStatusline,
+        }
+    }
+
+    fn acct(key: &str, provider: &str, windows: Vec<LimitWindow>) -> AccountUsage {
+        AccountUsage {
+            key: key.into(),
+            provider: provider.into(),
+            label: format!("{provider} account"),
+            plan: None,
+            billing: Billing::Subscription,
+            merge: Merge::Global,
+            observed_ms: NOW,
+            windows,
+        }
+    }
+
+    fn spend(session: u64, cost: Option<f64>, billing: Billing) -> SessionUsage {
+        SessionUsage {
+            session,
+            agent: "claude".into(),
+            account: None,
+            model: Some("claude-opus-5-5".into()),
+            tokens: Tokens {
+                input: 1_000,
+                output: 40_000,
+                cache_write: 0,
+                cache_read: 0,
+            },
+            cost_usd: cost,
+            cost_source: CostSource::Agent,
+            no_price_model: None,
+            billing,
+            observed_ms: NOW,
+        }
+    }
+
+    fn apply(app: &mut App, accounts: Vec<AccountUsage>, sessions: Vec<SessionUsage>) {
+        app.handle(Msg::Status(divider_client::StatusEvent::Usage(
+            UsageEvent::Snapshot(UsageSnapshot {
+                now_ms: NOW,
+                accounts,
+                sessions,
+            }),
+        )));
+    }
+
+    #[test]
+    fn footer_rows_and_title_suffix() {
+        let (mut app, _rx) = app(Depth::TrueColor);
+        apply(
+            &mut app,
+            vec![acct(
+                "ak_1",
+                "anthropic",
+                vec![win(300, 62.0, 74, 2), win(10080, 81.0, 600, 2)],
+            )],
+            vec![],
+        );
+        let accounts = app.usage.accounts();
+        let text = |rows: Vec<Vec<(String, bool)>>| -> Vec<String> {
+            rows.into_iter()
+                .map(|r| r.into_iter().map(|(t, _)| t).collect())
+                .collect()
+        };
+        assert_eq!(
+            text(usage_rows(&accounts, false, 30)),
+            ["claude 5h 62% ↻1h14m · wk 81%"]
+        );
+        // Narrower: the second window goes before anything is cut.
+        assert_eq!(
+            text(usage_rows(&accounts, true, 24)),
+            ["claude 5h 62% ↻1h14m", "* ≈$ at API price"]
+        );
+        // Percentages are the only default-colour pieces.
+        let numbers: Vec<String> = usage_rows(&accounts, false, 30)[0]
+            .iter()
+            .filter(|(_, n)| *n)
+            .map(|(t, _)| t.clone())
+            .collect();
+        assert_eq!(numbers, ["62%", "81%"]);
+        assert_eq!(
+            title_usage(&spend(1, Some(1.2), Billing::Subscription)),
+            " · 41k ≈$1.20*"
+        );
+        assert_eq!(
+            title_usage(&spend(1, Some(1.2), Billing::Api)),
+            " · 41k ≈$1.20"
+        );
+        assert_eq!(
+            title_usage(&spend(1, None, Billing::Unknown)),
+            " · 41k no price"
+        );
+    }
+
+    #[test]
+    fn footer_with_one_and_three_accounts() {
+        let (mut app, mut term) = workspace(120, 24, Depth::TrueColor);
+        apply(
+            &mut app,
+            vec![acct(
+                "ak_1",
+                "anthropic",
+                vec![win(300, 62.0, 74, 2), win(10080, 81.0, 600, 2)],
+            )],
+            vec![
+                spend(1, Some(1.2), Billing::Subscription),
+                spend(2, Some(0.4), Billing::Api),
+            ],
+        );
+        draw(&mut app, &mut term);
+        insta::assert_snapshot!("usage_one_account", term.backend());
+        // Weekly-only Codex window already reset; a stale omp reading.
+        apply(
+            &mut app,
+            vec![
+                acct(
+                    "ak_1",
+                    "anthropic",
+                    vec![win(300, 100.0, 30, 1), win(10080, 81.0, 600, 1)],
+                ),
+                acct("ak_2", "openai", vec![win(10080, 12.0, -5, 3)]),
+                acct("ak_3", "zai", vec![win(300, 40.0, 100, 25)]),
+            ],
+            vec![spend(2, Some(0.4), Billing::Api)],
+        );
+        draw(&mut app, &mut term);
+        insta::assert_snapshot!("usage_three_accounts", term.backend());
+        assert!(
+            app.usage.session(USAGE_HOST, 1).is_none(),
+            "a snapshot replaces"
+        );
+    }
+
+    #[test]
+    fn footer_on_the_narrow_sidebar() {
+        let (mut app, mut term) = workspace(80, 24, Depth::TrueColor);
+        apply(
+            &mut app,
+            vec![acct(
+                "ak_1",
+                "anthropic",
+                vec![win(300, 62.0, 74, 2), win(10080, 81.0, 600, 2)],
+            )],
+            vec![spend(2, Some(0.4), Billing::Subscription)],
+        );
+        let (x, y) = spot(&app, &Click::Action(Action::Sidebar));
+        click(&mut app, x, y);
+        draw(&mut app, &mut term);
+        insta::assert_snapshot!("usage_narrow_sidebar", term.backend());
+    }
+}

@@ -176,6 +176,7 @@ async fn follow_feed(client: &Client, json: bool) -> Result<(), Error> {
                     json!({"event": "changed", "session": session, "status": status})
                 }
                 StatusEvent::Removed { session } => json!({"event": "removed", "session": session}),
+                StatusEvent::Usage(_) => continue,
             };
             println!("{v}");
             continue;
@@ -204,6 +205,7 @@ async fn follow_feed(client: &Client, json: bool) -> Result<(), Error> {
                     names.remove(&session).unwrap_or_default()
                 );
             }
+            StatusEvent::Usage(_) => {}
         }
     }
     Ok(())

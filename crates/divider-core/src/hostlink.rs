@@ -1195,6 +1195,14 @@ impl LinkHooks for HostLink {
         }
     }
 
+    fn shown(&self, far: u64) -> Option<u64> {
+        let st = self.st.lock().expect("link");
+        st.by_far
+            .get(&(st.lineage.clone(), far))
+            .copied()
+            .filter(|l| st.helpers.contains_key(l))
+    }
+
     fn removed(&self, far: u64) {
         let local = {
             let st = self.st.lock().expect("link");
