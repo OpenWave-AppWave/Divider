@@ -145,6 +145,8 @@ pub struct CheckRequest<'a> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+// One value per check, moved straight to the caller: boxing `Release` buys nothing.
+#[allow(clippy::large_enum_variant)]
 pub enum CheckOutcome {
     UpToDate { latest: String },
     Skipped { version: String },
