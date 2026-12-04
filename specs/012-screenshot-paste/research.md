@@ -270,3 +270,35 @@ delete those. Documented in quickstart and the CLI's `--help`.
 11. Handover: files on disk, interrupted upload restarted once by the client, paste retried once
     (R10).
 12. ADR-023 records the lasting parts (folder, retention, stream kind, per-agent text location).
+
+## Decisions taken during implementation
+
+Assumptions re-checked against the merged 009/010/011 code before writing any code (T001).
+
+1. Stream acceptance: 009's `streams::Table::open` sends the acceptance credit before the kind's
+   handler runs, so a handler could not refuse "before any credit". 012 defers acceptance to the
+   handler: `StreamIo::accept()` sends the first credit, `StreamIo::refuse(msg)` sends REFUSED;
+   a handler that calls neither is accepted at its first `recv`/`send` (009's test kinds behave
+   as before). `register_stream_kind` stays test-only; `paste.put` is a production entry the
+   daemon adds when it is built.
+2. Relay: 009/011 relays negotiate only `instances`+`vault` (instance mode) or
+   `instances`+`hosts` (link mode) and ignore stream frames. 012 adds `streams` and `paste` to
+   both hellos and a small far-stream client in `relay.rs` (open, acceptance, credit-waiting
+   send, END/CANCEL, far close → near, far disconnect → near `ERROR "<instance or host>
+   disconnected"`). The near handler pipes: it takes the next near chunk only after the previous
+   one left for the far side, so outstanding near credit stays within the near window.
+3. Host links: a `paste.put` on a mapped id waits for the link like other forwarded requests
+   (011 decision 7: up to 10 s, then `HOST_UNREACHABLE` text as REFUSED).
+4. `Client::capabilities()`, `Client::lineage()` and `Error::Stream {code, message}` exist as the
+   contracts assume; the client hello did not ask for any 012 capability: it now asks for
+   `paste`. Error code 40 is free (009: 10–12, 010: 20–22, 011: 30–32).
+5. `SessionInfo` is part of the handover state (`Handed.info`), so `last_input_ms` moves without
+   a format change, as assumed.
+6. arboard 3.7 has `Get::file_list` on Windows, macOS and Linux. It is used on Windows and Linux
+   only: the macOS CLI is cross-built with `cargo zigbuild` against text stubs of two frameworks
+   (spec 010), and arboard's AppKit/objc2 linking has no stubs. On macOS `divider paste` needs
+   FILE arguments and says so (`reading the clipboard is not supported on macOS yet; give the
+   files to paste`).
+7. The whole retention sweep (not only the cap) also runs before each upload: it walks the folder
+   for the cap anyway, and it makes overdue deletions observable in end-to-end tests without a
+   clock hook in the daemon.
