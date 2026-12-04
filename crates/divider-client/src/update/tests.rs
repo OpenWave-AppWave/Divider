@@ -543,7 +543,6 @@ fn curl_arguments_follow_the_contract() {
 #[cfg(unix)]
 #[test]
 fn http_through_stub_curl() {
-    use std::os::unix::fs::PermissionsExt;
     let root = temp("stub-curl");
     let bin = root.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
@@ -577,8 +576,7 @@ cat "$src" > "$out"
         feed = feed.display(),
         root = root.display()
     );
-    std::fs::write(bin.join("curl"), stub).unwrap();
-    std::fs::set_permissions(bin.join("curl"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::write_script(&bin.join("curl"), &stub);
     super::fetch::TEST_CURL.with(|c| *c.borrow_mut() = Some(bin.join("curl")));
 
     let src = UpdateSource::Http("http://feed.test".into());

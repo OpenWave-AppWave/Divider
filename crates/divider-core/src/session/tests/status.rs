@@ -19,10 +19,20 @@ fn temp_dir(name: &str) -> PathBuf {
     dir
 }
 
+/// Written by `cp`, never through a descriptor of this process: a child
+/// forked by a parallel test would inherit it and exec would fail with
+/// "Text file busy" (ETXTBSY).
 fn script(dir: &std::path::Path, name: &str, body: &str) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let path = dir.join(name);
-    std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    let source = dir.join(format!("{name}.src"));
+    std::fs::write(&source, format!("#!/bin/sh\n{body}\n")).unwrap();
+    let copied = std::process::Command::new("cp")
+        .arg(&source)
+        .arg(&path)
+        .status()
+        .unwrap();
+    assert!(copied.success());
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
     path
 }

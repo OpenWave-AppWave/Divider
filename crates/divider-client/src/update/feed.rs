@@ -558,7 +558,12 @@ mod tests {
     #[test]
     fn every_rule_rejects_once() {
         let ok = || manifest(serde_json::json!([host("linux-x86_64", &["divider"])]));
-        let cases: Vec<(&str, Box<dyn Fn(&mut Value)>, fn(&UntrustedReason) -> bool)> = vec![
+        type Case = (
+            &'static str,
+            Box<dyn Fn(&mut Value)>,
+            fn(&UntrustedReason) -> bool,
+        );
+        let cases: Vec<Case> = vec![
             ("format", Box::new(|v| v["format"] = 2.into()), |r| {
                 matches!(r, UntrustedReason::UnknownFormat(2))
             }),

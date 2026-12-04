@@ -490,20 +490,28 @@ async fn retire_refusals() {
         serde_json::json!({"retired": false, "reason": "1 session"})
     );
     a.kill_session(&s.id.to_string()).await.unwrap();
-    // A plain client is connected.
-    let v = retire_answer(&old_socket, "9.0.0", &["retire"])
-        .await
-        .unwrap();
+    // A plain client is connected (once the killed session has stopped).
+    let v = retire_until(&old_socket, "1 session").await;
     assert_eq!(
         v,
         serde_json::json!({"retired": false, "reason": "a client is connected"})
     );
     drop(a);
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let v = retire_answer(&old_socket, "9.0.0", &["retire"])
-        .await
-        .unwrap();
+    let v = retire_until(&old_socket, "a client is connected").await;
     assert_eq!(v, serde_json::json!({"retired": true}));
+}
+
+/// Asks to retire until the refusal is no longer `while_reason` (the
+/// daemon catching up with a kill or a disconnect); refusals change nothing.
+async fn retire_until(socket: &std::path::Path, while_reason: &str) -> serde_json::Value {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let v = retire_answer(socket, "9.0.0", &["retire"]).await.unwrap();
+        if v["reason"] != while_reason || Instant::now() > deadline {
+            return v;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 /// A newer daemon showing an older one's sessions asks it to exit once it

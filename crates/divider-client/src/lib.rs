@@ -1780,12 +1780,28 @@ mod vault_gate_tests {
     }
 }
 
+/// Writes an executable test script. The file is written by `cp`, never
+/// through a descriptor of this process: a child forked by a parallel test
+/// would inherit it and exec would fail with "Text file busy" (ETXTBSY).
+#[cfg(all(test, unix))]
+pub(crate) fn write_script(path: &std::path::Path, content: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let source = path.with_extension("src");
+    std::fs::write(&source, content).unwrap();
+    let copied = std::process::Command::new("cp")
+        .arg(&source)
+        .arg(path)
+        .status()
+        .unwrap();
+    assert!(copied.success());
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     //! The SSH dialer against a fake `ssh` that plays a Windows server
     //! (specs/007 contracts/bootstrap-windows.md "Which bootstrap runs").
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
 
     /// `posix` is what the fake does for `sh -s`; the Windows bootstrap
@@ -1813,8 +1829,7 @@ echo "posix" >> '{log}/attempts'
 "#,
             log = dir.display()
         );
-        std::fs::write(&path, script).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::write_script(&path, &script);
         path
     }
 

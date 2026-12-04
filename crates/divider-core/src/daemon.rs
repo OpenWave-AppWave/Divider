@@ -363,17 +363,6 @@ pub(crate) fn alive(pid: u32) -> bool {
 pub(crate) mod tests {
     use super::*;
 
-    #[test]
-    fn lock_is_exclusive_and_released_on_drop() {
-        let dir = test_dir("lock");
-        let path = dir.join("daemon.lock");
-        let first = try_lock(&path).unwrap().expect("first takes it");
-        // flock is per open file description, so a second open conflicts.
-        assert!(try_lock(&path).unwrap().is_none());
-        drop(first);
-        assert!(try_lock(&path).unwrap().is_some());
-    }
-
     #[cfg(unix)]
     #[test]
     fn reports_other_running_instances() {

@@ -747,7 +747,7 @@ fn launch(
                 last_publish: None,
                 infer_due: None,
                 fg_polled: None,
-                fg_pgid: None,
+                fg_seen: None,
                 agent: init.agent,
                 ended,
             }
@@ -811,8 +811,8 @@ struct Owner {
     /// When the screen rules run next.
     infer_due: Option<Instant>,
     fg_polled: Option<Instant>,
-    /// Foreground process group last looked at.
-    fg_pgid: Option<i32>,
+    /// Foreground process group last looked at, and its names.
+    fg_seen: Option<(i32, Vec<String>)>,
     /// Spec 004: sends, draft, waits, reports.
     agent: agent::AgentIo,
     ended: Option<tokio::sync::mpsc::UnboundedSender<u64>>,
@@ -1221,18 +1221,30 @@ impl Owner {
         self.events = events;
     }
 
-    /// Which agent runs in the foreground (cached per process group).
+    /// Which agent runs in the foreground (cached per process group and,
+    /// on Unix, per name: a process keeps its pid across exec, so a job
+    /// polled between its fork and its exec, or `exec claude`, is seen
+    /// again once it runs the new program).
     fn poll_foreground(&mut self) {
         self.fg_polled = Some(Instant::now());
         let Some(pgid) = agent_status::fg::leader(self.master.as_ref(), self.pid) else {
             return;
         };
-        if self.fg_pgid == Some(pgid) {
+        #[cfg(not(windows))]
+        let names = agent_status::fg::names(pgid);
+        #[cfg(not(windows))]
+        let same = |(p, n): &(i32, Vec<String>)| *p == pgid && *n == names;
+        // Windows: every program is a new process; reading names takes a
+        // process snapshot.
+        #[cfg(windows)]
+        let same = |(p, _): &(i32, Vec<String>)| *p == pgid;
+        if self.fg_seen.as_ref().is_some_and(same) {
             return;
         }
-        self.fg_pgid = Some(pgid);
+        #[cfg(windows)]
         let names = agent_status::fg::names(pgid);
         let agent = agent_status::agent_of(names.iter().map(String::as_str));
+        self.fg_seen = Some((pgid, names));
         self.tracker.set_process_agent(agent);
     }
 
