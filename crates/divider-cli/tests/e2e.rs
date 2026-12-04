@@ -1164,3 +1164,198 @@ async fn tui_over_ssh() {
     assert_eq!(list[0].state, SessionState::Running);
     assert!(p95 < 100.0, "p95 {p95:.1} ms");
 }
+
+/// Polls `cond` every 200 ms for up to `secs`.
+fn until(what: &str, secs: u64, mut cond: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    while !cond() {
+        assert!(Instant::now() < deadline, "timed out: {what}");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+fn named<'a>(list: &'a serde_json::Value, name: &str) -> Option<&'a serde_json::Value> {
+    list.as_array()?.iter().find(|s| s["name"] == name)
+}
+
+/// Spec 011 US4 (quickstart §1): helpers on another host through a real
+/// ssh link from the daemon on `a` to the daemon on `b`.
+#[test]
+fn hosts_cross_host_helpers() {
+    let mut sshd = Sshd::start();
+    // Background connects must never prompt: any askpass run leaves a mark.
+    let sentinel = sshd.dir.join("askpass-ran");
+    let askpass = sshd.dir.join("askpass.sh");
+    std::fs::write(
+        &askpass,
+        format!("#!/bin/sh\ntouch {}\n", sentinel.display()),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&askpass, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // `ssh` reads ~/.ssh/config from the passwd entry, not $HOME: point it at a's.
+    let path = fake_bin(
+        &sshd,
+        "abin",
+        &[("ssh", r#"exec /usr/bin/ssh -F "$HOME/.ssh/config" "$@""#)],
+    );
+    let askpass = askpass.to_str().unwrap().to_owned();
+    let a = sshd.home(
+        "a",
+        &[
+            ("PATH", &path),
+            ("SSH_ASKPASS", &askpass),
+            ("SSH_ASKPASS_REQUIRE", "force"),
+            ("DISPLAY", ":0"),
+        ],
+        "",
+        true,
+    );
+    let b = sshd.home("b", &[], "", true);
+    // `c` needs a passphrase: unreachable for a daemon.
+    sshd.home("c", &[], "secret", true);
+    std::fs::create_dir_all(a.dir.join(".ssh")).unwrap();
+    std::fs::copy(&sshd.ssh_config, a.dir.join(".ssh/config")).unwrap();
+
+    cli(&sshd, &["connect", &a.alias]);
+    let typed = sshd.dir.join("lead-typed.txt");
+    cli(
+        &sshd,
+        &[
+            "new",
+            &a.alias,
+            "--name",
+            "lead",
+            "-d",
+            "--",
+            "sh",
+            "-c",
+            r#"printf '\033]7501;state=idle:app=fake\007\033[?2004h'; stty raw -echo; exec cat > "$1""#,
+            "sh",
+            typed.to_str().unwrap(),
+        ],
+    );
+    let list_of = |alias: &str| -> serde_json::Value {
+        serde_json::from_str(&cli(&sshd, &["list", alias])).unwrap()
+    };
+    let lead = named(&list_of(&a.alias), "lead").unwrap()["id"].clone();
+    let sock = socket(&a, &installed(&a)[0]);
+    let lead_id = lead.to_string();
+    let inside = |args: &[&str]| {
+        Command::new(divider_bin())
+            .args(args)
+            .env("DIVIDER_SOCKET", &sock)
+            .env("DIVIDER_SESSION", &lead_id)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+    let ok = |args: &[&str]| {
+        let out = inside(args);
+        assert!(
+            out.status.success(),
+            "divider {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let typed_text = || std::fs::read_to_string(&typed).unwrap_or_default();
+
+    // run --on: the helper lives on b, listed under the lead on a.
+    ok(&[
+        "run",
+        "--bg",
+        "--on",
+        "b",
+        "--name",
+        "h",
+        "sleep 1; printf done",
+    ]);
+    let on_a = list_of(&a.alias);
+    let h = named(&on_a, "h").expect("h listed on a");
+    assert_eq!(h["parent"], lead, "{on_a}");
+    assert_eq!(h["remote"]["host"], "b", "{on_a}");
+    let on_b = list_of(&b.alias);
+    let hb = named(&on_b, "h").expect("h runs on b");
+    assert!(
+        hb["origin"].as_str().is_some_and(|o| !o.is_empty()),
+        "{on_b}"
+    );
+    // Its report reaches the lead on a with the host attribute.
+    until("report from b", 30, || {
+        typed_text().contains("h\" host=\"b\" state=\"exited:0\"")
+    });
+
+    // read/send/wait through a.
+    ok(&["run", "--bg", "--on", "b", "--name", "sh2", "sh"]);
+    ok(&["send", "sh2", "sleep 2; echo steered-$((6*7))"]);
+    ok(&["wait", "--output", "steered-42", "--timeout", "20", "sh2"]);
+    assert!(ok(&["read", "sh2"]).contains("steered-42"));
+    ok(&["kill", "sh2"]);
+
+    // --key with --on: refused before anything reaches b.
+    let out = inside(&[
+        "run", "--bg", "--on", "b", "--key", "k", "--name", "keyed", "true",
+    ]);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(named(&list_of(&b.alias), "keyed").is_none());
+
+    // A host that needs a passphrase: exit 12, and nobody was asked.
+    let out = inside(&["run", "--bg", "--on", "c", "--name", "nope", "true"]);
+    assert_eq!(out.status.code(), Some(12), "{out:?}");
+    assert!(!sentinel.exists(), "a background connect ran askpass");
+
+    // Link loss: the helper keeps running (same process) and reports once.
+    let pids = b.dir.join("slowpid");
+    ok(&[
+        "run",
+        "--bg",
+        "--on",
+        "b",
+        "--name",
+        "slow",
+        r#"echo $$ >> "$HOME/slowpid"; sleep 15; printf done"#,
+    ]);
+    until("slow started", 20, || pids.exists());
+    let link = format!("ssh -F {}/.ssh/config .*-- b sh -s", a.dir.display());
+    let down = Instant::now();
+    let mut kills = 0;
+    while down.elapsed() < Duration::from_secs(25) {
+        let status = Command::new("pkill").args(["-KILL", "-f", &link]).status();
+        kills += usize::from(status.is_ok_and(|s| s.success()));
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert!(kills > 0, "the link's ssh was never found");
+    let report = "slow\" host=\"b\" state=\"exited:0\"";
+    until("report after the link returns", 60, || {
+        typed_text().contains(report)
+    });
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(typed_text().matches(report).count(), 1, "{}", typed_text());
+    assert_eq!(
+        std::fs::read_to_string(&pids).unwrap().lines().count(),
+        1,
+        "the helper was restarted"
+    );
+
+    // Ending the lead ends its helpers on b, except the outliving one.
+    ok(&["run", "--bg", "--on", "b", "--name", "long", "sleep 600"]);
+    ok(&[
+        "run",
+        "--bg",
+        "--on",
+        "b",
+        "--outlive-parent",
+        "--name",
+        "keeper",
+        "sleep 600",
+    ]);
+    cli(&sshd, &["kill", &a.alias, "lead"]);
+    until("helpers on b ended", 15, || {
+        let on_b = list_of(&b.alias);
+        named(&on_b, "long").is_none_or(|s| s["state"] != "running")
+            && named(&on_b, "keeper").is_some_and(|s| s["state"] == "running")
+    });
+    cli(&sshd, &["kill", &b.alias, "keeper"]);
+    assert!(!sentinel.exists(), "a background connect ran askpass");
+}
