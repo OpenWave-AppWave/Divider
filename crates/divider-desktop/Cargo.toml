@@ -12,7 +12,7 @@ default = ["gui"]
 # The GPUI application. Without it the crate builds only its platform-independent logic
 # (terminal engine, replay, palette, workloads, benchmark report), which is what the Linux
 # build host tests: GPUI's Linux backend needs system libraries the host does not have.
-gui = ["dep:gpui-kit", "dep:image"]
+gui = ["dep:gpui-kit"]
 
 [[bin]]
 name = "divider-desktop"
@@ -37,8 +37,9 @@ tokio = { version = "1", features = ["rt", "sync", "macros", "time"] }
 
 # `profiler` exposes GPUI's per-frame draw/present timings to the benchmark mode.
 gpui-kit = { version = "=0.11.0", features = ["profiler"], optional = true }
-# The pixel buffer GPUI draws Kitty graphics images from (GPUI uses 0.25).
-image = { version = "0.25", default-features = false, optional = true }
+# The pixel buffer GPUI draws Kitty graphics images from (GPUI uses 0.25), and the BMP/TIFF →
+# PNG conversion of pasted clipboard images (spec 012 FR-014).
+image = { version = "0.25", default-features = false, features = ["png", "bmp", "tiff"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [

@@ -33,6 +33,8 @@ pub enum PaletteCommand {
     Keys,
     /// A session in a vault project, with keys.
     NewInProject,
+    /// Image paste on Ctrl+V / Alt+V on or off (spec 012).
+    ImagePasteKeys,
 }
 
 const COMMANDS: [(&str, PaletteCommand); 9] = [
@@ -167,10 +169,13 @@ pub fn open(
                 .iter()
                 .map(|(entry, state)| host_item(entry, state, &look)),
         );
+        // The setting's entry follows the fixed commands, worded by its state.
+        let toggle = crate::paste::toggle_label(crate::paste::image_paste_keys());
         let commands = CommandGroup::new().label("Commands").items(
             COMMANDS
                 .iter()
-                .map(|(label, _)| CommandItem::new().label(*label)),
+                .map(|(label, _)| CommandItem::new().label(*label))
+                .chain(std::iter::once(CommandItem::new().label(toggle))),
         );
         let new_on = CommandGroup::new().label("New terminal").items(
             hosts
@@ -234,9 +239,10 @@ pub fn open(
                                 }
                             }
                             Some(Section::Commands) => {
-                                if let Some((_, command)) = COMMANDS.get(path.row) {
-                                    ws.run_command(*command, window, cx);
-                                }
+                                let command = COMMANDS
+                                    .get(path.row)
+                                    .map_or(PaletteCommand::ImagePasteKeys, |(_, c)| *c);
+                                ws.run_command(command, window, cx);
                             }
                             Some(Section::NewOn) => {
                                 if let Some(address) = addresses.get(path.row) {

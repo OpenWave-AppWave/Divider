@@ -946,6 +946,19 @@ impl Workspace {
             PaletteCommand::Glass => self.open_glass_dialog(window, cx),
             PaletteCommand::Keys => self.open_keys(window, cx),
             PaletteCommand::NewInProject => self.open_new_in_project(window, cx),
+            PaletteCommand::ImagePasteKeys => {
+                let on = !crate::paste::image_paste_keys();
+                crate::paste::set_image_paste_keys(on);
+                if self.kind == Kind::Live {
+                    let settings = Settings {
+                        image_paste_keys: on,
+                        ..Settings::load()
+                    };
+                    if let Err(error) = settings.save() {
+                        window.push_notification(format!("Setting not saved: {error}"), cx);
+                    }
+                }
+            }
         }
     }
 

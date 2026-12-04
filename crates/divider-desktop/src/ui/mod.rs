@@ -82,6 +82,9 @@ pub fn run(options: Options) {
             };
             // The demo and the benchmark always show the default glass; only normal use reads
             // the owner's slider value.
+            if kind == Kind::Live {
+                crate::paste::set_image_paste_keys(Settings::load().image_paste_keys);
+            }
             let level = match kind {
                 Kind::Live => Settings::load().terminal_level(),
                 Kind::Demo | Kind::Bench => crate::glass::TERMINAL_DEFAULT,

@@ -9,27 +9,28 @@ Contracts: [protocol](contracts/protocol.md), [storage](contracts/storage.md),
 ```sh
 . scripts/dev-env.sh
 cargo test -p divider-proto paste                       # params/result serde, last_input_ms default
-cargo test -p divider-core paste upload                 # sanitiser, quoting table, upload checks, sweep/cap with a fake clock, unsafe folder, send/paste order
-cargo test -p divider-core relay                        # paste.put piped to a second in-process daemon; too-old far daemon refused
-cargo test -p divider-client paste                      # upload + result, refusals, cancel, reconnect restart (one file, one paste)
-cargo test -p divider-desktop paste                     # classification, Ctrl+V/Alt+V routing (SC-002), BMP/TIFF → PNG, job queue, settings
-cargo test -p divider-cli tui                           # insta: paste hint rows
-cargo test -p divider-cli --test e2e paste              # throwaway sshd: `divider paste --host … FILE`, permissions, handover mid-upload (SC-007)
-cargo test -p divider-cli --test e2e -- --ignored paste # long: 100 MiB upload while a terminal echoes (SC-003)
-scripts/xwin.sh clippy                                  # Windows build of everything above
+cargo test -p divider-core --lib -- paste upload        # sanitiser, quoting table, upload checks, sweep/cap with a fake clock, unsafe folder, send/paste order, host link
+cargo test -p divider-client paste                      # MIME sniffing and limits
+cargo test -p divider-cli --test e2e -- v2::paste       # in-process daemons: upload, refusals, cancel, restart after a cut (one file, one paste), relay
+DIVIDER_OLD_BIN=<a 009-011 divider> cargo test -p divider-cli --test e2e -- --ignored an_older_daemons   # relayed older daemon refuses
+cargo test -p divider-desktop --no-default-features paste settings   # classification, Ctrl+V/Alt+V routing (SC-002), BMP/TIFF → PNG, job queue, settings
+cargo test -p divider-cli --bin divider paste           # CLI inputs, target choice, insta: paste hint rows
+cargo test -p divider-cli --test e2e -- paste_files_over_ssh pastes_survive_a_handover   # throwaway sshd (SC-005, SC-007)
+cargo test -p divider-cli --test e2e -- --ignored paste_upload_keeps                     # long: 100 MiB upload while a terminal echoes (SC-003)
+scripts/xwin.sh clippy -p divider-core -p divider-client -p divider-cli -p divider-desktop -- -D warnings
 ```
 
 The e2e test starts a session running `cat -v` (shows what it receives) and another running a
 fake agent that reports `agent: omp` through OSC 7501, runs `divider paste --host <sshd> --to …
 shot.png notes.txt`, and checks: two files under `~/.divider/paste/<lineage>-<id>/` with modes
-0600 in a 0700 folder, names `<ts>-<sha8>.png` / `<ts>-<sha8>-notes.txt`, the screen shows each
+0600 in a 0700 folder, names `<ts>-<sha8>-shot.png` / `<ts>-<sha8>-notes.txt`, the agent receives each
 path once followed by a space (bracketed in the agent session, `@` prefix for omp), nothing under
 the session's working directory, `SessionInfo.last_input_ms` set; then a second build connects
 during a 30 MiB upload (handover) and the upload ends with exactly one file and one paste.
 
 ## 2. Owner — Windows 11 PC, desktop, agents on the VPS (primary)
 
-Prepare: the new desktop build from `artifacts/012/`; in the desktop open the VPS host and start
+Prepare: the new desktop build from `artifacts/001/` (and `divider.exe` from `artifacts/002/` for §3); in the desktop open the VPS host and start
 three sessions there: `claude`, `codex`, `omp` (spare: a plain shell).
 
 | # | Do | Expect |

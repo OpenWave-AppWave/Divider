@@ -4,24 +4,26 @@
 use std::cell::Cell;
 use std::path::Path;
 use std::rc::Rc;
+use std::time::Instant;
 
 use gpui_kit::base::{h_flex, v_flex};
-use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dock::{
     BasePanel, DockArea, DockPlacement, DragPanel, Panel, PanelEvent, PanelId,
 };
+use gpui_kit::component::{IconName, Sizable as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::glass::Surface;
+use crate::paste::{self, ClipboardContent, JobEvent, PasteItem, Progress};
 use crate::remote::{RemoteSource, RemoteStatus, SessionLink, Tone};
 use crate::replay::{Recording, ReplaySource};
 use crate::roster::{Group, HostMark, HostState, Row, RowKey};
 use crate::terminal::{Engine, Terminal, TerminalConfig, TerminalEvent, TerminalState};
 use crate::ui::marks::{host_mark, status_mark, sweep_at};
 use crate::ui::sidebar::now_ms;
-use crate::ui::theme::{GAP, Look, RADIUS_MD, TEXT_BODY, TEXT_SMALL};
+use crate::ui::theme::{GAP, Look, RADIUS_LG, RADIUS_MD, TEXT_BODY, TEXT_SMALL};
 use crate::ui::vault::keys_badge;
 use crate::workloads::engine_options;
 
@@ -70,7 +72,29 @@ pub struct TerminalPane {
     _status_task: Option<Task<()>>,
     /// Re-renders the countdown of a host's next attempt.
     _tick: Option<Task<()>>,
+    /// Paste jobs of this pane (spec 012): one runs, the others wait.
+    pastes: paste::Queue<Vec<PasteItem>>,
+    /// The running paste job.
+    paste_job: Option<PasteJob>,
+    /// External files dragged over the terminal: how many (the drop target shows).
+    drop_files: Option<usize>,
     _subscriptions: Vec<Subscription>,
+}
+
+/// A running paste job: its upload task on the client runtime, the task following its events,
+/// and the progress shown in the header.
+struct PasteJob {
+    task: tokio::task::JoinHandle<()>,
+    _events: Task<()>,
+    started: Instant,
+    progress: Option<Progress>,
+}
+
+impl Drop for PasteJob {
+    /// A closed pane or a cancel stops the upload; nothing more is pasted.
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 
 fn config(cx: &App) -> TerminalConfig {
@@ -171,11 +195,18 @@ impl TerminalPane {
         let focus = terminal.read(cx).focus_handle().clone();
         let subscriptions = vec![
             cx.observe(&terminal, |_, _, cx| cx.notify()),
-            cx.subscribe(&terminal, |_, _, event: &TerminalEvent, cx| {
-                if matches!(event, TerminalEvent::TitleChanged | TerminalEvent::Focused) {
-                    cx.notify();
-                }
-            }),
+            cx.subscribe_in(
+                &terminal,
+                window,
+                |pane, _, event: &TerminalEvent, window, cx| match event {
+                    TerminalEvent::TitleChanged | TerminalEvent::Focused => cx.notify(),
+                    TerminalEvent::PasteUpload(content) => {
+                        pane.request_paste(content.clone(), window, cx);
+                    }
+                    TerminalEvent::PasteCancel => pane.cancel_paste(cx),
+                    _ => {}
+                },
+            ),
             // Viewing a done agent marks it seen (spec 003); the workspace also reports window
             // activation changes.
             cx.on_focus(&focus, window, |pane, window, cx| {
@@ -198,8 +229,184 @@ impl TerminalPane {
             host_state: HostState::Idle,
             _status_task: None,
             _tick: None,
+            pastes: paste::Queue::default(),
+            paste_job: None,
+            drop_files: None,
             _subscriptions: subscriptions,
         }
+    }
+
+    /// The pane's host label, for messages.
+    fn host_label(&self) -> String {
+        match &self.kind {
+            SourceKind::Remote(host) => crate::remote::host_label(host),
+            _ => crate::remote::host_label("local"),
+        }
+    }
+
+    /// An image or files to paste into this pane's session (a paste gesture or a drop).
+    fn request_paste(
+        &mut self,
+        content: ClipboardContent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (items, notes) = paste::items(content);
+        for note in notes {
+            window.push_notification(note, cx);
+        }
+        if items.is_empty() {
+            return;
+        }
+        if let Err(message) = paste::check_limits(&items) {
+            window.push_notification(message, cx);
+            return;
+        }
+        if let Some(job) = self.pastes.push(items) {
+            self.start_paste(job, window, cx);
+        }
+    }
+
+    /// Runs one job: uploads and pastes through the host's connected client.
+    fn start_paste(&mut self, items: Vec<PasteItem>, window: &mut Window, cx: &mut Context<Self>) {
+        let host_label = self.host_label();
+        let target = match &self.kind {
+            SourceKind::Remote(host) => self
+                .link
+                .as_ref()
+                .and_then(SessionLink::id)
+                .zip(crate::remote::connected_client(host)),
+            _ => None,
+        };
+        let Some((session, client)) = target else {
+            window.push_notification(format!("Not connected to {host_label}"), cx);
+            self.paste_finished(window, cx);
+            return;
+        };
+        let (tx, rx) = smol::channel::unbounded();
+        let task = crate::remote::runtime().spawn(paste::run_job(
+            client,
+            host_label,
+            session.to_string(),
+            items,
+            tx,
+        ));
+        let events = cx.spawn_in(window, async move |this, cx| {
+            while let Ok(event) = rx.recv().await {
+                let done = matches!(event, JobEvent::Done(_));
+                if this
+                    .update_in(cx, |pane, window, cx| pane.paste_event(event, window, cx))
+                    .is_err()
+                    || done
+                {
+                    return;
+                }
+            }
+        });
+        // Progress shows only for a job still running after a moment.
+        let timer = cx.spawn(async move |this, cx| {
+            smol::Timer::after(paste::PROGRESS_AFTER).await;
+            let _ = this.update(cx, |pane, cx| pane.show_paste_progress(cx));
+        });
+        timer.detach();
+        self.paste_job = Some(PasteJob {
+            task,
+            _events: events,
+            started: Instant::now(),
+            progress: None,
+        });
+    }
+
+    fn paste_event(&mut self, event: JobEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            JobEvent::Progress(p) => {
+                if let Some(job) = &mut self.paste_job {
+                    job.progress = Some(p);
+                    if self.paste_shown() {
+                        cx.notify();
+                    }
+                }
+            }
+            JobEvent::Done(result) => {
+                if let Err(failure) = result {
+                    window.push_notification(paste::failure_text(&failure), cx);
+                }
+                self.paste_finished(window, cx);
+            }
+        }
+    }
+
+    /// The running job ended (or could not start): the next one starts.
+    fn paste_finished(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.paste_job = None;
+        self.set_paste_busy(false, cx);
+        if let Some(next) = self.pastes.finished() {
+            self.start_paste(next, window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Cancel (button or Esc): the upload stops, nothing more is pasted.
+    fn cancel_paste(&mut self, cx: &mut Context<Self>) {
+        self.paste_job = None;
+        self.pastes.cancel();
+        self.set_paste_busy(false, cx);
+        cx.notify();
+    }
+
+    fn paste_shown(&self) -> bool {
+        self.paste_job
+            .as_ref()
+            .is_some_and(|j| j.started.elapsed() >= paste::PROGRESS_AFTER)
+    }
+
+    fn show_paste_progress(&mut self, cx: &mut Context<Self>) {
+        if self.paste_shown() {
+            self.set_paste_busy(true, cx);
+            cx.notify();
+        }
+    }
+
+    fn set_paste_busy(&self, busy: bool, cx: &mut Context<Self>) {
+        self.terminal
+            .update(cx, |terminal, _| terminal.set_paste_busy(busy));
+    }
+
+    /// The header's paste progress and its cancel button, once shown.
+    fn paste_element(&self, look: &Look, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.paste_shown() {
+            return None;
+        }
+        let text = self
+            .paste_job
+            .as_ref()?
+            .progress
+            .as_ref()
+            .map_or_else(|| "Uploading…".to_owned(), paste::progress_text);
+        Some(
+            h_flex()
+                .flex_none()
+                .gap(px(4.))
+                .items_center()
+                .child(
+                    div()
+                        .text_size(px(TEXT_SMALL))
+                        .text_color(look.muted)
+                        .child(text),
+                )
+                .child(
+                    Button::new("pane-paste-cancel")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::Close)
+                        .tooltip("Cancel paste")
+                        .on_click(cx.listener(|pane, _, _, cx| {
+                            cx.stop_propagation();
+                            pane.cancel_paste(cx);
+                        })),
+                )
+                .into_any_element(),
+        )
     }
 
     pub fn terminal(&self) -> &Entity<TerminalState> {
@@ -479,6 +686,11 @@ impl Render for TerminalPane {
         let phrase = self
             .phrase(&look)
             .map(|phrase| self.phrase_element(phrase, &look, cx));
+        let pasting = self.paste_element(&look, cx);
+        // The drop target shows while files are dragged over the terminal (spec 012).
+        let dropping = self.drop_files.filter(|_| cx.has_active_drag());
+        let drop_label =
+            dropping.map(|n| paste::drop_label(n, &self.label(cx), &self.host_label()));
         let mark = self.row.as_ref().map(Row::mark);
         let badge = self
             .row
@@ -538,20 +750,68 @@ impl Render for TerminalPane {
                     .child(rest),
             )
             .children(badge)
+            .children(pasting)
             .children(phrase);
         let card = v_flex()
             .size_full()
             .rounded(radius)
             .border_1()
-            .border_color(look.edge_outer)
+            .border_color(if dropping.is_some() {
+                look.text
+            } else {
+                look.edge_outer
+            })
             .shadow(vec![look.catch_light_edge()])
             .child(header)
             .child(
-                div().relative().flex_1().min_h_0().child(
-                    Terminal::new("terminal", &self.terminal)
-                        .size_full()
-                        .rounded_b(radius),
-                ),
+                div()
+                    .id("pane-body")
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .on_drag_move::<ExternalPaths>(cx.listener(
+                        |pane, event: &DragMoveEvent<ExternalPaths>, _, cx| {
+                            let over = event.bounds.contains(&event.event.position);
+                            let files = over.then(|| event.drag(cx).paths().len());
+                            if pane.drop_files != files {
+                                pane.drop_files = files;
+                                cx.notify();
+                            }
+                        },
+                    ))
+                    .on_drop(cx.listener(|pane, paths: &ExternalPaths, window, cx| {
+                        pane.drop_files = None;
+                        let files = ClipboardContent::Files(paths.paths().to_vec());
+                        pane.request_paste(files, window, cx);
+                    }))
+                    .child(
+                        Terminal::new("terminal", &self.terminal)
+                            .size_full()
+                            .rounded_b(radius),
+                    )
+                    .when_some(drop_label, |s, label| {
+                        s.child(
+                            div()
+                                .absolute()
+                                .size_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    div()
+                                        .px(px(16.))
+                                        .py(px(10.))
+                                        .rounded(px(RADIUS_LG))
+                                        .bg(look.fill(Surface::Overlay))
+                                        .border_1()
+                                        .border_color(look.edge_outer)
+                                        .shadow(look.overlay_shadow())
+                                        .text_size(px(TEXT_BODY))
+                                        .text_color(look.text)
+                                        .child(label),
+                                ),
+                        )
+                    }),
             );
         let bounds = self.bounds.clone();
         // Half the 8 px gap on every side, so neighbouring cards stand 8 px apart.

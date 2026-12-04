@@ -1,5 +1,5 @@
-//! Desktop settings file (research R15): the glass opacity slider, persisted across runs, and the
-//! key vault's idle lock (spec 010 contracts/ui.md).
+//! Desktop settings file (research R15): the glass opacity slider, persisted across runs, the
+//! key vault's idle lock (spec 010 contracts/ui.md) and image paste on Ctrl+V / Alt+V (spec 012).
 //!
 //! `%APPDATA%\Divider\desktop.json` on Windows, `$XDG_CONFIG_HOME/divider/desktop.json` (else
 //! `~/.config/divider/desktop.json`) elsewhere. A missing or unreadable file means the defaults.
@@ -19,6 +19,13 @@ pub struct Settings {
     /// Minutes without a vault action before the unlocked vault is forgotten (1–1440).
     #[serde(default = "default_idle_lock")]
     pub vault_idle_lock_minutes: u32,
+    /// Ctrl+V / Alt+V paste an image or copied files (no text) as an upload.
+    #[serde(default = "default_true")]
+    pub image_paste_keys: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_idle_lock() -> u32 {
@@ -41,6 +48,7 @@ impl Default for Settings {
         Self {
             terminal_opacity: default_opacity(),
             vault_idle_lock_minutes: default_idle_lock(),
+            image_paste_keys: true,
         }
     }
 }
@@ -171,6 +179,26 @@ mod tests {
                 .terminal_opacity,
             93
         );
+    }
+
+    #[test]
+    fn image_paste_keys_default_on_and_round_trip_off() {
+        // A file from before spec 012 has no field: on.
+        assert!(Settings::parse(r#"{"terminal_opacity": 90}"#).image_paste_keys);
+        let dir = std::env::temp_dir().join(format!("divider-settings-ip-{}", std::process::id()));
+        let file = dir.join("desktop.json");
+        let off = Settings {
+            image_paste_keys: false,
+            ..Settings::default()
+        };
+        off.save_to(&file).unwrap();
+        assert!(!Settings::load_from(&file).image_paste_keys);
+        assert!(
+            !Settings::load_from(&file)
+                .with_terminal_level(0.8)
+                .image_paste_keys
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

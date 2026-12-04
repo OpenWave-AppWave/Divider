@@ -302,3 +302,29 @@ Assumptions re-checked against the merged 009/010/011 code before writing any co
 7. The whole retention sweep (not only the cap) also runs before each upload: it walks the folder
    for the cap anyway, and it makes overdue deletions observable in end-to-end tests without a
    clock hook in the daemon.
+8. File names keep the sanitised original name for every upload that has one, images included
+   (`divider paste shot.png` → `<time>-<sha8>-shot.png`); only clipboard images are
+   `<time>-<sha8>.png`.
+9. The client's tests against an in-process daemon (upload, refusals, cancel, restart after a cut
+   connection, relay piping, an older daemon) live in `divider-cli/tests/v2/paste.rs`, beside
+   spec 009's stream tests: `divider-client` has no daemon dev-dependency, and the full volume
+   cannot hold one more test binary.
+10. A cancel (button or Esc) stops the running job and drops the pane's waiting ones; a closed
+    pane cancels its job too.
+11. The desktop setting is one process-wide flag, set from `desktop.json` at start and by the
+    palette command (which saves it at once); no restart needed.
+12. GPUI has no accessibility tree: the cancel button's label is its tooltip ("Cancel paste").
+13. `divider paste` without `--to`: ties of `last_input_ms` go to the newer session (higher id).
+14. The TUI's "on the host" hint names the server by its hostname
+    (`divider paste --host <hostname> "<path>"`), the best guess of the owner's alias for it.
+15. `cargo deny` is not installed on the VPS and the repo has no `deny.toml`; the licenses of the
+    new crates were read from `cargo metadata`: arboard, x11rb, wl-clipboard-rs, petgraph,
+    fixedbitset, hashbrown (MIT or Apache-2.0), tree_magic_mini, os_pipe (MIT), clipboard-win,
+    error-code (BSL-1.0), foldhash (Zlib); `image`'s bmp/tiff codecs come from the existing tree.
+16. Desktop layout: the GPUI-free paste logic (classification, key rule, items and BMP/TIFF → PNG,
+    limits, job runner, queue, words) is `divider-desktop/src/paste.rs`, tested without the
+    `gui` feature; `image` becomes a plain dependency for it. The terminal (`terminal/state.rs`)
+    classifies the clipboard and emits `PasteUpload`/`PasteCancel`; the pane (`ui/pane.rs`) owns
+    the jobs, the header progress and the drop target, on the pane body's `on_drop` and
+    `on_drag_move::<ExternalPaths>` (the terminal element is a custom element without div
+    listeners). The overlay shows only while a drag is active.

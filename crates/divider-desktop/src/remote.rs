@@ -241,6 +241,13 @@ pub async fn client_for(
     }
 }
 
+/// The host's shared client when it is connected (pastes use the pane's own connection and
+/// never start one, spec 012).
+#[must_use]
+pub fn connected_client(host: &str) -> Option<Client> {
+    existing(host).filter(|c| matches!(*c.state().borrow(), ConnectionState::Connected))
+}
+
 /// Whether this window holds a live connection to `host`.
 #[must_use]
 pub fn is_connected(host: &str) -> bool {

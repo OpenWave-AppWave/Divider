@@ -71,36 +71,36 @@ unfinished task.
 
 ## Phase 3: US1 — Paste a screenshot into a remote agent (P1) 🎯 MVP
 
-- [ ] T010 [P] [US1] `terminal/paste.rs`: `ClipboardContent` classification (contracts/desktop.md
+- [X] T010 [P] [US1] `terminal/paste.rs`: `ClipboardContent` classification (contracts/desktop.md
   table; not `ClipboardItem::text()`), image items (PNG/JPEG/WebP/GIF as is, BMP/TIFF → PNG via
   `image`, others refused with the message), file items (order kept, folders skipped with a
   message, `sniff_mime`), limit check messages; tests: classification table, BMP and TIFF fixtures
   convert to PNG, SVG refused, folder skipped — `crates/divider-desktop/src/terminal/paste.rs`.
-- [ ] T011 [P] [US1] Setting `image_paste_keys` (default true); test: an existing `desktop.json`
+- [X] T011 [P] [US1] Setting `image_paste_keys` (default true); test: an existing `desktop.json`
   without the field loads `true`, round trip keeps `false` — `crates/divider-desktop/src/settings.rs`.
-- [ ] T012 [US1] Paste job queue per pane: FIFO jobs, run on the tokio runtime (`remote::runtime()`)
+- [X] T012 [US1] Paste job queue per pane: FIFO jobs, run on the tokio runtime (`remote::runtime()`)
   against the pane's host `Client`, per item `paste_upload` → `paste_text`, progress events,
   cancel handle, notifications ("Paste failed: …", "Pasted 2 of 3; … failed: …", "Not connected to
   <host>", older-Divider message); tests of the pure queue state machine (order, cancel stops and
   pastes nothing, partial failure text, 300 ms progress threshold) —
   `crates/divider-desktop/src/terminal/paste.rs`, `crates/divider-desktop/src/terminal/state.rs`.
-- [ ] T013 [US1] Routing: `paste()` uses the classification (Text → `paste_text` as today;
+- [X] T013 [US1] Routing: `paste()` uses the classification (Text → `paste_text` as today;
   Image/Files → job; Nothing → no-op), right-click routes unchanged; Ctrl+V/Alt+V (Ctrl+V only on
   macOS) checked in the key handler before the encoder when `image_paste_keys` is on; tests
   (SC-002): with Text/Nothing/setting off the encoder receives the same input as before for
   Ctrl+V and Alt+V; with Image/Files a job is queued and the key is not encoded —
   `crates/divider-desktop/src/terminal/state.rs`, `crates/divider-desktop/src/terminal/element.rs`.
-- [ ] T014 [US1] Pane header progress text and cancel icon button (accessible label "Cancel
+- [X] T014 [US1] Pane header progress text and cancel icon button (accessible label "Cancel
   paste"); Esc cancels and is consumed only while the progress is shown — `crates/divider-desktop/src/ui/pane.rs`,
   `crates/divider-desktop/src/terminal/element.rs`.
-- [ ] T015 [P] [US1] Command palette entry toggling `image_paste_keys`, worded by state, saved at
+- [X] T015 [P] [US1] Command palette entry toggling `image_paste_keys`, worded by state, saved at
   once — `crates/divider-desktop/src/ui/palette_view.rs`.
 
 **Checkpoint**: quickstart §2 rows 1–8, 11–14 pass.
 
 ## Phase 4: US2 — Drop files onto a pane (P2)
 
-- [ ] T016 [US2] `on_drop::<ExternalPaths>` on the terminal element → file items (T010) → job
+- [X] T016 [US2] `on_drop::<ExternalPaths>` on the terminal element → file items (T010) → job
   (T012); drag-over state: inner ring + overlay label "Paste N files into <name> on <host>"
   (overlay glass 97 %); headless test: a drop of two files and a folder queues two items in order
   and one notification — `crates/divider-desktop/src/terminal/element.rs`, `crates/divider-desktop/src/ui/pane.rs`.
@@ -157,9 +157,10 @@ unfinished task.
   (SC-001 test part) — `crates/divider-cli/tests/e2e.rs`.
 - [ ] T024 `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, tests of the touched
   crates (quickstart §1), `scripts/xwin.sh clippy` for Windows.
-- [ ] T025 Artifacts for the owner: Windows desktop and CLI (`scripts/xwin.sh build --release -p
-  divider-desktop -p divider-cli`), Linux musl `divider` (aarch64, x86_64) into `artifacts/012/`;
-  hand quickstart §2–§6 to the owner.
+- [ ] T025 Artifacts for the owner, refreshed in place as 010/011 did: `artifacts/002` (`divider`
+  for Linux x86_64/aarch64 musl, macOS x86_64/aarch64, Windows x64 and arm64 with ConPTY,
+  `divider-hosts`, `SHA256SUMS`) and `artifacts/001` (`divider-desktop.exe`, ConPTY,
+  `divider-hosts`); hand quickstart §2–§6 to the owner.
 
 ## Dependencies & order
 
