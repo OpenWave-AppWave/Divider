@@ -175,6 +175,8 @@ Research: `docs/research-extras.md`.
 
 Kolejność spec'ów po 011: **012** wklejanie zrzutów → **013** automatyczne aktualizacje → **014** licznik limitów → **015** pliki (API, eksplorator, Ctrl+P, transfery) → **016** edytor z LSP → **017** zmiany agentów (diffy, checkpointy tur) → **018** porty → **019** wyszukiwanie w historii → **020** zadanie z issue + worktree na zadanie (ADR-008). Ta numeracja zastępuje podział z rundy 9 dla spec'ów od 012 w górę.
 
+**Tempo (2026-12-04, decyzja właściciela):** wydania (`scripts/release.sh`, odświeżenie `artifacts/`) i długie testy (100 cykli SSH/lokalnie, 20 instalacji, łańcuch przekazań) tylko po spec'ach 016 i 020 albo na prośbę. Każdy spec nadal kończy się czystym `fmt`, clippy (Linux + Windows) i pełnym `cargo test`.
+
 ---
 
 ## ADR-001 — Serwer jest właścicielem workspace'u
