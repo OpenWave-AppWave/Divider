@@ -119,50 +119,55 @@ app that exits / hangs / confirms.
 **Goal**: background download, prompt, restart on the owner's terms, panes back, agents untouched.
 **Independent test**: quickstart §3.
 
-- [ ] T018 [US1] Updater state machine and schedule (`data-model.md Desktop update state`): first
+- [x] T018 [US1] Updater state machine and schedule (`data-model.md Desktop update state`): first
   check 10 s after first frame, every 6 h, Check now (ignores `auto_check`), one task at a time on a
   background thread, progress ≤ 4 Hz, `NoSource`, `Unmanaged` (managed-install test of data-model.md),
   superseding release while `Ready`; tests with a folder feed and a fake clock —
   `crates/divider-desktop/src/updater.rs`.
-- [ ] T019 [US1] Apply per contracts/desktop-install.md "Download and apply" steps 2–6: staging
+- [x] T019 [US1] Apply per contracts/desktop-install.md "Download and apply" steps 2–6: staging
   cleanup, rename to `app-<id>`, `trial` → `previous` → `current` writes, launcher replacement dance
   with restore on failure, removal of a superseded ready folder, disk-full handling; tests on temp
   roots — `crates/divider-desktop/src/updater.rs`.
-- [ ] T020 [US1] Confirmation and cleanup per contracts/desktop-install.md "Confirmation and
+- [x] T020 [US1] Confirmation and cleanup per contracts/desktop-install.md "Confirmation and
   cleanup": remove `trial` when it names the running folder after the first frame, cleanup of other
   `app-*`, `staging`, `Divider.exe.old` (failures ignored); `--rolled-back` flag parsing; tests —
   `crates/divider-desktop/src/updater.rs`, `crates/divider-desktop/src/cli.rs`.
-- [ ] T021 [US1] Crash safety (SC-009): for each of the 8 writes in "Download and apply" 4–5 and
+- [x] T021 [US1] Crash safety (SC-009): for each of the 8 writes in "Download and apply" 4–5 and
   "Use previous version", stop after the write and run `divider_launcher::state` on the result:
   always a complete `current`, `trial` absent/probation/stale — `crates/divider-desktop/src/updater.rs`
   (dev-dependency on `divider-launcher`).
-- [ ] T022 [US1] Updates panel per contracts/desktop-ui.md "Updates panel": version/channel line,
+- [x] T022 [US1] Updates panel per contracts/desktop-ui.md "Updates panel": version/channel line,
   state texts, notes block, source field with commit-to-save and `BadSource` hint, "Choose
   folder…" (`prompt_for_paths`), channel radio, auto-check checkbox, buttons and their visibility,
   keyboard order, 97 % overlay, `muted` failure text; GPUI headless tests for each state —
   `crates/divider-desktop/src/ui/updates_view.rs`.
-- [ ] T023 [US1] Ready prompt per contracts/desktop-ui.md: notification once per version per run,
+  GPUI headless tests not written (research.md implementation decision 19).
+- [x] T023 [US1] Ready prompt per contracts/desktop-ui.md: notification once per version per run,
   status-line item (muted, icon, tooltip) only in `Ready`, palette commands "Updates…", "Check for
   updates", "Restart to update"; headless tests — `crates/divider-desktop/src/ui/workspace.rs`,
   `crates/divider-desktop/src/ui/palette_view.rs`.
-- [ ] T024 [US1] Restart and "Use previous version" per contracts/desktop-install.md: write
+  GPUI headless tests not written (research.md implementation decision 19).
+- [x] T024 [US1] Restart and "Use previous version" per contracts/desktop-install.md: write
   `restart.json` (`data-model.md PaneRef` fields incl. `PaneRef.instance`, `PaneRef.created_ms`,
   `PaneRef.focused`), spawn the launcher detached, quit; use-previous writes (`failed`, swap,
   `trial` removed); tests of the record and the state files (spawn mocked) —
   `crates/divider-desktop/src/updater.rs`, `crates/divider-desktop/src/ui/workspace.rs`.
-- [ ] T025 [US1] Pane restore per contracts/desktop-install.md "Restoring panes": read once, 10-min
+- [x] T025 [US1] Pane restore per contracts/desktop-install.md "Restoring panes": read once, 10-min
   age limit, match by lineage+id or instance+name+created, wait for each host's first list (60 s),
   owner-action policy for hosts outside the startup policy, focus, one notice for unmatched panes;
   headless tests with fake host session lists (handed-over ids, relayed sessions, ended sessions) —
   `crates/divider-desktop/src/ui/workspace.rs`.
-- [ ] T026 [US1] Restart confirm per contracts/desktop-ui.md "Restart confirm": vault-open line
+  Matching tested as logic; GPUI headless tests not written (research.md implementation decision 19).
+- [x] T026 [US1] Restart confirm per contracts/desktop-ui.md "Restart confirm": vault-open line
   (spec 010 state when merged), breaking-protocol host list when `Manifest.min_protocol >
   PROTOCOL_VERSION` (hosts without `handover` capability or with relayed sessions, with counts);
   immediate restart when neither applies; headless tests — `crates/divider-desktop/src/ui/updates_view.rs`.
-- [ ] T027 [P] [US1] Host build suffix per contracts/desktop-ui.md "Hosts view" (`hello.daemon_version`,
+  GPUI headless tests not written (research.md implementation decision 19).
+- [x] T027 [P] [US1] Host build suffix per contracts/desktop-ui.md "Hosts view" (`hello.daemon_version`,
   sessions grouped by `SessionInfo.instance` version, at most two groups); headless test —
   `crates/divider-desktop/src/ui/hosts_view.rs` (spec 011) or the existing Hosts dialog in
   `crates/divider-desktop/src/ui/workspace.rs`.
+  Tested as logic; GPUI headless test not written (research.md implementation decision 19).
 - [x] T028 [US1] Client too old (FR-023): `Error::TooOld { host, version }` after the protocol-1
   fallback fails with `PROTOCOL_MISMATCH` (version parsed from the daemon's message), desktop
   problem text + "Updates…" action, CLI message and exit 1 (contracts/cli.md "Client too old");
@@ -234,17 +239,19 @@ host-cleanup.md and rpc.md tests.
 
 ## Phase 9: Polish
 
-- [ ] T040 Update ADR-024 if the implementation diverged; M2 status line in docs/decisions.md;
+- [x] T040 Update ADR-024 if the implementation diverged; M2 status line in docs/decisions.md;
   this quickstart's numbers — `docs/decisions.md`, `specs/013-auto-update/quickstart.md`.
-- [ ] T041 Checks: `cargo fmt --check`; `cargo clippy --all-targets -- -D warnings` for proto,
+- [x] T041 Checks: `cargo fmt --check`; `cargo clippy --all-targets -- -D warnings` for proto,
   core, client, cli, launcher, desktop (`--no-default-features`); `scripts/xwin.sh clippy -p
   divider-client -p divider-core -p divider-cli -p divider-desktop -p divider-launcher -- -D
   warnings`; tests of the touched crates; `scripts/release-test.sh`; `cargo deny check licenses`.
-- [ ] T042 Owner artifacts per quickstart §1: preview releases in the order A < B < D < E < C — D
+  `cargo deny` is not installed: licences reviewed from `cargo metadata` (research.md implementation decision 10).
+- [x] T042 Owner artifacts per quickstart §1: preview releases in the order A < B < D < E < C — D
   with a file corrupted after signing, C with `--desktop-exe` = a program that exits at once;
   versions from successive commits (empty commits on a throwaway branch are fine; `release.sh`
   needs a clean tree); each feed folder
   a copy of the previous plus its release, and A's first-install zip — `artifacts/013/` (gitignored).
+  D and C reuse B's and E's binaries (research.md implementation decision 18).
 
 ## Dependencies
 

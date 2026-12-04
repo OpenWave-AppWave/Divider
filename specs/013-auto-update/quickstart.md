@@ -8,22 +8,27 @@ them; numbers in brackets are success criteria (spec.md).
 
 ```text
 artifacts/013/
-├── feed-A/        preview release A (e.g. 0.0.2-preview.N)      + Divider-A-windows-x86_64.zip
-├── feed-B/        feed-A plus preview release B (A's commit + 1)
-├── feed-C/        feed-B plus release C, the newest of all, whose desktop program exits at once
-├── feed-bad/      feed-B plus release D (newer than B, signed normally), then one byte of D's
-│                  divider-desktop.exe changed in the folder after signing
-└── feed-E/        feed-B plus a good release E (newer than D) for the vault-restart check
+├── feed-A/        preview release A = 0.0.1-preview.166            + Divider-0.0.1-preview.166-windows-x86_64.zip
+├── feed-B/        feed-A plus preview release B = 0.0.1-preview.167 (A's commit + 1)
+├── feed-C/        feed-B plus release C = 0.0.1-preview.170, the newest of all, whose desktop
+│                  program (exits-at-once.exe) exits at once
+├── feed-bad/      feed-B plus release D = 0.0.1-preview.168 (signed normally), then one byte of
+│                  D's divider-desktop.exe changed in the folder after signing
+├── feed-E/        feed-B plus a good release E = 0.0.1-preview.169 for the vault-restart check
+└── exits-at-once.exe   C's desktop program
 ```
 
 Version order: A < B < D < E < C (C is newest so the rollback test works from any earlier step).
+A is also the release in `artifacts/feed/` and in `artifacts/001` (desktop) and `artifacts/002`
+(CLI and hosts). Each version is about 118 MB of files plus a 47 MB first-install zip; the folders
+share files through hard links on the VPS (about 740 MB in all), `scp` copies them in full (1.9 GB).
 
 Signing keys (once, before the first release): on the VPS run `scripts/release.sh keygen`. Type a
 password for the backup key, then copy `~/.config/divider-release/backup.key` to offline storage
 (USB stick / password manager) and delete it from the VPS. The primary key stays in
 `~/.config/divider-release/` (0600). Never put either file in the repository.
 
-Copy the four folders to the PC, e.g. `scp -r vps:divider/artifacts/013 C:\divider\013`.
+Copy the folder to the PC, e.g. `scp -r vps:divider/artifacts/013 C:\divider\013`.
 
 ## 2. Automated checks (VPS)
 

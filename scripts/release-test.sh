@@ -110,7 +110,22 @@ fi
 grep -q "inside the repository" "$work/err" || fail "keys message: $(cat "$work/err")"
 ok "--keys inside the repository is refused"
 
-secret="$(git -C "$repo" ls-files -z | xargs -0 -I{} sh -c 'head -n1 "$1" 2>/dev/null | grep -lE "^untrusted comment: .*secret key" >/dev/null && echo "$1"' _ "$repo/{}" || true)"
+# A minisign secret key: a comment line, then base64 of 158 bytes starting with "Ed" (public
+# keys are 42 bytes, signatures 74). The comment is free text (keygen sets its own), so it
+# cannot be what tells them apart.
+secret="$(git -C "$repo" ls-files -z | python3 -c '
+import base64, binascii, os, sys
+repo = sys.argv[1]
+for name in sys.stdin.buffer.read().decode().split("\0"):
+    try:
+        with open(os.path.join(repo, name), "rb") as f:
+            lines = f.read(4096).split(b"\n")
+        blob = base64.b64decode(lines[1].strip(), validate=True)
+    except (OSError, IndexError, binascii.Error, ValueError):
+        continue
+    if lines[0].startswith(b"untrusted comment:") and len(blob) == 158 and blob[:2] == b"Ed":
+        print(name)
+' "$repo")"
 [ -z "$secret" ] || fail "secret key material is tracked: $secret"
 ok "no tracked file holds a secret key"
 
