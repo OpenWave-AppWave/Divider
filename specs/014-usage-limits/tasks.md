@@ -156,7 +156,7 @@ unfinished task. Field rules are cited as `data-model.md Entity.field`.
 - [x] T029 [US3] `divider hook claude` sends `usage.report {session_id, transcript_path}` on
   `UserPromptSubmit`/`Stop` when `usage` is negotiated; test with the in-process daemon —
   `crates/divider-core/src/status/hooks.rs`.
-- [ ] T030 [US3] End to end: a fake `claude` that runs the configured status line with recorded
+- [x] T030 [US3] End to end: a fake `claude` that runs the configured status line with recorded
   input; owner command = a script printing ANSI bytes; output byte-identical to running the script
   directly, overhead p95 ≤ 50 ms over 100 runs (SC-003); the report shows up in `usage.get` within
   5 s (SC-001 automated part); switch off → settings file without `statusLine` —
@@ -164,7 +164,7 @@ unfinished task. Field rules are cited as `data-model.md Entity.field`.
 
 ## Phase 6: User Story 4 — Agents and scripts read usage (P2)
 
-- [ ] T031 [US4] `divider usage [--json] [--host] [--no-refresh]` per contracts/cli.md (target
+- [x] T031 [US4] `divider usage [--json] [--host] [--no-refresh]` per contracts/cli.md (target
   rule, table, JSON, older daemon exit 1 `usage_unsupported`); e2e tests: table and JSON shapes,
   answer ≤ 6 s with a slow fake probe (SC-007), outside a session without `--host` →
   exit 1 — `crates/divider-cli/src/usage.rs`, `crates/divider-cli/src/main.rs`,
@@ -180,11 +180,11 @@ unfinished task. Field rules are cited as `data-model.md Entity.field`.
 
 ## Phase 8: Polish and cross-cutting
 
-- [ ] T034 Relay per contracts/rpc.md "Relay": subscribe with `usage: true` when the other daemon
+- [x] T034 Relay per contracts/rpc.md "Relay": subscribe with `usage: true` when the other daemon
   offers it; session records with mapped ids; accounts merged only from same-host instances (and
   from 011 host links: session records only, when 011 is merged); test with two daemon instances
   under one HOME (FR-020) — `crates/divider-core/src/relay.rs`.
-- [ ] T035 Restart and handover: store loaded at start and on `--resume`; session files re-read
+- [x] T035 Restart and handover: store loaded at start and on `--resume`; session files re-read
   from 0; test: after a 009 handover the snapshot shows the same session totals and accounts;
   after a fresh daemon only accounts remain (FR-019) — `crates/divider-core/src/usage/store.rs`,
   `crates/divider-core/tests/` (009 handover test harness).

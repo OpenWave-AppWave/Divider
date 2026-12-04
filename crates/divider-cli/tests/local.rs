@@ -14,6 +14,9 @@ mod sshd;
 #[path = "local/tui.rs"]
 mod tui_suite;
 #[cfg(unix)]
+#[path = "local/usage.rs"]
+mod usage_suite;
+#[cfg(unix)]
 #[path = "local/vault.rs"]
 mod vault_suite;
 
@@ -132,6 +135,22 @@ mod suite {
                 "vault_handover",
                 false,
                 Box::pin(vault(VaultTest::Handover)),
+            ),
+            (
+                "usage_statusline_and_cli",
+                false,
+                Box::pin(usage(UsageTest::StatuslineAndCli)),
+            ),
+            (
+                "usage_statusline_switch",
+                false,
+                Box::pin(usage(UsageTest::Switch)),
+            ),
+            ("usage_relay", false, Box::pin(usage(UsageTest::Relay))),
+            (
+                "usage_handover_and_restart",
+                false,
+                Box::pin(usage(UsageTest::Handover)),
             ),
             (
                 "tui_workspace_survives_quit",
@@ -262,6 +281,15 @@ printf '%s\n' "$1"
         };
         let fake = script(base.join("wsl.exe"), FAKE_WSL);
         script(wsl.join("bin/wslpath"), FAKE_WSLPATH);
+        // Probes (spec 014) find these before the owner's real tools.
+        let fakes = base.join("fakes");
+        std::fs::create_dir_all(&fakes).unwrap();
+        script(fakes.join("claude"), super::usage_suite::FAKE_CLAUDE);
+        script(fakes.join("codex"), super::usage_suite::FAKE_OTHER);
+        script(fakes.join("omp"), super::usage_suite::FAKE_OTHER);
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let path = std::env::join_paths(std::iter::once(fakes).chain(std::env::split_paths(&path)))
+            .unwrap();
         let list = format!("{DISTRO}\r\n{DISTRO2}\r\ndocker-desktop\r\ndocker-desktop-data\r\n");
         let mut utf16 = vec![0xFF, 0xFE];
         utf16.extend(list.encode_utf16().flat_map(u16::to_le_bytes));
@@ -269,10 +297,13 @@ printf '%s\n' "$1"
         // SAFETY: no other thread exists yet.
         unsafe {
             std::env::set_var("HOME", &home);
+            std::env::set_var("PATH", path);
             std::env::set_var("DIVIDER_WSL", &fake);
             std::env::set_var("FAKE_WSL_ROOT", &wsl);
             std::env::remove_var("DIVIDER_SOCKET");
             std::env::remove_var("DIVIDER_SESSION");
+            std::env::remove_var("XDG_CONFIG_HOME");
+            std::env::remove_var("CLAUDE_CONFIG_DIR");
         }
         let _ = ENV.set(Env {
             base,
@@ -1155,6 +1186,39 @@ printf '%s\n' "$1"
         match test {
             VaultTest::CliAndSessions => v::cli_and_sessions(ctx()).await,
             VaultTest::Handover => v::handover(ctx()).await,
+        }
+        reset_home();
+    }
+
+    enum UsageTest {
+        StatuslineAndCli,
+        Switch,
+        Relay,
+        Handover,
+    }
+
+    /// Spec 014 against a fresh local daemon.
+    async fn usage(test: UsageTest) {
+        use super::usage_suite as u;
+        reset_home();
+        let ctx = |client: Client| u::Ctx {
+            base: env().base.clone(),
+            home: env().home.clone(),
+            fakes: env().base.join("fakes"),
+            hosts: env().hosts.clone(),
+            socket: super::agent_suite::socket(&env().home),
+            client,
+        };
+        let client = connect("local").await;
+        match test {
+            UsageTest::StatuslineAndCli => u::statusline_and_cli(ctx(client)).await,
+            UsageTest::Switch => u::statusline_switch(ctx(client)).await,
+            UsageTest::Relay => u::relay(ctx(client)).await,
+            UsageTest::Handover => {
+                let pid = u::handover(ctx(client), second_build(&env().base, "u2")).await;
+                kill_tree(pid as i32);
+                u::after_restart(ctx(connect("local").await)).await;
+            }
         }
         reset_home();
     }
