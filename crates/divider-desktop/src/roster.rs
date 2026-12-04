@@ -9,8 +9,9 @@ use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use divider_client::{
-    AgentState, BlockedKind, ConnectionState, Error, HostAddress, KeyBadge, Problem, ProblemClass,
-    RemoteRef, SessionInfo, SessionState, SessionStatus, SignInKind, StatusEvent,
+    AgentState, Billing, BlockedKind, ConnectionState, CostSource, Error, HostAddress, KeyBadge,
+    MergedAccount, MergedWindow, Problem, ProblemClass, RemoteRef, SessionInfo, SessionState,
+    SessionStatus, SessionUsage, SignInKind, StatusEvent, UsageBoard, UsageSource, usage_fmt,
 };
 
 use crate::hostprefs::CachedSession;
@@ -709,6 +710,252 @@ struct Watched {
 pub struct Roster {
     rows: BTreeMap<RowKey, Row>,
     hosts: BTreeMap<String, Watched>,
+    /// Usage of every watched host, merged across hosts (spec 014).
+    pub usage: UsageBoard,
+}
+
+/// Agents whose sessions carry usage (spec 014).
+const USAGE_AGENTS: [&str; 4] = ["claude", "codex", "omp", "gemini"];
+
+/// One account line of the Limits block (data-model.md AccountChip).
+#[derive(Clone, Debug, PartialEq)]
+pub struct AccountChip {
+    /// The label without the masked account name ("Claude Max 20x").
+    pub label: String,
+    /// Shortest unscoped window, then the weekly unscoped one (≤ 2).
+    pub windows: Vec<ChipWindow>,
+    /// `12m ago` when the shown readings are stale.
+    pub stale_text: Option<String>,
+    pub tooltip: Vec<String>,
+    /// What a screen reader says.
+    pub spoken: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChipWindow {
+    /// `5h`, `wk`.
+    pub label: String,
+    /// `62%`; `None` after the window's reset.
+    pub percent: Option<String>,
+    /// Used share 0–1 for the meter; `None` after the reset.
+    pub meter: Option<f32>,
+    /// `↻ 1h14`, `↻ Thu`, `↻ Dec 12`.
+    pub reset_text: Option<String>,
+}
+
+/// A session row's usage text and its tooltip (data-model.md Row.usage).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RowUsage {
+    /// `41k · ≈$1.20*`, `41k · ≈$1.20`, `41k · no price`.
+    pub text: String,
+    pub tooltip: Vec<String>,
+}
+
+fn source_text(s: UsageSource) -> &'static str {
+    match s {
+        UsageSource::ClaudeStatusline => "Claude Code status line",
+        UsageSource::CodexRollout => "Codex session",
+        UsageSource::CodexAppServer => "Codex app-server",
+        UsageSource::Omp => "omp",
+        UsageSource::OmpHistory => "omp's recorded reading",
+    }
+}
+
+/// `↻ 1h14` under 24 h, `↻ Thu` under 7 days, else `↻ Dec 12`.
+fn reset_text(now_ms: u64, resets_ms: u64) -> String {
+    let left = resets_ms.saturating_sub(now_ms);
+    if left < 24 * 3_600_000 {
+        let c = usage_fmt::countdown(left);
+        let c = match c.strip_suffix('m') {
+            Some(h) if h.contains('h') => h.to_owned(),
+            _ => c,
+        };
+        return format!("↻ {c}");
+    }
+    let day = usage_fmt::reset_in(now_ms, resets_ms);
+    let short = if left < 7 * 86_400_000 {
+        day.split(' ').next().unwrap_or(&day).to_owned()
+    } else {
+        day
+    };
+    format!("↻ {short}")
+}
+
+/// The chip of one merged account.
+#[must_use]
+pub fn account_chip(a: &MergedAccount) -> AccountChip {
+    let unscoped = || a.windows.iter().filter(|w| w.window.scope.is_none());
+    let mut shown: Vec<&MergedWindow> = unscoped()
+        .min_by_key(|w| w.window.minutes)
+        .into_iter()
+        .collect();
+    if let Some(wk) = unscoped().find(|w| w.window.minutes == 10080)
+        && shown.first().is_none_or(|f| f.window.minutes != 10080)
+    {
+        shown.push(wk);
+    }
+    let now_of = |m: &MergedWindow| m.window.observed_ms + m.age_ms;
+    let windows: Vec<ChipWindow> = shown
+        .iter()
+        .map(|m| ChipWindow {
+            label: usage_fmt::window_label(m.window.minutes, None),
+            percent: (!m.is_reset).then(|| format!("{}%", m.window.used_pct.round() as u32)),
+            meter: (!m.is_reset).then(|| (m.window.used_pct / 100.0).clamp(0.0, 1.0)),
+            reset_text: m
+                .window
+                .resets_ms
+                .filter(|_| !m.is_reset)
+                .map(|r| reset_text(now_of(m), r)),
+        })
+        .collect();
+    let stale_text = shown
+        .iter()
+        .filter(|m| m.is_stale)
+        .map(|m| m.age_ms)
+        .min()
+        .map(|age| format!("{} ago", usage_fmt::duration(age)));
+    let mut tooltip = vec![a.label.clone()];
+    for m in &a.windows {
+        let w = &m.window;
+        let label = usage_fmt::window_label(w.minutes, w.scope.as_deref());
+        let used = if m.is_reset {
+            "reset since the reading".to_owned()
+        } else {
+            format!("{} % used", w.used_pct.round() as u32)
+        };
+        let resets = match w.resets_ms {
+            Some(r) if !m.is_reset => format!(
+                " · resets {} (in {})",
+                crate::updater::clock(r),
+                usage_fmt::reset_in(now_of(m), r)
+            ),
+            _ => String::new(),
+        };
+        tooltip.push(format!(
+            "{label} · {used}{resets} · from {} on {} · {} ago",
+            source_text(w.source),
+            crate::remote::host_label(&m.host),
+            usage_fmt::duration(m.age_ms)
+        ));
+    }
+    tooltip.push(
+        "Readings come from the agents; usage elsewhere (claude.ai, other computers) appears \
+         after the next request."
+            .into(),
+    );
+    let label = a.label.split(" · ").next().unwrap_or(&a.label).to_owned();
+    let spoken = std::iter::once(label.clone())
+        .chain(windows.iter().map(|w| {
+            let name = match w.label.as_str() {
+                "5h" => "5 hours".to_owned(),
+                "wk" => "week".to_owned(),
+                l => l.to_owned(),
+            };
+            match (&w.percent, &w.reset_text) {
+                (Some(p), Some(r)) => format!("{name} {p}, resets {}", r.trim_start_matches("↻ ")),
+                (Some(p), None) => format!("{name} {p}"),
+                _ => format!("{name} reset"),
+            }
+        }))
+        .collect::<Vec<_>>()
+        .join(", ");
+    AccountChip {
+        label,
+        windows,
+        stale_text,
+        tooltip,
+        spoken,
+    }
+}
+
+/// What one Limits line shows at `width_px` (contracts/ui.md truncation order: the resets go
+/// first, then the second window; the label is ellipsised last).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChipLayout {
+    pub resets: bool,
+    pub second: bool,
+}
+
+/// Width of 12 px UI text per character, px (a conservative Geist estimate).
+const CHAR_PX: f32 = 6.6;
+const METER_PX: f32 = 24.0;
+const GAP_PX: f32 = 6.0;
+/// The label keeps at least this many characters before windows are dropped.
+const LABEL_MIN_CHARS: usize = 8;
+
+#[must_use]
+pub fn chip_layout(chip: &AccountChip, width_px: f32) -> ChipLayout {
+    let text = |s: &str| s.chars().count() as f32 * CHAR_PX + GAP_PX;
+    let window = |w: &ChipWindow, reset: bool| {
+        let mut px = text(&w.label);
+        match &w.percent {
+            Some(p) => px += text(p) + METER_PX + GAP_PX,
+            None => px += text("reset"),
+        }
+        if reset && let Some(r) = &w.reset_text {
+            px += text(r);
+        }
+        px
+    };
+    let label = text(&chip.label.chars().take(LABEL_MIN_CHARS).collect::<String>())
+        + chip
+            .stale_text
+            .as_deref()
+            .map_or(0.0, |s| text(s) + text("·"));
+    let total = |resets: bool, second: bool| {
+        label
+            + chip
+                .windows
+                .iter()
+                .take(if second { 2 } else { 1 })
+                .map(|w| window(w, resets))
+                .sum::<f32>()
+    };
+    for (resets, second) in [(true, true), (false, true), (false, false)] {
+        if total(resets, second) <= width_px {
+            return ChipLayout { resets, second };
+        }
+    }
+    ChipLayout {
+        resets: false,
+        second: false,
+    }
+}
+
+/// The usage text of a session row and its tooltip.
+#[must_use]
+pub fn row_usage(u: &SessionUsage) -> RowUsage {
+    let t = &u.tokens;
+    let mut tooltip = vec![format!(
+        "Input {} · Output {} · Cache write {} · Cache read {}",
+        usage_fmt::tokens(t.input),
+        usage_fmt::tokens(t.output),
+        usage_fmt::tokens(t.cache_write),
+        usage_fmt::tokens(t.cache_read)
+    )];
+    if let Some(m) = &u.model {
+        tooltip.push(format!("Model {m}"));
+    }
+    let api_price = u.billing != Billing::Api;
+    tooltip.push(match (u.cost_usd, u.cost_source) {
+        (Some(c), CostSource::Agent) if api_price => format!(
+            "{} — the agent's own estimate at API list price; not a bill on a subscription",
+            usage_fmt::dollars(c)
+        ),
+        (Some(c), CostSource::Table) if api_price => format!(
+            "{} — estimated from the price table at API list price",
+            usage_fmt::dollars(c)
+        ),
+        (Some(c), _) => format!("{} — estimate", usage_fmt::dollars(c)),
+        (None, _) => format!(
+            "No price known for model {}",
+            u.no_price_model.as_deref().unwrap_or("unknown")
+        ),
+    });
+    RowUsage {
+        text: usage_fmt::session(u),
+        tooltip,
+    }
 }
 
 impl Roster {
@@ -878,8 +1125,41 @@ impl Roster {
                     host: host.to_owned(),
                     id: *session,
                 });
+                self.usage.remove_session(host, *session);
             }
+            StatusEvent::Usage(u) => self.usage.apply(host, u),
         }
+    }
+
+    /// The owner forgot `host`: its usage goes too (offline hosts keep theirs).
+    pub fn forget_usage(&mut self, host: &str) {
+        self.usage.forget(host);
+    }
+
+    /// The Limits block: one chip per merged account with a window.
+    #[must_use]
+    pub fn account_chips(&self) -> Vec<AccountChip> {
+        self.usage.accounts().iter().map(account_chip).collect()
+    }
+
+    /// A session row's usage text; `None` for rows that need the owner, panes and shells.
+    #[must_use]
+    pub fn row_usage(&self, row: &Row) -> Option<RowUsage> {
+        let RowKey::Session { host, id } = &row.key else {
+            return None;
+        };
+        if row.group() == Group::NeedsYou || !USAGE_AGENTS.contains(&row.agent.as_str()) {
+            return None;
+        }
+        self.usage.session(host, *id).map(row_usage)
+    }
+
+    /// Some visible row shows an API-price estimate (`*`): the Limits block shows its legend.
+    #[must_use]
+    pub fn usage_legend(&self) -> bool {
+        self.rows
+            .values()
+            .any(|r| self.row_usage(r).is_some_and(|u| u.text.ends_with('*')))
     }
 
     /// Replaces the local-pane rows.

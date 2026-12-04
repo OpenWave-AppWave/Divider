@@ -12,7 +12,7 @@ use crate::UsageEvent;
 /// A reading counts as stale after this long.
 pub const STALE_MS: u64 = 10 * 60 * 1000;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 struct HostUsage {
     now_ms: u64,
     received_at: Instant,
@@ -39,7 +39,7 @@ pub fn pretty_plan(plan: &str) -> String {
 }
 
 /// The last usage of every host (data-model.md UsageBoard).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct UsageBoard {
     /// In the order hosts first reported (ties go to the first).
     hosts: Vec<(String, HostUsage)>,
@@ -511,7 +511,10 @@ mod tests {
         // Ages advance with the client's own monotonic clock.
         let later = t0 + Duration::from_millis(3_600_000);
         let m = &b.accounts_at(later)[0].windows[0];
-        assert!(m.is_stale && m.is_reset, "its reset (1 h after the reading) passed");
+        assert!(
+            m.is_stale && m.is_reset,
+            "its reset (1 h after the reading) passed"
+        );
         assert!(!b.accounts_at(t0)[0].windows[0].is_reset);
     }
 

@@ -147,6 +147,9 @@ pub fn material(mode: Mode) -> (Rgb, f32) {
     }
 }
 
+/// Opacity of the faint track under a usage meter (spec 014 Limits block); the fill is text.
+pub const METER_TRACK_ALPHA: f32 = 0.4;
+
 /// What a text pixel on `surface` sits on in the two worst cases (white and black wallpaper).
 #[must_use]
 pub fn worst_backdrops(mode: Mode, glass: Glass, surface: Surface) -> [Rgb; 2] {
@@ -284,6 +287,23 @@ mod tests {
                             "{mode:?} {name} {mark} on {surface:?}: {ratio:.2}"
                         );
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn usage_meter_fill_stands_out_from_its_track() {
+        for mode in [Mode::Dark, Mode::Light] {
+            let t = mode.tokens();
+            for (name, glass) in cases() {
+                for bg in worst_backdrops(mode, glass, Surface::Sidebar) {
+                    let track = crate::palette::over(t.faint, METER_TRACK_ALPHA, bg);
+                    let ratio = crate::palette::contrast(t.text, track);
+                    assert!(
+                        ratio >= GRAPHIC_MIN,
+                        "{mode:?} {name} meter fill: {ratio:.2}"
+                    );
                 }
             }
         }
