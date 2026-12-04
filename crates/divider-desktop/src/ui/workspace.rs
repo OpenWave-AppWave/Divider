@@ -645,7 +645,7 @@ impl Workspace {
             },
         ));
         self._pane_subscriptions
-            .push(cx.on_release_in(&card, window, move |this, _, _| {
+            .push(cx.observe_release(&card, move |this, _, _| {
                 this.file_cards.retain(|c| c.entity_id() != id);
                 this.card_focus.retain(|c| *c != id);
             }));
@@ -684,7 +684,7 @@ impl Workspace {
     fn toggle_explorer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.explorer_visible = !self.explorer_visible;
         if self.explorer_visible {
-            self.explorer.read(cx).focus_handle(cx).focus(window, cx);
+            self.explorer.update(cx, |e, cx| e.focus_tree(window, cx));
         }
         if self.kind == Kind::Live {
             let mut settings = Settings::load();

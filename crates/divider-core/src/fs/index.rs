@@ -119,10 +119,9 @@ pub fn walk(root: &Path, stop: &AtomicBool, mut batch: impl FnMut(Vec<String>)) 
             })
         });
     });
-    let mut found = 0usize;
     let mut capped = false;
     let mut buf = Vec::with_capacity(BATCH);
-    for rel in rx {
+    for (found, rel) in rx.into_iter().enumerate() {
         if stop.load(Ordering::Relaxed) {
             break;
         }
@@ -130,7 +129,6 @@ pub fn walk(root: &Path, stop: &AtomicBool, mut batch: impl FnMut(Vec<String>)) 
             capped = true;
             break;
         }
-        found += 1;
         buf.push(rel);
         if buf.len() >= BATCH {
             batch(std::mem::take(&mut buf));

@@ -797,7 +797,9 @@ fn extract(reader: &mut ChannelReader, into: &Path) -> Result<Extracted, RpcErro
             }
         }
     }
-    if reader.consumed % 512 != 0 || reader.tail.len() < 512 || reader.tail.iter().any(|b| *b != 0)
+    if !reader.consumed.is_multiple_of(512)
+        || reader.tail.len() < 512
+        || reader.tail.iter().any(|b| *b != 0)
     {
         return Err(incomplete());
     }

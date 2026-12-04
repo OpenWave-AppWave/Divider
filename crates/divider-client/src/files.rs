@@ -1269,7 +1269,9 @@ fn extract_local(rx: mpsc::Receiver<Vec<u8>>, into: &Path) -> Result<LocalExtrac
             }
         }
     }
-    if reader.consumed % 512 != 0 || reader.tail.len() < 512 || reader.tail.iter().any(|b| *b != 0)
+    if !reader.consumed.is_multiple_of(512)
+        || reader.tail.len() < 512
+        || reader.tail.iter().any(|b| *b != 0)
     {
         return Err(incomplete());
     }

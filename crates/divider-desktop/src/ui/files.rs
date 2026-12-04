@@ -25,7 +25,7 @@ use gpui_kit::component::menu::PopupMenuItem;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::progress::Progress as ProgressBar;
 use gpui_kit::component::tree::{Tree, TreeEntry, TreeEvent, TreeItem, TreeState};
-use gpui_kit::component::{Icon, IconName, Sizable as _, WindowExt as _};
+use gpui_kit::component::{Icon, IconName, Selectable as _, Sizable as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -123,11 +123,12 @@ enum Mode {
 /// An explorer row being dragged (inside the tree: move; out of the window: drag-out).
 #[derive(Clone)]
 struct DraggedEntry {
-    host: String,
     entry: Entry,
     /// The drag-out copy: the payload path once its folder exists.
     copy: Rc<std::cell::RefCell<Option<(PathBuf, PathBuf)>>>,
 }
+
+type MenuAction = Rc<dyn Fn(&mut ExplorerView, &mut Window, &mut Context<ExplorerView>)>;
 
 struct DragLabel(SharedString);
 
@@ -178,12 +179,17 @@ pub struct ExplorerView {
 impl EventEmitter<ExplorerEvent> for ExplorerView {}
 
 impl Focusable for ExplorerView {
-    fn focus_handle(&self, cx: &App) -> FocusHandle {
-        self.tree.read(cx).focus_handle(cx)
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
     }
 }
 
 impl ExplorerView {
+    /// Keyboard focus into the tree (arrow keys, F2, Delete).
+    pub fn focus_tree(&self, window: &mut Window, cx: &mut App) {
+        self.tree.update(cx, |tree, cx| tree.focus(window, cx));
+    }
+
     pub fn new(
         prompter: Prompter,
         width: f32,
@@ -1164,7 +1170,7 @@ impl ExplorerView {
             let dest = item.dest.clone();
             cx.spawn(async move |this, cx| {
                 while let Ok(msg) = recv.recv().await {
-                    let finished = matches!(msg, Err(_));
+                    let finished = msg.is_err();
                     let alive = this.update(cx, |view, cx| {
                         match msg {
                             Ok(p) => view.transfers.progress(id, p),
@@ -1328,12 +1334,12 @@ impl ExplorerView {
                 Ok(_) => Ok(()),
                 Err(err) => Err(error_text(&err)),
             };
-            drag_out::finish(&dir, result.as_deref().map(|_| ()).map_err(|s| s.as_str()));
+            drag_out::finish(&dir, result.as_ref().map(|_| ()).map_err(String::as_str));
             result.err()
         });
         cx.spawn(async move |cx| {
             if let Ok(Some(reason)) = failed.await {
-                let _ = cx.update(|cx| {
+                cx.update(|cx| {
                     if let Some(window) = cx.active_window() {
                         let _ = window.update(cx, |_, window, cx| {
                             window.push_notification(
@@ -1365,7 +1371,7 @@ impl ExplorerView {
         } else {
             model::parent_of(&path).unwrap_or(&root).to_owned()
         };
-        let act = |label: &str, f: Rc<dyn Fn(&mut ExplorerView, &mut Window, &mut Context<ExplorerView>)>| {
+        let act = |label: &str, f: MenuAction| {
             let this = this.clone();
             PopupMenuItem::new(label.to_owned()).on_click(move |_, window, cx| {
                 let f = f.clone();
@@ -1586,7 +1592,6 @@ impl ExplorerView {
                 .map(|(k, d)| (k.clone(), d.live))
                 .collect(),
         );
-        let host = self.model.host.clone();
         let root = self.root().unwrap_or_default();
         let floor = look.name_color(0.0);
         let (text, muted, ring) = (look.text, look.muted, look.text);
@@ -1661,7 +1666,6 @@ impl ExplorerView {
                     }
                 });
                 let dragged = DraggedEntry {
-                    host: host.clone(),
                     entry: e.clone(),
                     copy: Rc::default(),
                 };
@@ -2512,7 +2516,6 @@ impl Render for FileCard {
 struct QuickState {
     model: QuickModel,
     client: Client,
-    host: String,
     recent: Vec<String>,
 }
 
@@ -2541,7 +2544,6 @@ pub fn open_quick(explorer: Entity<ExplorerView>, window: &mut Window, cx: &mut 
     let quick = cx.new(|_| QuickState {
         model: QuickModel::new(root.clone()),
         client,
-        host: host.clone(),
         recent,
     });
     let state = cx.new(|cx| CommandState::new(window, cx));
@@ -2580,11 +2582,9 @@ pub fn open_quick(explorer: Entity<ExplorerView>, window: &mut Window, cx: &mut 
                     .timer(Duration::from_millis(50))
                     .await;
                 let Some(q) = quick.upgrade() else { break };
-                let due = cx
-                    .update(|cx| q.read(cx).model.due(Instant::now()))
-                    .unwrap_or(false);
+                let due = cx.update(|cx| q.read(cx).model.due(Instant::now()));
                 if due {
-                    let _ = cx.update(|cx| ask(cx));
+                    cx.update(|cx| ask(cx));
                 }
             }
         })
@@ -2688,7 +2688,7 @@ pub fn open_quick(explorer: Entity<ExplorerView>, window: &mut Window, cx: &mut 
 }
 
 /// A quick-open row: file name, then its folder; matched characters by weight.
-fn quick_row(rel: &str, positions: &[u32], look: &Look) -> impl IntoElement {
+fn quick_row(rel: &str, positions: &[u32], look: &Look) -> impl IntoElement + use<> {
     let split = rel.rfind(['/', '\\']).map_or(0, |i| i + 1);
     let chars: Vec<char> = rel.chars().collect();
     let split_chars = rel[..split].chars().count();
