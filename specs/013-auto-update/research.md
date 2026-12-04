@@ -361,12 +361,27 @@ Linux). The design adds signing as a release step without changing the feed.
 | D4 | 009 protocol-v2.md "Versioning rule": additions behind a capability | capability `retire` | — |
 | D5 | 009 `PROTOCOL_VERSION`/`MIN_PROTOCOL` constants | manifest `protocol`/`min_protocol`, breaking-update warning | — |
 | D6 | 009 `SessionInfo.instance` | Hosts view "N on <version>", restart pane matching | — |
-| D7 | 009 `valid_instance`, `may_hand_over`, `alive` helpers | cleanup candidate filter, liveness | reimplement if private |
+| D7 | 009 `valid_instance`, `may_hand_over` (`handover.rs`, `pub`), `alive` (`daemon.rs`, private) helpers | cleanup candidate filter, liveness | `alive` made `pub(crate)` for `prune.rs` |
 | D8 | 010 vault-file.md: `%APPDATA%\Divider\vault.json`; FR-007 vault decrypted only in program memory | install root separate; restart warns "vault will lock" | if 010 not merged, the warning is omitted (no vault state) |
-| D9 | 010 handover.md P2: handover refused while grants are live and the new build lacks `vault` → relay | sessions stay in the old daemon; retire waits for them to end | — |
+| D9 | 010 handover.md P2 (merged `handover.rs`): with live grants a handover is refused (a) to a build that does not announce `vault`, and (b) when it is asked for from inside one of the daemon's sessions (the caller's pid descends from the daemon) → the new build's daemon starts and relays | sessions stay in the old daemon; retire waits for them to end. `divider update` typed in a Divider terminal on that host while keys are live therefore reports "sessions keep running on <old>" (cli.md "Output", second form), not a failure | — |
 | D10 | 011 hosts.md "Startup policy" (local + pinned + recent) | which hosts update at restart | if 011 not merged: the existing startup (local + open panes' hosts) |
 | D11 | 011 desktop.md Hosts view row line 2; `Client::capabilities()` | build label, breaking-update host list | if absent, label goes into the existing Hosts dialog |
 | D12 | 011 FR-017 daemon installs its build on B | B updated through links; B's daemon prunes B | — |
+
+### Re-check against the merged code (2026-12-04, before implementation)
+
+Specs 009–012 are merged into this branch. Checked in the code, not the specs:
+
+| Point | Found | 013 change |
+|---|---|---|
+| D1/D2 handover | `proxy.rs` `try_handover` asks every `other_daemons` instance that `may_hand_over` (core version, equal allowed); the new daemon inherits the old endpoints (`handover.rs` `Header.endpoints`) and the old `daemon.pid` is gone | none |
+| D3 relay hello | `relay.rs` `Relay::hello` (instance mode) announces `instances, vault, streams, paste`; link mode (spec 011) announces `instances, hosts, streams, paste` and prefixes `client_version` with `LINK_CLIENT` | `retire` is added to the instance mode only (a host link is not a local older daemon); the caller's version check strips nothing because instance-mode relays send the plain version |
+| D4/D5 constants | `PROTOCOL_VERSION = 2`, `MIN_PROTOCOL = 1` are defined in `divider-proto/src/rpc.rs` and re-exported from `lib.rs` | release.md step 3 reads them from `rpc.rs` |
+| `instance_id()` | `paths.rs`: the install directory counts only when it starts with `<CARGO_PKG_VERSION>-`, else `<version>-dev` | T004 switches it to `VERSION` (unchanged rule) |
+| D6 `SessionInfo.instance` | `Option<String>`, set on relayed sessions only | none |
+| D8 vault state | desktop `vault_flow::Keeper::is_unlocked()`; vault file under `%APPDATA%\Divider` | T026 uses `is_unlocked()` |
+| D10/D11 | `hosts_flow::startup_hosts` (local + pinned + recent), `PromptPolicy::Initial` for owner actions, `ui/hosts_view.rs`, `Client::capabilities()` | T027 goes into `hosts_view.rs` |
+| Error codes | RPC codes 10–12 (009), 20–22 (010), 30–32 (011), 40 (012); CLI exits 1–12, 124 | CLI exit 50 `untrusted`; no RPC code added |
 
 ## R16 — Security notes
 
@@ -383,6 +398,11 @@ Linux). The design adds signing as a release step without changing the feed.
 - Hosts never fetch from the network; a compromised feed reaches hosts only through a client that
   accepted it (same trust as today's manual copy).
 - `curl` runs with fixed arguments; the URL is passed after `--` and validated as http/https.
+
+## Decisions taken during implementation
+
+| # | Question | Decision | Basis |
+|---|---|---|---|
 
 ## Decisions taken while the owner was away
 

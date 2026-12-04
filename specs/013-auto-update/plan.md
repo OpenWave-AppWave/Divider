@@ -114,7 +114,7 @@ before the merge and is rebased onto it before implementation).
 | protocol-v2.md "Versioning rule" | capability `retire` (T005) | — |
 | `PROTOCOL_VERSION`, `MIN_PROTOCOL` in `divider_proto` | manifest `protocol`/`min_protocol` (T030), breaking warning (T026) | T030 reads the renamed constants |
 | `SessionInfo.instance` | Hosts view suffix (T027), pane restore match (T025) | — |
-| `valid_instance`, `may_hand_over`, `alive` (`handover.rs`, `daemon.rs`) | prune (T033) | made `pub(crate)` or reimplemented |
+| `valid_instance`, `may_hand_over` (`handover.rs`, `pub`), `alive` (`daemon.rs`, private) | prune (T033) | `alive` made `pub(crate)` |
 | relay and client hello use `env!("CARGO_PKG_VERSION")` | replaced by `VERSION` (T004) | — |
 
 009's handover keeps comparing the version core only (pre-release ignored); 013's update ordering
@@ -125,8 +125,9 @@ uses full SemVer. Both orders agree on everything 013 relies on (research R5); n
 Used, nothing changed: vault file `%APPDATA%\Divider\vault.json` (contracts/vault-file.md) is
 outside the install root; the vault is decrypted only in the app's memory (FR-007), so the restart
 confirm warns that it will lock (T026 checks the vault's open state when 010 is merged; omitted
-otherwise); handover with live grants is refused unless the new build announces `vault`
-(handover.md P2) → sessions stay in the old daemon, which retires only after they end. The updater
+otherwise); with live grants a handover is refused when the new build does not announce `vault`
+and when it is asked for from inside one of the daemon's sessions (handover.md P2, merged
+`handover.rs`) → sessions stay in the old daemon, which retires only after they end. The updater
 never reads or writes vault files.
 
 ### Spec 011 (hosts)

@@ -57,7 +57,7 @@ Builds, strictly one after another (shared target dir):
    the version dir).
 3. Write the manifest with `python3` (feed.md example): sizes and SHA-256 computed from the copied
    files, URLs `../files/<version>/<package dir>/<file>`, `protocol`/`min_protocol` read from
-   `crates/divider-proto/src/lib.rs` constants (`PROTOCOL_VERSION`, `MIN_PROTOCOL`), `published` =
+   `crates/divider-proto/src/rpc.rs` constants (`PROTOCOL_VERSION`, `MIN_PROTOCOL`), `published` =
    now (UTC), `notes` = `git log --format=%s <previous manifest's commit>..HEAD` (all subjects when
    the previous commit is unknown), newest first, joined by `\n`, cut to 2,000 characters at a line
    boundary.
