@@ -109,6 +109,8 @@ pub(crate) struct WindowsWindowInner {
     pub(crate) main_receiver: PriorityQueueReceiver<RunnableVariant>,
     pub(crate) platform_window_handle: HWND,
     pub(crate) parent_hwnd: Option<HWND>,
+    /// Divider patch: drag-out (`drag_source.rs`).
+    pub(crate) drag_out: crate::drag_source::DragOut,
 }
 
 impl WindowsWindowState {
@@ -300,6 +302,7 @@ impl WindowsWindowInner {
             platform_window_handle: context.platform_window_handle,
             system_settings: WindowsSystemSettings::new(),
             parent_hwnd: context.parent_hwnd,
+            drag_out: Default::default(),
         }))
     }
 
@@ -1067,6 +1070,17 @@ impl PlatformWindow for WindowsWindow {
         self.0.hwnd
     }
 
+    // Divider patch: drag-out (`drag_source.rs`).
+    fn can_start_external_drag(&self) -> bool {
+        true
+    }
+
+    fn start_external_drag(&self, payload: &ExternalDragPayload) -> bool {
+        self.0
+            .drag_out
+            .start(self.0.hwnd, self.0.validation_number, payload)
+    }
+
     fn gpu_specs(&self) -> Option<GpuSpecs> {
         self.state.renderer.borrow().gpu_specs().log_err()
     }
@@ -1182,7 +1196,24 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
                 tymed: TYMED_HGLOBAL.0 as _,
             };
             let cursor_position = POINT { x: pt.x, y: pt.y };
-            if idata_obj.QueryGetData(&config as _) == S_OK {
+            // Divider patch: drag-out. Our own drag: the paths are known, and asking the data
+            // object could wait for a download on this thread.
+            if let Some(own) = self.0.drag_out.active_paths() {
+                *pdweffect = DROPEFFECT_COPY;
+                let mut cursor_position = cursor_position;
+                ScreenToClient(self.0.hwnd, &mut cursor_position)
+                    .ok()
+                    .log_err();
+                let scale_factor = self.0.state.scale_factor.get();
+                self.handle_drag_drop(PlatformInput::FileDrop(FileDropEvent::Entered {
+                    position: logical_point(
+                        cursor_position.x as f32,
+                        cursor_position.y as f32,
+                        scale_factor,
+                    ),
+                    paths: ExternalPaths(own.into_iter().collect()),
+                }));
+            } else if idata_obj.QueryGetData(&config as _) == S_OK {
                 *pdweffect = DROPEFFECT_COPY;
                 let Some(mut idata) = idata_obj.GetData(&config as _).log_err() else {
                     return Ok(());

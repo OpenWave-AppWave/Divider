@@ -1,7 +1,8 @@
 //! Drag-out to the OS (spec 015 contracts/drag-out-windows.md, desktop part): the 256 MiB
 //! limit, the temporary folder `%TEMP%\Divider\drag\<16 hex>\` with its `.pending` /
-//! `.failed` markers (the only coupling with the vendored drag source), the 24 h sweep, and
-//! the rule that drops of our own temporary copies are ignored.
+//! `.failed` markers (written here) and `.late` (written by the vendored drag source when it
+//! refused a drop because the copy was still arriving) — the only coupling with the patch —,
+//! the 24 h sweep, and the rule that drops of our own temporary copies are ignored.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -9,6 +10,7 @@ use std::time::{Duration, SystemTime};
 pub const LIMIT: u64 = 256 * 1024 * 1024;
 pub const PENDING: &str = ".pending";
 pub const FAILED: &str = ".failed";
+pub const LATE: &str = ".late";
 pub const MAX_AGE: Duration = Duration::from_secs(24 * 3600);
 
 /// `<temp>/Divider/drag`.
@@ -29,6 +31,13 @@ pub fn over_limit(name: &str, size: u64) -> Option<String> {
             crate::files::human_size(size)
         )
     })
+}
+
+/// The notification after a drop was refused because the copy was still arriving.
+pub fn late(name: &str) -> String {
+    format!(
+        "The download of {name} was still running when it was dropped; use Download to… for large files"
+    )
 }
 
 /// Creates a fresh drag folder under `base` with its `.pending` marker.

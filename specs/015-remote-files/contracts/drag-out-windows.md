@@ -30,18 +30,18 @@ local like patches 1–2 (rounds 3–4: no upstream PR).
 2. Resolver: returns `Files([(<dir>\<local name>, is_dir)])` immediately (the path is final; its
    content may still be arriving). On non-Windows platforms it returns the payload only when the
    download already completed, else `None`.
-3. The drag ends inside the window (drop on a tree row = move flow; elsewhere = nothing) → the
-   download is cancelled and the folder removed.
+3. The drag ends on a tree row (move flow) → the download is cancelled and the folder removed.
+   Ending elsewhere inside the window looks the same to GPUI as a finished platform drag (the
+   drag is simply dropped), so that copy completes and is left to the sweep.
 4. Sweep: at start and hourly, remove `%TEMP%\Divider\drag\*` older than 24 h unless `.pending`
    exists and is younger than 24 h.
 5. Explorer and terminal drop handlers ignore external paths under `%TEMP%\Divider\drag\`.
 
 ## Patch part (`vendor/gpui-pre-windows`)
 
-New module `src/drag_source.rs` plus small hooks in `window.rs`/`platform.rs`; `Cargo.toml` adds
-the `windows` features it needs (`Win32_System_Ole`, `Win32_System_Com`,
-`Win32_System_Com_StructuredStorage`, `Win32_System_Memory`, `Win32_UI_Shell`; several are
-already enabled for the drop target — keep the list minimal).
+New module `src/drag_source.rs` plus small hooks in `window.rs` (trait methods, own drop target),
+`events.rs` (message) and `gpui_windows.rs` (module); `Cargo.toml` adds only
+`Win32_System_Com_Marshal` (every other feature was already enabled).
 
 1. `can_start_external_drag(&self) -> bool { true }`.
 2. `start_external_drag(&self, payload)`: store the payload in the window state and
@@ -50,26 +50,33 @@ already enabled for the drop target — keep the list minimal).
 3. Window procedure, on `WM_DIVIDER_DRAG_OUT`: release mouse capture, build the data object, call
    `SHDoDragDrop(hwnd, data_object, None, DROPEFFECT_COPY, &mut effect)` (shell default drop
    source and drag image), then deliver `FileDropEvent::Ended` to the window's input handler.
-4. Data object (`#[implement(IDataObject, IDataObjectAsyncCapability)]`), aggregating the
-   free-threaded marshaler (`CoCreateFreeThreadedMarshaler`):
+4. Data object (`#[implement(IDataObject, IDataObjectAsyncCapability, IMarshal)]`); `IMarshal`
+   forwards to a free-threaded marshaler created with the object as its outer unknown
+   (`CoCreateFreeThreadedMarshaler`; windows-rs has no COM aggregation, forwarding is
+   equivalent):
    - formats: `CF_HDROP` (`DROPFILES` with wide, double-NUL-terminated paths in an `HGLOBAL`) and
      `CFSTR_PREFERREDDROPEFFECT` (`DROPEFFECT_COPY`); `EnumFormatEtc` lists both; `SetData`
-     accepts the shell's private formats (stored, returned on `GetData`) so the drag image helper
-     works; everything else `DV_E_FORMATETC`.
+     accepts the shell's private `HGLOBAL` formats (stored, returned on `GetData`) so the drag
+     image helper works; other media `DV_E_TYMED`, other formats `DV_E_FORMATETC`.
    - `IDataObjectAsyncCapability`: `GetAsyncMode → TRUE`; `StartOperation` records "async";
      `InOperation`; `EndOperation` records the result.
    - `GetData(CF_HDROP)`:
      - no `.pending` in any payload path's parent folder → answer at once;
-     - async (after `StartOperation`, called on a non-UI thread through the free-threaded
-       marshaler) → wait until `.pending` disappears (poll every 50 ms, at most 30 min); a
-       `.failed` marker → `E_FAIL`;
-     - synchronous → wait at most 1 s, then `DV_E_FORMATETC` and post `WM_DIVIDER_DRAG_LATE` so
-       the desktop shows "The download of <name> was still running; use Download to… for large
-       files".
-     The marker convention (`.pending`/`.failed` beside the payload path) is the only coupling
-     between the patch and the desktop; the patch knows nothing about Divider's protocol.
-5. `IDropTarget` (existing) is unchanged; GPUI's restore-on-reentry handles drags returning into
-   the window.
+     - async (after `StartOperation`) → wait until `.pending` disappears (poll every 50 ms, at
+       most 30 min; on the UI thread — the call was not moved off it — messages are pumped
+       meanwhile so the window stays responsive); a `.failed` marker → `E_FAIL`;
+     - synchronous → wait at most 1 s (no pumping: OLE's drag loop is waiting), then
+       `DV_E_FORMATETC`; when `SHDoDragDrop` then returns without a drop, the patch writes
+       `.late` beside the paths. The desktop polls for `.late` while the copy downloads, cancels
+       the download, removes the folder and shows "The download of <name> was still running
+       when it was dropped; use Download to… for large files". (A window message cannot reach
+       the application through GPUI, hence a marker instead of `WM_DIVIDER_DRAG_LATE`.)
+     The marker convention (`.pending`/`.failed` written by the desktop, `.late` written by the
+     patch, beside the payload path) is the only coupling between the patch and the desktop; the
+     patch knows nothing about Divider's protocol.
+5. `IDropTarget` (existing): while our own drag runs, `DragEnter` uses the stored paths instead of
+   `GetData` (which could wait on the UI thread); GPUI's restore-on-reentry handles drags
+   returning into the window.
 
 ## Verification
 
@@ -79,5 +86,7 @@ already enabled for the drop target — keep the list minimal).
   drag back into the window, Esc during the drag; GPUI keeps repainting during the modal loop.
 - If Explorer never uses async mode: keep the synchronous rule (1 s, then refuse with the message)
   and update quickstart §2 and research R13 "Unverified" accordingly — no further fallback code.
-- `scripts/xwin.sh clippy -p divider-desktop` builds the patch; unit tests of the marker wait logic
-  run on the host (pure function over a filesystem path, `cfg(test)` on all platforms).
+- `scripts/xwin.sh clippy -p gpui-pre-windows -p divider-desktop` builds the patch; unit tests of
+  the marker wait logic and the `DROPFILES` block live in `drag_source.rs` (`cfg(test)`, Windows
+  only like the whole crate: they run with `cargo test -p gpui-pre-windows` on Windows, not on
+  the Linux VPS).

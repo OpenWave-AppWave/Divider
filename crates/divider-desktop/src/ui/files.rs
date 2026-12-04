@@ -1301,8 +1301,14 @@ impl ExplorerView {
 
     // ----- drag-out ------------------------------------------------------------------------
 
-    /// Drag start: the copy downloads into a fresh temporary folder at once (not queued).
+    /// Drag start: the copy downloads into a fresh temporary folder at once (not queued). A
+    /// GPUI task watches it: the drag ended inside (folder removed) or the drop was refused
+    /// while the copy was still arriving (`.late`, written by the vendored drag source) cancel
+    /// it; a folder whose archive is over the limit is cancelled too; failures are notified.
     fn start_drag_out(&mut self, dragged: &DraggedEntry, cx: &mut App) {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
         let Some(client) = self.client.clone() else {
             return;
         };
@@ -1316,42 +1322,63 @@ impl ExplorerView {
         let (name, _) = divider_client::local_name(&e.name);
         *dragged.copy.borrow_mut() = Some((dir.clone(), dir.join(&name)));
         let name_shown = e.name.clone();
-        let failed = run(async move {
-            let over = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let o = over.clone();
-            let result = client
-                .download(&e, &dir, Conflict::Fail, move |p| {
-                    if p.total.is_some_and(|t| t > drag_out::LIMIT) {
-                        o.store(true, std::sync::atomic::Ordering::Relaxed);
-                    }
-                })
-                .await;
-            let result = match result {
-                _ if over.load(std::sync::atomic::Ordering::Relaxed) => {
-                    let _ = std::fs::remove_dir_all(dir.join(&name));
-                    Err(format!("{} is larger than 256 MB", e.name))
-                }
-                Ok(_) => Ok(()),
-                Err(err) => Err(error_text(&err)),
-            };
-            drag_out::finish(&dir, result.as_ref().map(|_| ()).map_err(String::as_str));
-            result.err()
+        let over = Arc::new(AtomicBool::new(false));
+        let download = crate::remote::runtime().spawn({
+            let (dir, over) = (dir.clone(), over.clone());
+            async move {
+                let result = client
+                    .download(&e, &dir, Conflict::Fail, move |p| {
+                        if p.total.is_some_and(|t| t > drag_out::LIMIT) {
+                            over.store(true, Ordering::Relaxed);
+                        }
+                    })
+                    .await
+                    .map(|_| ())
+                    .map_err(|err| error_text(&err));
+                drag_out::finish(&dir, result.as_ref().map(|_| ()).map_err(String::as_str));
+                result.err()
+            }
         });
         cx.spawn(async move |cx| {
-            if let Ok(Some(reason)) = failed.await {
-                cx.update(|cx| {
-                    if let Some(window) = cx.active_window() {
-                        let _ = window.update(cx, |_, window, cx| {
-                            window.push_notification(
-                                Notification::error(format!(
-                                    "Drag-out of {name_shown} failed: {reason}"
-                                )),
-                                cx,
-                            );
-                        });
-                    }
-                });
-            }
+            let message = loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(250))
+                    .await;
+                if !dir.exists() {
+                    download.abort();
+                    break None;
+                }
+                if dir.join(drag_out::LATE).exists() {
+                    download.abort();
+                    let _ = std::fs::remove_dir_all(&dir);
+                    break Some(drag_out::late(&name_shown));
+                }
+                if over.load(Ordering::Relaxed) {
+                    download.abort();
+                    let reason = format!("{name_shown} is larger than 256 MB");
+                    let _ = std::fs::remove_dir_all(dir.join(&name));
+                    drag_out::finish(&dir, Err(&reason));
+                    break Some(format!("Drag-out of {name_shown} failed: {reason}"));
+                }
+                if download.is_finished() {
+                    break match download.await {
+                        Ok(Some(reason)) => {
+                            Some(format!("Drag-out of {name_shown} failed: {reason}"))
+                        }
+                        _ => None,
+                    };
+                }
+            };
+            let Some(message) = message else {
+                return;
+            };
+            cx.update(|cx| {
+                if let Some(window) = cx.active_window() {
+                    let _ = window.update(cx, |_, window, cx| {
+                        window.push_notification(Notification::error(message), cx);
+                    });
+                }
+            });
         })
         .detach();
     }
@@ -1676,9 +1703,15 @@ impl ExplorerView {
                         let label: SharedString = d.entry.name.clone().into();
                         cx.new(|_| DragLabel(label))
                     })
-                    .external_drag_payload(|d: &DraggedEntry, _, _| {
-                        let copy = d.copy.borrow().clone()?;
-                        let (dir, path) = copy;
+                    .external_drag_payload(|d: &DraggedEntry, window, cx| {
+                        if let Some(refusal) = (!d.entry.is_dir())
+                            .then(|| drag_out::over_limit(&d.entry.name, d.entry.size))
+                            .flatten()
+                        {
+                            window.push_notification(Notification::warning(refusal), cx);
+                            return None;
+                        }
+                        let (dir, path) = d.copy.borrow().clone()?;
                         // Windows waits for the copy in the drag source (vendored patch);
                         // elsewhere only complete copies are offered.
                         if !cfg!(windows) && drag_out::ready(&dir) != drag_out::Ready::Complete {
