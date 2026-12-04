@@ -1,7 +1,8 @@
 //! The owner's optional `$XDG_CONFIG_HOME/divider/settings.toml`:
 //! `[status] claude_hooks` (spec 003), `[helpers] reports` (spec 004) and
 //! `[vault] idle_lock_minutes` (spec 010, read by the TUI) and `[update]
-//! source`, `channel` (spec 013, read by `divider update` and the TUI).
+//! source`, `channel` (spec 013, read by `divider update` and the TUI) and
+//! `[usage] claude_statusline` (spec 014).
 //! Read when a session starts; an unreadable or malformed file is logged and
 //! counts as the defaults (everything on, 15 minutes).
 
@@ -14,6 +15,24 @@ pub struct Settings {
     pub helpers: HelperSettings,
     pub vault: VaultSettings,
     pub update: UpdateSettings,
+    pub usage: UsageSettings,
+}
+
+/// `[usage]` (spec 014 contracts/claude-statusline.md).
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct UsageSettings {
+    /// Put Divider's status line command in front of the owner's in new
+    /// Claude Code sessions.
+    pub claude_statusline: bool,
+}
+
+impl Default for UsageSettings {
+    fn default() -> Self {
+        Self {
+            claude_statusline: true,
+        }
+    }
 }
 
 /// `[update]`: where `divider update` reads releases (spec 013 cli.md).
@@ -136,5 +155,15 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(e.contains("channel") || e.contains("nightly"), "{e}");
+    }
+
+    #[test]
+    fn usage_table() {
+        assert!(parse("").unwrap().usage.claude_statusline);
+        assert!(parse("[usage]\n").unwrap().usage.claude_statusline);
+        let s = parse("[usage]\nclaude_statusline = false\n").unwrap();
+        assert!(!s.usage.claude_statusline && s.status.claude_hooks);
+        // A malformed file counts as the defaults in `load`.
+        assert!(parse("[usage]\nclaude_statusline = \"off\"\n").is_err());
     }
 }

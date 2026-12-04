@@ -1,0 +1,4 @@
+{"_fixture":"codex app-server in API-key mode, openai/codex 6943c606257ab7c04937708cbd88bfc47fc725ef"}
+{"id":1,"result":{"userAgent":"codex_cli_rs/0.99.0"}}
+{"id":2,"result":{"account":{"type":"apiKey"},"userId":null,"requiresOpenaiAuth":true,"workspaceRouting":null}}
+{"id":3,"error":{"code":-32600,"message":"chatgpt authentication required to read rate limits"}}

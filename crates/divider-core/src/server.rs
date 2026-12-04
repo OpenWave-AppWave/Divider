@@ -57,6 +57,7 @@ pub const CAPABILITIES: &[&str] = &[
     capability::HOSTS,
     capability::PASTE,
     capability::RETIRE,
+    capability::USAGE,
 ];
 
 /// What connections and accept loops do (a handover pauses, then closes).
@@ -119,6 +120,8 @@ pub struct Daemon {
     pub(crate) retire_conns: AtomicUsize,
     /// Serving ends: the daemon retired.
     pub(crate) retired: Notify,
+    /// Usage and subscription limits (spec 014).
+    pub(crate) usage: Arc<crate::usage::Usage>,
 }
 
 impl Daemon {
@@ -149,6 +152,13 @@ impl Daemon {
         let (ended, ended_rx) = mpsc::unbounded_channel();
         let vault = Vault::new(&paths, &lineage);
         let paste = crate::paste::store::Store::new(paths.root.join("paste"), &lineage);
+        let status = Arc::new(Hub::default());
+        let usage = crate::usage::Usage::new(
+            paths.state.join("usage.json"),
+            lineage.clone(),
+            status.clone(),
+        );
+        status.set_usage(usage.sender());
         Arc::new_cyclic(|me| Daemon {
             paths,
             lost_sessions,
@@ -158,7 +168,7 @@ impl Daemon {
             next_session: Arc::new(AtomicU64::new(next_session)),
             next_sub: AtomicU64::new(1),
             next_conn: AtomicU64::new(1),
-            status: Arc::new(Hub::default()),
+            status,
             hooks,
             bin,
             ended,
@@ -181,6 +191,7 @@ impl Daemon {
             retiring: AtomicBool::new(false),
             retire_conns: AtomicUsize::new(0),
             retired: Notify::new(),
+            usage,
         })
     }
 
@@ -226,6 +237,7 @@ impl Daemon {
         }
         tokio::spawn(self.clone().discover());
         tokio::spawn(self.clone().housekeeping());
+        self.usage.start();
         let mut accepts = tokio::task::JoinSet::new();
         for (instance, listener) in listeners {
             #[cfg(unix)]
@@ -733,8 +745,37 @@ impl Daemon {
                 json!({})
             }),
             method::STATUS_SUBSCRIBE => {
-                self.status.subscribe(conn.id, &conn.out);
+                let p: rpc::StatusSubscribeParams =
+                    serde_json::from_value(params).unwrap_or_default();
+                let usage = (p.usage && conn.caps.contains(capability::USAGE))
+                    .then_some(self.usage.as_ref());
+                self.status.subscribe(conn.id, &conn.out, usage);
                 Ok(json!({}))
+            }
+            method::USAGE_GET if conn.caps.contains(capability::USAGE) => {
+                match rpc::params::<rpc::UsageGetParams>(if params.is_null() {
+                    json!({})
+                } else {
+                    params
+                }) {
+                    Ok(p) => {
+                        let (rx, out) = (self.usage.get(p.refresh), conn.out.clone());
+                        let fallback = self.usage.clone();
+                        tokio::spawn(async move {
+                            let snap = match tokio::time::timeout(Duration::from_secs(6), rx).await
+                            {
+                                Ok(Ok(s)) => s,
+                                _ => fallback.snapshot(),
+                            };
+                            answer(&out, id, Ok(json!(snap)));
+                        });
+                        return None;
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            method::USAGE_REPORT if conn.caps.contains(capability::USAGE) => {
+                self.usage_report(params)
             }
             method::STATUS_UNSUBSCRIBE => {
                 self.status.unsubscribe(conn.id);
@@ -1139,7 +1180,12 @@ impl Daemon {
         };
         let id = self.next_session.fetch_add(1, Ordering::Relaxed);
         let hooks_on = opts.hooks && settings.status.claude_hooks;
-        let (mut env, exec) = hooks::session_setup(self.hooks.as_ref(), hooks_on, &p.command);
+        let (mut env, exec) = hooks::session_setup(
+            self.hooks.as_ref(),
+            hooks_on,
+            settings.usage.claude_statusline,
+            &p.command,
+        );
         if let Some(bin) = &self.bin {
             // `divider` and `dv` first on PATH, hooks or not.
             match env.iter_mut().find(|(k, _)| k == "PATH") {
@@ -1168,6 +1214,10 @@ impl Daemon {
             None => Vec::new(),
         };
         let has_keys = !keys.is_empty();
+        let usage_cwd = crate::session::start_dir(p.cwd.as_deref())
+            .map(|d| d.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let usage_meta = crate::usage::Meta::new(usage_cwd, None, &env);
         self.status.add(id);
         let session = Session::spawn(
             Spawn {
@@ -1193,6 +1243,13 @@ impl Daemon {
         if has_keys {
             self.vault.started(id, &project);
         }
+        self.usage.session_started(
+            id,
+            crate::usage::Meta {
+                pid: session.pid,
+                ..usage_meta
+            },
+        );
         let info = session.info();
         if let Some(origin) = &opts.origin {
             session.set_origin(origin);
@@ -1328,6 +1385,25 @@ impl Daemon {
             out: conn.out.clone(),
         });
         Ok(())
+    }
+
+    /// `usage.report` (spec 014 contracts/rpc.md): checked at the trust
+    /// boundary; the transcript path is checked by the usage worker.
+    fn usage_report(&self, params: Value) -> Result<Value, RpcError> {
+        let size = serde_json::to_vec(&params)
+            .map(|v| v.len())
+            .unwrap_or(usize::MAX);
+        if size > rpc::USAGE_REPORT_MAX {
+            return Err(invalid(format!(
+                "usage.report is larger than {} bytes",
+                rpc::USAGE_REPORT_MAX
+            )));
+        }
+        let p: rpc::UsageReportParams = rpc::params(params)?;
+        crate::usage::validate(&p.claude, crate::now_ms()).map_err(invalid)?;
+        let id = self.find(&self.sessions.lock().expect("sessions"), &p.session)?;
+        self.usage.report(id, p.claude);
+        Ok(json!({}))
     }
 
     /// `status.report`: a hook event, checked at the trust boundary.
@@ -1487,6 +1563,16 @@ impl Daemon {
     pub(crate) fn adopt(&self, restored: Vec<Session>) {
         let mut sessions = self.sessions.lock().expect("sessions");
         for s in restored {
+            let info = s.info();
+            let cwd = crate::session::start_dir(
+                Some(&info.cwd)
+                    .filter(|c| !c.is_empty())
+                    .map(String::as_str),
+            )
+            .map(|d| d.to_string_lossy().into_owned())
+            .unwrap_or_default();
+            self.usage
+                .session_started(s.id, crate::usage::Meta::new(cwd, s.pid, &[]));
             self.status.add(s.id);
             self.status.publish(s.id, &s.info().status);
             sessions.insert(s.id, s);

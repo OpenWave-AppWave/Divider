@@ -118,6 +118,14 @@ HOST as your helper (same flags, same reports, address on your host). Your machi
 used; nobody is asked for a password, so a host that needs one fails with exit 12 and a fix to show
 your user. Helpers on other hosts get no vault keys. Without --cwd they start in HOST's home.
 
+## Usage and limits
+
+```sh
+divider usage --json      # your accounts' 5h/weekly windows (used %, reset) and each session's tokens and ≈$ cost
+```
+
+Check it before starting several helpers. Dollars are estimates, not bills.
+
 ## A second opinion, end to end
 
 ```sh

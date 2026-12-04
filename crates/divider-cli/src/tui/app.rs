@@ -13,7 +13,7 @@ use crossterm::event::{
 use divider_client::{
     AttachEvent, Client, ConnectionState, CreateParams, Error, HostInfo, HostKind, LinkInfo,
     LinkState, Prompt as SshPrompt, PromptPolicy, Secret, SessionInfo, SessionState, StatusEvent,
-    VaultResolveResult, code,
+    StatusOptions, UsageBoard, VaultResolveResult, code,
 };
 use ratatui::layout::Rect;
 use serde_json::Value;
@@ -318,7 +318,12 @@ pub struct App {
     /// list), kept while a pane shows them.
     foreign: BTreeMap<u64, SessionInfo>,
     listing_hosts: bool,
+    /// Usage of the host (spec 014): one host, key [`USAGE_HOST`].
+    pub(super) usage: UsageBoard,
 }
+
+/// The board key of the TUI's one host.
+pub(super) const USAGE_HOST: &str = "host";
 
 pub fn now_ms() -> u64 {
     std::time::SystemTime::now()
@@ -395,6 +400,7 @@ impl App {
             layout_ok: false,
             ready: false,
             next_generation: 0,
+            usage: UsageBoard::default(),
         }
     }
 
@@ -549,7 +555,7 @@ impl App {
         let tx = self.tx.clone();
         let c = client.clone();
         tokio::spawn(async move {
-            let Ok(mut feed) = c.subscribe_status().await else {
+            let Ok(mut feed) = c.subscribe_status_with(StatusOptions::with_usage()).await else {
                 return;
             };
             while let Some(ev) = feed.next().await {
@@ -670,7 +676,9 @@ impl App {
                 Some(s) => s.status = status,
                 None => unknown = true,
             },
+            StatusEvent::Usage(u) => self.usage.apply(USAGE_HOST, &u),
             StatusEvent::Removed { session } => {
+                self.usage.remove_session(USAGE_HOST, session);
                 let rest: Vec<SessionInfo> = self
                     .sessions
                     .values()

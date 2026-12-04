@@ -29,7 +29,7 @@ use crate::{Outbox, log, now_ms, vt};
 
 mod agent;
 pub(crate) mod pty;
-mod terminator;
+pub(crate) mod terminator;
 pub(crate) use agent::report_text;
 pub use agent::{Helper, Reply};
 use pty::Pty;
@@ -232,6 +232,8 @@ impl Handed {
 /// The daemon's handle to a session.
 pub struct Session {
     pub id: u64,
+    /// The program's process (usage discovery looks at its tree).
+    pub pid: Option<u32>,
     tx: Sender<Cmd>,
     meta: Arc<Mutex<SessionInfo>>,
 }
@@ -754,7 +756,7 @@ fn launch(
             .run(rx),
             Err(e) => log!("session {id}: emulator: {e}"),
         })?;
-    Ok(Session { id, tx, meta })
+    Ok(Session { id, pid, tx, meta })
 }
 
 struct Sub {

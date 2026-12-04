@@ -2,7 +2,10 @@
 //! overlays. Every clickable thing records its rectangle in `App::hits`.
 //! Nothing here sets a background colour.
 
-use divider_client::{GrantMode, HostInfo, LinkState, SessionInfo, SessionState};
+use divider_client::{
+    GrantMode, HostInfo, LinkState, MergedAccount, MergedWindow, SessionInfo, SessionState,
+    SessionUsage, usage_fmt,
+};
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -12,7 +15,8 @@ use ratatui::widgets::{Block, BorderType, Clear, Widget};
 use unicode_width::UnicodeWidthStr;
 
 use super::app::{
-    App, AttachPicker, Click, Filter, Mode, PromptKind, agent_name, changed, display_name,
+    App, AttachPicker, Click, Filter, Mode, PromptKind, USAGE_HOST, agent_name, changed,
+    display_name,
 };
 use super::keys::{self, Action, Dir};
 use super::layout::PaneId;
@@ -109,6 +113,98 @@ pub fn age(now_ms: u64, then_ms: u64) -> String {
         60..3600 => format!("{}m", s / 60),
         3600..86400 => format!("{}h", s / 3600),
         _ => format!("{}d", s / 86400),
+    }
+}
+
+/// The windows a compact usage line shows: the shortest unscoped one and
+/// the weekly unscoped one if different (contracts/ui.md).
+pub fn shown_windows(a: &MergedAccount) -> Vec<&MergedWindow> {
+    let unscoped = || a.windows.iter().filter(|w| w.window.scope.is_none());
+    let mut out: Vec<&MergedWindow> = unscoped()
+        .min_by_key(|w| w.window.minutes)
+        .into_iter()
+        .collect();
+    if let Some(wk) = unscoped().find(|w| w.window.minutes == 10080)
+        && out.first().is_none_or(|f| f.window.minutes != 10080)
+    {
+        out.push(wk);
+    }
+    out
+}
+
+/// The sidebar footer rows (contracts/ui.md "TUI"): per account
+/// `claude 5h 62% ↻1h14m · wk 81%`, as (text, is a number) pieces; then
+/// the legend when `legend`. At most 3 accounts; the second window is
+/// dropped before anything is cut.
+pub fn usage_rows(accounts: &[MergedAccount], legend: bool, w: usize) -> Vec<Vec<(String, bool)>> {
+    let short = |a: &MergedAccount| match a.provider.as_str() {
+        "anthropic" => "claude".to_owned(),
+        "openai" => "codex".to_owned(),
+        p => p.to_owned(),
+    };
+    let mut rows = Vec::new();
+    for a in accounts.iter().take(3) {
+        let mut name = short(a);
+        if accounts.iter().filter(|b| short(b) == name).count() > 1 {
+            let plan = a.plan.as_deref().map(divider_client::usage::pretty_plan);
+            name = format!("{name} {}", plan.unwrap_or_else(|| a.label.clone()));
+        }
+        let shown = shown_windows(a);
+        let part = |m: &MergedWindow, reset: bool| -> Vec<(String, bool)> {
+            let label = usage_fmt::window_label(m.window.minutes, None);
+            if m.is_reset {
+                return vec![(format!("{label} reset"), false)];
+            }
+            let mut p = vec![
+                (format!("{label} "), false),
+                (format!("{}%", m.window.used_pct.round() as u32), true),
+            ];
+            if reset && let Some(r) = m.window.resets_ms {
+                let now = m.window.observed_ms + m.age_ms;
+                p.push((format!(" ↻{}", usage_fmt::reset_in(now, r)), false));
+            }
+            p
+        };
+        let stale = shown
+            .first()
+            .filter(|m| m.is_stale)
+            .map(|m| (format!(" ({})", usage_fmt::duration(m.age_ms)), false));
+        let mut full = vec![(format!("{name} "), false)];
+        if let Some(first) = shown.first() {
+            full.extend(part(first, true));
+        }
+        let mut row = full.clone();
+        if let Some(second) = shown.get(1) {
+            row.push((" · ".into(), false));
+            row.extend(part(second, false));
+        }
+        row.extend(stale.clone());
+        if row.iter().map(|(t, _)| t.width()).sum::<usize>() > w {
+            row = full;
+            row.extend(stale);
+        }
+        rows.push(row);
+    }
+    if legend {
+        rows.push(vec![("* ≈$ at API price".into(), false)]);
+    }
+    rows
+}
+
+/// ` · 41k ≈$1.20*` for a pane title (`*`: API-price estimate).
+pub fn title_usage(u: &SessionUsage) -> String {
+    let t = usage_fmt::tokens(u.tokens.total());
+    match u.cost_usd {
+        Some(c) => format!(
+            " · {t} {}{}",
+            usage_fmt::dollars(c),
+            if usage_fmt::api_price_mark(u) {
+                "*"
+            } else {
+                ""
+            }
+        ),
+        None => format!(" · {t} no price"),
     }
 }
 
@@ -403,14 +499,42 @@ impl App {
                 }
             }
         }
-        let max_scroll = rows.len().saturating_sub(usize::from(inner.height));
+        // The usage footer (spec 014) takes the last rows when there is room.
+        let legend = self
+            .usage
+            .sessions()
+            .any(|(_, u)| usage_fmt::api_price_mark(u));
+        let footer = usage_rows(&self.usage.accounts(), legend, w);
+        let footer_h = if footer.is_empty() {
+            0
+        } else {
+            footer.len() + 1
+        };
+        let list_h = if footer_h > 0 && usize::from(inner.height) >= footer_h + 3 {
+            let top = inner.y + inner.height - footer_h as u16;
+            buf.set_stringn(inner.x, top, "─".repeat(w), w, t.faint());
+            for (i, row) in footer.into_iter().enumerate() {
+                let mut x = inner.x;
+                for (text, number) in row {
+                    let room = usize::from(inner.right().saturating_sub(x));
+                    let text = fit(&text, room);
+                    let style = if number { t.text() } else { t.muted() };
+                    buf.set_stringn(x, top + 1 + i as u16, &text, room, style);
+                    x += text.width() as u16;
+                }
+            }
+            inner.height - footer_h as u16
+        } else {
+            inner.height
+        };
+        let max_scroll = rows.len().saturating_sub(usize::from(list_h));
         self.sidebar_scroll = self
             .sidebar_scroll
             .min(u16::try_from(max_scroll).unwrap_or(u16::MAX));
         for (i, (left, right, click)) in rows
             .into_iter()
             .skip(usize::from(self.sidebar_scroll))
-            .take(usize::from(inner.height))
+            .take(usize::from(list_h))
             .enumerate()
         {
             let y = inner.y + i as u16;
@@ -477,7 +601,7 @@ impl App {
         let panes = self.geo.panes.clone();
         for (id, outer, inner) in panes {
             let focused = Some(id) == focus;
-            let title = self.pane_title(id);
+            let title = self.pane_title(id, outer.width);
             let block = Block::bordered()
                 .border_type(BorderType::Rounded)
                 .border_style(t.faint())
@@ -498,13 +622,14 @@ impl App {
         }
     }
 
-    fn pane_title(&self, id: PaneId) -> Line<'static> {
+    fn pane_title(&self, id: PaneId, width: u16) -> Line<'static> {
         let t = self.theme;
         let Some(leaf) = self.layout.tab().and_then(|tab| tab.root.leaf(id)) else {
             return Line::default();
         };
         let pane = self.panes.get(&id);
         let mut spans = vec![Span::raw(" ")];
+        let (mut usage_at, mut usage) = (None, None);
         match self.sessions.get(&leaf.session) {
             Some(s) => {
                 let mark = Mark::of(s);
@@ -539,6 +664,8 @@ impl App {
                     spans.push(Span::styled(" · ", t.muted()));
                     spans.push(Span::styled(text, style));
                 }
+                usage_at = Some(spans.len());
+                usage = self.usage.session(USAGE_HOST, s.id).map(title_usage);
             }
             None => spans.push(Span::styled("◌ ", t.faint())),
         }
@@ -582,6 +709,13 @@ impl App {
             spans.push(Span::styled(format!(" · scrolled ↑{n}"), t.muted()));
         }
         spans.push(Span::raw(" "));
+        // The usage suffix goes first when the title is too long.
+        if let (Some(at), Some(u)) = (usage_at, usage) {
+            let used: usize = spans.iter().map(|s| s.content.width()).sum();
+            if used + u.width() + 2 <= usize::from(width) {
+                spans.insert(at, Span::styled(u, t.muted()));
+            }
+        }
         Line::from(spans)
     }
 

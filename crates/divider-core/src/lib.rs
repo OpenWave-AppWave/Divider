@@ -25,6 +25,7 @@ pub mod settings;
 pub mod status;
 pub mod streams;
 pub mod upload;
+pub mod usage;
 pub mod vault;
 pub mod vt;
 

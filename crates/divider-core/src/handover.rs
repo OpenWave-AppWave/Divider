@@ -440,6 +440,8 @@ impl Daemon {
             resume(self);
             return Err(e);
         }
+        // Usage pointers for the new build (spec 014 research R11).
+        self.usage.flush(std::time::Duration::from_secs(1));
         // Commit: the new build has read the state.
         answer(out, id, Ok(serde_json::json!({})));
         for s in self.sessions.lock().expect("sessions").values() {

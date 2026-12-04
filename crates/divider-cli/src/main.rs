@@ -16,6 +16,7 @@ mod target;
 mod term;
 mod tui;
 mod update;
+mod usage;
 mod vault;
 
 use std::ffi::OsString;
@@ -184,6 +185,17 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Subscription limits (5h/weekly, resets) and each session's tokens and ≈$ cost
+    Usage {
+        #[command(flatten)]
+        host_flag: HostArg,
+        /// JSON output on a terminal too
+        #[arg(long)]
+        json: bool,
+        /// Answer from the current readings without refreshing due ones first
+        #[arg(long)]
+        no_refresh: bool,
+    },
     /// Full-screen workspace: live panes in tabs and splits, sessions and their status
     Tui {
         #[command(flatten)]
@@ -193,7 +205,8 @@ enum Command {
         #[arg(long, value_name = "KEY")]
         prefix: Option<String>,
     },
-    /// Report a Claude Code hook event to the daemon (run by the hooks)
+    /// Report a Claude Code hook event to the daemon (run by the hooks);
+    /// `claude-statusline`: Claude Code's status line in Divider sessions
     #[command(hide = true)]
     Hook { agent: String },
     /// Run the daemon (started by the proxy)
@@ -265,6 +278,9 @@ fn main() -> ExitCode {
             };
         }
         Command::Proxy { .. } => divider_core::proxy::run_stdio(),
+        Command::Hook { agent } if agent == "claude-statusline" => {
+            return ExitCode::from(divider_core::status::statusline::run());
+        }
         Command::Hook { agent } => {
             return ExitCode::from(divider_core::status::hooks::run_hook(agent));
         }
@@ -582,6 +598,15 @@ async fn run(cli: &Cli) -> Result<ExitCode, Error> {
                 Err(code) => return Ok(code),
             };
             status::run(&client, rest.first().map(String::as_str), *follow, *json).await?;
+        }
+        Command::Usage {
+            host_flag,
+            json,
+            no_refresh,
+        } => {
+            let client = hosts.connect(host_flag.host.clone()).await?;
+            let label = host_flag.host.as_deref().unwrap_or("this host");
+            return usage::run(&client, label, *json, !*no_refresh).await;
         }
         Command::Tui { .. } | Command::Update(_) => unreachable!("handled above"),
         Command::Daemon { .. } | Command::Proxy { .. } | Command::Hook { .. } => {
@@ -1028,6 +1053,7 @@ mod tests {
             "divider kill --host vps api",
             "divider status --host vps",
             "divider status --host vps 3 --json",
+            "divider usage --host vps --no-refresh",
             "divider tui",
             "divider tui --host vps --prefix ctrl+a",
             "divider -F cfg tui --host local",

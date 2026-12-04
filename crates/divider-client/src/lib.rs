@@ -17,6 +17,7 @@ mod ssh;
 pub mod sshconfig;
 mod stream;
 pub mod update;
+pub mod usage;
 pub mod vault;
 mod wsl;
 
@@ -45,6 +46,10 @@ pub use askpass::askpass_main;
 pub use bootstrap::ConnectReport;
 pub use divider_proto::RpcError;
 pub use divider_proto::rpc::{
+    AccountUsage, Billing, CostSource, LimitWindow, Merge, SessionUsage, Tokens, UsageChanged,
+    UsageSnapshot, UsageSource,
+};
+pub use divider_proto::rpc::{
     AgentState, AuditEntry, AuditEvent, BlockedKind, CreateOptions, CreateParams, DetachReason,
     Grant, GrantMode, GrantRow, HelloResult, HostInfo, HostKind, KeyBadge, KeySource, KeysResult,
     LinkInfo, LinkState, ListParams, Problem, ProblemClass, ReadResult, RemoteRef, RevokedRow,
@@ -62,6 +67,7 @@ use link::{Link, Sink};
 pub use paste::{PasteUpload, Pasted, over_limit, paste_limit, sniff_mime};
 pub use problem::problem;
 pub use stream::Stream;
+pub use usage::{MergedAccount, MergedWindow, UsageBoard, usage_fmt};
 pub use wsl::wsl_distros;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -207,7 +213,7 @@ pub enum AttachEvent {
 }
 
 /// A change in the status of a host's sessions (spec 003).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum StatusEvent {
     /// Every session's current status (first event, and after each
     /// reconnect); replaces what you had.
@@ -219,6 +225,32 @@ pub enum StatusEvent {
     Removed {
         session: u64,
     },
+    /// Usage and limits (spec 014): only on feeds opened with
+    /// [`StatusOptions::usage`] against a daemon offering `usage`.
+    Usage(UsageEvent),
+}
+
+/// Usage of a host (spec 014 contracts/client-api.md).
+#[derive(Debug, Clone, PartialEq)]
+pub enum UsageEvent {
+    /// Replaces everything this host reported (also after every reconnect).
+    Snapshot(UsageSnapshot),
+    /// Replaces the listed records.
+    Changed(UsageChanged),
+}
+
+/// Options of [`Client::subscribe_status_with`].
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+pub struct StatusOptions {
+    /// Also deliver usage (only when the daemon negotiated `usage`).
+    pub usage: bool,
+}
+
+impl StatusOptions {
+    pub fn with_usage() -> Self {
+        Self { usage: true }
+    }
 }
 
 /// A connection to one host's daemon. Cheap to clone; the connection ends
@@ -492,6 +524,12 @@ impl Client {
     /// Live status of every session: a [`StatusEvent::Snapshot`] first,
     /// then each change in order; a new snapshot after every reconnect.
     pub async fn subscribe_status(&self) -> Result<StatusFeed, Error> {
+        self.subscribe_status_with(StatusOptions::default()).await
+    }
+
+    /// Like [`Client::subscribe_status`], with options: with `usage`, a
+    /// [`UsageEvent::Snapshot`] follows each status snapshot.
+    pub async fn subscribe_status_with(&self, o: StatusOptions) -> Result<StatusFeed, Error> {
         let link = self.shared.link()?;
         let id = self.shared.next_feed.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::unbounded_channel();
@@ -499,16 +537,36 @@ impl Client {
             id,
             tx,
             ready: false,
+            usage: o.usage,
         });
         let feed = StatusFeed {
             client: self.clone(),
             id,
             rx,
         };
-        // The daemon queues the snapshot before this response.
-        link.call::<Value>(method::STATUS_SUBSCRIBE, json!({}))
+        // The daemon queues the snapshots before this response.
+        link.call::<Value>(method::STATUS_SUBSCRIBE, self.shared.subscribe_params())
             .await
             .map(|_| feed)
+    }
+
+    /// One-shot usage of this host (`usage.get`); `USAGE_UNSUPPORTED`
+    /// without a request when the daemon did not negotiate `usage`.
+    pub async fn usage(&self, refresh: bool) -> Result<UsageSnapshot, Error> {
+        let unsupported = || {
+            Error::Rpc(RpcError::new(
+                code::USAGE_UNSUPPORTED,
+                "the Divider daemon on this host is older than this client (no usage)",
+            ))
+        };
+        if !self.info().has(capability::USAGE) {
+            return Err(unsupported());
+        }
+        let p = divider_proto::rpc::UsageGetParams { refresh };
+        match self.shared.link()?.call(method::USAGE_GET, p).await {
+            Err(Error::Rpc(e)) if e.code == code::METHOD_NOT_FOUND => Err(unsupported()),
+            r => r,
+        }
     }
 
     pub async fn rename_session(&self, session: &str, name: &str) -> Result<SessionInfo, Error> {
@@ -901,6 +959,8 @@ struct Feed {
     tx: mpsc::UnboundedSender<StatusEvent>,
     /// Has had its first snapshot (changes before it are not for it).
     ready: bool,
+    /// Wants usage events.
+    usage: bool,
 }
 
 // One per client, never moved around: the size difference costs nothing.
@@ -1357,6 +1417,7 @@ impl Shared {
             capability::INSTANCES,
             capability::VAULT,
             capability::PASTE,
+            capability::USAGE,
         ];
         let first = hello(PROTOCOL_VERSION, caps.map(String::from).to_vec());
         match link.call(method::HELLO, first).await {
@@ -1460,8 +1521,25 @@ impl Shared {
     /// Re-subscribes the status feeds on a new link (a snapshot follows).
     fn resubscribe(&self, link: &Link) {
         if !self.feeds.lock().expect("feeds").is_empty() {
-            link.send_request(Priority::Control, method::STATUS_SUBSCRIBE, json!({}));
+            link.send_request(
+                Priority::Control,
+                method::STATUS_SUBSCRIBE,
+                self.subscribe_params(),
+            );
         }
+    }
+
+    /// `status.subscribe` params: usage when a feed wants it and the daemon
+    /// negotiated it (never sent to an older daemon).
+    fn subscribe_params(&self) -> Value {
+        let usage = self.feeds.lock().expect("feeds").iter().any(|f| f.usage)
+            && self
+                .info
+                .lock()
+                .expect("info")
+                .as_ref()
+                .is_some_and(|i| i.has(capability::USAGE));
+        json!(divider_proto::rpc::StatusSubscribeParams { usage })
     }
 
     /// Delivers a status notification to the feeds; `false` if it is not one.
@@ -1498,6 +1576,21 @@ impl Shared {
                     return true;
                 };
                 StatusEvent::Removed { session: r.session }
+            }
+            method::USAGE_SNAPSHOT | method::USAGE_CHANGED => {
+                let event = if name == method::USAGE_SNAPSHOT {
+                    serde_json::from_value(params.clone()).map(UsageEvent::Snapshot)
+                } else {
+                    serde_json::from_value(params.clone()).map(UsageEvent::Changed)
+                };
+                let Ok(event) = event.map(StatusEvent::Usage) else {
+                    return true;
+                };
+                self.feeds
+                    .lock()
+                    .expect("feeds")
+                    .retain(|f| !f.ready || !f.usage || f.tx.send(event.clone()).is_ok());
+                return true;
             }
             _ => return false,
         };
