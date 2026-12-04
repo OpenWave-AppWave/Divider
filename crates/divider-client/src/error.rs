@@ -1,4 +1,5 @@
 use divider_proto::RpcError;
+use divider_proto::rpc::SignInKind;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -19,8 +20,20 @@ pub enum Error {
     Rpc(#[from] RpcError),
     #[error("protocol: {0}")]
     Protocol(String),
+    /// The daemon refused, cancelled or failed a byte stream (spec 009).
+    #[error("stream closed by the daemon: {message} (code {code})")]
+    Stream { code: u8, message: String },
     #[error("not connected")]
     Disconnected,
+    /// The host's daemon does not offer the key vault (spec 010).
+    #[error(
+        "the host's Divider is too old for keys; update it (reconnect installs the current version)"
+    )]
+    NoVault,
+    /// An attempt needed a prompt the connection's policy refused, or the
+    /// server refused every key (spec 011).
+    #[error("sign-in needed ({})", .0.label())]
+    SignIn(SignInKind),
     #[error("client closed")]
     Closed,
     #[error(transparent)]

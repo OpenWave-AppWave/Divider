@@ -1,4 +1,5 @@
-//! Desktop settings file (research R15): the glass opacity slider, persisted across runs.
+//! Desktop settings file (research R15): the glass opacity slider, persisted across runs, the
+//! key vault's idle lock (spec 010 contracts/ui.md) and image paste on Ctrl+V / Alt+V (spec 012).
 //!
 //! `%APPDATA%\Divider\desktop.json` on Windows, `$XDG_CONFIG_HOME/divider/desktop.json` (else
 //! `~/.config/divider/desktop.json`) elsewhere. A missing or unreadable file means the defaults.
@@ -15,6 +16,20 @@ pub struct Settings {
     /// Terminal layer opacity in percent (70–100).
     #[serde(default = "default_opacity")]
     pub terminal_opacity: u8,
+    /// Minutes without a vault action before the unlocked vault is forgotten (1–1440).
+    #[serde(default = "default_idle_lock")]
+    pub vault_idle_lock_minutes: u32,
+    /// Ctrl+V / Alt+V paste an image or copied files (no text) as an upload.
+    #[serde(default = "default_true")]
+    pub image_paste_keys: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_idle_lock() -> u32 {
+    crate::vault_flow::DEFAULT_IDLE_LOCK_MINUTES
 }
 
 fn default_opacity() -> u8 {
@@ -32,6 +47,8 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             terminal_opacity: default_opacity(),
+            vault_idle_lock_minutes: default_idle_lock(),
+            image_paste_keys: true,
         }
     }
 }
@@ -44,6 +61,7 @@ impl Settings {
         settings.terminal_opacity = settings
             .terminal_opacity
             .clamp(percent(TERMINAL_MIN), percent(TERMINAL_MAX));
+        settings.vault_idle_lock_minutes = settings.vault_idle_lock_minutes.clamp(1, 1440);
         settings
     }
 
@@ -58,6 +76,7 @@ impl Settings {
     pub fn with_terminal_level(self, level: f32) -> Self {
         Self {
             terminal_opacity: percent(level.clamp(TERMINAL_MIN, TERMINAL_MAX)),
+            ..self
         }
     }
 
@@ -114,6 +133,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn idle_lock_defaults_clamps_and_survives_the_slider() {
+        assert_eq!(Settings::parse("{}").vault_idle_lock_minutes, 15);
+        assert_eq!(
+            Settings::parse(r#"{"vault_idle_lock_minutes": 0}"#).vault_idle_lock_minutes,
+            1
+        );
+        assert_eq!(
+            Settings::parse(r#"{"vault_idle_lock_minutes": 30}"#)
+                .with_terminal_level(0.9)
+                .vault_idle_lock_minutes,
+            30
+        );
+    }
+
+    #[test]
     fn parse_clamps_and_defaults() {
         assert_eq!(Settings::parse("").terminal_opacity, 85);
         assert_eq!(Settings::parse("{}").terminal_opacity, 85);
@@ -145,6 +179,26 @@ mod tests {
                 .terminal_opacity,
             93
         );
+    }
+
+    #[test]
+    fn image_paste_keys_default_on_and_round_trip_off() {
+        // A file from before spec 012 has no field: on.
+        assert!(Settings::parse(r#"{"terminal_opacity": 90}"#).image_paste_keys);
+        let dir = std::env::temp_dir().join(format!("divider-settings-ip-{}", std::process::id()));
+        let file = dir.join("desktop.json");
+        let off = Settings {
+            image_paste_keys: false,
+            ..Settings::default()
+        };
+        off.save_to(&file).unwrap();
+        assert!(!Settings::load_from(&file).image_paste_keys);
+        assert!(
+            !Settings::load_from(&file)
+                .with_terminal_level(0.8)
+                .image_paste_keys
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

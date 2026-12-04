@@ -6,12 +6,11 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use divider_proto::rpc::{
-    self, BlockedKind, HelloParams, Message, ReportParams, ReportState, method,
-};
-use divider_proto::{Frame, PROTOCOL_VERSION};
+use divider_proto::PROTOCOL_VERSION;
+use divider_proto::rpc::{BlockedKind, HelloParams, ReportParams, ReportState, method};
 use serde_json::{Value, json};
 
+use crate::ipc::call;
 use crate::paths::Paths;
 
 /// Largest hook input read from stdin.
@@ -359,6 +358,7 @@ fn hook(agent: &str) -> Result<(), String> {
     let hello = HelloParams {
         protocol: PROTOCOL_VERSION,
         client_version: env!("CARGO_PKG_VERSION").into(),
+        capabilities: Vec::new(),
     };
     call(&mut s, 1, method::HELLO, hello)?;
     let report = ReportParams {
@@ -370,36 +370,6 @@ fn hook(agent: &str) -> Result<(), String> {
     };
     call(&mut s, 2, method::STATUS_REPORT, report)?;
     Ok(())
-}
-
-/// A blocking request/response on the daemon endpoint.
-fn call(
-    s: &mut (impl Read + Write),
-    id: u64,
-    name: &str,
-    params: impl serde::Serialize,
-) -> Result<Value, String> {
-    let frame =
-        rpc::control_frame(&Message::request(id, name, params)).map_err(|e| e.to_string())?;
-    s.write_all(&frame).map_err(|e| format!("{name}: {e}"))?;
-    let mut buf = Vec::new();
-    let mut chunk = [0u8; 4096];
-    loop {
-        while let Some((frame, used)) = Frame::decode(&buf).map_err(|e| e.to_string())? {
-            buf.drain(..used);
-            if let Frame::Control(json) = frame
-                && let Ok(Message::Response { id: got, result }) = Message::decode(&json)
-                && got == id
-            {
-                return result.map_err(|e| format!("{name}: {e}"));
-            }
-        }
-        let n = s.read(&mut chunk).map_err(|e| format!("{name}: {e}"))?;
-        if n == 0 {
-            return Err(format!("{name}: connection closed"));
-        }
-        buf.extend_from_slice(&chunk[..n]);
-    }
 }
 
 #[cfg(test)]

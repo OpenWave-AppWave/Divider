@@ -3,7 +3,9 @@
 #![cfg(unix)]
 
 mod common;
+mod handover;
 mod sshd;
+mod v2;
 
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
@@ -1161,4 +1163,448 @@ async fn tui_over_ssh() {
     assert_eq!(list.len(), 1);
     assert_eq!(list[0].state, SessionState::Running);
     assert!(p95 < 100.0, "p95 {p95:.1} ms");
+}
+
+/// Polls `cond` every 200 ms for up to `secs`.
+fn until(what: &str, secs: u64, mut cond: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    while !cond() {
+        assert!(Instant::now() < deadline, "timed out: {what}");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+fn named<'a>(list: &'a serde_json::Value, name: &str) -> Option<&'a serde_json::Value> {
+    list.as_array()?.iter().find(|s| s["name"] == name)
+}
+
+/// Spec 011 US4 (quickstart §1): helpers on another host through a real
+/// ssh link from the daemon on `a` to the daemon on `b`.
+#[test]
+fn hosts_cross_host_helpers() {
+    let mut sshd = Sshd::start();
+    // Background connects must never prompt: any askpass run leaves a mark.
+    let sentinel = sshd.dir.join("askpass-ran");
+    let askpass = sshd.dir.join("askpass.sh");
+    std::fs::write(
+        &askpass,
+        format!("#!/bin/sh\ntouch {}\n", sentinel.display()),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&askpass, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // `ssh` reads ~/.ssh/config from the passwd entry, not $HOME: point it at a's.
+    let path = fake_bin(
+        &sshd,
+        "abin",
+        &[("ssh", r#"exec /usr/bin/ssh -F "$HOME/.ssh/config" "$@""#)],
+    );
+    let askpass = askpass.to_str().unwrap().to_owned();
+    let a = sshd.home(
+        "a",
+        &[
+            ("PATH", &path),
+            ("SSH_ASKPASS", &askpass),
+            ("SSH_ASKPASS_REQUIRE", "force"),
+            ("DISPLAY", ":0"),
+        ],
+        "",
+        true,
+    );
+    let b = sshd.home("b", &[], "", true);
+    // `c` needs a passphrase: unreachable for a daemon.
+    sshd.home("c", &[], "secret", true);
+    std::fs::create_dir_all(a.dir.join(".ssh")).unwrap();
+    std::fs::copy(&sshd.ssh_config, a.dir.join(".ssh/config")).unwrap();
+
+    cli(&sshd, &["connect", &a.alias]);
+    let typed = sshd.dir.join("lead-typed.txt");
+    cli(
+        &sshd,
+        &[
+            "new",
+            &a.alias,
+            "--name",
+            "lead",
+            "-d",
+            "--",
+            "sh",
+            "-c",
+            r#"printf '\033]7501;state=idle:app=fake\007\033[?2004h'; stty raw -echo; exec cat > "$1""#,
+            "sh",
+            typed.to_str().unwrap(),
+        ],
+    );
+    let list_of = |alias: &str| -> serde_json::Value {
+        serde_json::from_str(&cli(&sshd, &["list", alias])).unwrap()
+    };
+    let lead = named(&list_of(&a.alias), "lead").unwrap()["id"].clone();
+    let sock = socket(&a, &installed(&a)[0]);
+    let lead_id = lead.to_string();
+    let inside = |args: &[&str]| {
+        Command::new(divider_bin())
+            .args(args)
+            .env("DIVIDER_SOCKET", &sock)
+            .env("DIVIDER_SESSION", &lead_id)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+    let ok = |args: &[&str]| {
+        let out = inside(args);
+        assert!(
+            out.status.success(),
+            "divider {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let typed_text = || std::fs::read_to_string(&typed).unwrap_or_default();
+
+    // run --on: the helper lives on b, listed under the lead on a.
+    ok(&[
+        "run",
+        "--bg",
+        "--on",
+        "b",
+        "--name",
+        "h",
+        "sleep 1; printf done",
+    ]);
+    let on_a = list_of(&a.alias);
+    let h = named(&on_a, "h").expect("h listed on a");
+    assert_eq!(h["parent"], lead, "{on_a}");
+    assert_eq!(h["remote"]["host"], "b", "{on_a}");
+    let on_b = list_of(&b.alias);
+    let hb = named(&on_b, "h").expect("h runs on b");
+    assert!(
+        hb["origin"].as_str().is_some_and(|o| !o.is_empty()),
+        "{on_b}"
+    );
+    // Its report reaches the lead on a with the host attribute.
+    until("report from b", 30, || {
+        typed_text().contains("h\" host=\"b\" state=\"exited:0\"")
+    });
+
+    // read/send/wait through a.
+    ok(&["run", "--bg", "--on", "b", "--name", "sh2", "sh"]);
+    ok(&["send", "sh2", "sleep 2; echo steered-$((6*7))"]);
+    ok(&["wait", "--output", "steered-42", "--timeout", "20", "sh2"]);
+    assert!(ok(&["read", "sh2"]).contains("steered-42"));
+    ok(&["kill", "sh2"]);
+
+    // --key with --on: refused before anything reaches b.
+    let out = inside(&[
+        "run", "--bg", "--on", "b", "--key", "k", "--name", "keyed", "true",
+    ]);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(named(&list_of(&b.alias), "keyed").is_none());
+
+    // A host that needs a passphrase: exit 12, and nobody was asked.
+    let out = inside(&["run", "--bg", "--on", "c", "--name", "nope", "true"]);
+    assert_eq!(out.status.code(), Some(12), "{out:?}");
+    assert!(!sentinel.exists(), "a background connect ran askpass");
+
+    // Link loss: the helper keeps running (same process) and reports once.
+    let pids = b.dir.join("slowpid");
+    ok(&[
+        "run",
+        "--bg",
+        "--on",
+        "b",
+        "--name",
+        "slow",
+        r#"echo $$ >> "$HOME/slowpid"; sleep 15; printf done"#,
+    ]);
+    until("slow started", 20, || pids.exists());
+    let link = format!("ssh -F {}/.ssh/config .*-- b sh -s", a.dir.display());
+    let down = Instant::now();
+    let mut kills = 0;
+    while down.elapsed() < Duration::from_secs(25) {
+        let status = Command::new("pkill").args(["-KILL", "-f", &link]).status();
+        kills += usize::from(status.is_ok_and(|s| s.success()));
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert!(kills > 0, "the link's ssh was never found");
+    let report = "slow\" host=\"b\" state=\"exited:0\"";
+    until("report after the link returns", 60, || {
+        typed_text().contains(report)
+    });
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(typed_text().matches(report).count(), 1, "{}", typed_text());
+    assert_eq!(
+        std::fs::read_to_string(&pids).unwrap().lines().count(),
+        1,
+        "the helper was restarted"
+    );
+
+    // Ending the lead ends its helpers on b, except the outliving one.
+    ok(&["run", "--bg", "--on", "b", "--name", "long", "sleep 600"]);
+    ok(&[
+        "run",
+        "--bg",
+        "--on",
+        "b",
+        "--outlive-parent",
+        "--name",
+        "keeper",
+        "sleep 600",
+    ]);
+    cli(&sshd, &["kill", &a.alias, "lead"]);
+    until("helpers on b ended", 15, || {
+        let on_b = list_of(&b.alias);
+        named(&on_b, "long").is_none_or(|s| s["state"] != "running")
+            && named(&on_b, "keeper").is_some_and(|s| s["state"] == "running")
+    });
+    cli(&sshd, &["kill", &b.alias, "keeper"]);
+    assert!(!sentinel.exists(), "a background connect ran askpass");
+}
+
+/// `divider` with the sshd's config: (exit code, stdout, stderr).
+fn cli_status(sshd: &Sshd, args: &[&str]) -> (i32, String, String) {
+    let out = Command::new(divider_bin())
+        .arg("-F")
+        .arg(&sshd.ssh_config)
+        .arg("--host-binaries")
+        .arg(sshd.dir.join("hosts"))
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// Spec 012 T019: `divider paste --host H FILE…` through ssh.
+#[test]
+fn paste_files_over_ssh() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut sshd = Sshd::start();
+    let h = sshd.home("paste", &[], "", true);
+    cli(&sshd, &["connect", &h.alias]);
+    let cwd = h.dir.join("proj");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let typed = sshd.dir.join("omp-typed");
+    // A fake omp (bracketed paste on) recording what it receives.
+    cli(
+        &sshd,
+        &[
+            "new",
+            &h.alias,
+            "--name",
+            "omp",
+            "--cwd",
+            cwd.to_str().unwrap(),
+            "-d",
+            "--",
+            "sh",
+            "-c",
+            r#"printf '\033]7501;state=idle:app=omp\007\033[?2004h'; stty raw -echo; exec cat > "$1""#,
+            "sh",
+            typed.to_str().unwrap(),
+        ],
+    );
+    let list = |sshd: &Sshd| -> serde_json::Value {
+        serde_json::from_str(&cli(sshd, &["list", &h.alias])).unwrap()
+    };
+    until("agent identified", 10, || {
+        named(&list(&sshd), "omp").is_some_and(|s| s["status"]["agent"] == "omp")
+    });
+    // Nobody typed anywhere yet: a target is needed.
+    let shot = sshd.dir.join("shot.png");
+    let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+    png.extend((0..50_000u32).map(|i| (i % 253) as u8));
+    std::fs::write(&shot, &png).unwrap();
+    let notes = sshd.dir.join("notes.txt");
+    std::fs::write(&notes, b"remember this\n").unwrap();
+    let shot_s = shot.to_str().unwrap();
+    let (code, out, _) = cli_status(&sshd, &["paste", "--host", &h.alias, shot_s]);
+    assert_eq!(code, 7, "{out}");
+    let (code, _, err) = cli_status(
+        &sshd,
+        &["paste", "--host", &h.alias, "--to", "nope", shot_s],
+    );
+    assert_eq!(code, 3, "{err}");
+    let (code, _, err) = cli_status(
+        &sshd,
+        &[
+            "paste",
+            "--host",
+            &h.alias,
+            "--to",
+            "omp",
+            sshd.dir.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(code, 2, "{err}");
+
+    // Two files, in order; JSON when piped.
+    let out = cli(
+        &sshd,
+        &[
+            "paste",
+            "--host",
+            &h.alias,
+            "--to",
+            "omp",
+            shot_s,
+            notes.to_str().unwrap(),
+        ],
+    );
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["name"], "omp");
+    let files = v["files"].as_array().unwrap();
+    assert_eq!(files.len(), 2);
+    assert_eq!(
+        (files[0]["label"].as_str(), files[0]["size"].as_u64()),
+        (Some("shot.png"), Some(png.len() as u64))
+    );
+    let p1 = files[0]["path"].as_str().unwrap().to_owned();
+    let p2 = files[1]["path"].as_str().unwrap().to_owned();
+    let folder = std::path::Path::new(&p1).parent().unwrap().to_owned();
+    assert_eq!(folder.parent().unwrap(), h.dir.join(".divider/paste"));
+    let id = v["session"].as_u64().unwrap();
+    assert!(
+        folder
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .ends_with(&format!("-{id}"))
+    );
+    let n1 = std::path::Path::new(&p1)
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    // `<UTC time>-<sha8>-<name>`.
+    assert!(
+        n1.len() == 34 && n1.ends_with("-shot.png") && n1.as_bytes()[8] == b'T',
+        "{n1}"
+    );
+    assert!(p2.ends_with("-notes.txt"), "{p2}");
+    assert_eq!(std::fs::read(&p1).unwrap(), png);
+    let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!((mode(p1.as_ref()), mode(p2.as_ref())), (0o600, 0o600));
+    assert_eq!(
+        (mode(&folder), mode(&h.dir.join(".divider/paste"))),
+        (0o700, 0o700)
+    );
+    assert_eq!(
+        std::fs::read_dir(&cwd).unwrap().count(),
+        0,
+        "nothing in the cwd (SC-005)"
+    );
+    // Each path once, as `@path `, bracketed, never with Enter.
+    let want = format!("\x1b[200~@{p1} \x1b[201~\x1b[200~@{p2} \x1b[201~");
+    until("pastes recorded", 10, || {
+        std::fs::read(&typed).unwrap_or_default() == want.as_bytes()
+    });
+    let row = named(&list(&sshd), "omp").unwrap().clone();
+    assert!(row["last_input_ms"].as_u64().unwrap() > 0);
+    // Now the default target is the session last typed into.
+    let out = cli(
+        &sshd,
+        &["paste", "--host", &h.alias, notes.to_str().unwrap()],
+    );
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["session"].as_u64(), Some(id));
+}
+
+/// Spec 012 T023 (SC-001, SC-003): a 100 MiB upload while another session
+/// echoes keys; a 1 MiB paste end to end, through the local sshd.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "long: run with --ignored"]
+async fn paste_upload_keeps_echo_fast_and_small_pastes_quick() {
+    let mut sshd = Sshd::start();
+    let home = sshd.home("pastelong", &[], "", true);
+    let client = connect(&sshd, &home).await;
+    create(&client, "cat", &["sh", "-c", "stty raw -echo; exec cat"]).await;
+    create(
+        &client,
+        "sink",
+        &["sh", "-c", "stty raw -echo; exec cat > /dev/null"],
+    )
+    .await;
+    let mut att = client.attach("cat", COLS, ROWS).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    async fn echo_ms(att: &mut Attachment, n: usize) -> f64 {
+        let mut v = Vec::new();
+        for _ in 0..n {
+            let t = Instant::now();
+            att.send_input(b"k");
+            loop {
+                match tokio::time::timeout(Duration::from_secs(10), att.next()).await {
+                    Ok(Some(AttachEvent::Output { bytes, .. })) if bytes.contains(&b'k') => break,
+                    Ok(Some(_)) => {}
+                    other => panic!("no echo: {other:?}"),
+                }
+            }
+            v.push(t.elapsed().as_secs_f64() * 1000.0);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        common::median_p95(v).0
+    }
+    let quiet = echo_ms(&mut att, 20).await;
+    let big = vec![7u8; 100 << 20];
+    let (tx, flowing) = tokio::sync::oneshot::channel();
+    let up = {
+        let client = client.clone();
+        tokio::spawn(async move {
+            let upload = divider_client::PasteUpload {
+                session: "sink",
+                mime: "application/octet-stream",
+                name: Some("big.bin"),
+                bytes: &big,
+            };
+            let mut tx = Some(tx);
+            let mut done = 0;
+            let r = client
+                .paste_upload(upload, |sent, _| {
+                    done = sent;
+                    if sent > 4 << 20
+                        && let Some(tx) = tx.take()
+                    {
+                        let _ = tx.send(());
+                    }
+                })
+                .await;
+            r.map(|p| (p.path, done))
+        })
+    };
+    flowing.await.unwrap();
+    let busy = echo_ms(&mut att, 20).await;
+    let (path, _) = up.await.unwrap().unwrap();
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 100 << 20);
+    let mut img = b"\x89PNG\r\n\x1a\n".to_vec();
+    img.resize(1 << 20, 1);
+    let t = Instant::now();
+    let p = client
+        .paste_upload(
+            divider_client::PasteUpload {
+                session: "sink",
+                mime: "image/png",
+                name: None,
+                bytes: &img,
+            },
+            |_, _| {},
+        )
+        .await
+        .unwrap();
+    client.paste_text("sink", &p.text).await.unwrap();
+    let small = t.elapsed();
+    println!(
+        "SC-003: echo median {quiet:.2} ms quiet, {busy:.2} ms during a 100 MiB paste; SC-001: 1 MiB pasted in {small:?}"
+    );
+    if !cfg!(debug_assertions) {
+        assert!(
+            busy <= (quiet * 2.0).max(quiet + 5.0),
+            "{busy:.2} vs {quiet:.2} ms"
+        );
+        assert!(small < Duration::from_millis(500), "{small:?}");
+    }
 }

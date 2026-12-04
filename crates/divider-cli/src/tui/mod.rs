@@ -13,6 +13,7 @@ mod keys;
 mod layout;
 mod pane;
 mod theme;
+mod vault;
 mod view;
 
 use std::ffi::OsString;
@@ -28,7 +29,7 @@ use crossterm::event::{
     PushKeyboardEnhancementFlags,
 };
 use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen};
-use divider_client::{Client, ConnectOptions, Error, Prompt, Prompter};
+use divider_client::{Client, ConnectOptions, Error, Prompt, PromptPolicy, Prompter};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use tokio::sync::{mpsc, oneshot};
@@ -81,6 +82,14 @@ pub async fn run(opts: Options) -> Result<ExitCode, Error> {
         tokens: cfg.theme.tokens(std::env::var("COLORFGBG").ok().as_deref()),
         depth: theme::Depth::detect(|k| std::env::var(k).ok()),
     };
+    // Before the screen: a malformed settings file is reported on stderr.
+    let idle_lock = vault::idle_lock();
+    // Vault project locations name hosts by address; inside a session the
+    // daemon is this machine's.
+    let vault_host = match &opts.target {
+        Target::Host(h) => h.clone(),
+        Target::Session(_) => "local".to_owned(),
+    };
 
     let (tx, mut rx) = mpsc::unbounded_channel::<Msg>();
     let screen = Screen::enter().map_err(Error::Io)?;
@@ -104,6 +113,8 @@ pub async fn run(opts: Options) -> Result<ExitCode, Error> {
     let mut terminal =
         Terminal::new(CrosstermBackend::new(std::io::stdout())).map_err(Error::Io)?;
     let mut app = App::new(opts.host_label, theme, prefix, tx);
+    app.vault_host = vault_host;
+    app.idle_lock = idle_lock;
     let mut last_frame = Instant::now() - FRAME;
     let result = loop {
         let typing = app.last_input.elapsed() < TYPING;
@@ -185,6 +196,9 @@ async fn connect(
                 o.ssh_args = vec![OsString::from("-F"), cfg.into_os_string()];
             }
             o.host_binaries = host_binaries;
+            // Prompts on the first attempt only; reconnects never prompt
+            // (`^B R` allows them again, spec 011 R4).
+            o.prompts = PromptPolicy::Initial;
             Client::connect(o, prompter).await
         }
         Target::Session(socket) => crate::target::session_client(socket).await,

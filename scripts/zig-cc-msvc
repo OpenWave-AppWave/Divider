@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# A C compiler for *-pc-windows-msvc cross builds from Linux, over `zig cc`.
+#
+# C dependencies of the Windows build (ring, used by rustls and rcgen for the
+# key vault proxy, spec 010) are compiled by cc-rs, which under cargo-xwin
+# expects clang-cl. This VPS has no clang-cl; Zig is already required. cc-rs
+# finds this script through CC_<target> (scripts/xwin.sh), detects it as clang
+# and passes GNU-style flags; cargo-xwin's clang-cl-style CFLAGS are mapped
+# here (`/imsvc DIR` → `-isystem DIR`), the MSVC SDK headers come from the
+# xwin cache, and the target triple is translated to Zig's form.
+set -euo pipefail
+target="${XWIN_TARGET:-x86_64-pc-windows-msvc}"
+args=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --target=*) target="${1#--target=}"; shift ;;
+    -target|--target) target="$2"; shift 2 ;;
+    /imsvc|-imsvc) args+=(-isystem "$2"); shift 2 ;;
+    -fuse-ld=*) shift ;;
+    *) args+=("$1"); shift ;;
+  esac
+done
+case "$target" in
+  x86_64-pc-windows-msvc|x86_64-windows-msvc) zt=x86_64-windows-msvc ;;
+  aarch64-pc-windows-msvc|aarch64-windows-msvc) zt=aarch64-windows-msvc ;;
+  *) echo "zig-cc-msvc: unsupported target $target" >&2; exit 2 ;;
+esac
+xwin="${XWIN_CACHE_DIR:?XWIN_CACHE_DIR is not set (source scripts/dev-env.sh)}/xwin"
+# Zig turns on UBSan for unoptimised C by default; its runtime is not linked here.
+exec "${ZIG:-zig}" cc -target "$zt" -fno-sanitize=undefined \
+  -isystem "$xwin/crt/include" -isystem "$xwin/sdk/include/ucrt" \
+  -isystem "$xwin/sdk/include/um" -isystem "$xwin/sdk/include/shared" \
+  "${args[@]}"

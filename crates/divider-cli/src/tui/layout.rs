@@ -420,8 +420,15 @@ impl Space {
 }
 
 /// `~` for a home directory (`/root`, `/home/<u>`, `/Users/<u>`), else the
-/// last path component.
+/// last path component; a `HOST:` before the path (a session of another
+/// host, spec 011) stays in front. A drive letter (`C:\`) is no host.
 pub fn project_label(project: &str) -> String {
+    if let Some(i) = project.find(['/', '\\'])
+        && i > 2
+        && project[..i].ends_with(':')
+    {
+        return format!("{}{}", &project[..i], project_label(&project[i..]));
+    }
     let parts: Vec<&str> = project
         .split(['/', '\\'])
         .filter(|p| !p.is_empty())

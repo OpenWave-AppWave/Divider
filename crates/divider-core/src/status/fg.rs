@@ -3,17 +3,17 @@
 //! which agent runs in it. The one place with per-platform process
 //! inspection.
 
-use portable_pty::MasterPty;
+use crate::session::pty::Pty;
 
 /// The session's foreground process: the PTY's foreground process group
 /// leader on Unix; on Windows, which has no process groups in a console,
 /// the newest deepest descendant of the program `root` (as the desktop and
 /// herdr read it).
-pub fn leader(master: Option<&(dyn MasterPty + Send)>, root: Option<u32>) -> Option<i32> {
+pub fn leader(master: Option<&Pty>, root: Option<u32>) -> Option<i32> {
     #[cfg(unix)]
     {
         let _ = root;
-        master?.process_group_leader()
+        master?.foreground()
     }
     #[cfg(windows)]
     {

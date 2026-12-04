@@ -4,7 +4,7 @@
 //! Its own view, so the tracking-arc animation re-renders only the sidebar (≤ 24 frames/s, only
 //! while working rows are shown and motion is allowed).
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use gpui_kit::base::{h_flex, v_flex};
 use gpui_kit::component::tooltip::Tooltip;
@@ -15,6 +15,7 @@ use crate::glass::Surface;
 use crate::roster::{Group, Mark, Roster, Row, RowKey};
 use crate::ui::marks::{status_mark, sweep_at};
 use crate::ui::theme::{Look, RADIUS_SM, TEXT_BODY, TEXT_LABEL, TEXT_SMALL};
+use crate::ui::vault::keys_badge;
 
 /// Sidebar card width, px (approved mock).
 pub const SIDEBAR_WIDTH: f32 = 300.0;
@@ -22,13 +23,7 @@ const FRAME: Duration = Duration::from_millis(42);
 const IDLE_TICK: Duration = Duration::from_secs(1);
 const AGE_REFRESH_MS: u64 = 30_000;
 
-/// Epoch milliseconds now.
-#[must_use]
-pub fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-}
+pub use crate::roster::now_ms;
 
 /// The roster as a shared model: the sidebar, tabs, palette and status line read it.
 pub struct RosterState {
@@ -142,10 +137,17 @@ impl Sidebar {
         let second = row.second_line();
         let tooltip: SharedString = format!("{}\n{}", row.title(), second).into();
         let key = row.key.clone();
-        let id = match &row.key {
-            RowKey::Session { host, id } => ElementId::Name(format!("row-{host}-{id}").into()),
-            RowKey::Pane(id) => ElementId::Name(format!("row-pane-{id}").into()),
+        let (id, badge_id) = match &row.key {
+            RowKey::Session { host, id } => (
+                ElementId::Name(format!("row-{host}-{id}").into()),
+                ElementId::Name(format!("row-keys-{host}-{id}").into()),
+            ),
+            RowKey::Pane(id) => (
+                ElementId::Name(format!("row-pane-{id}").into()),
+                ElementId::Name(format!("row-keys-pane-{id}").into()),
+            ),
         };
+        let badge = keys_badge(badge_id, &row.keys, look);
         let second_color = if blocked {
             look.text.opacity(0.92)
         } else {
@@ -202,6 +204,7 @@ impl Sidebar {
                                     .text_color(look.muted)
                                     .child(row.project.clone()),
                             )
+                            .children(badge)
                             .child(
                                 div()
                                     .flex_none()
