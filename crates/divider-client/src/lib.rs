@@ -8,6 +8,7 @@
 mod askpass;
 pub mod bootstrap;
 mod error;
+mod files;
 mod hosts;
 mod link;
 mod local;
@@ -45,6 +46,7 @@ use tokio::sync::{mpsc, watch};
 pub use askpass::askpass_main;
 pub use bootstrap::ConnectReport;
 pub use divider_proto::RpcError;
+pub use divider_proto::fs::LIST_PAGE_MAX;
 pub use divider_proto::rpc::{
     AccountUsage, Billing, CostSource, LimitWindow, Merge, SessionUsage, Tokens, UsageChanged,
     UsageSnapshot, UsageSource,
@@ -61,6 +63,13 @@ pub use divider_proto::rpc::{
 pub use divider_proto::skill;
 pub use divider_proto::version;
 pub use error::Error;
+pub use files::{
+    CaseMode, Conflict, CreateKind, Downloaded, Entry, EntryKind, FileContent, FindItem,
+    FindResult, FsChanged, FsInfo, HostPlatform, LinkTarget, ListResult, Progress, ReadFile,
+    ReadHeader, Refused, SearchFile, SearchItem, SearchMatch, SearchParams, SearchStream,
+    SearchSummary, Uploaded, WatchResult, WriteResult, join_remote, local_name, local_name_for,
+    safe_entry_path, upload_id,
+};
 pub use hosts::{HostAddress, HostEntry, elevated, hosts, resolve, ssh_config_uses_match_exec};
 pub use link::{BoxRead, BoxWrite};
 use link::{Link, Sink};
@@ -313,6 +322,8 @@ impl Client {
             retry: Mutex::new(None),
             retry_wake: tokio::sync::Notify::new(),
             attempts: watch::channel(0).0,
+            watches: Mutex::new(Default::default()),
+            fs_changes: tokio::sync::broadcast::channel(256).0,
         });
         let link = shared.establish(None).await?;
         tokio::spawn(supervise(shared.clone(), link));
@@ -1346,6 +1357,10 @@ struct Shared {
     retry_wake: tokio::sync::Notify,
     /// Counts finished supervisor attempts (`retry_now` waits for one).
     attempts: watch::Sender<u64>,
+    /// Paths this client watches (spec 015), re-sent after reconnects.
+    watches: Mutex<std::collections::BTreeSet<String>>,
+    /// `fs.changed` notifications.
+    fs_changes: tokio::sync::broadcast::Sender<divider_proto::fs::FsChanged>,
 }
 
 impl Shared {
@@ -1418,6 +1433,7 @@ impl Shared {
             capability::VAULT,
             capability::PASTE,
             capability::USAGE,
+            capability::FILES,
         ];
         let first = hello(PROTOCOL_VERSION, caps.map(String::from).to_vec());
         match link.call(method::HELLO, first).await {
@@ -1653,6 +1669,12 @@ impl Sink for Shared {
         if self.status_notification(name, &params) {
             return;
         }
+        if name == method::FS_CHANGED {
+            if let Ok(c) = serde_json::from_value(params) {
+                let _ = self.fs_changes.send(c);
+            }
+            return;
+        }
         let channel = params["channel"].as_u64().unwrap_or(0) as u32;
         let mut slots = self.attachments.lock().expect("attachments");
         let event = match name {
@@ -1761,7 +1783,43 @@ async fn supervise(shared: Arc<Shared>, mut link: Arc<Link>) {
         };
         shared.reattach_all(&link).await;
         shared.resubscribe(&link);
+        tokio::spawn(rewatch(shared.clone(), link.clone()));
     }
+}
+
+/// Re-sends the watches after a reconnect (spec 015), then tells
+/// `fs_changes` subscribers to re-read everything (one synthetic rescan).
+async fn rewatch(shared: Arc<Shared>, link: Arc<Link>) {
+    let paths: Vec<String> = shared
+        .watches
+        .lock()
+        .expect("watches")
+        .iter()
+        .cloned()
+        .collect();
+    if paths.is_empty() {
+        return;
+    }
+    let files = shared
+        .info
+        .lock()
+        .expect("info")
+        .as_ref()
+        .is_some_and(|i| i.has(capability::FILES));
+    if files {
+        for chunk in paths.chunks(divider_proto::fs::PATHS_MAX) {
+            let p = divider_proto::fs::PathsParams {
+                paths: chunk.to_vec(),
+            };
+            if link.call::<Value>(method::FS_WATCH, p).await.is_err() {
+                break;
+            }
+        }
+    }
+    let _ = shared.fs_changes.send(divider_proto::fs::FsChanged {
+        paths: Vec::new(),
+        rescan: true,
+    });
 }
 
 /// The version of the daemon named in a `PROTOCOL_MISMATCH` message

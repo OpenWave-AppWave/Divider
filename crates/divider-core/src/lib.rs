@@ -8,6 +8,7 @@
 
 pub mod conpty;
 pub mod daemon;
+pub mod fs;
 #[cfg(unix)]
 pub mod handover;
 pub mod hostlink;

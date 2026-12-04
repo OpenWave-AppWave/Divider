@@ -44,6 +44,9 @@ pub mod capability {
     /// {usage}`, `usage.get`, `usage.report`, `usage.snapshot`,
     /// `usage.changed`.
     pub const USAGE: &str = "usage";
+    /// Remote files (spec 015): `fs.*` methods, notification `fs.changed`,
+    /// stream kinds `fs.read`, `fs.write`, `fs.search`. Needs `streams`.
+    pub const FILES: &str = "files";
 }
 
 /// Method and notification names.
@@ -110,6 +113,19 @@ pub mod method {
     pub const USAGE_SNAPSHOT: &str = "usage.snapshot";
     /// Notification: changed accounts and session usage (spec 014).
     pub const USAGE_CHANGED: &str = "usage.changed";
+    /// Remote files (spec 015 contracts/protocol.md).
+    pub const FS_INFO: &str = "fs.info";
+    pub const FS_LIST: &str = "fs.list";
+    pub const FS_STAT: &str = "fs.stat";
+    pub const FS_WATCH: &str = "fs.watch";
+    pub const FS_UNWATCH: &str = "fs.unwatch";
+    pub const FS_CREATE: &str = "fs.create";
+    pub const FS_RENAME: &str = "fs.rename";
+    pub const FS_MOVE: &str = "fs.move";
+    pub const FS_DELETE: &str = "fs.delete";
+    pub const FS_FIND: &str = "fs.find";
+    /// Notification: watched paths changed (spec 015).
+    pub const FS_CHANGED: &str = "fs.changed";
 }
 
 /// Error codes: JSON-RPC's own, then Divider's (positive).
@@ -156,6 +172,24 @@ pub mod code {
     pub const PASTE_UNSUPPORTED: i64 = 40;
     /// Client side: the daemon did not negotiate `usage` (spec 014).
     pub const USAGE_UNSUPPORTED: i64 = 60;
+    /// Client side: the daemon did not negotiate `files` and `streams`
+    /// (spec 015).
+    pub const FILES_UNSUPPORTED: i64 = 70;
+    /// The path (or its folder) does not exist.
+    pub const FS_NOT_FOUND: i64 = 71;
+    /// The destination exists; `data: {path}`.
+    pub const FS_EXISTS: i64 = 72;
+    /// Version tag mismatch, or changed while read; `data: {etag}`.
+    pub const FS_CONFLICT: i64 = 73;
+    pub const FS_PERMISSION_DENIED: i64 = 74;
+    /// A folder where a file is needed, or the reverse.
+    pub const FS_WRONG_KIND: i64 = 75;
+    /// Not enough free space; `data: {needed, free}`.
+    pub const FS_NO_SPACE: i64 = 76;
+    pub const FS_INVALID_PATH: i64 = 77;
+    /// In use by another program, or too many searches.
+    pub const FS_BUSY: i64 = 78;
+    pub const FS_IO_ERROR: i64 = 79;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -58,6 +58,7 @@ pub const CAPABILITIES: &[&str] = &[
     capability::PASTE,
     capability::RETIRE,
     capability::USAGE,
+    capability::FILES,
 ];
 
 /// What connections and accept loops do (a handover pauses, then closes).
@@ -122,6 +123,8 @@ pub struct Daemon {
     pub(crate) retired: Notify,
     /// Usage and subscription limits (spec 014).
     pub(crate) usage: Arc<crate::usage::Usage>,
+    /// Remote files (spec 015).
+    pub(crate) files: Arc<crate::fs::FsService>,
 }
 
 impl Daemon {
@@ -159,6 +162,14 @@ impl Daemon {
             status.clone(),
         );
         status.set_usage(usage.sender());
+        let files = crate::fs::FsService::new(
+            crate::paths::home_dir().unwrap_or_else(|| paths.root.clone()),
+            paths.root.join("upload"),
+        );
+        let mut kinds = Kinds::new();
+        for (kind, opener) in files.kinds() {
+            kinds.insert(kind.to_owned(), opener);
+        }
         Arc::new_cyclic(|me| Daemon {
             paths,
             lost_sessions,
@@ -173,10 +184,13 @@ impl Daemon {
             bin,
             ended,
             ended_rx: Mutex::new(Some(ended_rx)),
-            stream_kinds: Mutex::new(Kinds::from([(
-                rpc::STREAM_PASTE_PUT.to_owned(),
-                crate::paste::opener(me.clone()),
-            )])),
+            stream_kinds: Mutex::new({
+                kinds.insert(
+                    rpc::STREAM_PASTE_PUT.to_owned(),
+                    crate::paste::opener(me.clone()),
+                );
+                kinds
+            }),
             relays: Mutex::new(BTreeMap::new()),
             locks: Mutex::new(Vec::new()),
             #[cfg(unix)]
@@ -192,6 +206,7 @@ impl Daemon {
             retire_conns: AtomicUsize::new(0),
             retired: Notify::new(),
             usage,
+            files,
         })
     }
 
@@ -208,6 +223,12 @@ impl Daemon {
             .lock()
             .expect("locks")
             .push((instance.to_owned(), lock));
+    }
+
+    /// The file service (tests: free-space injection).
+    #[cfg(any(test, feature = "testkit"))]
+    pub fn files(&self) -> &Arc<crate::fs::FsService> {
+        &self.files
     }
 
     /// Offers stream kind `kind` (tests; production kinds are added in `build`).
@@ -238,6 +259,7 @@ impl Daemon {
         tokio::spawn(self.clone().discover());
         tokio::spawn(self.clone().housekeeping());
         self.usage.start();
+        self.files.start();
         let mut accepts = tokio::task::JoinSet::new();
         for (instance, listener) in listeners {
             #[cfg(unix)]
@@ -359,9 +381,10 @@ impl Daemon {
             }
         });
 
+        let conn_id = self.next_conn.fetch_add(1, Ordering::Relaxed);
         let mut conn = Conn {
-            id: self.next_conn.fetch_add(1, Ordering::Relaxed),
-            streams: streams::Table::new(out.clone()),
+            id: conn_id,
+            streams: streams::Table::new(out.clone(), conn_id),
             out,
             hello: false,
             protocol: 1,
@@ -410,6 +433,7 @@ impl Daemon {
         }
         self.status.unsubscribe(conn.id);
         conn.streams.cancel_all();
+        self.files.release_conn(conn.id);
         let closing = *self.phase.borrow() == Phase::Closing;
         for (_, route) in conn.channels.drain() {
             match route {
@@ -873,6 +897,12 @@ impl Daemon {
             }
             method::DAEMON_RETIRE if conn.caps.contains(capability::RETIRE) => {
                 Ok(self.retire_daemon(&conn.client_version))
+            }
+            // Remote files (spec 015): only with `files` negotiated, never
+            // forwarded to other daemons or host links.
+            m if m.starts_with("fs.") && conn.caps.contains(capability::FILES) => {
+                self.files.request(conn.id, &conn.out, id, m, params);
+                return None;
             }
             _ => Err(RpcError::new(
                 code::METHOD_NOT_FOUND,

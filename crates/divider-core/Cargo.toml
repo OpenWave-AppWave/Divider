@@ -34,6 +34,14 @@ getrandom = "0.2"
 # Certificate validity times (rcgen's own type).
 time = { version = "0.3", default-features = false, features = ["std"] }
 zeroize = "1"
+# Remote files (spec 015 research R3, R6-R9, R19).
+ignore = "0.4"
+notify = "8"
+tar = { version = "0.4", default-features = false }
+grep-searcher = "0.1"
+grep-regex = "0.1"
+grep-matcher = "0.1"
+nucleo-matcher = "0.3"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -44,6 +52,8 @@ windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
     "Win32_System_Console",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_JobObjects",

@@ -58,6 +58,8 @@ impl Entry {
 /// The streams of one connection.
 pub struct Table {
     out: Outbox,
+    /// The connection's id (handlers may hold per-connection limits).
+    conn: u64,
     entries: HashMap<u32, Entry>,
 }
 
@@ -78,9 +80,10 @@ fn close_frame(stream: u32, code: u8, message: &str) -> Frame {
 }
 
 impl Table {
-    pub fn new(out: Outbox) -> Table {
+    pub fn new(out: Outbox, conn: u64) -> Table {
         Table {
             out,
+            conn,
             entries: HashMap::new(),
         }
     }
@@ -139,6 +142,7 @@ impl Table {
         let (to_handler, rx) = mpsc::unbounded_channel();
         let io = StreamIo {
             id,
+            conn: self.conn,
             out: self.out.clone(),
             rx,
             shared: shared.clone(),
@@ -225,6 +229,7 @@ pub struct Aborted;
 /// One accepted stream, as its kind's handler sees it.
 pub struct StreamIo {
     id: u32,
+    conn: u64,
     out: Outbox,
     rx: mpsc::UnboundedReceiver<Event>,
     shared: Arc<Shared>,
@@ -232,6 +237,11 @@ pub struct StreamIo {
 }
 
 impl StreamIo {
+    /// The id of the connection the stream belongs to.
+    pub fn conn(&self) -> u64 {
+        self.conn
+    }
+
     pub fn is_aborted(&self) -> bool {
         self.shared.aborted.load(Ordering::Acquire)
     }
@@ -405,7 +415,7 @@ mod tests {
     #[tokio::test]
     async fn refusals() {
         let (out, mut rx) = mpsc::unbounded_channel();
-        let mut t = Table::new(out);
+        let mut t = Table::new(out, 1);
         let k = kinds();
         t.open(&k, 1, stream::DEFAULT_WINDOW, &header("nope"));
         t.open(&k, 2, 1000, &header("test.echo"));
@@ -433,7 +443,7 @@ mod tests {
     #[tokio::test]
     async fn echo_credit_violations_and_cancel() {
         let (out, mut rx) = mpsc::unbounded_channel();
-        let mut t = Table::new(out);
+        let mut t = Table::new(out, 1);
         let k = kinds();
         t.open(&k, 1, stream::DEFAULT_WINDOW, &header("test.echo"));
         // The handler accepts as it starts.
@@ -489,7 +499,7 @@ mod tests {
     #[tokio::test]
     async fn both_ends_finish() {
         let (out, mut rx) = mpsc::unbounded_channel();
-        let mut t = Table::new(out);
+        let mut t = Table::new(out, 1);
         t.open(&kinds(), 1, stream::DEFAULT_WINDOW, &header("test.echo"));
         t.close(1, close::END);
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
