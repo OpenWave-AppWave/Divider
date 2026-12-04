@@ -6,6 +6,8 @@ use std::path::Path;
 use std::rc::Rc;
 
 use gpui_kit::base::{h_flex, v_flex};
+use gpui_kit::component::Sizable as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dock::{
     BasePanel, DockArea, DockPlacement, DragPanel, Panel, PanelEvent, PanelId,
 };
@@ -15,12 +17,31 @@ use gpui_kit::*;
 use crate::glass::Surface;
 use crate::remote::{RemoteSource, RemoteStatus, SessionLink, Tone};
 use crate::replay::{Recording, ReplaySource};
-use crate::roster::{Group, Row, RowKey};
+use crate::roster::{Group, HostMark, HostState, Row, RowKey};
 use crate::terminal::{Engine, Terminal, TerminalConfig, TerminalEvent, TerminalState};
-use crate::ui::marks::status_mark;
+use crate::ui::marks::{host_mark, status_mark, sweep_at};
 use crate::ui::sidebar::now_ms;
 use crate::ui::theme::{GAP, Look, RADIUS_MD, TEXT_BODY, TEXT_SMALL};
+use crate::ui::vault::keys_badge;
 use crate::workloads::engine_options;
+
+/// What a pane asks the workspace to do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PaneEvent {
+    /// "Sign in" in the header: an owner action on the host (`retry_now(Initial)`).
+    SignIn(String),
+}
+
+/// The header's status phrase.
+struct Phrase {
+    text: String,
+    color: Hsla,
+    mark: Option<HostMark>,
+    /// The host waits for sign-in: a "Sign in" button follows.
+    sign_in: bool,
+    /// The attachment ended with the host link: a click reattaches.
+    reattach: bool,
+}
 
 /// Where a pane's bytes come from (data-model.md `Pane.source kind`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -44,7 +65,11 @@ pub struct TerminalPane {
     dock: Option<WeakEntity<DockArea>>,
     /// Where the card was last laid out (directional focus moves).
     bounds: Rc<Cell<Bounds<Pixels>>>,
+    /// The pane's host state, pushed by the workspace from the roster.
+    host_state: HostState,
     _status_task: Option<Task<()>>,
+    /// Re-renders the countdown of a host's next attempt.
+    _tick: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -170,7 +195,9 @@ impl TerminalPane {
             row: None,
             dock: None,
             bounds: Rc::default(),
+            host_state: HostState::Idle,
             _status_task: None,
+            _tick: None,
             _subscriptions: subscriptions,
         }
     }
@@ -211,6 +238,32 @@ impl TerminalPane {
         }
     }
 
+    /// The pane's host state; a scheduled next attempt re-renders its countdown every second.
+    pub fn set_host_state(&mut self, state: HostState, cx: &mut Context<Self>) {
+        if self.host_state == state {
+            return;
+        }
+        let was_counting = self.host_state.next_at_ms().is_some();
+        self.host_state = state;
+        if self.host_state.next_at_ms().is_some() && !was_counting {
+            self._tick = Some(cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_secs(1))
+                        .await;
+                    let ticking = this.update(cx, |pane, cx| {
+                        cx.notify();
+                        pane.host_state.next_at_ms().is_some()
+                    });
+                    if !matches!(ticking, Ok(true)) {
+                        break;
+                    }
+                }
+            }));
+        }
+        cx.notify();
+    }
+
     pub fn set_dock(&mut self, dock: WeakEntity<DockArea>) {
         self.dock = Some(dock);
     }
@@ -245,6 +298,7 @@ impl TerminalPane {
             if !row.cwd.is_empty() {
                 rest.push(row.cwd.clone());
             }
+            rest.extend(row.from_origin());
             return (row.agent.clone().into(), rest.join(" · ").into());
         }
         let host = match &self.kind {
@@ -255,18 +309,52 @@ impl TerminalPane {
         (self.label(cx), host.into())
     }
 
-    /// Right of the header: connection trouble first, then the agent's state.
-    fn phrase(&self, look: &Look) -> Option<(String, Hsla)> {
+    /// Right of the header: the pane's own attachment trouble, then the host's state, then the
+    /// agent's state.
+    fn phrase(&self, look: &Look) -> Option<Phrase> {
+        let plain = |text: String, color: Hsla| Phrase {
+            text,
+            color,
+            mark: None,
+            sign_in: false,
+            reattach: false,
+        };
         let host = match &self.kind {
             SourceKind::Remote(host) => host.as_str(),
             _ => "",
         };
-        if let Some((text, tone)) = self.remote_status.as_ref().and_then(|s| s.label_on(host)) {
+        let own = self.remote_status.as_ref().and_then(|s| {
+            let (text, tone) = s.label_on(host)?;
             let color = match tone {
-                Tone::Muted | Tone::Amber => look.muted,
+                Tone::Muted => look.muted,
                 Tone::Red => look.error,
             };
-            return Some((text, color));
+            Some((s, text, color))
+        });
+        if let Some((status, text, color)) = &own
+            && matches!(status, RemoteStatus::Detached | RemoteStatus::Unreachable)
+        {
+            return Some(Phrase {
+                reattach: **status == RemoteStatus::Unreachable,
+                ..plain(text.clone(), *color)
+            });
+        }
+        if !host.is_empty()
+            && let Some(text) = self.host_state.label(now_ms())
+        {
+            let color = if self.host_state.label_is_text() {
+                look.text
+            } else {
+                look.muted
+            };
+            return Some(Phrase {
+                mark: self.host_state.mark(),
+                sign_in: matches!(self.host_state, HostState::SignIn { .. }),
+                ..plain(text, color)
+            });
+        }
+        if let Some((_, text, color)) = own {
+            return Some(plain(text, color));
         }
         let row = self.row.as_ref()?;
         let age = row.age(now_ms());
@@ -277,10 +365,11 @@ impl TerminalPane {
             Group::Idle if row.exited.is_some() => ("Exited", look.muted),
             Group::Idle => return None,
         };
-        Some((format!("{text} · {age}"), color))
+        Some(plain(format!("{text} · {age}"), color))
     }
 }
 
+impl EventEmitter<PaneEvent> for TerminalPane {}
 impl EventEmitter<PanelEvent> for TerminalPane {}
 
 impl Focusable for TerminalPane {
@@ -331,13 +420,70 @@ fn catch_light(look: &Look) -> impl IntoElement {
         .child(half(look.catch_light, clear))
 }
 
+impl TerminalPane {
+    /// The status phrase: host mark, text (a click reattaches after a host-link loss), and
+    /// "Sign in" when the host waits for the owner.
+    fn phrase_element(&self, phrase: Phrase, look: &Look, cx: &mut Context<Self>) -> AnyElement {
+        let host = match &self.kind {
+            SourceKind::Remote(host) => host.clone(),
+            _ => String::new(),
+        };
+        let hover = look.text;
+        let text = div()
+            .id("pane-phrase")
+            .flex_none()
+            .text_size(px(TEXT_SMALL))
+            .text_color(phrase.color)
+            .child(phrase.text)
+            .when(phrase.reattach, |s| {
+                s.cursor_pointer()
+                    .hover(move |s| s.text_color(hover))
+                    .on_click(cx.listener(|pane, _, _, cx| {
+                        cx.stop_propagation();
+                        if let Some(link) = &pane.link {
+                            link.reattach();
+                        }
+                    }))
+            });
+        h_flex()
+            .flex_none()
+            .gap(px(6.))
+            .items_center()
+            .children(
+                phrase
+                    .mark
+                    .map(|m| host_mark(m, look, sweep_at(now_ms(), look.reduced_motion))),
+            )
+            .child(text)
+            .when(phrase.sign_in, |s| {
+                s.child(
+                    Button::new("pane-sign-in")
+                        .small()
+                        .primary()
+                        .label("Sign in")
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            cx.stop_propagation();
+                            cx.emit(PaneEvent::SignIn(host.clone()));
+                        })),
+                )
+            })
+            .into_any_element()
+    }
+}
+
 impl Render for TerminalPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let look = Look::get(cx).clone();
         let focused = self.terminal.read(cx).focus_handle().is_focused(window);
         let (agent, rest) = self.heading(cx);
-        let phrase = self.phrase(&look);
+        let phrase = self
+            .phrase(&look)
+            .map(|phrase| self.phrase_element(phrase, &look, cx));
         let mark = self.row.as_ref().map(Row::mark);
+        let badge = self
+            .row
+            .as_ref()
+            .and_then(|row| keys_badge("pane-keys", &row.keys, &look));
         let radius = px(RADIUS_MD);
         let label = self.label(cx);
         let panel = PanelId::from(cx.entity_id());
@@ -391,15 +537,8 @@ impl Render for TerminalPane {
                     .text_color(look.muted)
                     .child(rest),
             )
-            .when_some(phrase, |s, (text, color)| {
-                s.child(
-                    div()
-                        .flex_none()
-                        .text_size(px(TEXT_SMALL))
-                        .text_color(color)
-                        .child(text),
-                )
-            });
+            .children(badge)
+            .children(phrase);
         let card = v_flex()
             .size_full()
             .rounded(radius)

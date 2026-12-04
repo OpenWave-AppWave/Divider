@@ -44,7 +44,7 @@ pub fn agent_of<'a>(names: impl IntoIterator<Item = &'a str>) -> Option<String> 
 }
 
 /// The hook or inferred state.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct Simple {
     state: AgentState,
     kind: Option<BlockedKind>,
@@ -69,7 +69,8 @@ struct Pick {
     source: StatusSource,
 }
 
-#[derive(Debug, Default)]
+/// Serializable for a handover (spec 009).
+#[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Tracker {
     records: Records,
     /// Tick of the last OSC 7501 report.

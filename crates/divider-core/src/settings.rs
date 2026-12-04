@@ -1,7 +1,8 @@
 //! The owner's optional `$XDG_CONFIG_HOME/divider/settings.toml`:
-//! `[status] claude_hooks` (spec 003) and `[helpers] reports` (spec 004).
+//! `[status] claude_hooks` (spec 003), `[helpers] reports` (spec 004) and
+//! `[vault] idle_lock_minutes` (spec 010, read by the TUI).
 //! Read when a session starts; an unreadable or malformed file is logged and
-//! counts as the defaults (everything on).
+//! counts as the defaults (everything on, 15 minutes).
 
 use serde::Deserialize;
 
@@ -10,6 +11,7 @@ use serde::Deserialize;
 pub struct Settings {
     pub status: StatusSettings,
     pub helpers: HelperSettings,
+    pub vault: VaultSettings,
 }
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
@@ -35,6 +37,21 @@ pub struct HelperSettings {
 impl Default for HelperSettings {
     fn default() -> Self {
         Self { reports: true }
+    }
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct VaultSettings {
+    /// Forget an unlocked vault after this many minutes without vault use.
+    pub idle_lock_minutes: u64,
+}
+
+impl Default for VaultSettings {
+    fn default() -> Self {
+        Self {
+            idle_lock_minutes: 15,
+        }
     }
 }
 
@@ -69,5 +86,10 @@ mod tests {
         let s = parse("[status]\nclaude_hooks = false\n[other]\nx = 1\n").unwrap();
         assert!(!s.status.claude_hooks && s.helpers.reports);
         assert!(parse("[helpers]\nreports = \"no\"\n").is_err());
+        assert_eq!(all_on.vault.idle_lock_minutes, 15);
+        let s = parse("[vault]\nidle_lock_minutes = 5\n").unwrap();
+        assert_eq!(s.vault.idle_lock_minutes, 5);
+        assert!(s.status.claude_hooks && s.helpers.reports);
+        assert!(parse("[vault]\nidle_lock_minutes = -1\n").is_err());
     }
 }

@@ -1,8 +1,9 @@
 //! The window's root view (contract "Window layout"): glass title bar with the tab strip, the
 //! sidebar card, the dock's split tree of pane cards, the status line, the command palette, the
-//! glass dialog, the empty state and the demo toggles.
+//! Hosts view and attach picker (spec 011), the glass dialog, the empty state and the demo
+//! toggles.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use gpui_kit::base::Placement;
@@ -11,28 +12,35 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dock::{
     DockArea, DockLayout, DockPlacement, DockSkin, InsertTarget, NodeId, PanelId, panel_handle,
 };
-use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::{IconName, Sizable as _, TitleBar, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use divider_client::Prompter;
+use divider_client::{Grant, PromptPolicy, Prompter};
 
 use crate::glass::{Glass, Surface};
+use crate::hostprefs::{self, PrefsFile};
+use crate::hosts_flow::{self, OpenTarget, OwnerStep};
 use crate::palette::Mode;
-use crate::remote::{HostEvent, RemoteSource, host_label};
+use crate::remote::{HostCommand, HostEvent, RemoteSource, host_label};
 use crate::roster::{Mark, Roster, Row, RowKey};
 use crate::settings::Settings;
 use crate::terminal::TerminalEvent;
+use crate::ui::hosts_view;
 use crate::ui::marks::status_mark;
 use crate::ui::palette_view::{self, PaletteCommand};
-use crate::ui::pane::{SourceKind, TerminalPane};
+use crate::ui::pane::{PaneEvent, SourceKind, TerminalPane};
 use crate::ui::sidebar::{RosterState, Sidebar, SidebarEvent, now_ms};
 use crate::ui::theme::{
     self, GAP, Look, RADIUS_SM, TEXT_BODY, TEXT_SMALL, UI_FAMILY, overlay_dialog,
 };
+use crate::ui::vault::{self as vault_ui, VaultState};
 use crate::ui::{platform, prompt};
+use crate::vault_flow::DEFAULT_IDLE_LOCK_MINUTES;
+
+/// Unsaved `hosts.json` changes are written this often (and at exit).
+const PREFS_EVERY: std::time::Duration = std::time::Duration::from_millis(hostprefs::SAVE_EVERY_MS);
 
 gpui_kit::actions!(
     divider,
@@ -115,7 +123,8 @@ pub struct Workspace {
     stashed: Option<Roster>,
     glass_level: f32,
     opacity: Entity<SliderState>,
-    watched: HashSet<String>,
+    /// Watched hosts and the command channel of each one's watcher.
+    watchers: HashMap<String, smol::channel::Sender<HostCommand>>,
     host_events: smol::channel::Sender<HostEvent>,
     /// Last window title set (the badge).
     title: String,
@@ -124,6 +133,10 @@ pub struct Workspace {
     focus: FocusHandle,
     /// Answers SSH prompts of every remote pane through dialogs in this window.
     prompter: Prompter,
+    /// The window's key vault (locked or unlocked) and its idle lock (spec 010).
+    vault: Entity<VaultState>,
+    /// `hosts.json`: pins, last use, cached session lists (spec 011).
+    prefs: PrefsFile,
     _tasks: Vec<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -179,8 +192,7 @@ impl Workspace {
                     }
                     SliderEvent::Release(value) => {
                         if this.kind == Kind::Live {
-                            let settings =
-                                Settings::default().with_terminal_level(value.end() / 100.);
+                            let settings = Settings::load().with_terminal_level(value.end() / 100.);
                             if let Err(error) = settings.save() {
                                 window.push_notification(
                                     format!("Glass opacity not saved: {error}"),
@@ -191,8 +203,19 @@ impl Workspace {
                     }
                 },
             ),
+            cx.on_app_quit(|this, _| {
+                this.save_prefs(true);
+                async {}
+            }),
+            cx.on_release(|this, _| this.save_prefs(true)),
         ];
         let (prompter, requests) = prompt::channel();
+        let idle = if kind == Kind::Live {
+            Settings::load().vault_idle_lock_minutes
+        } else {
+            DEFAULT_IDLE_LOCK_MINUTES
+        };
+        let vault = cx.new(|cx| VaultState::new(idle, cx));
         let prompts = cx.spawn_in(window, async move |_, cx| {
             while let Ok(request) = requests.recv().await {
                 if cx
@@ -214,6 +237,19 @@ impl Workspace {
                 }
             }
         });
+        let saver = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(PREFS_EVERY).await;
+                if this.update(cx, |ws, _| ws.save_prefs(false)).is_err() {
+                    break;
+                }
+            }
+        });
+        let prefs = PrefsFile::open(if kind == Kind::Live {
+            hostprefs::path()
+        } else {
+            None
+        });
         let mut workspace = Self {
             kind,
             dock,
@@ -230,12 +266,14 @@ impl Workspace {
             stashed: None,
             glass_level,
             opacity,
-            watched: HashSet::new(),
+            watchers: HashMap::new(),
             host_events,
             title: String::new(),
             focus: cx.focus_handle(),
             prompter,
-            _tasks: vec![prompts, hosts],
+            vault,
+            prefs,
+            _tasks: vec![prompts, hosts, saver],
             _subscriptions: subscriptions,
         };
         if kind == Kind::Demo {
@@ -262,35 +300,134 @@ impl Workspace {
         &self.panes
     }
 
+    /// `hosts.json` as it is now (the Hosts view reads pins and recency).
+    pub fn prefs(&self) -> &crate::hostprefs::HostPrefs {
+        &self.prefs.prefs
+    }
+
+    /// Roster keys of the sessions this window's panes show.
+    pub fn shown_keys(&self, cx: &App) -> Vec<RowKey> {
+        self.panes.iter().map(|p| Self::key_of(p, cx)).collect()
+    }
+
     // ----- hosts and the roster -------------------------------------------------------------
 
-    /// Starts watching `host`'s sessions for the sidebar (research R9).
-    fn watch(&mut self, host: &str, cx: &mut Context<Self>) {
-        if self.kind != Kind::Live || !self.watched.insert(host.to_owned()) {
+    /// Starts watching `host`'s sessions for the sidebar (research R9); the first connection
+    /// attempt uses `policy` (`Never` unless the owner just asked for this host). A pinned or
+    /// recent host shows its cached sessions until it connects.
+    fn watch(&mut self, host: &str, policy: PromptPolicy, cx: &mut Context<Self>) {
+        if self.kind != Kind::Live || self.watchers.contains_key(host) {
             return;
         }
+        let (commands, received) = smol::channel::unbounded();
+        self.watchers.insert(host.to_owned(), commands);
         let label = host_label(host);
+        let cached = self.prefs.prefs.cached(host).to_vec();
         self.roster.update(cx, |state, cx| {
             state.roster.watch(host, &label);
+            state.roster.apply_cached(host, &cached);
             cx.notify();
         });
         crate::remote::runtime().spawn(crate::remote::watch_host(
             host.to_owned(),
+            policy,
             self.prompter(),
+            received,
             self.host_events.clone(),
         ));
     }
 
     /// Starts watching this computer's daemon host.
     pub fn watch_local(&mut self, cx: &mut Context<Self>) {
-        self.watch("local", cx);
+        self.watch("local", PromptPolicy::Initial, cx);
+    }
+
+    /// The startup policy (contracts/hosts.md): pinned hosts, then recently used ones, watched
+    /// without prompts; no pane opens for them. The host list is read off the UI thread.
+    pub fn start_hosts(&mut self, cx: &mut Context<Self>) {
+        if self.kind != Kind::Live {
+            return;
+        }
+        let listed = cx.background_spawn(async {
+            divider_client::hosts()
+                .into_iter()
+                .map(|e| e.address.to_string())
+                .collect::<Vec<_>>()
+        });
+        cx.spawn(async move |this, cx| {
+            let listed = listed.await;
+            let _ = this.update(cx, |ws, cx| {
+                for host in hosts_flow::startup_hosts(&ws.prefs.prefs, &listed, now_ms()) {
+                    ws.watch(&host, hosts_flow::STARTUP_POLICY, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// "Sign in" / "Retry now" on `host`: one attempt now through its watcher (a host that is
+    /// not watched yet starts with that policy).
+    pub fn host_command(&mut self, host: &str, command: HostCommand, cx: &mut Context<Self>) {
+        match self.watchers.get(host) {
+            Some(watcher) => {
+                let _ = watcher.try_send(command);
+            }
+            None => self.watch(host, command.policy(), cx),
+        }
+    }
+
+    /// Writes `hosts.json` when due (`now`: at once, e.g. a pin toggle or exit).
+    fn save_prefs(&mut self, now: bool) {
+        let result = if now {
+            self.prefs.flush(now_ms())
+        } else {
+            self.prefs.save_if_due(now_ms())
+        };
+        if let Err(error) = result {
+            eprintln!("divider: hosts.json not saved: {error}");
+        }
+    }
+
+    /// The owner used `host` (created, attached or opened a session on it).
+    fn touch(&mut self, host: &str) {
+        if self.kind == Kind::Live {
+            self.prefs.prefs.touch(host, now_ms());
+            self.prefs.changed();
+        }
+    }
+
+    /// The Hosts view's pin toggle: written at once; a running watch is left alone.
+    pub fn toggle_pin(&mut self, host: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let pinned = self.prefs.prefs.is_pinned(host);
+        self.prefs.prefs.set_pinned(host, !pinned);
+        self.prefs.changed();
+        if let Err(error) = self.prefs.flush(now_ms()) {
+            window.push_notification(format!("Pin not saved: {error}"), cx);
+        }
+        cx.notify();
+    }
+
+    /// "Forget": drops what `hosts.json` remembers of `host`.
+    pub fn forget_host(&mut self, host: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.prefs.prefs.forget(host);
+        self.prefs.changed();
+        if let Err(error) = self.prefs.flush(now_ms()) {
+            window.push_notification(format!("hosts.json not saved: {error}"), cx);
+        }
+        cx.notify();
     }
 
     fn apply_host_event(&mut self, event: HostEvent, cx: &mut Context<Self>) {
+        if let HostEvent::Sessions { host, sessions } = &event
+            && self.prefs.prefs.record_sessions(host, sessions, now_ms())
+        {
+            self.prefs.changed();
+        }
         self.roster.update(cx, |state, cx| {
             let before = state.roster.clone();
             match &event {
-                HostEvent::Link { host, link } => state.roster.set_link(host, link.clone()),
+                HostEvent::State { host, state: s } => state.roster.set_state(host, s.clone()),
+                HostEvent::Lineage { host, lineage } => state.roster.set_lineage(host, lineage),
                 HostEvent::Sessions { host, sessions } => {
                     state.roster.apply_sessions(host, sessions);
                 }
@@ -313,21 +450,27 @@ impl Workspace {
 
     /// Pushes rows into panes, keeps the selection in the roster model, redraws.
     fn sync(&mut self, cx: &mut Context<Self>) {
-        let rows: Vec<(Entity<TerminalPane>, Option<Row>)> = {
+        type PaneUpdate = (Entity<TerminalPane>, Option<Row>, crate::roster::HostState);
+        let rows: Vec<PaneUpdate> = {
             let roster = &self.roster.read(cx).roster;
             self.panes
                 .iter()
                 .map(|pane| {
-                    let row = pane
-                        .read(cx)
-                        .session_key()
-                        .and_then(|key| roster.get(&key).cloned());
-                    (pane.clone(), row)
+                    let p = pane.read(cx);
+                    let row = p.session_key().and_then(|key| roster.get(&key).cloned());
+                    let state = match p.kind() {
+                        SourceKind::Remote(host) => roster.host_state(host),
+                        _ => crate::roster::HostState::Idle,
+                    };
+                    (pane.clone(), row, state)
                 })
                 .collect()
         };
-        for (pane, row) in rows {
-            pane.update(cx, |pane, cx| pane.set_row(row, cx));
+        for (pane, row, state) in rows {
+            pane.update(cx, |pane, cx| {
+                pane.set_row(row, cx);
+                pane.set_host_state(state, cx);
+            });
         }
         let selected = self
             .selected
@@ -370,23 +513,39 @@ impl Workspace {
     // ----- panes ------------------------------------------------------------------------------
 
     /// Opens the pane showing `key`: an open pane is selected; otherwise the session is attached
-    /// (live) or its demo screen opened (demo).
+    /// (live) or its demo screen opened (demo). A cached row of a host that is not connected
+    /// opens the host's attach picker with that session preselected.
     pub fn open_row(&mut self, key: &RowKey, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(pane) = self
-            .panes
-            .iter()
-            .find(|p| Self::key_of(p, cx) == *key)
-            .cloned()
-        {
-            self.focus_pane(&pane, window, cx);
-        } else if self.kind == Kind::Demo {
-            let row = self.roster.read(cx).roster.get(key).cloned();
-            if let Some(row) = row {
-                let pane = cx.new(|cx| TerminalPane::demo(&row, window, cx));
-                self.add_pane(pane, window, cx);
+        let open = self.shown_keys(cx);
+        match hosts_flow::open_target(&open, key) {
+            OpenTarget::Focus(index) => {
+                let pane = self.panes[index].clone();
+                self.focus_pane(&pane, window, cx);
+                if let RowKey::Session { host, .. } = key {
+                    self.touch(host);
+                }
             }
-        } else if let RowKey::Session { host, id } = key {
-            self.add_attached(host, &id.to_string(), window, cx);
+            _ if self.kind == Kind::Demo => {
+                let row = self.roster.read(cx).roster.get(key).cloned();
+                if let Some(row) = row {
+                    let pane = cx.new(|cx| TerminalPane::demo(&row, window, cx));
+                    self.add_pane(pane, window, cx);
+                }
+            }
+            OpenTarget::Attach { host, id } => {
+                let cached = self
+                    .roster
+                    .read(cx)
+                    .roster
+                    .get(key)
+                    .is_some_and(|r| r.cached);
+                if cached {
+                    self.open_picker(&host, Some(id), window, cx);
+                } else {
+                    self.add_attached(&host, &id.to_string(), window, cx);
+                }
+            }
+            OpenTarget::Nothing => {}
         }
         if self.kind == Kind::Demo {
             // Live rows learn "seen" from the daemon once the focused pane reports it.
@@ -395,6 +554,38 @@ impl Workspace {
                 cx.notify();
             });
         }
+    }
+
+    /// The attach picker of `host` (an owner action: a host that is not connected gets one
+    /// attempt that may prompt); `preselect` is a session opened from a cached row.
+    pub fn open_picker(
+        &mut self,
+        host: &str,
+        preselect: Option<u64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.kind == Kind::Live {
+            let state = self.roster.read(cx).roster.host_state(host);
+            match hosts_flow::owner_step(&state, self.watchers.contains_key(host)) {
+                OwnerStep::Watch(policy) => self.watch(host, policy, cx),
+                OwnerStep::Command(command) => self.host_command(host, command, cx),
+                OwnerStep::Nothing => {}
+            }
+        }
+        hosts_view::open_picker(
+            cx.entity().downgrade(),
+            self.roster.clone(),
+            host.to_owned(),
+            preselect,
+            window,
+            cx,
+        );
+    }
+
+    /// The Hosts view (title bar, palette, status line, empty state).
+    fn open_hosts_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        hosts_view::open(cx.entity().downgrade(), self.roster.clone(), window, cx);
     }
 
     /// Focuses `pane`'s terminal (the card gets the catch-light, the tab turns active).
@@ -418,7 +609,8 @@ impl Workspace {
             .find_panel_node(PanelId::from(id))
     }
 
-    /// Adds a pane with a new session on `host` (FR-007a).
+    /// Adds a pane with a new session on `host` (FR-007a). The pane's own first attempt may
+    /// prompt (owner action); the host's watcher never does.
     pub fn add_remote(&mut self, host: &str, window: &mut Window, cx: &mut Context<Self>) {
         let host = host.trim().to_owned();
         if host.is_empty() {
@@ -428,7 +620,8 @@ impl Workspace {
         let source = RemoteSource::new(host.clone(), self.prompter(), status);
         let pane = cx.new(|cx| TerminalPane::remote(&host, source, statuses, window, cx));
         self.add_pane(pane, window, cx);
-        self.watch(&host, cx);
+        self.watch(&host, PromptPolicy::Never, cx);
+        self.touch(&host);
     }
 
     /// Adds a pane attached to the existing `session` on `host`.
@@ -443,20 +636,15 @@ impl Workspace {
         let source = RemoteSource::new(host, self.prompter(), status).attach_to(session);
         let pane = cx.new(|cx| TerminalPane::remote(host, source, statuses, window, cx));
         self.add_pane(pane, window, cx);
-        self.watch(host, cx);
+        self.watch(host, PromptPolicy::Never, cx);
+        self.touch(host);
     }
 
-    /// Opens a pane for every session on `host` that no client is attached to (spec 006 US3:
-    /// sessions outlive the app). At start (`at_start`) a host without one gets a new session.
-    pub fn reopen(
-        &mut self,
-        host: &str,
-        at_start: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    /// At start: a pane for every session on `host` that no client is attached to (spec 006
+    /// US3: sessions outlive the app), or a new session when there is none.
+    pub fn reopen(&mut self, host: &str, window: &mut Window, cx: &mut Context<Self>) {
         let host = host.to_owned();
-        self.watch(&host, cx);
+        self.watch(&host, PromptPolicy::Initial, cx);
         let (tx, rx) = smol::channel::bounded(1);
         let (query, prompter) = (host.clone(), self.prompter());
         crate::remote::runtime().spawn(async move {
@@ -474,11 +662,7 @@ impl Workspace {
                         ws.add_attached(&host, &id, window, cx);
                     }
                 }
-                Ok(_) if at_start => ws.add_remote(&host, window, cx),
-                Ok(_) => window.push_notification(
-                    format!("{}: no detached sessions to reopen", host_label(&host)),
-                    cx,
-                ),
+                Ok(_) => ws.add_remote(&host, window, cx),
                 Err(error) => {
                     window.push_notification(format!("{}: {error}", host_label(&host)), cx);
                 }
@@ -486,6 +670,7 @@ impl Workspace {
         })
         .detach();
     }
+
     /// Adds `pane` beside the focused card (alternating right and below, so repeated opens
     /// bisect the space) and focuses it.
     pub fn add_pane(
@@ -562,6 +747,12 @@ impl Workspace {
                 }
             },
         ));
+        self._pane_subscriptions
+            .push(
+                cx.subscribe(pane, |this, _, event: &PaneEvent, cx| match event {
+                    PaneEvent::SignIn(host) => this.host_command(host, HostCommand::SignIn, cx),
+                }),
+            );
     }
 
     /// Closes the pane `id`: its session keeps running on the host (constitution I).
@@ -613,12 +804,14 @@ impl Workspace {
             Some(SourceKind::Remote(host)) => {
                 let (status, statuses) = smol::channel::unbounded();
                 let source = RemoteSource::new(host.clone(), self.prompter(), status);
+                self.touch(&host);
                 cx.new(|cx| TerminalPane::remote(&host, source, statuses, window, cx))
             }
             _ => {
                 let (status, statuses) = smol::channel::unbounded();
                 let source = RemoteSource::new("local", self.prompter(), status);
-                self.watch("local", cx);
+                self.watch("local", PromptPolicy::Initial, cx);
+                self.touch("local");
                 cx.new(|cx| TerminalPane::remote("local", source, statuses, window, cx))
             }
         };
@@ -741,7 +934,7 @@ impl Workspace {
     ) {
         match command {
             PaletteCommand::NewLocal => self.new_shell(window, cx),
-            PaletteCommand::Hosts => self.open_hosts_dialog(window, cx),
+            PaletteCommand::Hosts => self.open_hosts_view(window, cx),
             PaletteCommand::OpenReplay => self.open_replay(window, cx),
             PaletteCommand::SplitRight => self.split(Placement::Right, window, cx),
             PaletteCommand::SplitDown => self.split(Placement::Bottom, window, cx),
@@ -751,6 +944,8 @@ impl Workspace {
                 }
             }
             PaletteCommand::Glass => self.open_glass_dialog(window, cx),
+            PaletteCommand::Keys => self.open_keys(window, cx),
+            PaletteCommand::NewInProject => self.open_new_in_project(window, cx),
         }
     }
 
@@ -769,79 +964,108 @@ impl Workspace {
             .into_iter()
             .cloned()
             .collect();
-        let hosts = if self.kind == Kind::Demo {
-            Vec::new()
+        let (hosts, key_hosts) = if self.kind == Kind::Demo {
+            (Vec::new(), Vec::new())
         } else {
-            divider_client::hosts()
-        };
-        palette_view::open(cx.entity().downgrade(), rows, hosts, window, cx);
-    }
-
-    /// The host list (spec 006 contracts/desktop.md): This computer, the WSL distros, the
-    /// `~/.ssh/config` hosts, each with "New terminal" and "Reopen", then any address typed in.
-    fn open_hosts_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("ssh host, user@host, wsl:<distro> or local")
-        });
-        let hosts = divider_client::hosts();
-        let this = cx.entity().downgrade();
-        let first = std::cell::Cell::new(true);
-        window.open_dialog(cx, move |dialog, window, cx| {
-            if first.replace(false) {
-                input.focus_handle(cx).focus(window, cx);
-            }
-            let rows: Vec<Div> = hosts
-                .iter()
-                .enumerate()
-                .map(|(i, entry)| {
-                    let row = h_flex()
-                        .gap_1()
-                        .items_center()
-                        .child(div().flex_1().child(entry.label.clone()));
-                    let (new, again) = (entry.address.to_string(), entry.address.to_string());
-                    row.child(host_button(
-                        ("host-new", i),
-                        "New terminal",
-                        this.clone(),
-                        move |ws, window, cx| ws.add_remote(&new, window, cx),
-                    ))
-                    .child(host_button(
-                        ("host-reopen", i),
-                        "Reopen",
-                        this.clone(),
-                        move |ws, window, cx| ws.reopen(&again, false, window, cx),
-                    ))
+            let key_hosts = crate::remote::connected_hosts()
+                .into_iter()
+                .map(|h| {
+                    let label = host_label(&h);
+                    (h, label)
                 })
                 .collect();
-            let open = {
-                let this = this.clone();
-                move |host: String, window: &mut Window, cx: &mut App| {
-                    let _ = this.update(cx, |ws, cx| ws.add_remote(&host, window, cx));
-                }
-            };
-            let (enter_input, enter_open) = (input.clone(), open.clone());
-            let (ok_input, ok_open) = (input.clone(), open);
-            overlay_dialog(dialog, cx)
-                .title("Hosts")
-                .child(v_flex().gap_2().children(rows).child(Input::new(&input)))
-                .on_ok(move |_, window, cx| {
-                    let host = enter_input.read(cx).value().to_string();
-                    enter_open(host, window, cx);
-                    true
+            let roster = &self.roster.read(cx).roster;
+            let hosts = divider_client::hosts()
+                .into_iter()
+                .map(|entry| {
+                    let state = roster.host_state(&entry.address.to_string());
+                    (entry, state)
                 })
-                .footer(
-                    h_flex().justify_end().child(
-                        Button::new("remote-open")
-                            .primary()
-                            .label("Connect")
-                            .on_click(move |_, window, cx| {
-                                let host = ok_input.read(cx).value().to_string();
-                                window.close_dialog(cx);
-                                ok_open(host, window, cx);
-                            }),
-                    ),
-                )
-        });
+                .collect();
+            (hosts, key_hosts)
+        };
+        palette_view::open(cx.entity().downgrade(), rows, hosts, key_hosts, window, cx);
+    }
+
+    // ----- key vault (spec 010) ---------------------------------------------------------------
+
+    /// Keys need the owner's own vault: the demo and the benchmark have none.
+    fn vault_available(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.kind == Kind::Live {
+            return true;
+        }
+        window.push_notification("Keys are not available in the demo or the benchmark", cx);
+        false
+    }
+
+    /// `Keys…`: the vault manager.
+    pub fn open_keys(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.vault_available(window, cx) {
+            vault_ui::open_manager(self.vault.clone(), self.prompter(), window, cx);
+        }
+    }
+
+    /// `New session in project…`: project, command and keys in one dialog.
+    pub fn open_new_in_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.vault_available(window, cx) {
+            return;
+        }
+        let mut suggestions: Vec<String> = Vec::new();
+        for row in self.roster.read(cx).roster.palette_order() {
+            let session = matches!(row.key, RowKey::Session { .. });
+            if session && row.agent != "shell" && !suggestions.contains(&row.agent) {
+                suggestions.push(row.agent.clone());
+            }
+        }
+        suggestions.truncate(5);
+        vault_ui::open_new_session(
+            cx.entity().downgrade(),
+            self.vault.clone(),
+            self.prompter(),
+            suggestions,
+            window,
+            cx,
+        );
+    }
+
+    /// `Session keys on <host>…`: the host's grants (revoke) and audit log.
+    pub fn open_session_keys(&mut self, host: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.vault_available(window, cx) {
+            return;
+        }
+        let names: Vec<(u64, String)> = self
+            .roster
+            .read(cx)
+            .roster
+            .palette_order()
+            .into_iter()
+            .filter_map(|row| match &row.key {
+                RowKey::Session { host: h, id } if h == host => Some((*id, row.title())),
+                _ => None,
+            })
+            .collect();
+        vault_ui::open_session_keys(host.to_owned(), names, self.prompter(), window, cx);
+    }
+
+    /// Adds a pane with a new session on `host` in the project `folder`, given `grants`.
+    pub fn add_project_session(
+        &mut self,
+        host: &str,
+        folder: &str,
+        command: Vec<String>,
+        grants: Vec<Grant>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (status, statuses) = smol::channel::unbounded();
+        let source = RemoteSource::new(host, self.prompter(), status)
+            .in_folder(folder)
+            .with_command(command)
+            .with_grants(grants);
+        let pane = cx.new(|cx| TerminalPane::remote(host, source, statuses, window, cx));
+        self.add_pane(pane, window, cx);
+        self.watch(host, PromptPolicy::Never, cx);
+        self.touch(host);
     }
 
     /// Glass opacity (contract "Settings"): the terminal layer 70–100 %, chrome follows.
@@ -1046,7 +1270,7 @@ impl Workspace {
                         .icon(IconName::Network)
                         .tooltip("Hosts…")
                         .on_click(cx.listener(|this, _, window, cx| {
-                            this.open_hosts_dialog(window, cx);
+                            this.open_hosts_view(window, cx);
                         })),
                 )
                 .child(
@@ -1062,14 +1286,27 @@ impl Workspace {
         )
     }
 
-    fn status_line(&self, look: &Look, cx: &App) -> impl IntoElement {
+    fn status_line(&self, look: &Look, cx: &mut Context<Self>) -> impl IntoElement {
         let roster = &self.roster.read(cx).roster;
         let counts = roster.counts();
-        let summary = if self.kind == Kind::Demo && self.stashed.is_none() {
-            format!("Demo workspace · {}", roster.status_summary())
+        let hosts = if self.kind == Kind::Demo && self.stashed.is_none() {
+            format!("Demo workspace · {}", roster.host_summary())
         } else {
-            roster.status_summary()
+            roster.host_summary()
         };
+        let sessions = roster.session_summary();
+        let hover = look.text;
+        let summary = h_flex()
+            .gap(px(4.))
+            .child(
+                div()
+                    .id("status-hosts")
+                    .cursor_pointer()
+                    .hover(move |s| s.text_color(hover))
+                    .child(hosts)
+                    .on_click(cx.listener(|this, _, window, cx| this.open_hosts_view(window, cx))),
+            )
+            .child(format!("· {sessions}"));
         let item = |mark: Mark, n: usize, label: &str, color: Hsla| {
             (n > 0).then(|| {
                 h_flex()
@@ -1148,7 +1385,7 @@ impl Workspace {
                                     .ghost()
                                     .label("Add a host…")
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.open_hosts_dialog(window, cx);
+                                        this.open_hosts_view(window, cx);
                                     })),
                             ),
                     )
@@ -1226,22 +1463,6 @@ fn tab(
     } else {
         base.into_any_element()
     }
-}
-
-/// A dialog button that closes the dialog and runs `action` on the workspace.
-fn host_button(
-    id: impl Into<ElementId>,
-    label: &'static str,
-    workspace: WeakEntity<Workspace>,
-    action: impl Fn(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static,
-) -> Button {
-    Button::new(id)
-        .ghost()
-        .label(label)
-        .on_click(move |_, window, cx| {
-            window.close_dialog(cx);
-            let _ = workspace.update(cx, |ws, cx| action(ws, window, cx));
-        })
 }
 
 /// Rows of horizontal splits, `columns` panes each.

@@ -53,37 +53,44 @@ impl StderrTail {
 }
 
 /// Runs `ssh … -- <host> <remote…>`: `sh -s` for the POSIX bootstrap, or
-/// the Windows bootstrap's PowerShell command line.
+/// the Windows bootstrap's PowerShell command line. Without `askpass`
+/// (policy `Unattended`, spec 011 R10): batch mode, no prompt helper, and
+/// no forwarded agent (`SSH_AUTH_SOCK` removed).
 pub(crate) fn spawn(
     opts: &ConnectOptions,
-    askpass: &Askpass,
+    askpass: Option<&Askpass>,
     remote: &[String],
 ) -> Result<(Child, StderrTail), Error> {
-    let askpass_program = match &opts.askpass_program {
-        Some(p) => p.clone(),
-        None => std::env::current_exe()?,
-    };
     let mut cmd = Command::new(&opts.ssh_program);
-    cmd.arg("-T")
-        .args([
-            "-o",
-            "ServerAliveInterval=15",
-            "-o",
-            "ServerAliveCountMax=3",
-        ])
-        .args(["-o", "ConnectTimeout=20"])
-        .args(&opts.ssh_args)
-        .arg("--")
-        .arg(&opts.host)
+    cmd.args(ssh_args(opts, askpass.is_none()))
         .args(remote)
-        .env("SSH_ASKPASS", askpass_program)
-        .env("SSH_ASKPASS_REQUIRE", "force")
-        .env(ADDR_ENV, askpass.addr.to_string())
-        .env(TOKEN_ENV, &askpass.token)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    match askpass {
+        Some(askpass) => {
+            let askpass_program = match &opts.askpass_program {
+                Some(p) => p.clone(),
+                None => std::env::current_exe()?,
+            };
+            cmd.env("SSH_ASKPASS", askpass_program)
+                .env("SSH_ASKPASS_REQUIRE", "force")
+                .env(ADDR_ENV, askpass.addr.to_string())
+                .env(TOKEN_ENV, &askpass.token);
+        }
+        None => {
+            for var in [
+                "SSH_ASKPASS",
+                "SSH_ASKPASS_REQUIRE",
+                "SSH_AUTH_SOCK",
+                ADDR_ENV,
+                TOKEN_ENV,
+            ] {
+                cmd.env_remove(var);
+            }
+        }
+    }
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW: no console flashes from the GUI
     let mut child = cmd
@@ -91,4 +98,61 @@ pub(crate) fn spawn(
         .map_err(|e| Error::Ssh(format!("cannot run {}: {e}", opts.ssh_program.display())))?;
     let tail = StderrTail::capture(&mut child);
     Ok((child, tail))
+}
+
+/// `ssh`'s arguments up to and including the host.
+fn ssh_args(opts: &ConnectOptions, batch: bool) -> Vec<std::ffi::OsString> {
+    let mut args: Vec<std::ffi::OsString> = ["-T"].map(Into::into).to_vec();
+    if batch {
+        args.extend(["-o", "BatchMode=yes"].map(Into::into));
+    }
+    args.extend(
+        [
+            "-o",
+            "ServerAliveInterval=15",
+            "-o",
+            "ServerAliveCountMax=3",
+            "-o",
+            "ConnectTimeout=20",
+        ]
+        .map(Into::into),
+    );
+    args.extend(opts.ssh_args.iter().cloned());
+    args.push("--".into());
+    args.push(opts.host.clone().into());
+    args
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batch_mode_comes_before_the_owner_arguments_and_the_host_after_dashes() {
+        let mut opts = ConnectOptions::new("vps");
+        opts.ssh_args = vec!["-F".into(), "cfg".into()];
+        let args: Vec<String> = ssh_args(&opts, true)
+            .into_iter()
+            .map(|a| a.into_string().unwrap())
+            .collect();
+        assert_eq!(
+            args,
+            [
+                "-T",
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ServerAliveInterval=15",
+                "-o",
+                "ServerAliveCountMax=3",
+                "-o",
+                "ConnectTimeout=20",
+                "-F",
+                "cfg",
+                "--",
+                "vps"
+            ]
+        );
+        assert!(!ssh_args(&opts, false).contains(&"BatchMode=yes".into()));
+    }
 }

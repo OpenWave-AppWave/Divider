@@ -1,5 +1,6 @@
 //! The GPUI application: window, glass title bar, sidebar, dock, the Obserwatorium look.
 
+pub mod hosts_view;
 pub mod marks;
 pub mod palette_view;
 pub mod pane;
@@ -7,6 +8,7 @@ pub mod platform;
 pub mod prompt;
 pub mod sidebar;
 pub mod theme;
+pub mod vault;
 pub mod workspace;
 
 use std::borrow::Cow;
@@ -19,6 +21,26 @@ use crate::glass::Glass;
 use crate::settings::Settings;
 use crate::ui::theme::Look;
 use crate::ui::workspace::{Kind, Workspace};
+
+gpui_kit::assets::icon_assets!(ExtraIcons, [Key, Pin, PinOff]);
+
+/// The component icon bundle plus the icons spec 011 adds (sign-in key, pin toggle).
+struct AppAssets;
+
+impl AssetSource for AppAssets {
+    fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        match ExtraIcons.load(path)? {
+            Some(bytes) => Ok(Some(bytes)),
+            None => gpui_kit::assets::Assets.load(path),
+        }
+    }
+
+    fn list(&self, path: &str) -> Result<Vec<SharedString>> {
+        let mut all = gpui_kit::assets::Assets.list(path)?;
+        all.extend(ExtraIcons.list(path)?);
+        Ok(all)
+    }
+}
 
 /// The bundled fonts (Geist 1.9.2, SIL OFL 1.1, `assets/fonts`).
 const FONTS: &[&[u8]] = &[
@@ -34,7 +56,7 @@ const FONTS: &[&[u8]] = &[
 /// Opens the window and runs until it closes (or the benchmark exits the process).
 pub fn run(options: Options) {
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(AppAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
             if let Err(error) = cx
@@ -82,7 +104,7 @@ pub fn run(options: Options) {
                     if kind == Kind::Live {
                         if replays.is_empty() && remote.is_none() {
                             // This computer: its daemon's sessions outlive the app (spec 006).
-                            workspace.reopen("local", true, window, cx);
+                            workspace.reopen("local", window, cx);
                         } else {
                             workspace.watch_local(cx);
                         }
@@ -92,6 +114,8 @@ pub fn run(options: Options) {
                         for path in &replays {
                             workspace.add_replay(path, window, cx);
                         }
+                        // Pinned and recent hosts, watched quietly (spec 011 startup policy).
+                        workspace.start_hosts(cx);
                     }
                     workspace
                 });

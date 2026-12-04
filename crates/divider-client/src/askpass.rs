@@ -14,6 +14,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::{JoinHandle, JoinSet};
 
+use divider_proto::rpc::SignInKind;
+
 use crate::{Prompt, PromptKind, Prompter};
 
 pub(crate) const ADDR_ENV: &str = "DIVIDER_ASKPASS";
@@ -26,10 +28,20 @@ const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 /// Passwords and passphrases by prompt text, for the client's lifetime.
 pub(crate) type Cache = Arc<Mutex<HashMap<String, String>>>;
 
+/// What one attempt's prompts did (spec 011 research R4).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Record {
+    /// A prompt the policy did not allow (the attempt fails as sign-in needed).
+    pub refused: Option<SignInKind>,
+    /// The last password or code prompt shown to the owner.
+    pub asked: Option<SignInKind>,
+}
+
 /// The prompt server for one connection attempt.
 pub(crate) struct Askpass {
     pub addr: SocketAddr,
     pub token: String,
+    pub record: Arc<Mutex<Record>>,
     task: JoinHandle<()>,
 }
 
@@ -40,13 +52,17 @@ impl Drop for Askpass {
 }
 
 impl Askpass {
-    pub async fn start(prompter: Prompter, cache: Cache) -> std::io::Result<Askpass> {
+    /// `ask`: prompts may reach the owner; else only a remembered password
+    /// is given (once per attempt) and every other prompt is refused.
+    pub async fn start(prompter: Prompter, cache: Cache, ask: bool) -> std::io::Result<Askpass> {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
         let addr = listener.local_addr()?;
         let mut raw = [0u8; 32];
         getrandom::getrandom(&mut raw).map_err(|e| std::io::Error::other(e.to_string()))?;
         let token: String = raw.iter().map(|b| format!("{b:02x}")).collect();
         let expected = token.clone();
+        let record = Arc::new(Mutex::new(Record::default()));
+        let rec = record.clone();
         let task = tokio::spawn(async move {
             // Prompts this attempt has already answered from the cache.
             let used = Arc::new(Mutex::new(HashSet::new()));
@@ -55,27 +71,37 @@ impl Askpass {
             // aborts them all with the set.
             let mut connections = JoinSet::new();
             while let Ok((stream, _)) = listener.accept().await {
-                let (prompter, cache, used, expected) = (
-                    prompter.clone(),
-                    cache.clone(),
-                    used.clone(),
-                    expected.clone(),
-                );
-                connections.spawn(serve(stream, prompter, cache, used, expected));
+                let ctx = Ctx {
+                    prompter: prompter.clone(),
+                    cache: cache.clone(),
+                    used: used.clone(),
+                    record: rec.clone(),
+                    ask,
+                };
+                connections.spawn(serve(stream, ctx, expected.clone()));
                 while connections.try_join_next().is_some() {}
             }
         });
-        Ok(Askpass { addr, token, task })
+        Ok(Askpass {
+            addr,
+            token,
+            record,
+            task,
+        })
     }
 }
 
-async fn serve(
-    mut stream: TcpStream,
+/// What a prompt connection answers with.
+struct Ctx {
     prompter: Prompter,
     cache: Cache,
+    /// Prompts this attempt has already answered from the cache.
     used: Arc<Mutex<HashSet<String>>>,
-    expected: String,
-) {
+    record: Arc<Mutex<Record>>,
+    ask: bool,
+}
+
+async fn serve(mut stream: TcpStream, ctx: Ctx, expected: String) {
     let mut request = Vec::new();
     let mut limited = (&mut stream).take(MAX_REQUEST);
     let read = tokio::time::timeout(READ_TIMEOUT, limited.read_to_end(&mut request)).await;
@@ -83,7 +109,7 @@ async fn serve(
         return;
     }
     let reply = match parse_request(&request, &expected) {
-        Some((hint, text)) => answer(&prompter, &cache, &used, &hint, text).await,
+        Some((hint, text)) => answer(&ctx, &hint, text).await,
         None => None,
     };
     let body = match reply {
@@ -126,13 +152,22 @@ pub(crate) fn classify(hint: &str, text: &str) -> PromptKind {
     }
 }
 
-async fn answer(
-    prompter: &Prompter,
-    cache: &Cache,
-    used: &Mutex<HashSet<String>>,
-    hint: &str,
-    text: String,
-) -> Option<String> {
+fn sign_in_kind(kind: PromptKind) -> SignInKind {
+    match kind {
+        PromptKind::Password => SignInKind::Password,
+        PromptKind::HostKey => SignInKind::HostKey,
+        PromptKind::Code | PromptKind::EnableLinger => SignInKind::Code,
+    }
+}
+
+async fn answer(ctx: &Ctx, hint: &str, text: String) -> Option<String> {
+    let Ctx {
+        prompter,
+        cache,
+        used,
+        record,
+        ask,
+    } = ctx;
     let kind = classify(hint, &text);
     if kind == PromptKind::Password {
         let cached = cache.lock().expect("cache").get(&text).cloned();
@@ -145,6 +180,13 @@ async fn answer(
             }
             None => {}
         }
+    }
+    if !ask {
+        record.lock().expect("record").refused = Some(sign_in_kind(kind));
+        return None;
+    }
+    if matches!(kind, PromptKind::Password | PromptKind::Code) {
+        record.lock().expect("record").asked = Some(sign_in_kind(kind));
     }
     let reply = prompter(Prompt {
         kind,
@@ -238,7 +280,9 @@ mod tests {
         let asked = Arc::new(AtomicUsize::new(0));
         let cache = Cache::default();
         let p = counting_prompter("hunter2", asked.clone());
-        let first = Askpass::start(p.clone(), cache.clone()).await.unwrap();
+        let first = Askpass::start(p.clone(), cache.clone(), true)
+            .await
+            .unwrap();
         assert_eq!(
             ask(&first, "u@h's password: ").await.as_deref(),
             Some("hunter2")
@@ -246,7 +290,9 @@ mod tests {
         assert_eq!(asked.load(Ordering::SeqCst), 1);
         drop(first);
         // A reconnect (new attempt) reuses the cached password silently.
-        let second = Askpass::start(p.clone(), cache.clone()).await.unwrap();
+        let second = Askpass::start(p.clone(), cache.clone(), true)
+            .await
+            .unwrap();
         assert_eq!(
             ask(&second, "u@h's password: ").await.as_deref(),
             Some("hunter2")
@@ -267,9 +313,13 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_stalled_local_connection_does_not_block_prompts() {
         let asked = Arc::new(AtomicUsize::new(0));
-        let a = Askpass::start(counting_prompter("pw", asked.clone()), Cache::default())
-            .await
-            .unwrap();
+        let a = Askpass::start(
+            counting_prompter("pw", asked.clone()),
+            Cache::default(),
+            true,
+        )
+        .await
+        .unwrap();
         // Connects and never sends anything (or never closes its side).
         let _stuck = tokio::net::TcpStream::connect(a.addr).await.unwrap();
         let answer = tokio::time::timeout(std::time::Duration::from_secs(3), ask(&a, "Password:"))
@@ -281,12 +331,45 @@ mod tests {
     #[tokio::test]
     async fn cancel_and_bad_token() {
         let p: Prompter = Arc::new(|_p: Prompt| Box::pin(async { None }));
-        let a = Askpass::start(p, Cache::default()).await.unwrap();
+        let a = Askpass::start(p, Cache::default(), true).await.unwrap();
         assert_eq!(ask(&a, "Password:").await, None);
         let (addr, prompt) = (a.addr.to_string(), "Password:".to_owned());
         let r = tokio::task::spawn_blocking(move || helper(&addr, "wrong", "", &prompt).unwrap())
             .await
             .unwrap();
         assert_eq!(r, None);
+    }
+
+    #[tokio::test]
+    async fn without_asking_only_a_remembered_password_is_given() {
+        let asked = Arc::new(AtomicUsize::new(0));
+        let cache = Cache::default();
+        let p = counting_prompter("pw", asked.clone());
+        // Nothing remembered: refused, recorded, the owner never asked.
+        let a = Askpass::start(p.clone(), cache.clone(), false)
+            .await
+            .unwrap();
+        assert_eq!(ask(&a, "u@h's password: ").await, None);
+        assert_eq!(a.record.lock().unwrap().refused, Some(SignInKind::Password));
+        drop(a);
+        // Remembered from an owner action: given once per attempt.
+        cache
+            .lock()
+            .unwrap()
+            .insert("u@h's password: ".into(), "pw".into());
+        let a = Askpass::start(p.clone(), cache.clone(), false)
+            .await
+            .unwrap();
+        assert_eq!(ask(&a, "u@h's password: ").await.as_deref(), Some("pw"));
+        assert_eq!(a.record.lock().unwrap().refused, None);
+        // Rejected (asked again): refused, not asked.
+        assert_eq!(ask(&a, "u@h's password: ").await, None);
+        // Codes and host keys are never answered.
+        assert_eq!(ask(&a, "Verification code: ").await, None);
+        assert_eq!(a.record.lock().unwrap().refused, Some(SignInKind::Code));
+        let host = "The authenticity of host 'h' can't be established.";
+        assert_eq!(ask(&a, host).await, None);
+        assert_eq!(a.record.lock().unwrap().refused, Some(SignInKind::HostKey));
+        assert_eq!(asked.load(Ordering::SeqCst), 0);
     }
 }

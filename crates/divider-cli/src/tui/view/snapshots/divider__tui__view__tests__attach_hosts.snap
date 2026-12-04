@@ -1,0 +1,28 @@
+---
+source: crates/divider-cli/src/tui/view/tests.rs
+expression: term.backend()
+---
+" ≡ vps · divider  ◆ web  +                                                                        ◆ 1  ✓ 1  connecting… "
+"╭ Sessions ──────────────────╮╭ ◆ api · claude · Waiting for you · 2m ────╮╭ ◔ web · codex · Working · 4m ─────────────╮"
+"│divider                    ◆││claude                                     ││$ npm run dev                              │"
+"│◆ api claude              2m││Allow Bash(ls)? [y/n]                      ││ready on :3000                             │"
+"│◔ web codex               4m││                                           ││$                                          │"
+"│└ ✓ tests claude          1m││                                           ││                                           │"
+"│~                      ╭ Attach ──────────────────────────────────────────────────────────────╮                       │"
+"│○ shell                │/ type to filter                                                      │                       │"
+"│◌ old                  │›   local   connected                                                 │                       │"
+"│                       │    build   connected                            ana@build.example.net│                       │"
+"│                       │  ◔ ci      connecting…                             ana@ci.example.net│                       │"
+"│                       │  ◔ gpu     reconnecting (3) · 40s                 ana@gpu.example.net│                       │"
+"│                       │  ◌ laptop  offline · 1m20s                     ana@laptop.example.net│                       │"
+"│                       │  ○ nas     sign in needed (password) — ssh nas    ana@nas.example.net│                       │"
+"│                       │  × old     error: divider not installed — ssh ol… ana@old.example.net│                       │"
+"│                       │    spare   not connected                        ana@spare.example.net│                       │"
+"│                       │                                                                      │                       │"
+"│                       ╰──────────────────────────────────────────────────────────────────────╯                       │"
+"│                            ││                                           ││                                           │"
+"│                            ││                                           ││                                           │"
+"│                            ││                                           ││                                           │"
+"│                            ││                                           ││                                           │"
+"╰────────────────────────────╯╰───────────────────────────────────────────╯╰───────────────────────────────────────────╯"
+" ↑↓ move   enter open   ⌫ back   tab filter                                                                   esc close "

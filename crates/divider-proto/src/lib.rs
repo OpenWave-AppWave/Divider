@@ -2,8 +2,11 @@
 //! byte stream, with JSON-RPC 2.0 for control.
 
 pub mod frame;
+pub mod hosts;
 pub mod rpc;
 pub mod skill;
+pub mod stream;
+pub mod vault;
 
 pub use frame::{CHUNK, Frame, FrameError, HEADER_LEN, MAX_PAYLOAD, Priority, SendQueue};
-pub use rpc::{Message, PROTOCOL_VERSION, RpcError};
+pub use rpc::{MIN_PROTOCOL, Message, PROTOCOL_VERSION, RpcError};

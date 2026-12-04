@@ -1,6 +1,7 @@
 //! Remote byte source (FR-007a): a session on a host's `dividerd`, reached through spec 002's
 //! `divider-client` — over the system `ssh`, on this computer (`local`) or in a WSL distro
-//! (`wsl:<name>`, spec 006) — (contracts/client-api.md).
+//! (`wsl:<name>`, spec 006) — (contracts/client-api.md), and the host watchers that feed the
+//! roster (research R9, spec 011 contracts/desktop.md).
 //!
 //! `RemoteSource::start` attaches on the shared client runtime: it connects (one `Client` per
 //! host, shared by every pane on it — ADR-002), creates a session at the pane's grid (or attaches
@@ -8,6 +9,11 @@
 //! RIS + erase scrollback (spec 002 `vt.rs`), so feeding it resets the terminal; `Output` is fed
 //! as is. Input and resizes go back through the attachment. Closing the pane detaches: the
 //! session keeps running on the host (constitution I).
+//!
+//! Prompts (spec 011 contracts/hosts.md "Prompt policy"): panes and other owner actions connect
+//! with `PromptPolicy::Initial`; watchers the owner did not just ask for use `Never`, so nothing
+//! prompts in the background. Connection attempts to one host are serialised, so one owner
+//! action prompts at most once.
 
 use std::collections::HashMap;
 use std::io;
@@ -15,12 +21,13 @@ use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use divider_client::{
-    AttachEvent, Client, ConnectOptions, ConnectionState, CreateParams, HostAddress, Prompter,
-    SessionInfo, StatusEvent,
+    AttachEvent, AuditEntry, Client, ConnectOptions, ConnectionState, CreateOptions, CreateParams,
+    Grant, HostAddress, PromptPolicy, Prompter, SessionInfo, StatusEvent, StatusFeed,
+    VaultResolveResult, VaultRevokeResult, retry_delay,
 };
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Notify, mpsc, watch};
 
-use crate::roster::HostLink;
+use crate::roster::{HostState, now_ms};
 use crate::terminal::{ByteHandle, ByteSink, ByteSource, ExitStatus, Viewport};
 
 /// The client runtime: one background thread driving a current-thread tokio runtime, so the
@@ -43,21 +50,28 @@ pub fn runtime() -> &'static tokio::runtime::Handle {
     &RUNTIME
 }
 
-/// What the pane shows about its connection (DESIGN.md: amber = needs attention, red = error).
+/// What the pane shows about its own attachment; the host's connection state comes from the
+/// roster (`HostState`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RemoteStatus {
     Connecting,
     Connected,
-    Reconnecting { attempt: u32, error: String },
-    Disconnected { error: String },
+    /// Connecting or attaching failed; a connect failure waits for the host to connect.
+    Disconnected {
+        error: String,
+    },
     Detached,
+    /// The serving daemon lost its link to the session's host (spec 011); a click reattaches.
+    Unreachable,
 }
+
+/// "host unreachable — click to reattach" (contracts/desktop.md "Panes").
+pub const UNREACHABLE: &str = "host unreachable — click to reattach";
 
 /// Tone of a status label.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tone {
     Muted,
-    Amber,
     Red,
 }
 
@@ -68,11 +82,9 @@ impl RemoteStatus {
         match self {
             Self::Connecting => Some(("Connecting…".into(), Tone::Muted)),
             Self::Connected => None,
-            Self::Reconnecting { attempt, error } => {
-                Some((format!("Reconnecting ({attempt})… {error}"), Tone::Amber))
-            }
             Self::Disconnected { error } => Some((format!("Disconnected: {error}"), Tone::Red)),
             Self::Detached => Some(("Detached".into(), Tone::Muted)),
+            Self::Unreachable => Some((UNREACHABLE.into(), Tone::Muted)),
         }
     }
 
@@ -84,20 +96,6 @@ impl RemoteStatus {
             return Some(("Starting WSL distro…".into(), Tone::Muted));
         }
         self.label()
-    }
-
-    fn from_connection(state: &ConnectionState) -> Self {
-        match state {
-            ConnectionState::Connecting => Self::Connecting,
-            ConnectionState::Connected => Self::Connected,
-            ConnectionState::Reconnecting { attempt, error } => Self::Reconnecting {
-                attempt: *attempt,
-                error: error.clone(),
-            },
-            ConnectionState::Disconnected { error } => Self::Disconnected {
-                error: error.clone(),
-            },
-        }
     }
 }
 
@@ -144,36 +142,161 @@ impl EchoProbes {
     }
 }
 
-/// Clients by host, shared by panes (one `ssh` per host).
-static CLIENTS: LazyLock<Mutex<HashMap<String, Client>>> = LazyLock::new(Mutex::default);
-
-fn clients() -> &'static Mutex<HashMap<String, Client>> {
-    &CLIENTS
+/// One host's shared client and the lock that serialises connection attempts to it.
+#[derive(Default)]
+struct Slot {
+    attempts: Arc<tokio::sync::Mutex<()>>,
+    client: Option<Client>,
 }
 
-async fn client_for(host: &str, prompter: Prompter) -> Result<Client, divider_client::Error> {
-    let existing = clients().lock().ok().and_then(|map| map.get(host).cloned());
-    if let Some(client) = existing
-        && !matches!(
-            *client.state().borrow(),
-            ConnectionState::Disconnected { .. }
-        )
-    {
+/// Clients by host, shared by panes and the host's watcher (one `ssh` per host).
+static CLIENTS: LazyLock<Mutex<HashMap<String, Slot>>> = LazyLock::new(Mutex::default);
+/// Bumped when a client is added or a host connects: waiting panes and watchers look again.
+static CHANGES: LazyLock<watch::Sender<u64>> = LazyLock::new(|| watch::channel(0).0);
+
+fn changed() {
+    CHANGES.send_modify(|n| *n = n.wrapping_add(1));
+}
+
+fn existing(host: &str) -> Option<Client> {
+    CLIENTS.lock().ok()?.get(host)?.client.clone()
+}
+
+fn attempts(host: &str) -> Arc<tokio::sync::Mutex<()>> {
+    CLIENTS
+        .lock()
+        .map(|mut map| map.entry(host.to_owned()).or_default().attempts.clone())
+        .unwrap_or_default()
+}
+
+async fn connect_new(
+    host: &str,
+    policy: PromptPolicy,
+    prompter: Prompter,
+) -> Result<Client, divider_client::Error> {
+    let mut options = ConnectOptions::new(host);
+    options.prompts = policy;
+    let client = Client::connect(options, prompter).await?;
+    if let Ok(mut map) = CLIENTS.lock() {
+        map.entry(host.to_owned()).or_default().client = Some(client.clone());
+    }
+    changed();
+    Ok(client)
+}
+
+/// The error a stopped or waiting client stands for.
+fn state_error(state: &ConnectionState) -> divider_client::Error {
+    match state {
+        ConnectionState::SignIn { kind, .. } => divider_client::Error::SignIn(*kind),
+        ConnectionState::Reconnecting { error, .. } | ConnectionState::Disconnected { error } => {
+            divider_client::Error::Ssh(error.clone())
+        }
+        ConnectionState::Connecting | ConnectionState::Connected => {
+            divider_client::Error::Disconnected
+        }
+    }
+}
+
+/// The host's shared client in whatever state it is (a watcher follows it), else a first
+/// connection with `policy`.
+async fn shared_client(
+    host: &str,
+    policy: PromptPolicy,
+    prompter: Prompter,
+) -> Result<Client, divider_client::Error> {
+    let lock = attempts(host);
+    let _turn = lock.lock().await;
+    match existing(host) {
+        Some(client) => Ok(client),
+        None => connect_new(host, policy, prompter).await,
+    }
+}
+
+/// A connected client for `host`. An owner action (`Initial`) on a client that stopped or waits
+/// runs one attempt now (`retry_now(Initial)`, e.g. a host waiting for sign-in); `Never` only
+/// takes a connected client or connects without prompts.
+pub async fn client_for(
+    host: &str,
+    policy: PromptPolicy,
+    prompter: Prompter,
+) -> Result<Client, divider_client::Error> {
+    let lock = attempts(host);
+    let _turn = lock.lock().await;
+    let Some(client) = existing(host) else {
+        return connect_new(host, policy, prompter).await;
+    };
+    let state = client.state().borrow().clone();
+    if state == ConnectionState::Connected {
         return Ok(client);
     }
-    let client = Client::connect(ConnectOptions::new(host), prompter).await?;
-    if let Ok(mut map) = clients().lock() {
-        map.insert(host.to_owned(), client.clone());
+    if policy == PromptPolicy::Never {
+        return Err(state_error(&state));
     }
-    Ok(client)
+    match client.retry_now(policy).await {
+        ConnectionState::Connected => {
+            changed();
+            Ok(client)
+        }
+        other => Err(state_error(&other)),
+    }
+}
+
+/// Whether this window holds a live connection to `host`.
+#[must_use]
+pub fn is_connected(host: &str) -> bool {
+    existing(host).is_some_and(|c| matches!(*c.state().borrow(), ConnectionState::Connected))
+}
+
+/// The hosts this window is connected to, sorted.
+#[must_use]
+pub fn connected_hosts() -> Vec<String> {
+    let mut hosts: Vec<String> = CLIENTS
+        .lock()
+        .map(|map| {
+            map.iter()
+                .filter(|(_, slot)| {
+                    slot.client
+                        .as_ref()
+                        .is_some_and(|c| matches!(*c.state().borrow(), ConnectionState::Connected))
+                })
+                .map(|(host, _)| host.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    hosts.sort();
+    hosts
+}
+
+/// What the window asks a host watcher to do (contracts/desktop.md actions).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostCommand {
+    /// "Sign in": one attempt now that may prompt (`retry_now(Initial)`).
+    SignIn,
+    /// "Retry now": one attempt now without prompts (`retry_now(Never)`).
+    RetryNow,
+}
+
+impl HostCommand {
+    #[must_use]
+    pub fn policy(self) -> PromptPolicy {
+        match self {
+            HostCommand::SignIn => PromptPolicy::Initial,
+            HostCommand::RetryNow => PromptPolicy::Never,
+        }
+    }
 }
 
 /// What a host watcher reports to the window (research R9).
 #[derive(Debug)]
 pub enum HostEvent {
-    Link {
+    State {
         host: String,
-        link: HostLink,
+        state: HostState,
+    },
+    /// The host daemon's lineage (spec 009), on every connection.
+    Lineage {
+        host: String,
+        lineage: String,
     },
     Sessions {
         host: String,
@@ -187,99 +310,262 @@ pub enum HostEvent {
 
 /// How often the watcher re-lists sessions (names, cwd, exits, new sessions).
 const LIST_EVERY: Duration = Duration::from_secs(5);
-/// Wait before connecting again after a failed connect.
-const RETRY_AFTER: Duration = Duration::from_secs(30);
 
-/// The connection state as the sidebar shows it.
-#[must_use]
-pub fn host_link(state: &ConnectionState) -> HostLink {
-    match state {
-        ConnectionState::Connecting => HostLink::Connecting,
-        ConnectionState::Connected => HostLink::Connected,
-        ConnectionState::Reconnecting { .. } => HostLink::Reconnecting,
-        ConnectionState::Disconnected { error } => HostLink::Disconnected(error.clone()),
+fn at_ms(delay: Duration) -> u64 {
+    now_ms().saturating_add(u64::try_from(delay.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// Until a connection exists: the first attempt with `policy`, then automatic attempts without
+/// prompts on the client backoff (250 ms, then 1 s doubling to 2 min); a fatal problem waits for
+/// a command ("Sign in" / "Retry now"). Every failure is classified by
+/// [`divider_client::problem`] into the state `emit` receives. A change on `changes` (someone
+/// else connected the host) tries again without prompts. `None` when the window stopped
+/// listening (`emit` returned `false` or `commands` closed).
+pub async fn connect_first<C, F, Fut>(
+    address: &HostAddress,
+    mut policy: PromptPolicy,
+    connected_before: bool,
+    mut connect: F,
+    commands: &smol::channel::Receiver<HostCommand>,
+    changes: &mut watch::Receiver<u64>,
+    emit: &mut impl FnMut(HostState) -> bool,
+) -> Option<C>
+where
+    F: FnMut(PromptPolicy) -> Fut,
+    Fut: Future<Output = Result<C, divider_client::Error>>,
+{
+    if !emit(HostState::Connecting) {
+        return None;
+    }
+    let mut attempt = 0;
+    loop {
+        changes.borrow_and_update();
+        let error = match connect(policy).await {
+            Ok(client) => return Some(client),
+            Err(error) => error,
+        };
+        attempt += 1;
+        let problem = divider_client::problem(address, &error);
+        let delay = (!problem.fatal).then(|| retry_delay(attempt));
+        if !emit(HostState::from_problem(
+            &problem,
+            connected_before,
+            attempt,
+            delay.map(at_ms),
+        )) {
+            return None;
+        }
+        let timer = async {
+            match delay {
+                Some(delay) => tokio::time::sleep(delay).await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            () = timer => policy = PromptPolicy::Never,
+            command = commands.recv() => {
+                let Ok(command) = command else { return None };
+                policy = command.policy();
+                attempt = 0;
+                if !emit(HostState::Connecting) {
+                    return None;
+                }
+            }
+            Ok(()) = changes.changed() => policy = PromptPolicy::Never,
+        }
     }
 }
 
-/// Watches `host` on the client runtime: its sessions every few seconds, their status live
-/// (spec 003 `status.subscribe`), and the connection state; ends when `events` closes. Shares the
-/// host's client with its panes, so it opens no connection of its own when one exists.
+/// Watches `host` on the client runtime: the connection (first attempt with `policy`, then
+/// never prompting unless the owner asks through `commands`), its sessions every few seconds,
+/// their status live (spec 003 `status.subscribe`), and the host's state; ends when `events`
+/// closes. Shares the host's client with its panes, so it opens no connection of its own when
+/// one exists.
 pub async fn watch_host(
     host: String,
+    policy: PromptPolicy,
     prompter: Prompter,
+    commands: smol::channel::Receiver<HostCommand>,
     events: smol::channel::Sender<HostEvent>,
 ) {
     let send = |event: HostEvent| events.try_send(event).is_ok();
-    while !events.is_closed() {
-        let client = match client_for(&host, prompter.clone()).await {
-            Ok(client) => client,
-            Err(error) => {
-                let link = HostLink::Disconnected(error.to_string());
-                if !send(HostEvent::Link {
-                    host: host.clone(),
-                    link,
-                }) {
-                    return;
-                }
-                tokio::time::sleep(RETRY_AFTER).await;
-                continue;
-            }
-        };
-        let mut state = client.state();
-        let link = host_link(&state.borrow_and_update());
-        if !send(HostEvent::Link {
+    let mut emit = |state: HostState| {
+        send(HostEvent::State {
             host: host.clone(),
-            link,
-        }) {
+            state,
+        })
+    };
+    let address = match HostAddress::parse(&host) {
+        Ok(address) => address,
+        Err(error) => {
+            let problem = divider_client::problem(&HostAddress::Ssh(host.clone()), &error);
+            emit(HostState::from_problem(&problem, false, 1, None));
             return;
         }
-        let Ok(mut feed) = client.subscribe_status().await else {
-            tokio::time::sleep(RETRY_AFTER).await;
-            continue;
-        };
-        let mut every = tokio::time::interval(LIST_EVERY);
-        loop {
-            tokio::select! {
-                _ = every.tick() => {
-                    if let Ok(sessions) = client.list_sessions().await
-                        && !send(HostEvent::Sessions { host: host.clone(), sessions })
-                    {
-                        return;
-                    }
-                }
-                event = feed.next() => {
-                    let Some(event) = event else { break };
-                    if !send(HostEvent::Status { host: host.clone(), event }) {
-                        return;
-                    }
-                }
-                changed = state.changed() => {
-                    if changed.is_err() {
-                        break;
-                    }
-                    let link = host_link(&state.borrow_and_update());
-                    if !send(HostEvent::Link { host: host.clone(), link }) {
-                        return;
-                    }
-                }
+    };
+    let mut changes = CHANGES.subscribe();
+    let connect = |policy| shared_client(&host, policy, prompter.clone());
+    let Some(client) = connect_first(
+        &address,
+        policy,
+        false,
+        connect,
+        &commands,
+        &mut changes,
+        &mut emit,
+    )
+    .await
+    else {
+        return;
+    };
+    let mut state = client.state();
+    let (retried, mut retries) = mpsc::unbounded_channel();
+    let mut feed: Option<StatusFeed> = None;
+    let mut every = tokio::time::interval(LIST_EVERY);
+    let mut current = state.borrow_and_update().clone();
+    loop {
+        if current == ConnectionState::Connected {
+            changed();
+            if !send(HostEvent::Lineage {
+                host: host.clone(),
+                lineage: client.lineage(),
+            }) {
+                return;
+            }
+            if feed.is_none() {
+                feed = client.subscribe_status().await.ok();
             }
         }
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        if !emit(HostState::from_connection(&current, &address, now_ms())) {
+            return;
+        }
+        let next = async {
+            match &mut feed {
+                Some(feed) => feed.next().await,
+                None => std::future::pending().await,
+            }
+        };
+        current = tokio::select! {
+            _ = every.tick() => {
+                if *state.borrow() == ConnectionState::Connected
+                    && let Ok(sessions) = client.list_sessions().await
+                    && !send(HostEvent::Sessions { host: host.clone(), sessions })
+                {
+                    return;
+                }
+                continue;
+            }
+            event = next => {
+                match event {
+                    Some(event) => {
+                        if !send(HostEvent::Status { host: host.clone(), event }) {
+                            return;
+                        }
+                    }
+                    None => feed = None,
+                }
+                continue;
+            }
+            changed = state.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+                state.borrow_and_update().clone()
+            }
+            command = commands.recv() => {
+                let Ok(command) = command else { return };
+                if !emit(HostState::Connecting) {
+                    return;
+                }
+                let (client, retried) = (client.clone(), retried.clone());
+                tokio::spawn(async move {
+                    let _ = retried.send(client.retry_now(command.policy()).await);
+                });
+                continue;
+            }
+            Some(after) = retries.recv() => after,
+        };
     }
 }
 
-/// Ids of `host`'s sessions that no client is attached to (the desktop's "Reopen").
+/// Ids of `host`'s sessions that no client is attached to (reopened at start, spec 006 US3).
 pub async fn detached_sessions(
     host: &str,
     prompter: Prompter,
 ) -> Result<Vec<String>, divider_client::Error> {
-    let client = client_for(host, prompter).await?;
+    let client = client_for(host, PromptPolicy::Initial, prompter).await?;
     let sessions = client.list_sessions().await?;
     Ok(sessions
         .into_iter()
         .filter(|s| s.attached == 0)
         .map(|s| s.id.to_string())
         .collect())
+}
+
+/// `vault.resolve` of `folder` on `host` (spec 010); `Ok(None)` when the host's Divider has no
+/// `vault` capability (T-TOO-OLD).
+pub async fn vault_resolve(
+    host: &str,
+    prompter: Prompter,
+    folder: &str,
+) -> Result<Option<VaultResolveResult>, divider_client::Error> {
+    let client = client_for(host, PromptPolicy::Initial, prompter).await?;
+    match client.vault_resolve(folder).await {
+        Ok(resolved) => Ok(Some(resolved)),
+        Err(divider_client::Error::NoVault) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// `vault.grants` of every session on `host`.
+pub async fn vault_grants(
+    host: &str,
+    prompter: Prompter,
+) -> Result<Vec<divider_client::GrantRow>, divider_client::Error> {
+    client_for(host, PromptPolicy::Initial, prompter)
+        .await?
+        .vault_grants(None)
+        .await
+}
+
+/// `vault.revoke` on `host`: one grant (`session` + `item`), a session's grants, or an item in
+/// every session.
+pub async fn vault_revoke(
+    host: &str,
+    prompter: Prompter,
+    session: Option<String>,
+    item: Option<String>,
+) -> Result<VaultRevokeResult, divider_client::Error> {
+    client_for(host, PromptPolicy::Initial, prompter)
+        .await?
+        .vault_revoke(session.as_deref(), item.as_deref())
+        .await
+}
+
+/// `vault.audit` of `host`, at most `limit` entries.
+pub async fn vault_audit(
+    host: &str,
+    prompter: Prompter,
+    limit: u32,
+) -> Result<Vec<AuditEntry>, divider_client::Error> {
+    client_for(host, PromptPolicy::Initial, prompter)
+        .await?
+        .vault_audit(Some(limit), None)
+        .await
+}
+
+/// The live grants on every connected host (hosts without keys or failing are left out).
+pub async fn live_grants(prompter: Prompter) -> Vec<crate::vault_flow::LiveGrant> {
+    let mut out = Vec::new();
+    for host in connected_hosts() {
+        if let Ok(rows) = vault_grants(&host, prompter.clone()).await {
+            out.extend(rows.into_iter().map(|row| crate::vault_flow::LiveGrant {
+                host: host.clone(),
+                row,
+            }));
+        }
+    }
+    out
 }
 
 /// What a person calls `host`: "This computer", "Ubuntu (WSL)", the SSH name.
@@ -298,6 +584,10 @@ enum Command {
 pub struct RemoteSource {
     host: String,
     command: Vec<String>,
+    /// Working directory of a new session (a vault project's folder).
+    cwd: Option<String>,
+    /// Keys for a new session (spec 010); their values are wiped once sent.
+    grants: Vec<Grant>,
     /// Attach to this session instead of creating one.
     session: Option<String>,
     prompter: Prompter,
@@ -309,13 +599,17 @@ pub struct RemoteSource {
     /// Whether the owner is looking at this pane (a done agent becomes seen, spec 003).
     focus: watch::Receiver<bool>,
     focus_tx: Arc<watch::Sender<bool>>,
+    /// The owner clicked "host unreachable — click to reattach".
+    reattach: Arc<Notify>,
 }
 
-/// What a pane keeps of its remote source: the session id once known, and where to report focus.
+/// What a pane keeps of its remote source: the session id once known, where to report focus,
+/// and how to ask for a reattach.
 #[derive(Clone, Debug)]
 pub struct SessionLink {
     id: Arc<OnceLock<u64>>,
     focus: Arc<watch::Sender<bool>>,
+    reattach: Arc<Notify>,
 }
 
 impl SessionLink {
@@ -333,6 +627,11 @@ impl SessionLink {
             changed
         });
     }
+
+    /// Attaches again where the output stopped, after [`RemoteStatus::Unreachable`].
+    pub fn reattach(&self) {
+        self.reattach.notify_one();
+    }
 }
 
 impl RemoteSource {
@@ -347,6 +646,8 @@ impl RemoteSource {
         Self {
             host: host.into(),
             command: Vec::new(),
+            cwd: None,
+            grants: Vec::new(),
             session: None,
             prompter,
             status,
@@ -355,15 +656,17 @@ impl RemoteSource {
             session_id: Arc::default(),
             focus,
             focus_tx: Arc::new(focus_tx),
+            reattach: Arc::default(),
         }
     }
 
-    /// The pane's handle on the session id and focus reporting.
+    /// The pane's handle on the session id, focus reporting and reattach.
     #[must_use]
     pub fn link(&self) -> SessionLink {
         SessionLink {
             id: self.session_id.clone(),
             focus: self.focus_tx.clone(),
+            reattach: self.reattach.clone(),
         }
     }
 
@@ -378,6 +681,20 @@ impl RemoteSource {
     #[must_use]
     pub fn with_command(mut self, command: Vec<String>) -> Self {
         self.command = command;
+        self
+    }
+
+    /// Starts the new session in `folder`.
+    #[must_use]
+    pub fn in_folder(mut self, folder: impl Into<String>) -> Self {
+        self.cwd = Some(folder.into());
+        self
+    }
+
+    /// Gives the new session these keys; refused by a host without `vault` capability.
+    #[must_use]
+    pub fn with_grants(mut self, grants: Vec<Grant>) -> Self {
+        self.grants = grants;
         self
     }
 
@@ -421,8 +738,9 @@ impl ByteSource for RemoteSource {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 async fn pump(
-    source: RemoteSource,
+    mut source: RemoteSource,
     sink: ByteSink,
     viewport: Viewport,
     mut commands: mpsc::UnboundedReceiver<Command>,
@@ -437,32 +755,61 @@ async fn pump(
         sink.finished();
     };
     let _ = status.try_send(RemoteStatus::Connecting);
-    let client = match client_for(&source.host, source.prompter.clone()).await {
-        Ok(client) => client,
-        Err(error) => {
-            let error = error.to_string();
-            finish(
-                ExitStatus::new(None, Some("connection failed")),
-                RemoteStatus::Disconnected { error },
-            );
-            return;
+    // The pane is an owner action: its first attempt may prompt. When it fails, the pane waits
+    // for the host to connect (its watcher retries; "Sign in" asks the owner).
+    let mut policy = PromptPolicy::Initial;
+    let mut changes = CHANGES.subscribe();
+    let client = loop {
+        changes.borrow_and_update();
+        match client_for(&source.host, policy, source.prompter.clone()).await {
+            Ok(client) => break client,
+            Err(error) => {
+                let _ = status.try_send(RemoteStatus::Disconnected {
+                    error: error.to_string(),
+                });
+                policy = PromptPolicy::Never;
+                loop {
+                    tokio::select! {
+                        Ok(()) = changes.changed() => break,
+                        command = commands.recv() => match command {
+                            Some(Command::Close) | None => return,
+                            Some(_) => {}
+                        },
+                    }
+                }
+                let _ = status.try_send(RemoteStatus::Connecting);
+            }
         }
     };
-    let (cols, rows) = (viewport.columns(), viewport.rows());
+    let (mut cols, mut rows) = (viewport.columns(), viewport.rows());
+    let mut grants = std::mem::take(&mut source.grants);
     let attached = async {
         let session = match &source.session {
             Some(session) => session.clone(),
-            None => client
-                .create_session(CreateParams {
+            None => {
+                let params = CreateParams {
                     name: None,
                     command: source.command.clone(),
-                    cwd: None,
+                    cwd: source.cwd.clone(),
                     cols,
                     rows,
-                })
-                .await?
-                .id
-                .to_string(),
+                };
+                let info = if grants.is_empty() {
+                    client.create_session(params).await?
+                } else {
+                    let mut options = CreateOptions::default();
+                    options.grants = std::mem::take(&mut grants);
+                    let info = client.create_session_with(params, options).await?;
+                    crate::vault_flow::record_grants_sent(
+                        &source.host,
+                        info.id,
+                        source.cwd.as_deref().unwrap_or_default(),
+                        &info.keys,
+                    );
+                    info
+                };
+                info.id.to_string()
+            }
         };
         client.attach(&session, cols, rows).await
     }
@@ -479,14 +826,14 @@ async fn pump(
             return;
         }
     };
-    let _ = source.session_id.set(attachment.session().id);
+    let id = attachment.session().id;
+    let _ = source.session_id.set(id);
     let mut focus = source.focus.clone();
     let mut focus_open = true;
     if *focus.borrow_and_update() {
         attachment.set_focused(true);
     }
-    let mut state = client.state();
-    let _ = status.try_send(RemoteStatus::from_connection(&state.borrow_and_update()));
+    let _ = status.try_send(RemoteStatus::Connected);
     loop {
         tokio::select! {
             event = attachment.next() => {
@@ -528,16 +875,40 @@ async fn pump(
                         finish(ExitStatus::new(None, Some("detached")), RemoteStatus::Detached);
                         return;
                     }
+                    AttachEvent::Unreachable => {
+                        let _ = status.try_send(RemoteStatus::Unreachable);
+                        // The screen stays; a click attaches again where the output stopped.
+                        loop {
+                            tokio::select! {
+                                () = source.reattach.notified() => {
+                                    let at = attachment.position();
+                                    if let Ok(again) = client.attach_at(&id.to_string(), cols, rows, at).await {
+                                        attachment = again;
+                                        attachment.set_focused(*focus.borrow());
+                                        let _ = status.try_send(RemoteStatus::Connected);
+                                        break;
+                                    }
+                                }
+                                command = commands.recv() => match command {
+                                    Some(Command::Resize(c, r)) => (cols, rows) = (c, r),
+                                    Some(Command::Input(_)) => {}
+                                    Some(Command::Close) | None => return,
+                                },
+                            }
+                        }
+                    }
                 }
             }
             command = commands.recv() => match command {
                 Some(Command::Input(bytes)) => attachment.send_input(&bytes),
-                Some(Command::Resize(cols, rows)) => attachment.resize(cols, rows),
+                Some(Command::Resize(c, r)) => {
+                    (cols, rows) = (c, r);
+                    attachment.resize(cols, rows);
+                }
                 Some(Command::Close) | None => {
-                    let session = attachment.session().id.to_string();
                     let _ = attachment.detach().await;
                     if source.kill_on_close {
-                        let _ = client.kill_session(&session).await;
+                        let _ = client.kill_session(&id.to_string()).await;
                     }
                     return;
                 }
@@ -548,12 +919,6 @@ async fn pump(
                     continue;
                 }
                 attachment.set_focused(*focus.borrow_and_update());
-            }
-            changed = state.changed() => {
-                if changed.is_err() {
-                    continue;
-                }
-                let _ = status.try_send(RemoteStatus::from_connection(&state.borrow_and_update()));
             }
         }
     }
@@ -589,20 +954,16 @@ mod tests {
     #[test]
     fn status_labels_follow_the_design_tones() {
         assert_eq!(RemoteStatus::Connected.label(), None);
-        let (text, tone) = RemoteStatus::Reconnecting {
-            attempt: 3,
-            error: "timeout".into(),
-        }
-        .label()
-        .unwrap();
-        assert!(text.contains("(3)"));
-        assert_eq!(tone, Tone::Amber);
         assert_eq!(
             RemoteStatus::Disconnected { error: "x".into() }
                 .label()
                 .unwrap()
                 .1,
             Tone::Red
+        );
+        assert_eq!(
+            RemoteStatus::Unreachable.label().unwrap(),
+            ("host unreachable — click to reattach".into(), Tone::Muted)
         );
     }
 
@@ -625,21 +986,9 @@ mod tests {
     }
 
     #[test]
-    fn connection_states_map_to_sidebar_links() {
-        assert_eq!(host_link(&ConnectionState::Connected), HostLink::Connected);
-        assert_eq!(
-            host_link(&ConnectionState::Connecting),
-            HostLink::Connecting
-        );
-        let reconnecting = ConnectionState::Reconnecting {
-            attempt: 2,
-            error: "eof".into(),
-        };
-        assert_eq!(host_link(&reconnecting), HostLink::Reconnecting);
-        let gone = ConnectionState::Disconnected {
-            error: "refused".into(),
-        };
-        assert_eq!(host_link(&gone), HostLink::Disconnected("refused".into()));
+    fn commands_carry_their_prompt_policy() {
+        assert_eq!(HostCommand::SignIn.policy(), PromptPolicy::Initial);
+        assert_eq!(HostCommand::RetryNow.policy(), PromptPolicy::Never);
     }
 
     #[test]
@@ -657,6 +1006,18 @@ mod tests {
         assert!(*focus.borrow_and_update());
         source.session_id.set(7).unwrap();
         assert_eq!(link.id(), Some(7));
+    }
+
+    #[tokio::test]
+    async fn a_reattach_click_reaches_the_pump() {
+        let (status, _) = smol::channel::unbounded();
+        let prompter: Prompter = Arc::new(|_| Box::pin(async { None }));
+        let source = RemoteSource::new("vps", prompter, status);
+        source.link().reattach();
+        // The permit is kept until the pump waits for it.
+        tokio::time::timeout(Duration::from_secs(1), source.reattach.notified())
+            .await
+            .unwrap();
     }
 
     #[test]

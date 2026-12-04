@@ -5,9 +5,36 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::frame::{Frame, FrameError};
+pub use crate::hosts::*;
 
-/// Wire protocol version, exchanged in `hello`. Bump on any breaking change.
-pub const PROTOCOL_VERSION: u32 = 1;
+/// Wire protocol version, exchanged in `hello`. Bump on any change that
+/// cannot be expressed as a capability.
+pub const PROTOCOL_VERSION: u32 = 2;
+/// Oldest protocol a daemon still serves (specs/009 contracts/protocol-v2.md).
+pub const MIN_PROTOCOL: u32 = 1;
+
+/// The version a connection uses when the client speaks up to `client`, or
+/// `None` when the client is too old.
+pub fn negotiate(client: u32) -> Option<u32> {
+    (client >= MIN_PROTOCOL).then(|| client.min(PROTOCOL_VERSION))
+}
+
+/// Optional protocol features, announced in `hello` by both sides; only
+/// common ones are used (protocol 2).
+pub mod capability {
+    /// Byte streams: frame kinds 8–11.
+    pub const STREAMS: &str = "streams";
+    /// `daemon.handover` and `HelloResult.lineage`.
+    pub const HANDOVER: &str = "handover";
+    /// Sessions of other running daemons, `SessionInfo.instance`.
+    pub const INSTANCES: &str = "instances";
+    /// Key grants in `session.create`, `SessionInfo.keys`, `vault.*`
+    /// methods (spec 010).
+    pub const VAULT: &str = "vault";
+    /// Host lists and daemon host links: `host.*`, `session.list {host}`,
+    /// `session.create {on}`, `SessionInfo.{remote,origin}` (spec 011).
+    pub const HOSTS: &str = "hosts";
+}
 
 /// Method and notification names.
 pub mod method {
@@ -51,6 +78,16 @@ pub mod method {
     /// A client's layout saved on this host (spec 005).
     pub const LAYOUT_GET: &str = "layout.get";
     pub const LAYOUT_SET: &str = "layout.set";
+    /// Hand every session to another installed build (spec 009, Unix).
+    pub const DAEMON_HANDOVER: &str = "daemon.handover";
+    /// Key vault (spec 010 contracts/rpc.md).
+    pub const VAULT_GRANTS: &str = "vault.grants";
+    pub const VAULT_REVOKE: &str = "vault.revoke";
+    pub const VAULT_AUDIT: &str = "vault.audit";
+    pub const VAULT_RESOLVE: &str = "vault.resolve";
+    /// Hosts the daemon's machine can reach, with link states (spec 011).
+    pub const HOST_LIST: &str = "host.list";
+    pub const HOST_CONNECT: &str = "host.connect";
 }
 
 /// Error codes: JSON-RPC's own, then Divider's (positive).
@@ -73,12 +110,35 @@ pub mod code {
     pub const NOT_READY: i64 = 8;
     /// The owner's unsent draft did not clear in time.
     pub const DRAFT_PENDING: i64 = 9;
+    /// The daemon is handing over to a new build: retry after reconnecting.
+    pub const HANDOVER: i64 = 10;
+    /// `daemon.handover` was refused.
+    pub const HANDOVER_REFUSED: i64 = 11;
+    /// Client side: the daemon did not negotiate `streams`.
+    pub const STREAMS_UNSUPPORTED: i64 = 12;
+    /// A key grant failed validation (spec 010); `data: {item, reason}`.
+    pub const KEY_REJECTED: i64 = 20;
+    /// A grant's project does not match the session's project.
+    pub const KEY_PROJECT_MISMATCH: i64 = 21;
+    /// `vault.revoke` matched nothing.
+    pub const NO_SUCH_GRANT: i64 = 22;
+    /// The host link cannot be (re)established within the deadline
+    /// (spec 011); `data: {host, link: LinkInfo}`.
+    pub const HOST_UNREACHABLE: i64 = 30;
+    /// Key grants cannot travel over a host link.
+    pub const KEYS_NOT_FORWARDED: i64 = 31;
+    /// Client side: the daemon did not negotiate `hosts`.
+    pub const HOSTS_UNSUPPORTED: i64 = 32;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RpcError {
     pub code: i64,
     pub message: String,
+    /// Structured details (JSON-RPC `data`), e.g. the refused key of
+    /// `KEY_REJECTED` (spec 010).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<Value>,
 }
 
 impl RpcError {
@@ -86,7 +146,13 @@ impl RpcError {
         Self {
             code,
             message: message.into(),
+            data: None,
         }
+    }
+
+    pub fn with_data(mut self, data: Value) -> Self {
+        self.data = Some(data);
+        self
     }
 }
 
@@ -238,12 +304,17 @@ pub fn params<T: for<'de> Deserialize<'de>>(value: Value) -> Result<T, RpcError>
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HelloParams {
+    /// The highest protocol the client speaks.
     pub protocol: u32,
     pub client_version: String,
+    /// Capabilities the client understands (protocol 2).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HelloResult {
+    /// The protocol this connection uses.
     pub protocol: u32,
     pub daemon_version: String,
     /// `<version>-<sha16>` of the running binary.
@@ -258,6 +329,43 @@ pub struct HelloResult {
     /// instance only elevated clients reach (spec 007). Absent: `false`.
     #[serde(default)]
     pub elevated: bool,
+    /// Everything the daemon supports (protocol 2; empty from older daemons
+    /// and on protocol-1 connections).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
+    /// Identity of the session set, kept across handovers (spec 009):
+    /// equal lineage means the same sessions behind the same ids.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub lineage: String,
+}
+
+impl HelloResult {
+    /// Whether the daemon offers capability `name`.
+    pub fn has(&self, name: &str) -> bool {
+        self.capabilities.iter().any(|c| c == name)
+    }
+
+    /// Whether a reconnect reached the daemon holding `previous`'s sessions
+    /// (spec 002: same process and build; spec 009: same lineage).
+    pub fn same_sessions_as(&self, previous: &HelloResult) -> bool {
+        if !previous.lineage.is_empty() || !self.lineage.is_empty() {
+            return previous.lineage == self.lineage;
+        }
+        previous.pid == self.pid && previous.instance == self.instance
+    }
+}
+
+/// Params of `daemon.handover` (spec 009 contracts/handover.md).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandoverParams {
+    /// Absolute path of the target build's binary.
+    pub exe: String,
+    /// The target's instance (`<version>-<sha16>`).
+    pub instance: String,
+    /// Capabilities of the target build (spec 010: a daemon holding keys
+    /// hands over only to a build listing `vault`). Absent from 009 proxies.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -299,6 +407,21 @@ pub struct SessionInfo {
     /// directory (spec 005 spaces); empty from an older daemon.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub project: String,
+    /// The instance of the other running daemon that holds this session,
+    /// shown through this one (spec 009); absent for own sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance: Option<String>,
+    /// Keys the session holds (spec 010): names and modes, never values.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keys: Vec<KeyBadge>,
+    /// Where a session reached through a host link runs (spec 011):
+    /// cross-host helpers and `session.list {host}` items.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<RemoteRef>,
+    /// `"<host label>/<id> <name>"` of the session on another host that
+    /// started this one through a host link (spec 011), ≤ 128 characters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -334,6 +457,18 @@ pub struct CreateOptions {
     /// Report the helper's state changes into the parent (default true).
     #[serde(default = "yes")]
     pub report: bool,
+    /// Keys for the session (spec 010); sent only to daemons offering
+    /// `capability::VAULT`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub grants: Vec<Grant>,
+    /// Start the session on this host through the daemon's host link
+    /// (spec 011); sent only to daemons offering `capability::HOSTS`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on: Option<String>,
+    /// Who started the session, set by a daemon creating it over a host
+    /// link; ignored from other callers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
 }
 
 impl Default for CreateOptions {
@@ -343,6 +478,9 @@ impl Default for CreateOptions {
             parent: None,
             outlive: false,
             report: true,
+            grants: Vec::new(),
+            on: None,
+            origin: None,
         }
     }
 }
@@ -421,6 +559,9 @@ pub struct ExitedNotice {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DetachedNotice {
     pub channel: u32,
+    /// Sent only to connections with `hosts` (spec 011).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<DetachReason>,
 }
 
 /// An agent's state as Divider shows it (spec 003, OSC 7501 states).
@@ -726,6 +867,281 @@ pub struct LayoutResult {
     pub layout: Value,
 }
 
+/// A key value or placeholder: plain JSON string on the wire, `***` in
+/// `Debug`/`Display`, wiped from memory when dropped (spec 010).
+#[derive(Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Secret(String);
+
+impl Secret {
+    pub fn new(value: String) -> Secret {
+        Secret(value)
+    }
+
+    /// The value itself; never log or display it.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Drop for Secret {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.0);
+    }
+}
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("***")
+    }
+}
+
+impl std::fmt::Display for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("***")
+    }
+}
+
+/// How a key reaches the session (data-model.md Item.mode).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GrantMode {
+    /// A placeholder in the environment; the real key only in HTTPS headers.
+    #[default]
+    Hidden,
+    /// The real value in the environment: the agent can read it.
+    Env,
+}
+
+impl GrantMode {
+    /// The label every surface shows (contracts/ui.md T-ENV-LABEL).
+    pub fn label(self) -> &'static str {
+        match self {
+            GrantMode::Hidden => "hidden",
+            GrantMode::Env => "env — agent can read this",
+        }
+    }
+}
+
+/// Why a session holds a key (data-model.md Grant.source).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum KeySource {
+    /// Picked by the owner for this session.
+    Owner,
+    /// Shared from the parent session (a helper in the same project).
+    Inherited,
+}
+
+/// A key for one new session, in `CreateOptions.grants` (contracts/rpc.md).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Grant {
+    /// The vault item's id.
+    pub item: String,
+    pub version: u32,
+    pub name: String,
+    pub env: String,
+    #[serde(default)]
+    pub mode: GrantMode,
+    pub value: Secret,
+    /// The vault project's folder on this host.
+    pub project: String,
+    #[serde(default)]
+    pub hosts: Vec<String>,
+    #[serde(default)]
+    pub methods: Option<Vec<String>>,
+    #[serde(default)]
+    pub header: Option<String>,
+}
+
+/// A key a session holds, as listed (`SessionInfo.keys`): never a value
+/// or placeholder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyBadge {
+    pub name: String,
+    pub env: String,
+    pub mode: GrantMode,
+    pub source: KeySource,
+}
+
+/// Params of `vault.grants`: one session (id or name), or every session.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultGrantsParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+}
+
+/// One (session, grant) row of `vault.grants`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GrantRow {
+    pub session: u64,
+    pub item: String,
+    pub version: u32,
+    pub name: String,
+    pub env: String,
+    pub mode: GrantMode,
+    pub source: KeySource,
+    pub hosts: Vec<String>,
+    pub methods: Option<Vec<String>>,
+    pub header: Option<String>,
+    pub project: String,
+    pub granted_ms: u64,
+    pub uses: u64,
+    pub last_use_ms: u64,
+    /// Other sessions sharing this grant.
+    #[serde(default)]
+    pub shared_with: Vec<u64>,
+    /// The other daemon holding the session (relayed, spec 009).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultGrantsResult {
+    pub grants: Vec<GrantRow>,
+}
+
+/// Params of `vault.revoke`: a session's grant of an item, every grant of a
+/// session, or an item in every session.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultRevokeParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevokedRow {
+    pub session: u64,
+    pub name: String,
+    pub mode: GrantMode,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultRevokeResult {
+    pub revoked: Vec<RevokedRow>,
+    /// Env-mode keys whose values stay in the session processes.
+    pub exposed: Vec<String>,
+}
+
+/// Params of `vault.audit`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultAuditParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    /// Only entries older than this (Unix ms).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultAuditResult {
+    pub entries: Vec<AuditEntry>,
+}
+
+/// What an audit entry records (data-model.md Audit entry.event).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuditEvent {
+    // Host.
+    Grant,
+    Inherit,
+    Revoke,
+    Use,
+    Refuse,
+    End,
+    Handover,
+    Veto,
+    // Client.
+    Create,
+    Unlock,
+    UnlockFailed,
+    Lock,
+    Add,
+    Edit,
+    Delete,
+    Reveal,
+    Import,
+    GrantSent,
+    Password,
+    Backup,
+    RecoveryShown,
+    Recovered,
+    RecoveryFailed,
+    RecoveryReplaced,
+}
+
+/// One line of a vault audit log (host or client). Holds names, ids,
+/// domains, methods and status codes only: no field can carry a value,
+/// placeholder, path, query or header.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditEntry {
+    pub t: u64,
+    pub event: AuditEvent,
+    #[serde(default)]
+    pub host: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<GrantMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count: Option<u32>,
+    /// `skipped` when a response body was compressed and not scrubbed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scrub: Option<String>,
+}
+
+impl AuditEntry {
+    /// An entry of `event` now, every optional field empty.
+    pub fn new(event: AuditEvent, host: &str) -> AuditEntry {
+        AuditEntry {
+            t: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0),
+            event,
+            host: host.to_owned(),
+            session: None,
+            project: None,
+            key: None,
+            mode: None,
+            domain: None,
+            method: None,
+            status: None,
+            reason: None,
+            count: None,
+            scrub: None,
+        }
+    }
+}
+
+/// Params of `vault.resolve`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultResolveParams {
+    pub path: String,
+}
+
+/// Result of `vault.resolve`: the folder's project, and for a linked
+/// worktree its main repository folder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultResolveResult {
+    pub project: String,
+    pub main: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -746,6 +1162,86 @@ mod tests {
     }
 
     #[test]
+    fn negotiation_serves_protocol_one_and_caps_newer_clients() {
+        assert_eq!(negotiate(0), None);
+        assert_eq!(negotiate(1), Some(1));
+        assert_eq!(negotiate(2), Some(2));
+        assert_eq!(negotiate(7), Some(PROTOCOL_VERSION));
+    }
+
+    #[test]
+    fn v1_messages_decode_into_v2_types_and_back() {
+        // A protocol-1 client's hello: no capabilities, none written back.
+        let p: HelloParams =
+            serde_json::from_str(r#"{"protocol":1,"client_version":"0.0.1"}"#).unwrap();
+        assert!(p.capabilities.is_empty());
+        assert_eq!(
+            serde_json::to_value(&p).unwrap(),
+            json!({"protocol": 1, "client_version": "0.0.1"})
+        );
+        // A v1 session listing: no instance; written back without it.
+        let v1 = json!({"id": 1, "name": "a", "command": [], "cwd": "", "cols": 80, "rows": 24,
+            "state": "running", "exit_code": null, "created_ms": 0, "last_activity_ms": 0,
+            "attached": 0, "seq": 0});
+        let info: SessionInfo = serde_json::from_value(v1).unwrap();
+        assert_eq!(info.instance, None);
+        assert!(
+            serde_json::to_value(&info)
+                .unwrap()
+                .get("instance")
+                .is_none()
+        );
+        // A v2 answer decoded by a v1 client's type: unknown fields ignored.
+        #[derive(Deserialize)]
+        struct V1Hello {
+            protocol: u32,
+        }
+        let v2 = json!({"protocol": 1, "daemon_version": "0.0.1", "instance": "0.0.1-x",
+            "pid": 1, "lost_sessions": 0, "other_daemons": [], "capabilities": ["streams"],
+            "lineage": "00ff"});
+        assert_eq!(serde_json::from_value::<V1Hello>(v2).unwrap().protocol, 1);
+    }
+
+    #[test]
+    fn same_sessions_by_lineage_else_pid_and_instance() {
+        let base: HelloResult = serde_json::from_str(
+            r#"{"protocol":2,"daemon_version":"0.0.1","instance":"0.0.1-a","pid":7,"lost_sessions":0,"other_daemons":[],"capabilities":["streams"],"lineage":"l1"}"#,
+        )
+        .unwrap();
+        assert!(base.has(capability::STREAMS) && !base.has(capability::HANDOVER));
+        let handed = HelloResult {
+            instance: "0.0.1-b".into(),
+            pid: 9,
+            ..base.clone()
+        };
+        assert!(
+            handed.same_sessions_as(&base),
+            "a handover keeps the lineage"
+        );
+        let restarted = HelloResult {
+            lineage: "l2".into(),
+            ..base.clone()
+        };
+        assert!(!restarted.same_sessions_as(&base));
+        let v1 = HelloResult {
+            lineage: String::new(),
+            ..base.clone()
+        };
+        assert!(v1.same_sessions_as(&v1.clone()));
+        assert!(
+            !HelloResult {
+                pid: 8,
+                ..v1.clone()
+            }
+            .same_sessions_as(&v1)
+        );
+        assert!(
+            !v1.same_sessions_as(&base),
+            "lineage vanished: another daemon"
+        );
+    }
+
+    #[test]
     fn round_trips() {
         let msgs = [
             Message::request(
@@ -754,6 +1250,7 @@ mod tests {
                 HelloParams {
                     protocol: PROTOCOL_VERSION,
                     client_version: "0.0.1".into(),
+                    capabilities: vec![capability::STREAMS.into()],
                 },
             ),
             Message::notification(
@@ -940,5 +1437,124 @@ mod tests {
         let v = serde_json::to_value(&r).unwrap();
         assert!(v["layout"].is_null());
         assert_eq!(serde_json::from_value::<LayoutResult>(v).unwrap(), r);
+    }
+
+    fn grant(value: &str) -> Grant {
+        Grant {
+            item: "b2a0".into(),
+            version: 3,
+            name: "OpenAI".into(),
+            env: "OPENAI_API_KEY".into(),
+            mode: GrantMode::Hidden,
+            value: Secret::new(value.into()),
+            project: "/home/kc/shop".into(),
+            hosts: vec!["api.openai.com".into()],
+            methods: None,
+            header: None,
+        }
+    }
+
+    #[test]
+    fn vault_types_round_trip_and_never_print_values() {
+        let g = grant("sk-proj-MARKERVALUE");
+        assert!(!format!("{g:?}").contains("MARKER"));
+        assert_eq!(format!("{}", g.value), "***");
+        let v = serde_json::to_value(&g).unwrap();
+        assert_eq!(v["value"], "sk-proj-MARKERVALUE");
+        assert_eq!(v["mode"], "hidden");
+        assert_eq!(serde_json::from_value::<Grant>(v).unwrap(), g);
+        let mut opts = CreateOptions::default();
+        assert!(serde_json::to_value(&opts).unwrap().get("grants").is_none());
+        opts.grants.push(g);
+        let back: CreateOptions =
+            serde_json::from_value(serde_json::to_value(&opts).unwrap()).unwrap();
+        assert_eq!(back, opts);
+        // Defaults: mode hidden, rules empty.
+        let g: Grant = params(json!({"item": "i", "version": 1, "name": "n", "env": "E",
+            "value": "v", "project": "/p"}))
+        .unwrap();
+        assert_eq!(g.mode, GrantMode::Hidden);
+        assert!(g.hosts.is_empty() && g.methods.is_none() && g.header.is_none());
+    }
+
+    #[test]
+    fn session_keys_are_additive_and_handover_capabilities_optional() {
+        let old = json!({"id": 1, "name": "a", "command": [], "cwd": "/", "cols": 80,
+            "rows": 24, "state": "running", "exit_code": null, "created_ms": 1,
+            "last_activity_ms": 1, "attached": 0, "seq": 0});
+        let mut info: SessionInfo = serde_json::from_value(old).unwrap();
+        assert!(info.keys.is_empty());
+        assert!(serde_json::to_value(&info).unwrap().get("keys").is_none());
+        info.keys.push(KeyBadge {
+            name: "Postgres".into(),
+            env: "DATABASE_URL".into(),
+            mode: GrantMode::Env,
+            source: KeySource::Inherited,
+        });
+        let v = serde_json::to_value(&info).unwrap();
+        assert_eq!(v["keys"][0]["mode"], "env");
+        assert_eq!(v["keys"][0]["source"], "inherited");
+        assert_eq!(serde_json::from_value::<SessionInfo>(v).unwrap(), info);
+        let p: HandoverParams = params(json!({"exe": "/x", "instance": "0.0.1-a"})).unwrap();
+        assert!(p.capabilities.is_empty());
+        assert_eq!(GrantMode::Env.label(), "env — agent can read this");
+    }
+
+    #[test]
+    fn vault_method_params_and_audit_entries() {
+        let p: VaultRevokeParams = params(json!({"item": "b2a0"})).unwrap();
+        assert!(p.session.is_none());
+        let p: VaultAuditParams = params(json!({})).unwrap();
+        assert!(p.limit.is_none() && p.before.is_none());
+        let mut e = AuditEntry::new(AuditEvent::RecoveryShown, "vps");
+        e.status = Some(200);
+        let v = serde_json::to_value(&e).unwrap();
+        assert_eq!(v["event"], "recovery_shown");
+        assert!(v.get("key").is_none());
+        assert_eq!(serde_json::from_value::<AuditEntry>(v).unwrap(), e);
+    }
+
+    #[test]
+    fn hosts_fields_are_additive() {
+        // A 009/010 session item decodes without the new fields.
+        let old = json!({"id": 3, "name": "a", "command": [], "cwd": "/", "cols": 80, "rows": 24,
+            "state": "running", "exit_code": null, "created_ms": 1, "last_activity_ms": 2,
+            "attached": 0, "seq": 0});
+        let info: SessionInfo = serde_json::from_value(old).unwrap();
+        assert_eq!((info.remote.as_ref(), info.origin.as_ref()), (None, None));
+        let v = serde_json::to_value(&info).unwrap();
+        assert!(v.get("remote").is_none() && v.get("origin").is_none());
+        // New fields round-trip.
+        let with = SessionInfo {
+            remote: Some(RemoteRef {
+                host: "b".into(),
+                id: 9,
+                lineage: "ab".into(),
+                reachable: false,
+            }),
+            origin: Some("vps/7 claude".into()),
+            ..info
+        };
+        let back: SessionInfo =
+            serde_json::from_value(serde_json::to_value(&with).unwrap()).unwrap();
+        assert_eq!(back, with);
+        // Options: `on`/`origin` omitted when unset; old params decode.
+        let o = serde_json::to_value(CreateOptions::default()).unwrap();
+        assert!(o.get("on").is_none() && o.get("origin").is_none());
+        let o: CreateOptions = serde_json::from_value(json!({"parent": 4})).unwrap();
+        assert_eq!((o.parent, o.on), (Some(4), None));
+        // `session.detached` without a reason is the 002 body.
+        let d = DetachedNotice {
+            channel: 2,
+            reason: None,
+        };
+        assert_eq!(serde_json::to_value(d).unwrap(), json!({"channel": 2}));
+        let d: DetachedNotice =
+            serde_json::from_value(json!({"channel": 2, "reason": "link"})).unwrap();
+        assert_eq!(d.reason, Some(DetachReason::Link));
+        assert_eq!(
+            serde_json::from_value::<ListParams>(json!({})).unwrap(),
+            ListParams::default()
+        );
     }
 }

@@ -18,8 +18,50 @@ use tokio::task::JoinHandle;
 
 use crate::Error;
 
-pub(crate) type BoxRead = Box<dyn AsyncRead + Unpin + Send>;
-pub(crate) type BoxWrite = Box<dyn AsyncWrite + Unpin + Send>;
+/// The read half of a byte stream to a daemon.
+pub type BoxRead = Box<dyn AsyncRead + Unpin + Send>;
+/// The write half of a byte stream to a daemon.
+pub type BoxWrite = Box<dyn AsyncWrite + Unpin + Send>;
+
+/// A transport's read half that owns the transport process (`ssh`,
+/// `wsl.exe`): dropping it kills and reaps the process ([`crate::dial`]).
+pub(crate) struct ChildRead {
+    inner: BoxRead,
+    child: Option<Child>,
+}
+
+impl ChildRead {
+    pub fn new(inner: BoxRead, child: Option<Child>) -> ChildRead {
+        ChildRead { inner, child }
+    }
+}
+
+impl AsyncRead for ChildRead {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl Drop for ChildRead {
+    fn drop(&mut self) {
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        let _ = child.start_kill();
+        // Reaped here when it ends at once (it was killed), so no zombie
+        // survives a handover's exec.
+        for _ in 0..20 {
+            if !matches!(child.try_wait(), Ok(None)) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
 
 pub(crate) const PING_INTERVAL: Duration = Duration::from_secs(5);
 /// Consecutive pings without a pong (each given `PING_INTERVAL`) before the
@@ -238,7 +280,12 @@ fn dispatch(link: &Link, sink: &Weak<dyn Sink>, frame: Frame) -> Result<(), Stri
             Err(e) => return Err(format!("bad control message: {e}")),
         },
         Frame::Pong(token) => link.pong.store(token, Ordering::Relaxed),
-        f @ (Frame::Output { .. } | Frame::Snapshot { .. }) => sink.frame(link, f)?,
+        f @ (Frame::Output { .. }
+        | Frame::Snapshot { .. }
+        | Frame::StreamOpen { .. }
+        | Frame::StreamData { .. }
+        | Frame::StreamCredit { .. }
+        | Frame::StreamClose { .. }) => sink.frame(link, f)?,
         Frame::Input { .. } | Frame::Ack { .. } | Frame::Ping(_) => {}
     }
     Ok(())
