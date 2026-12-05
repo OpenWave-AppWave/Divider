@@ -135,6 +135,16 @@ divider read opinion --lines 120
 divider kill opinion
 ```
 
+## Review changes
+
+```sh
+divider changes                    # files changed since the last commit (incl. untracked)
+divider changes --turn last --patch   # what your current turn changed, as a diff
+divider changes --turns --session reviewer   # a helper's turns; then --turn N
+```
+
+Divider snapshots the repo at every turn; nothing touches git's index or branches.
+
 ## Exit codes
 
 0 ok · 1 error · 2 usage · 3 no such session · 4 name taken · 5 not ready for input ·

@@ -101,6 +101,11 @@ mod suite {
                 Box::pin(local_status_and_hooks()),
             ),
             (
+                "changes_turns_hooks_cli_and_handover",
+                false,
+                Box::pin(changes_end_to_end()),
+            ),
+            (
                 "divider_update_installs_hands_over_and_prunes",
                 false,
                 Box::pin(divider_update()),
@@ -911,6 +916,262 @@ printf '%s\n' "$1"
         for name in ["w", "shell", "fresh"] {
             new.kill_session(name).await.unwrap();
         }
+    }
+
+    /// Spec 017 T021/T026/T029/T033 on the local daemon: a scripted agent
+    /// session reporting turns by OSC 7501, a hook-reported turn whose first
+    /// write follows the hook at once, `divider changes` (table, JSON,
+    /// patches, exit codes), a handover in the middle of a turn, the owner's
+    /// git state untouched, and no file contents in the daemon log.
+    async fn changes_end_to_end() {
+        use divider_client::changes::{Scope, TurnState};
+        reset_home();
+        let home = &env().home;
+        let repo = home.join("chg-repo");
+        let _ = std::fs::remove_dir_all(&repo);
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "o")
+                .env("GIT_AUTHOR_EMAIL", "o@x")
+                .env("GIT_COMMITTER_NAME", "o")
+                .env("GIT_COMMITTER_EMAIL", "o@x")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        git(&["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("a.txt"), "one\ntwo\n").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "first"]);
+        let owner = || {
+            let g = repo.join(".git");
+            [
+                std::fs::read(g.join("index")).unwrap(),
+                std::fs::read(g.join("HEAD")).unwrap(),
+                std::fs::read(g.join("refs/heads/main")).unwrap(),
+                std::fs::read(g.join("config")).unwrap(),
+            ]
+        };
+        let before = owner();
+        let root = std::fs::canonicalize(&repo).unwrap().display().to_string();
+        let client = connect("local").await;
+        assert!(client.has_changes());
+        let info = client
+            .create_session(divider_client::CreateParams {
+                name: Some("agent".into()),
+                command: vec!["sh".into(), "-c".into(), "stty raw -echo; exec cat".into()],
+                cwd: Some(root.clone()),
+                cols: COLS,
+                rows: ROWS,
+            })
+            .await
+            .unwrap();
+        let att = client.attach("agent", COLS, ROWS).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let ns = format!("{}-{}", client.info().lineage, info.id);
+        let turns_of = |c: Client, root: String, ns: String| async move {
+            c.changes_turns(&root)
+                .await
+                .unwrap()
+                .namespaces
+                .into_iter()
+                .find(|n| n.ns == ns)
+                .map(|n| n.turns)
+                .unwrap_or_default()
+        };
+        // Waits until turn `n` is in `state`.
+        let until = |n: u64, state: TurnState| {
+            let (c, root, ns) = (client.clone(), root.clone(), ns.clone());
+            async move {
+                let deadline = Instant::now() + Duration::from_secs(15);
+                loop {
+                    let t = turns_of(c.clone(), root.clone(), ns.clone()).await;
+                    if t.iter().any(|t| t.turn == n && t.state == state) {
+                        return t;
+                    }
+                    assert!(Instant::now() < deadline, "turn {n} not {state:?}: {t:?}");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+        };
+        let osc = |state: &str| format!("\x1b]7501;state={state}:app=scripted\x07").into_bytes();
+        // Three OSC 7501 turns: edit, create, delete.
+        let edits: [&dyn Fn(); 3] = [
+            &|| std::fs::write(repo.join("a.txt"), "one\nTWO-SECRET-CONTENT\n").unwrap(),
+            &|| std::fs::write(repo.join("b.txt"), "new file\n").unwrap(),
+            &|| std::fs::remove_file(repo.join("a.txt")).unwrap(),
+        ];
+        for (i, edit) in edits.iter().enumerate() {
+            let n = i as u64 + 1;
+            att.send_input(&osc("working"));
+            until(n, TurnState::Running).await;
+            edit();
+            att.send_input(&osc("done"));
+            until(n, TurnState::Ended).await;
+        }
+        let turn = |n: u64| Scope::Turn {
+            ns: ns.clone(),
+            turn: n,
+        };
+        let l1 = client.changes_list(&root, &turn(1)).await.unwrap();
+        assert_eq!(l1.entries.len(), 1);
+        assert_eq!(l1.entries[0].path, "a.txt");
+        let l2 = client.changes_list(&root, &turn(2)).await.unwrap();
+        assert_eq!(l2.entries[0].path, "b.txt");
+        let l3 = client.changes_list(&root, &turn(3)).await.unwrap();
+        assert_eq!(
+            l3.entries[0].kind,
+            divider_client::changes::ChangeKind::Deleted
+        );
+        let d = client
+            .changes_diff(&root, &turn(2), "b.txt", None)
+            .await
+            .unwrap();
+        assert!(d.patch.contains("+new file"), "{}", d.patch);
+        let t = turns_of(client.clone(), root.clone(), ns.clone()).await;
+        assert_eq!(t.iter().find(|t| t.turn == 1).unwrap().files, Some(1));
+
+        // The hook path: the agent writes the moment the hook returns.
+        let install = client.connect_report().unwrap().install_id;
+        let socket = home.join(format!(".divider/run/{install}/d.sock"));
+        let hook = |event: &str| {
+            let mut h = Command::new(home.join(format!(".divider/bin/{install}/divider")))
+                .args(["hook", "claude"])
+                .env("DIVIDER_SESSION", info.id.to_string())
+                .env("DIVIDER_SOCKET", &socket)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap();
+            h.stdin
+                .take()
+                .unwrap()
+                .write_all(format!(r#"{{"hook_event_name":"{event}"}}"#).as_bytes())
+                .unwrap();
+            assert!(h.wait().unwrap().success());
+        };
+        hook("UserPromptSubmit");
+        std::fs::write(repo.join("c.txt"), "written right after the hook\n").unwrap();
+        hook("Stop");
+        until(4, TurnState::Ended).await;
+        let l4 = client.changes_list(&root, &turn(4)).await.unwrap();
+        assert_eq!(l4.entries.len(), 1, "{:?}", l4.entries);
+        assert_eq!(
+            l4.entries[0].path, "c.txt",
+            "the start was taken before the write"
+        );
+
+        // The CLI: table, JSON, patch, turns, exit codes.
+        let host = ["--host", "local", "--root", root.as_str()];
+        let json: serde_json::Value =
+            serde_json::from_str(&cli_ok(&[&["changes"][..], &host].concat())).unwrap();
+        assert_eq!(json["root"], root.as_str());
+        assert!(json["entries"].as_array().unwrap().len() >= 2, "{json}");
+        let id = info.id.to_string();
+        let turns: serde_json::Value = serde_json::from_str(&cli_ok(
+            &[&["changes", "--turns", "--session", id.as_str()][..], &host].concat(),
+        ))
+        .unwrap();
+        assert_eq!(turns["namespaces"][0]["turns"].as_array().unwrap().len(), 4);
+        let patch = cli_ok(
+            &[
+                &[
+                    "changes",
+                    "--turn",
+                    "1",
+                    "--session",
+                    id.as_str(),
+                    "--patch",
+                ][..],
+                &host,
+            ]
+            .concat(),
+        );
+        assert!(patch.starts_with("diff --git a/a.txt b/a.txt\n"), "{patch}");
+        assert!(patch.contains("+TWO-SECRET-CONTENT"));
+        let last = cli_ok(
+            &[
+                &["changes", "--turn", "last", "--session", "agent", "--patch"][..],
+                &host,
+            ]
+            .concat(),
+        );
+        assert!(last.contains("+written right after the hook"), "{last}");
+        let gone = cli(&[
+            &["changes", "--turn", "99", "--session", id.as_str()][..],
+            &host,
+        ]
+        .concat());
+        assert_eq!(gone.status.code(), Some(3), "{gone:?}");
+        let outside = cli(&["changes", "--host", "local", "--root", "/"]);
+        assert_eq!(outside.status.code(), Some(1), "{outside:?}");
+        let usage = cli(&["changes", "--host", "elsewhere"]);
+        assert_eq!(usage.status.code(), Some(2), "{usage:?}");
+
+        // A handover in the middle of turn 5: its start is kept, its end
+        // recorded by the new build, no duplicate refs.
+        att.send_input(&osc("working"));
+        until(5, TurnState::Running).await;
+        let mut opts = ConnectOptions::new("local");
+        opts.host_binaries = Some(second_build(&env().base, "b2"));
+        let new = Client::connect(opts, no_prompts()).await.expect("build 2");
+        assert_eq!(new.info().lineage, client.info().lineage);
+        std::fs::write(repo.join("d.txt"), "during the handover turn\n").unwrap();
+        let att2 = new.attach("agent", COLS, ROWS).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        att2.send_input(&osc("done"));
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let t = turns_of(new.clone(), root.clone(), ns.clone()).await;
+            if t.iter().any(|t| t.turn == 5 && t.state == TurnState::Ended) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "turn 5 not ended: {t:?}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let refs = git(&[
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/divider/checkpoints/",
+        ]);
+        let five: Vec<&str> = refs
+            .lines()
+            .filter(|r| r.contains(&format!("{ns}/5/")))
+            .collect();
+        assert_eq!(five.len(), 2, "{refs}");
+        let l5 = new.changes_list(&root, &turn(5)).await.unwrap();
+        assert!(
+            l5.entries.iter().any(|e| e.path == "d.txt"),
+            "{:?}",
+            l5.entries
+        );
+
+        // The owner's index, HEAD, branch and config are byte-identical.
+        assert_eq!(owner(), before);
+        assert!(git(&["status", "--porcelain"]).contains("?? b.txt"));
+        // No file contents or patch text in the daemon logs.
+        for e in std::fs::read_dir(home.join(".divider/log"))
+            .unwrap()
+            .flatten()
+        {
+            let log = std::fs::read_to_string(e.path()).unwrap_or_default();
+            assert!(
+                !log.contains("TWO-SECRET-CONTENT"),
+                "{}",
+                e.path().display()
+            );
+            assert!(
+                !log.contains("written right after"),
+                "{}",
+                e.path().display()
+            );
+        }
+        new.kill_session("agent").await.unwrap();
     }
 
     /// A killed local daemon (as at logout or reboot) is reported on the

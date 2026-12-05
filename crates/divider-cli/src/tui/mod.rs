@@ -8,6 +8,7 @@
 //! state machine is `app.rs`, drawing `view.rs`.
 
 mod app;
+mod changes;
 mod config;
 mod finder;
 mod keys;

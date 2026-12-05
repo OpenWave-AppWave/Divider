@@ -484,3 +484,53 @@ specs 003/009/015 and conservative defaults.)
 15. Worktrees handled separately; namespaces tied to their working tree (R13).
 16. ADR-030 records the lasting parts: capability, ref layout and trailers, capture method, turn
     definition, retention, error codes 110–117.
+
+## Decisions taken during implementation
+
+(2026-12-05, implementation agent; the owner is reachable only through the integrator, so each
+choice is the conservative one and is listed here for review.)
+
+1. **T001 prerequisites** (specs 009–016 merged): 015's `WatchHub`, the replacement primitives
+   (`fs::platform::{replace, identity, mode_of, umask, sync_dir}`), `RpcError.data`, the explorer
+   card and file-open entry exist. Codes 100–105 belong to 016; 110–117 are free and used. Dev VPS:
+   git 2.43.0. The musl `divider` size is not recorded this round (no release builds before 020).
+2. **Hub extension**: `FsService.hub` became `Arc<WatchHub>`; `WatchHub::subscribe_internal`
+   registers an internal subscriber id (≥ 2^62) sharing the ref-counted OS watches and the 100 ms
+   batches; `WatchSubscription::set_paths` replaces its set, dropping it releases the watches.
+3. **Status observer**: `status::hub::Hub::observe()` sends every live status first and then each
+   publication under the same lock. A `working` hook report carries an acknowledgement
+   (`Cmd::Hook(params, Some(ack))`): the session publishes a raised turn at once (skipping the
+   50 ms coalescing) and answers the new turn; `status.report` then waits for the start
+   checkpoint (≤ 2 s) on a spawned task. Other reports answer at once as before.
+4. **Rebuild only for adopted sessions**: `ChangesService::adopted(ids)` (called by
+   `Daemon::adopt`) marks sessions restored by a handover; only they are rebuilt from refs (late
+   edges). A new session's first turn is never marked late.
+5. **No end+start tree sharing**: each edge runs its own `add -A`/`write-tree`; with nothing
+   changed the scratch index's stat pass is cheap and `write-tree` returns the same tree id, which
+   is the "equal content" reuse (no extra code).
+6. **Object format**: the empty tree/blob come from `git hash-object` (works for SHA-1 and
+   SHA-256); `extensions.objectFormat` is not read.
+7. **Blob-pair diffs have no path**, so `.gitattributes` `-diff`/`binary` do not apply to the
+   binary check; git's content check (NUL bytes) decides.
+8. **Renames**: reverting the new path restores the source's content at that path (absent → the
+   file is deleted); the old path is listed as deleted and restored on its own. The backup ref
+   and Undo cover a mistaken revert.
+9. **Other daemons' namespaces**: `Relay` now records the far daemon's lineage from `hello`;
+   their sessions map to local ids. A turn without an end is `running` only when it is that live
+   namespace's newest turn (their open state is not visible here), else `interrupted`.
+10. **Handover**: `quiesce()` stops new captures/restores and waits ≤ 2 s for running ones, then
+    answers pending hook waits. A git child still running is not killed (the process execs; B
+    removes a stale scratch `index.lock` at start, before any capture). Queued edges are dropped
+    by A and recorded late by B's rebuild. An aborted handover thaws and resumes the queues.
+11. **Sweep**: one `update-ref --stdin` transaction per working tree; if any ref changed since the
+    listing the transaction fails and nothing is deleted (next sweep retries). Vanished working
+    trees are detected without the 10 s resolution cache.
+12. **Not implemented** (bounded by the 4-slot limit instead): joining identical concurrent list
+    requests. The poll watches the root, git dir, `refs/heads` and ≤ 256 entry folders (not the
+    current branch's nested ref folder; the poll and git dir events catch branch updates).
+13. **Diff stream**: everything (resolution and the diff) is computed before the stream is
+    accepted, so git failures are refusals with the JSON error object rather than `ERROR` after
+    acceptance.
+14. **CLI**: sizes print as `2.1 KB`; `--turn last` on a namespace without turns exits 3.
+15. **TUI**: the "older Divider" / "not a repository" sentences are shown inside the overlay box
+    (one line, any key closes) rather than replacing the hint bar, matching 015's finder.

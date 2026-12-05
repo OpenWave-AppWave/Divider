@@ -3,6 +3,7 @@
 
 mod agent;
 mod attach;
+mod changes;
 mod detach;
 mod files;
 mod hostaccess;
@@ -138,6 +139,8 @@ enum Command {
         #[command(subcommand)]
         action: files::Action,
     },
+    /// What changed in a repository: since the last commit, or in an agent turn
+    Changes(changes::ChangesArgs),
     /// Language servers a host runs for the editor (ls, stop)
     Lsp {
         #[command(subcommand)]
@@ -555,6 +558,7 @@ async fn run(cli: &Cli) -> Result<ExitCode, Error> {
         Command::Paste(a) => return paste::run(&hosts, a).await,
         Command::Files { action } => return files::run(&hosts, action).await,
         Command::Lsp { action } => return lsp::run(&hosts, action).await,
+        Command::Changes(a) => return changes::run(&hosts, a).await,
         Command::Keys(a) => {
             let client = hosts.connect(a.host.host.clone()).await?;
             return agent::keys(&client, &a.session, a.keys.clone()).await;

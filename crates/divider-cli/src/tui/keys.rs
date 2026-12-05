@@ -108,6 +108,9 @@ pub enum Action {
     Inbox,
     /// Find a file and open it in the host's editor (spec 015).
     Find,
+    /// What changed in the repository since the last commit and per turn
+    /// (spec 017).
+    Changes,
     /// Sessions of any host the daemon reaches (spec 011).
     Attach,
     /// Reconnect the TUI's own connection now, prompts allowed (spec 011).
@@ -236,6 +239,13 @@ pub const BINDINGS: &[Binding] = &[
         key_label: "f",
         hint: "file",
         help: "find a file and open it in $EDITOR",
+    },
+    Binding {
+        keys: &[c('D')],
+        action: Action::Changes,
+        key_label: "D",
+        hint: "changes",
+        help: "changes since the last commit, per agent turn",
     },
     Binding {
         keys: &[c('a')],

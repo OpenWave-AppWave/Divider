@@ -89,6 +89,20 @@ pub enum Msg {
         seq: u64,
         result: Result<divider_client::FindResult, Error>,
     },
+    /// `changes.list` + `changes.turns` for the changes overlay.
+    ChangesLoaded {
+        seq: u64,
+        result: Result<super::changes::Loaded, Error>,
+    },
+    /// A turn's files for the changes overlay.
+    ChangesDrill {
+        turn: u64,
+        result: Result<divider_client::changes::ListResult, Error>,
+    },
+    /// `changes.changed` for a root (the overlay re-reads).
+    ChangesChanged(String),
+    /// The host's platform (the diff tab's shell).
+    ChangesPlatform(divider_client::HostPlatform),
     /// The attachment ended: the serving daemon lost its link to the
     /// session's host. `position` is where to resume.
     Unreachable {
@@ -120,6 +134,8 @@ pub enum Mode {
     Attach(AttachPicker),
     /// `f`: find a file, open it in the host's editor (spec 015).
     Finder(super::finder::Finder),
+    /// `D`: what changed in the repository (spec 017).
+    Changes(super::changes::ChangesOverlay),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -556,6 +572,14 @@ impl App {
             Msg::Vault(m) => self.on_vault(m),
             Msg::FinderInfo(r) => self.on_finder_info(r),
             Msg::Found { seq, result } => self.on_found(seq, result),
+            Msg::ChangesLoaded { seq, result } => self.on_changes_loaded(seq, result),
+            Msg::ChangesDrill { turn, result } => self.on_changes_drill(turn, result),
+            Msg::ChangesChanged(root) => self.on_changes_changed(root),
+            Msg::ChangesPlatform(p) => {
+                if let Mode::Changes(o) = &mut self.mode {
+                    o.platform = Some(p);
+                }
+            }
         }
     }
 
@@ -1244,6 +1268,7 @@ impl App {
             Action::Goto => self.picker(Filter::All),
             Action::Inbox => self.picker(Filter::Inbox),
             Action::Find => self.open_finder(),
+            Action::Changes => self.open_changes(),
             Action::Attach => self.open_attach(),
             Action::Reconnect => match self.client.clone() {
                 // The new state arrives through `Msg::Conn`, prompts as
@@ -1704,6 +1729,7 @@ impl App {
             Mode::Grants(g) => self.grants_key(g, &ev),
             Mode::Attach(p) => self.attach_key(p, &ev),
             Mode::Finder(f) => self.finder_key(f, &ev),
+            Mode::Changes(o) => self.changes_key(o, &ev),
         }
     }
 
@@ -1990,6 +2016,7 @@ impl App {
                         | Mode::Grants(_)
                         | Mode::Attach(_)
                         | Mode::Finder(_)
+                        | Mode::Changes(_)
                 ) {
                     self.mode = Mode::Normal;
                     return;

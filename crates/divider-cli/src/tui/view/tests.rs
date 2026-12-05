@@ -1221,3 +1221,173 @@ fn find_file_picker() {
         "{hint}"
     );
 }
+
+fn changes_overlay() -> crate::tui::changes::ChangesOverlay {
+    use divider_client::changes::{
+        ChangeEntry, ChangeKind, Group, HeadInfo, ListResult, Namespace, Scope, ToKind, ToSide,
+        Turn, TurnState,
+    };
+    let entry = |path: &str, kind, group, adds: Option<u32>| ChangeEntry {
+        path: path.into(),
+        abs: format!("/home/ana/api/{path}"),
+        old_path: None,
+        group,
+        kind,
+        adds,
+        dels: adds.map(|_| 3),
+        binary: adds.is_none() && group == Group::Changed,
+        size: (group == Group::Untracked).then_some(2150),
+        skipped: false,
+        lossy: false,
+    };
+    let mut renamed = entry("src/new.rs", ChangeKind::Renamed, Group::Changed, Some(0));
+    renamed.old_path = Some("src/old.rs".into());
+    renamed.dels = Some(0);
+    let turn = |n: u64, state, files: Option<u32>| Turn {
+        turn: n,
+        state,
+        start_ms: NOW - 3_600_000,
+        end_ms: (state == TurnState::Ended).then_some(NOW - 240_000),
+        files,
+        adds: files.map(|f| f * 10),
+        dels: files.map(|_| 2),
+        late: false,
+        overlap: if n == 11 {
+            vec!["reviewer".into()]
+        } else {
+            vec![]
+        },
+        skipped: 0,
+        error: None,
+    };
+    crate::tui::changes::ChangesOverlay {
+        root: Some("/home/ana/api".into()),
+        session: Some((2, "claude-1".into())),
+        loaded: Some(crate::tui::changes::Loaded {
+            list: ListResult {
+                root: "/home/ana/api".into(),
+                head: HeadInfo {
+                    commit: Some("1a2b3c4d5e".into()),
+                    branch: Some("main".into()),
+                    unborn: false,
+                },
+                scope: Scope::Head,
+                entries: vec![
+                    entry(
+                        "src/main.rs",
+                        ChangeKind::Modified,
+                        Group::Changed,
+                        Some(12),
+                    ),
+                    renamed,
+                    entry(
+                        "assets/logo.png",
+                        ChangeKind::Modified,
+                        Group::Changed,
+                        None,
+                    ),
+                    entry("notes.md", ChangeKind::Added, Group::Untracked, None),
+                ],
+                total: 4,
+                capped: false,
+                to: ToSide {
+                    kind: ToKind::Work,
+                    at_ms: None,
+                },
+                error: None,
+            },
+            turns: Some(Namespace {
+                ns: "0123456789abcdef-2".into(),
+                session: Some(2),
+                name: "claude-1".into(),
+                agent: Some("claude".into()),
+                ended: false,
+                turns: vec![
+                    turn(12, TurnState::Running, None),
+                    turn(11, TurnState::Ended, Some(3)),
+                    turn(10, TurnState::Ended, Some(0)),
+                ],
+            }),
+        }),
+        cursor: 1,
+        ..Default::default()
+    }
+}
+
+/// Spec 017 T027: the changes overview (groups, turns with the working
+/// mark), drill-down into a turn, the one-line problems, `^B D` in the
+/// prefix hints, narrow paths cut from the left.
+#[test]
+fn changes_overview() {
+    use crate::tui::changes::{ChangesOverlay, OLDER, Row, rows};
+    // `^B D` follows `^B f` in the prefix hints (shown when there is room).
+    let (mut app, mut wide) = workspace(220, 24, Depth::TrueColor);
+    app.on_key(key(KeyCode::Char('b'), KeyModifiers::CONTROL));
+    draw(&mut app, &mut wide);
+    let hint = line(&wide, 23);
+    assert!(hint.contains("f file   D changes"), "{hint}");
+    let mut term = Terminal::new(TestBackend::new(100, 24)).unwrap();
+    app.on_key(key(KeyCode::Char('D'), KeyModifiers::SHIFT));
+    assert!(
+        matches!(&app.mode, Mode::Changes(o) if o.problem.as_deref() == Some("not connected yet")),
+        "opened without a connection"
+    );
+    app.mode = Mode::Changes(changes_overlay());
+    draw(&mut app, &mut term);
+    insta::assert_snapshot!("changes_overview", term.backend());
+    assert!(
+        line(&term, 23).contains("enter open"),
+        "{}",
+        line(&term, 23)
+    );
+    // The cursor skips headers and notes.
+    for _ in 0..4 {
+        app.on_key(key(KeyCode::Down, KeyModifiers::NONE));
+    }
+    let Mode::Changes(o) = &app.mode else {
+        panic!()
+    };
+    assert!(
+        matches!(&rows(o)[o.cursor], Row::Turn(t) if t.turn == 12),
+        "{:?}",
+        rows(o)[o.cursor]
+    );
+    // A turn's files, then back with Esc.
+    let mut o = changes_overlay();
+    let mut l = o.loaded.as_ref().unwrap().list.clone();
+    l.entries.truncate(1);
+    l.total = 1;
+    o.drill = Some((11, l));
+    o.cursor = 0;
+    app.mode = Mode::Changes(o);
+    draw(&mut app, &mut term);
+    insta::assert_snapshot!("changes_turn", term.backend());
+    app.on_key(key(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(matches!(&app.mode, Mode::Changes(o) if o.drill.is_none()));
+    app.on_key(key(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(matches!(app.mode, Mode::Normal));
+    // Problems: one line, any key closes.
+    for p in [OLDER, "/home/ana/notes is not in a git repository"] {
+        app.mode = Mode::Changes(ChangesOverlay {
+            problem: Some(p.into()),
+            ..Default::default()
+        });
+        draw(&mut app, &mut term);
+        assert!((0..24).any(|y| line(&term, y).contains(p)), "{p}");
+        app.on_key(key(KeyCode::Char('x'), KeyModifiers::NONE));
+        assert!(matches!(app.mode, Mode::Normal));
+    }
+    // A capped list ends with "and N more"; narrow screens cut paths from
+    // the left.
+    let mut o = changes_overlay();
+    {
+        let l = &mut o.loaded.as_mut().unwrap().list;
+        l.entries[0].path = "crates/divider-desktop/src/changes/some/deep/folder/main.rs".into();
+        l.total = 5_004;
+        l.capped = true;
+    }
+    app.mode = Mode::Changes(o);
+    let mut narrow = Terminal::new(TestBackend::new(60, 24)).unwrap();
+    draw(&mut app, &mut narrow);
+    insta::assert_snapshot!("changes_narrow_capped", narrow.backend());
+}

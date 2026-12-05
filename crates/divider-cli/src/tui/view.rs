@@ -105,6 +105,28 @@ pub fn fit(s: &str, w: usize) -> String {
     out
 }
 
+/// `s` cut from the left to `w` columns (`…` first): paths keep their
+/// file name.
+pub fn fit_left(s: &str, w: usize) -> String {
+    if s.width() <= w {
+        return s.to_owned();
+    }
+    let mut kept: Vec<char> = Vec::new();
+    let mut used = 0;
+    for c in s.chars().rev() {
+        let cw = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+        if used + cw + 1 > w {
+            break;
+        }
+        kept.push(c);
+        used += cw;
+    }
+    if w == 0 {
+        return String::new();
+    }
+    std::iter::once('…').chain(kept.into_iter().rev()).collect()
+}
+
 /// `now`, `5m`, `3h`, `2d`.
 pub fn age(now_ms: u64, then_ms: u64) -> String {
     let s = now_ms.saturating_sub(then_ms) / 1000;
@@ -242,6 +264,7 @@ impl App {
             Mode::Picker(_) => cursor = self.draw_picker(buf),
             Mode::Attach(_) => cursor = self.draw_attach(buf),
             Mode::Finder(_) => cursor = self.draw_finder(buf),
+            Mode::Changes(_) => self.draw_changes(buf),
             Mode::Help => self.draw_help(buf),
             Mode::Keys(_) => self.draw_checklist(buf),
             Mode::Grants(_) => self.draw_grants(buf),
@@ -785,6 +808,7 @@ impl App {
                     Action::Goto,
                     Action::Inbox,
                     Action::Find,
+                    Action::Changes,
                     Action::Attach,
                     Action::Sidebar,
                     Action::Copy,
@@ -810,6 +834,12 @@ impl App {
                 item("↑↓".into(), "move", None),
                 item("enter".into(), "open", None),
                 item("tab".into(), "filter", None),
+                item("esc".into(), "close", cancel.clone()),
+            ],
+            Mode::Changes(_) => vec![
+                item("↑↓".into(), "move", None),
+                item("enter".into(), "open", None),
+                item("r".into(), "refresh", None),
                 item("esc".into(), "close", cancel.clone()),
             ],
             Mode::Finder(_) => vec![
@@ -1098,6 +1128,90 @@ impl App {
             t.muted(),
         );
         Some((qx, inner.y))
+    }
+
+    /// The changes overview (spec 017 contracts/tui.md).
+    fn draw_changes(&mut self, buf: &mut Buffer) {
+        use super::changes::{Row, file_counts, file_name, letter, rows, turn_text};
+        let t = self.theme;
+        let Mode::Changes(o) = &self.mode else {
+            return;
+        };
+        let all = rows(o);
+        let (cursor, problem) = (o.cursor, o.problem.clone());
+        let title = match (&o.drill, &o.loaded) {
+            (Some((turn, _)), Some(l)) => format!(
+                " Turn {turn} · {} ",
+                l.turns.as_ref().map_or("", |n| n.name.as_str())
+            ),
+            (None, Some(l)) => {
+                let h = &l.list.head;
+                let branch = match (&h.branch, &h.commit, h.unborn) {
+                    (_, _, true) => "no commits yet".to_owned(),
+                    (Some(b), _, _) => b.clone(),
+                    (None, Some(c), _) => format!("detached at {}", &c[..c.len().min(7)]),
+                    (None, None, _) => "detached".to_owned(),
+                };
+                format!(" Changes · {} · {branch} ", l.list.root)
+            }
+            _ => " Changes ".to_owned(),
+        };
+        let waiting = o.loaded.is_none() && problem.is_none();
+        let inner = self.picker_box(buf, &title, all.len().max(1) as u16);
+        if inner.height == 0 {
+            return;
+        }
+        let w = usize::from(inner.width);
+        if let Some(p) = problem.or_else(|| waiting.then(|| "…".to_owned())) {
+            buf.set_stringn(inner.x, inner.y, fit(&p, w), w, t.text());
+            return;
+        }
+        let now = self.now_ms;
+        let start = cursor.saturating_sub(usize::from(inner.height).saturating_sub(1));
+        for (row, (i, r)) in all.iter().enumerate().skip(start).enumerate() {
+            let y = inner.y + row as u16;
+            if y >= inner.bottom() {
+                break;
+            }
+            let selected = i == cursor;
+            let rev = |s: Style| {
+                if selected {
+                    s.add_modifier(Modifier::REVERSED)
+                } else {
+                    s
+                }
+            };
+            let segs = match r {
+                Row::Header(h) => vec![seg(h.clone(), t.strong())],
+                Row::Note(n) => vec![seg(fit(n, w), t.muted())],
+                Row::File(e) => {
+                    let right = file_counts(e);
+                    let room = w.saturating_sub(right.width() + 4);
+                    let name = fit_left(&file_name(e), room);
+                    let pad = w.saturating_sub(2 + name.width() + right.width());
+                    vec![
+                        seg(format!("{} ", letter(e)), rev(t.muted())),
+                        seg(name, rev(t.text())),
+                        seg(" ".repeat(pad), rev(t.text())),
+                        seg(right, rev(t.muted())),
+                    ]
+                }
+                Row::Turn(turn) => {
+                    let (main, extra) = turn_text(turn, now);
+                    let mark = if turn.state == divider_client::changes::TurnState::Running {
+                        "◔ "
+                    } else {
+                        "  "
+                    };
+                    let mut v = vec![seg(mark, t.text()), seg(main, rev(t.text()))];
+                    if !extra.is_empty() {
+                        v.push(seg(format!("  {extra}"), t.muted()));
+                    }
+                    v
+                }
+            };
+            self.segs(buf, inner.x, y, inner.right(), segs);
+        }
     }
 
     /// Picker rows of sessions: mark, name, origin, agent, space, age; a

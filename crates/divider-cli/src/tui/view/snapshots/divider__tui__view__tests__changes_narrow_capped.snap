@@ -1,0 +1,28 @@
+---
+source: crates/divider-cli/src/tui/view/tests.rs
+expression: narrow.backend()
+---
+" ≡ vps · divider  ◆ web  +       ◆ 1  ✓ 1  2/2  connecting… "
+"╭ ◔ web · codex · Working · 4m ────────────────────────────╮"
+"│$ npm run dev                                             │"
+"│ready on :3000                                            │"
+"│$╭ Changes · /home/ana/api · main ──────────────────────╮ │"
+"│ │CHANGED 5003                                          │ │"
+"│ │M …esktop/src/changes/some/deep/folder/main.rs  +12 −3│ │"
+"│ │R src/new.rs ← src/old.rs                        +0 −0│ │"
+"│ │M assets/logo.png                               binary│ │"
+"│ │UNTRACKED 1                                           │ │"
+"│ │? notes.md                                      2.1 KB│ │"
+"│ │and 5000 more                                         │ │"
+"│ │TURNS · claude-1                                      │ │"
+"│ │◔ 12  working                                         │ │"
+"│ │  11  4m   3 files  +30 −2  overlap: reviewer         │ │"
+"│ │  10  4m   no file changes                            │ │"
+"│ │                                                      │ │"
+"│ │                                                      │ │"
+"│ ╰──────────────────────────────────────────────────────╯ │"
+"│                                                          │"
+"│                                                          │"
+"│                                                          │"
+"╰──────────────────────────────────────────────────────────╯"
+" ↑↓ move   enter open   r refresh                 esc close "
