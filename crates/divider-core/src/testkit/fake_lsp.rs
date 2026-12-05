@@ -40,6 +40,8 @@ pub struct Script {
     pub configuration: Option<String>,
     /// Put into diagnostics, hover results and completion labels.
     pub marker: String,
+    /// Requests with these methods are never answered (to test cancelling).
+    pub hold: Vec<String>,
 }
 
 impl Default for Script {
@@ -58,6 +60,7 @@ impl Default for Script {
             apply_edit_on_command: false,
             configuration: None,
             marker: String::new(),
+            hold: Vec::new(),
         }
     }
 }
@@ -246,6 +249,7 @@ fn run() {
                     &json!({"jsonrpc": "2.0", "id": id, "result": null}),
                 );
             }
+            (m, Some(_)) if script.hold.iter().any(|h| h == m) => {}
             (m, Some(id)) if !m.is_empty() => {
                 send(
                     &mut out,

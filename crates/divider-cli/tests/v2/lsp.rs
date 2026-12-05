@@ -83,11 +83,11 @@ fn ready(ev: &LspEvent) -> bool {
 
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "016 WIP: the applyEdit answer / $/cancelRequest do not reach the fake server yet; under investigation"]
 async fn conn_requests_events_and_apply_edit() {
     let (c, _d, proj) = setup(
         "lspc",
-        json!({"diagnostics": true, "apply_edit_on_command": true, "record": "rec.jsonl"}),
+        json!({"diagnostics": true, "apply_edit_on_command": true, "record": "rec.jsonl",
+            "hold": ["textDocument/completion"]}),
     )
     .await;
     assert!(c.has_lsp());
@@ -128,7 +128,8 @@ async fn conn_requests_events_and_apply_edit() {
         e,
         divider_client::LspError::Rpc { code: -32601, .. }
     ));
-    // A dropped request sends $/cancelRequest.
+    // A dropped request sends $/cancelRequest (the fake never answers
+    // completion, so the daemon still has it pending and forwards the cancel).
     {
         let f = conn.request("textDocument/completion", json!({}));
         let _ = tokio::time::timeout(Duration::from_millis(1), f).await;
