@@ -513,6 +513,13 @@ outcome: the repository has no `deny.toml` and `cargo-deny` is not installed, so
 licence gate to extend; MPL-2.0 is accepted on the reasoning above. The server binary grows by
 the search and matcher crates [INFERENCE: ~1 MB; measured in T040, deferred to the 016 gate].
 
+**Measured (T040, 2026-12-05)**: the musl `divider` grew from 11.4 to 20.4 MB on aarch64 (+79 %)
+and from 13.2 to 22.2 MB on x86_64 (+69 %) between the 013 release (`0.0.1-preview.166`) and
+`0.0.1-preview.207` (aarch64 `.text` 8.7 → 13.7 MB, unwind tables 1.3 → 4.4 MB). That span holds
+014, 015 and 016 together, so the ~1 MB for the 015 crates is not isolated. Other hosts: macOS
+12.5 → 25.7 MB (aarch64) and 13.7 → 26.9 MB (x86_64; CoreServices bindings since 015), Windows
+14.9 → 25.6 MB (x64) and 12.5 → 20.9 MB (arm64).
+
 ## R20 — Budgets
 
 - Index ≈ 60 B per file (arena + offset) → ≤ 18 MB at the 300,000 cap; 4 indexes worst case
@@ -664,5 +671,7 @@ Re-check of the plan against the merged specs 009–014 (2026-12-04, before any 
     nearly full disk were the 64 MiB free-space reserve reading `statvfs`, which reports 0
     available to non-root users: tests now inject the free space (`set_free_space` in process,
     `DIVIDER_TEST_FREE_SPACE` for sshd daemons, read only in `testkit` builds). T043's artifacts
-    are the `0.0.1-preview.206` release (`artifacts/001` desktop, `artifacts/002` hosts), not a
-    separate `artifacts/015`. SC-005's throughput budget is not met (R20); T044 tracks it.
+    are the `0.0.1-preview.207` release (`artifacts/001` desktop, `artifacts/002` hosts), not a
+    separate `artifacts/015`. SC-005's throughput budget is not met (R20); T044 tracks it. The
+    release's macOS hosts first failed to link: `notify`'s FSEvents backend needs CoreServices, so
+    `scripts/macos-sdk-stubs.sh` now writes that stub too.

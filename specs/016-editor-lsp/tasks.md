@@ -14,7 +14,8 @@ unfinished task.
 Status 2026-12-05: T001–T044 done on `016-editor-lsp`, with the smaller-than-planned parts listed in
 research.md Decisions 25 (picker instead of the Search view for references, rename dialog, no
 auto-import edits, large view without reload debounce, Problems without ←/→) and pull diagnostics
-added (Decisions 21). T021's Windows run and T045 (artifacts) wait for the release gate.
+added (Decisions 21). T021's Windows run waits for the owner; T045 done at the release gate
+(`0.0.1-preview.207`, Decisions 28).
 
 ## Phase 1: Setup
 
@@ -257,8 +258,10 @@ added (Decisions 21). T021's Windows run and T045 (artifacts) wait for the relea
   `specs/015-remote-files/contracts/desktop.md`, `crates/divider-cli/src/main.rs`.
 - [x] T044 Gates: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, tests of proto,
   core, client, cli, desktop (`--no-default-features`), `scripts/xwin.sh clippy` — (depends on all).
-- [ ] T045 Artifacts for the owner: Windows desktop build and Linux `divider` into `artifacts/016/`;
+- [x] T045 Artifacts for the owner: Windows desktop build and Linux `divider` into `artifacts/016/`;
   record desktop binary size growth from the grammars in research.md R21 — (depends on T044).
+  Done as: the `0.0.1-preview.207` release (`artifacts/feed`; `artifacts/001` desktop and
+  launcher, `artifacts/002` hosts), no separate `artifacts/016`; size in R21 (Decisions 28).
 
 ## Dependencies
 

@@ -503,6 +503,11 @@ No LSP framework crate (`tower-lsp`, `async-lsp`): the daemon is a client-side m
 server; framing (`Content-Length`) and routing are ~300 lines on `serde_json::Value` and tokio
 pipes. Grammar crates are MIT and only in the desktop binary; T045 records the size increase.
 
+**Measured (T045, 2026-12-05)**: `divider-desktop.exe` 36.9 MB in the 013 release
+(`0.0.1-preview.166`) → 58.7 MB in `0.0.1-preview.207` (+21.8 MB, +59 %); the first-install zip
+47.5 → 71.9 MB. An upper bound for the grammars: the span also holds 014, 015 and the rest of 016
+(a build without the grammar features was not made).
+
 ## R22 — Budgets
 
 - Daemon per server: id maps, document table (~100 B per document), diagnostics ≤ 20,000 ×
@@ -610,3 +615,9 @@ spec 015 and conservative defaults.)
     once, so the daemon (correctly) dropped a `$/cancelRequest` for an answered request; the fake
     server now holds chosen methods unanswered. The real-server test projects carry `[workspace]` so a
     temp dir inside a Cargo workspace does not break rust-analyzer's project load.
+28. **Release gate after 016 (2026-12-05)**: `0.0.1-preview.207` published to `artifacts/feed`
+    (preview; 166 kept by the feed's pruning rule) and linked into `artifacts/001`/`002`; a 166
+    host reports it as available. T042 budgets measured: daemon RSS 16.0 → 18.9 MiB with 4 fake
+    servers and 100 documents (< 20 MB); handover 1.16 s with 4 servers vs 2.15 s without (≤ 2 s
+    added). The 1 GiB `completion_during_a_large_write_budget` test was **not run**: the VPS disk
+    had < 3 GB free (owner rule).
