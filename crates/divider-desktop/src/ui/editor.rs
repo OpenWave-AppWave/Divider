@@ -1277,6 +1277,8 @@ pub struct EditorCard {
     hover: Option<Hover>,
     next_compare: u64,
     subscriptions: HashMap<u64, Vec<Subscription>>,
+    /// Repeated Ctrl+D: the document and the matches added so far.
+    added_matches: Option<(EntityId, Vec<std::ops::Range<usize>>)>,
 }
 
 impl EventEmitter<PanelEvent> for EditorCard {}
@@ -1326,6 +1328,7 @@ impl EditorCard {
             hover: None,
             // Compare tabs get ids that no entity has (top bit set).
             next_compare: 1 << 63,
+            added_matches: None,
             subscriptions: HashMap::new(),
         }
     }
@@ -1742,24 +1745,29 @@ impl EditorCard {
     }
 
     fn add_next_match(&mut self, _: &AddNextMatch, _: &mut Window, cx: &mut Context<Self>) {
-        let Some(editor) = self.active_doc().and_then(|d| d.read(cx).editor()) else {
+        let Some(doc) = self.active_doc() else { return };
+        let Some(editor) = doc.read(cx).editor() else {
             return;
+        };
+        let mut taken = match self.added_matches.take() {
+            Some((id, taken)) if id == doc.entity_id() => taken,
+            _ => Vec::new(),
         };
         editor.update(cx, |e, cx| {
             let text = e.text().to_string();
             let sel = e.selected_range();
             if sel.is_empty() {
+                taken.clear();
                 if let Some(w) = edits::word_at(&text, sel.start) {
                     e.set_selected_range(w, cx);
                 }
                 return;
             }
-            let needle = text[sel.clone()].to_owned();
-            let taken = vec![sel.clone()];
-            if let Some(next) = edits::next_match(&text, &needle, sel.end, &taken) {
+            if let Some(next) = edits::add_next_match(&text, sel, &mut taken) {
                 e.add_selection(next, cx);
             }
         });
+        self.added_matches = Some((doc.entity_id(), taken));
     }
 
     fn toggle_comment(&mut self, _: &ToggleComment, window: &mut Window, cx: &mut Context<Self>) {

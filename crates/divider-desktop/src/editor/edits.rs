@@ -102,6 +102,24 @@ pub fn next_match(
         .find(|r| !taken.contains(r))
 }
 
+/// Repeated Ctrl+D: the next match of the active selection `sel` to add.
+/// `taken` holds the matches added so far (oldest first); it starts over
+/// from `sel` when it does not hold `sel` or the text changed under it.
+pub fn add_next_match(
+    text: &str,
+    sel: std::ops::Range<usize>,
+    taken: &mut Vec<std::ops::Range<usize>>,
+) -> Option<std::ops::Range<usize>> {
+    let needle = text.get(sel.clone())?;
+    if !taken.contains(&sel) || taken.iter().any(|r| text.get(r.clone()) != Some(needle)) {
+        *taken = vec![sel];
+    }
+    let from = taken.last().map_or(0, |r| r.end);
+    let next = next_match(text, needle, from, taken)?;
+    taken.push(next.clone());
+    Some(next)
+}
+
 /// "Line[:column]" (1-based) → 0-based line and character.
 pub fn parse_line_col(input: &str) -> Option<(u32, u32)> {
     let mut parts = input.trim().splitn(2, [':', ',']);
@@ -160,5 +178,26 @@ mod tests {
         assert_eq!(parse_line_col(" 3:7 "), Some((2, 6)));
         assert_eq!(parse_line_col("0"), Some((0, 0)));
         assert_eq!(parse_line_col("x"), None);
+    }
+
+    #[test]
+    fn repeated_ctrl_d_selects_every_next_match() {
+        let t = "foo foo x foo";
+        let mut taken = Vec::new();
+        // The editor's active selection stays the first one…
+        assert_eq!(add_next_match(t, 0..3, &mut taken), Some(4..7));
+        assert_eq!(add_next_match(t, 0..3, &mut taken), Some(10..13));
+        assert_eq!(add_next_match(t, 0..3, &mut taken), None, "all taken");
+        // …or moves to the newest: the same sequence.
+        let mut taken = Vec::new();
+        assert_eq!(add_next_match(t, 0..3, &mut taken), Some(4..7));
+        assert_eq!(add_next_match(t, 4..7, &mut taken), Some(10..13));
+        // Another selection starts over.
+        assert_eq!(add_next_match(t, 8..9, &mut taken), None);
+        assert_eq!(taken, [8..9]);
+        // Text changed under the list: starts over from the selection.
+        let mut taken = vec![0..3, 4..7];
+        assert_eq!(add_next_match("foo bar foo", 0..3, &mut taken), Some(8..11));
+        assert_eq!(taken, [0..3, 8..11]);
     }
 }

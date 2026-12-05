@@ -13,7 +13,7 @@ use divider_client::{
     Client, Conflict, CreateKind, Entry, FsChanged, PromptPolicy, Prompter, SearchItem,
     SearchParams,
 };
-use gpui_kit::base::actions::Confirm;
+use gpui_kit::base::actions::{Confirm, SelectDown, SelectUp};
 use gpui_kit::base::{h_flex, v_flex};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
@@ -75,6 +75,10 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("f2", RenameEntry, Some("Explorer")),
         KeyBinding::new("delete", DeleteEntry, Some("Explorer")),
         KeyBinding::new("ctrl-enter", OpenToSide, Some("Explorer")),
+        // The Problems view (the tree has its own keys in its deeper context).
+        KeyBinding::new("up", SelectUp, Some("Explorer")),
+        KeyBinding::new("down", SelectDown, Some("Explorer")),
+        KeyBinding::new("enter", Confirm { secondary: false }, Some("Explorer")),
     ];
     for context in keys::QUICK_OPEN_LOCAL_CONTEXTS {
         b.push(KeyBinding::new(
@@ -179,6 +183,9 @@ pub struct ExplorerView {
     /// The window's editors: the Problems view reads the explorer host's hub.
     pub registry: Option<Entity<EditorRegistry>>,
     problems_collapsed: std::collections::HashSet<String>,
+    /// The Problems row chosen with Up/Down (or a click); Enter opens it.
+    problems_selected: Option<usize>,
+    problems_scroll: UniformListScrollHandle,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -284,6 +291,8 @@ impl ExplorerView {
             _tasks: tasks,
             registry: None,
             problems_collapsed: std::collections::HashSet::new(),
+            problems_selected: None,
+            problems_scroll: UniformListScrollHandle::new(),
             _subscriptions: subscriptions,
         }
     }
@@ -2060,29 +2069,80 @@ impl ExplorerView {
         registry.update(cx, |r, cx| r.open(request, cx));
     }
 
+    /// The Problems rows (each file, then its problems unless collapsed) and
+    /// the number of problems before the row cap.
+    fn problem_rows(&self, m: &crate::editor::problems::ProblemsModel) -> (Vec<ProblemRow>, usize) {
+        let (groups, total) = m.groups();
+        let mut rows: Vec<ProblemRow> = Vec::new();
+        for g in groups {
+            let collapsed = self.problems_collapsed.contains(g.path);
+            rows.push(ProblemRow::File {
+                path: g.path.to_owned(),
+                count: g.problems.len(),
+                collapsed,
+            });
+            if !collapsed {
+                rows.extend(
+                    g.problems
+                        .into_iter()
+                        .map(|p| ProblemRow::Problem(p.clone())),
+                );
+            }
+        }
+        (rows, total)
+    }
+
+    /// Up/Down in the Problems view.
+    fn step_problem(&mut self, down: bool, cx: &mut Context<Self>) {
+        if self.mode != Mode::Problems {
+            cx.propagate();
+            return;
+        }
+        let Some(hub) = self.hub(cx) else { return };
+        let n = self.problem_rows(&hub.read(cx).problems).0.len();
+        if n == 0 {
+            return;
+        }
+        let i = match self.problems_selected {
+            Some(i) if down => (i + 1).min(n - 1),
+            Some(i) => i.saturating_sub(1).min(n - 1),
+            None => 0,
+        };
+        self.problems_selected = Some(i);
+        self.problems_scroll
+            .scroll_to_item(i, ScrollStrategy::Nearest);
+        cx.notify();
+    }
+
+    /// Enter or a click on Problems row `i`: a file row folds or unfolds, a
+    /// problem opens at its place.
+    fn activate_problem_row(&mut self, i: usize, cx: &mut Context<Self>) {
+        let Some(hub) = self.hub(cx) else { return };
+        let row = self
+            .problem_rows(&hub.read(cx).problems)
+            .0
+            .into_iter()
+            .nth(i);
+        self.problems_selected = Some(i);
+        match row {
+            Some(ProblemRow::File { path, .. }) => {
+                if !self.problems_collapsed.remove(&path) {
+                    self.problems_collapsed.insert(path);
+                }
+            }
+            Some(ProblemRow::Problem(p)) => self.open_problem(&p, cx),
+            None => {}
+        }
+        cx.notify();
+    }
+
     fn problems_view(&self, look: &Look, cx: &mut Context<Self>) -> impl IntoElement {
         let hub = self.hub(cx);
         let host = crate::remote::host_label(&self.model.host);
         let (counts, filters, rows, total, notes, any_server) = match &hub {
             Some(h) => {
                 let m = &h.read(cx).problems;
-                let (groups, total) = m.groups();
-                let mut rows: Vec<ProblemRow> = Vec::new();
-                for g in groups {
-                    let collapsed = self.problems_collapsed.contains(g.path);
-                    rows.push(ProblemRow::File {
-                        path: g.path.to_owned(),
-                        count: g.problems.len(),
-                        collapsed,
-                    });
-                    if !collapsed {
-                        rows.extend(
-                            g.problems
-                                .into_iter()
-                                .map(|p| ProblemRow::Problem(p.clone())),
-                        );
-                    }
-                }
+                let (rows, total) = self.problem_rows(m);
                 let shown = rows
                     .iter()
                     .filter(|r| matches!(r, ProblemRow::Problem(_)))
@@ -2167,6 +2227,7 @@ impl ExplorerView {
                         .collect::<Vec<_>>()
                 }),
             )
+            .track_scroll(&self.problems_scroll)
             .flex_1()
         };
         v_flex()
@@ -2217,54 +2278,50 @@ impl ExplorerView {
         look: &Look,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let selected = self.problems_selected == Some(i);
         match row {
             ProblemRow::File {
                 path,
                 count,
                 collapsed,
-            } => {
-                let p = path.clone();
-                h_flex()
-                    .id(("problem-file", i))
-                    .h(px(28.))
-                    .px(px(10.))
-                    .gap(px(6.))
-                    .items_center()
-                    .text_size(px(TEXT_BODY))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(look.hover))
-                    .child(
-                        Icon::new(if *collapsed {
-                            IconName::ChevronRight
-                        } else {
-                            IconName::ChevronDown
-                        })
-                        .xsmall(),
-                    )
-                    .child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(model::name_of(path).to_owned()),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .truncate()
-                            .text_color(look.muted)
-                            .child(model::parent_of(path).unwrap_or("").to_owned()),
-                    )
-                    .child(div().text_color(look.muted).child(count.to_string()))
-                    .on_click(cx.listener(move |view, _, _, cx| {
-                        if !view.problems_collapsed.remove(&p) {
-                            view.problems_collapsed.insert(p.clone());
-                        }
-                        cx.notify();
-                    }))
-                    .into_any_element()
-            }
+            } => h_flex()
+                .id(("problem-file", i))
+                .h(px(28.))
+                .px(px(10.))
+                .gap(px(6.))
+                .items_center()
+                .text_size(px(TEXT_BODY))
+                .cursor_pointer()
+                .hover(|s| s.bg(look.hover))
+                .when(selected, |s| s.bg(look.hover))
+                .child(
+                    Icon::new(if *collapsed {
+                        IconName::ChevronRight
+                    } else {
+                        IconName::ChevronDown
+                    })
+                    .xsmall(),
+                )
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(model::name_of(path).to_owned()),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .truncate()
+                        .text_color(look.muted)
+                        .child(model::parent_of(path).unwrap_or("").to_owned()),
+                )
+                .child(div().text_color(look.muted).child(count.to_string()))
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    window.focus(&view.focus, cx);
+                    view.activate_problem_row(i, cx);
+                }))
+                .into_any_element(),
             ProblemRow::Problem(p) => {
                 let tip = format!("{}: {}", p.severity.word(), p.message);
-                let problem = p.clone();
                 h_flex()
                     .id(("problem", i))
                     .h(px(28.))
@@ -2275,6 +2332,7 @@ impl ExplorerView {
                     .text_size(px(TEXT_SMALL))
                     .cursor_pointer()
                     .hover(|s| s.bg(look.hover))
+                    .when(selected, |s| s.bg(look.hover))
                     .child(severity_mark(p.severity, look))
                     .child(
                         div()
@@ -2291,7 +2349,10 @@ impl ExplorerView {
                     .tooltip(move |window, cx| {
                         gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
                     })
-                    .on_click(cx.listener(move |view, _, _, cx| view.open_problem(&problem, cx)))
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        window.focus(&view.focus, cx);
+                        view.activate_problem_row(i, cx);
+                    }))
                     .into_any_element()
             }
         }
@@ -2513,7 +2574,16 @@ impl Render for ExplorerView {
             .flex()
             .flex_col()
             .overflow_hidden()
+            .on_action(cx.listener(|view, _: &SelectDown, _, cx| view.step_problem(true, cx)))
+            .on_action(cx.listener(|view, _: &SelectUp, _, cx| view.step_problem(false, cx)))
             .capture_action(cx.listener(|view, a: &Confirm, window, cx| {
+                if view.mode == Mode::Problems {
+                    if let Some(i) = view.problems_selected {
+                        view.activate_problem_row(i, cx);
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
                 // Enter opens a file (the tree only toggles folders).
                 if let Some(p) = view.selected_path(cx)
                     && view.model.entry(&p).is_some_and(|e| !e.is_dir())
