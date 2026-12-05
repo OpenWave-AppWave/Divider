@@ -201,6 +201,10 @@ recursive watch to keep the index exact is avoided (R6); the 10-second re-walk k
 enough for "file created a moment ago" (US2 #3: a re-walk of 100,000 files takes well under a
 second on the VPS [INFERENCE; measured in T041]).
 
+**Measured (T041, 2026-12-05, VPS aarch64, 100,000 files, round trip over the local socket)**:
+the first walk completes in 196 ms (release) / 623 ms (debug); a warm query takes 9.4 ms / 76 ms
+(median of 11). Both inferences above hold.
+
 **Alternatives**: client-side index (research Q1 lesson: never copy the tree to the client);
 `fuzzy-matcher`/skim (worse path ranking); a streaming find session with notifications (more
 protocol for no visible gain).
@@ -519,6 +523,39 @@ the search and matcher crates [INFERENCE: ~1 MB; measured in T040, deferred to t
 - Transfers: memory bounded by the stream windows (≤ 1 MiB each side) and 64 KiB chunks; hashing
   runs inline on the receive path.
 
+**Measured at the 016 gate (T041, 2026-12-05, VPS aarch64, 16 cores)**. In-process daemon over its
+local socket unless noted; debug test build unless noted (the tests assert timing budgets only in
+release builds; "release" below is a release test build without LTO):
+
+- **SC-001/003/004**, 100,000 files (100 folders × 1,000, one in 100 with 100 `needle` lines, an
+  ignored folder of 1,000 more), release / debug: `fs.list` of 1,000 entries 19 / 72 ms (budget
+  100 ms); quick open first results 16 / 31 ms cold (≤ 2 s), complete walk 196 / 623 ms, warm query
+  9.4 / 76 ms (≤ 100 ms); first search result 14 / 26 ms (≤ 1 s); a cancelled search frees its slot
+  9 / 28 ms later (≤ 200 ms). Ignored files were never indexed or returned. **Met.**
+- **SC-006**: 50 transfers of 16 MiB (uploads and downloads in turn), each cut at a random point
+  (5–95 %), all resumed by themselves and ended byte-identical; at most 134,276 bytes crossed the
+  link twice, protocol overhead included (budget 2 MiB). **Met.**
+- **SC-007**: 100 writes of 2 MiB over four names, 80 with faults (cancel or connection cut half
+  way, checksum error, full disk through the injected free space; every other one a resumable
+  upload): 513 reads of the final names by a polling reader, none partial or mixed; every name
+  held its last saved content; no temp file left. **Met.** (No real `ENOSPC` mid-write: the
+  injected free space refuses at open; no tmpfs was mounted for the test.)
+- **SC-010**: explorer (two listings and a watch), quick open, an unread search and a 64 MiB upload
+  at once: +19.1 MiB RSS for daemon and client together (budget 60 MB). After closing them, the
+  idle drop run 15 minutes later (injected clock) and tokio's 10 s blocking-thread keep-alive:
+  +13.4 MiB, +9.2 MiB after `malloc_trim` (glibc keeps freed pages; the release hosts are musl).
+  The test asserts < 15 MiB after the trim. **Met** on that reading.
+- **SC-005**, through the local sshd against `scp -O` (the test sshd has no sftp subsystem), 512
+  MiB release / 256 MiB debug instead of 1 GiB (the disk had < 2.2 GB free; `DIVIDER_BIG_MIB` sets
+  the size): upload 72 / 74 MB/s vs scp 287 / 224 MB/s (**25 %** / 33 %), download 132 / 125 MB/s
+  vs scp 287 / 251 MB/s (**46 %** / 50 %); keystroke echo median 1.67 ms quiet, 1.60 ms during the
+  upload, 1.17 ms during the download (≤ 2×, met). **The 80 % throughput budget is not met.**
+  Announcing 1 MiB windows instead of 256 KiB (`DEFAULT_WINDOW`, tried and reverted) left the
+  upload unchanged and raised the download to 56 %, so the window is not the main limit; the
+  release build is no faster than the debug one, so it is not CPU in Divider's own code either
+  [INFERENCE: a per-chunk wait on the client link → ssh stdin → host proxy path, ~0.9 ms per
+  64 KiB on upload]. Left for a follow-up with profiling (015 tasks T044).
+
 ## Decisions
 
 (Owner reachable only through the integrator; taken from round 9, research-m2 and conservative
@@ -619,3 +656,13 @@ Re-check of the plan against the merged specs 009–014 (2026-12-04, before any 
     keys hint (`^B ?`) is now pinned like the way out (also while a note is shown); the other
     hints are dropped from the right when the bar is too narrow, so `^B f file` never pushes
     `^B ? keys` off (it pushed it off at 120 columns before).
+13. **016 release gate (2026-12-05; owner away, conservative choices)**: T040, T041 and T043 ran
+    after 016 merged. T041's 1 GiB transfers ran at 512 MiB (release test build) and 256 MiB
+    (debug), set by `DIVIDER_BIG_MIB`, because the VPS disk had < 2.2 GB free; SC-010's "back to
+    its previous level" is read after the injected idle drop and `malloc_trim` (glibc test
+    process; musl hosts return freed pages), with 15 MiB tolerance. The full-suite failures on a
+    nearly full disk were the 64 MiB free-space reserve reading `statvfs`, which reports 0
+    available to non-root users: tests now inject the free space (`set_free_space` in process,
+    `DIVIDER_TEST_FREE_SPACE` for sshd daemons, read only in `testkit` builds). T043's artifacts
+    are the `0.0.1-preview.206` release (`artifacts/001` desktop, `artifacts/002` hosts), not a
+    separate `artifacts/015`. SC-005's throughput budget is not met (R20); T044 tracks it.

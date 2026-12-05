@@ -252,7 +252,7 @@ unfinished task.
   (grep the log of the e2e run in a test) — `crates/divider-cli/tests/e2e.rs`.
 - [ ] T040 [P] **Deferred to the 016 gate** (owner process rule, research implementation decision 7). Binary size: record the musl `divider` size before/after (aarch64, x86_64) in
   research.md R19 — `specs/015-remote-files/research.md`.
-- [ ] T041 **Deferred to the 016 gate** (owner process rule, research implementation decision 7). Ignored long tests: 1 GiB upload and download through the local sshd vs `scp` throughput
+- [x] T041 **Ran at the 016 gate** (2026-12-05). Ignored long tests: 1 GiB upload and download through the local sshd vs `scp` throughput
   and keystroke echo ≤ 2× (SC-005); 50 uploads/downloads with the connection killed at a random
   point, each resumed and byte-identical, re-sent bytes ≤ 2 MiB (SC-006); 100 fault-injected
   transfers and saves (cancel, kill, checksum error, disk full via a small tmpfs or injected
@@ -262,11 +262,21 @@ unfinished task.
   ≤ 1 s, cancel ≤ 200 ms (SC-003, SC-004); daemon RSS growth < 60 MB and return within 15 min with
   an injected clock for idle drop (SC-010); record numbers in research.md R7/R20 —
   `crates/divider-cli/tests/e2e.rs`, `specs/015-remote-files/research.md`.
+  Done as: `big_transfers_keep_up_with_scp` (e2e.rs, `DIVIDER_BIG_MIB`, run at 512/256 MiB for
+  disk), `fifty_cut_transfers_resume_byte_identical`, `hundred_faulty_writes_never_show_partial_content`,
+  `hundred_thousand_files_budgets`, `hundred_thousand_files_memory` (v2/files.rs, in-process
+  daemon); numbers in research.md R7/R20. All met except SC-005's 80 % throughput (25 % upload,
+  46 % download in a release build) → T044.
 - [x] T042 `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, tests of the touched
   crates (quickstart §1), `scripts/xwin.sh clippy` — (no file).
-- [ ] T043 **Deferred to the 016 gate** (owner process rule, research implementation decision 7). Artifacts for the owner: Windows desktop and CLI (`scripts/xwin.sh build --release -p
+- [x] T043 **Done at the 016 gate** (2026-12-05). Artifacts for the owner: Windows desktop and CLI (`scripts/xwin.sh build --release -p
   divider-desktop -p divider-cli`), Linux musl `divider` (aarch64, x86_64) into `artifacts/015/`;
-  hand quickstart §2–§5 to the owner — `artifacts/015/`.
+  hand quickstart §2–§5 to the owner — `artifacts/015/`. Done as: the `0.0.1-preview.206` release
+  (`artifacts/feed`), with `artifacts/001` (desktop) and `artifacts/002` (all hosts) refreshed from
+  it; no separate `artifacts/015` (same binaries; research implementation decision 13).
+- [ ] T044 SC-005 throughput: profile a large upload and download through ssh (client link → ssh
+  stdin → host proxy → daemon and back), find the per-chunk wait, reach ≥ 80 % of `scp`; rerun
+  `big_transfers_keep_up_with_scp` at 1 GiB in a release build — research.md R20.
 
 ## Dependencies & order
 
