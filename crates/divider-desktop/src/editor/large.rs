@@ -157,6 +157,8 @@ impl LineSelection {
 }
 
 #[cfg(test)]
+// Expected matches are lists of byte ranges, some with one element.
+#[allow(clippy::single_range_in_vec_init)]
 mod tests {
     use super::*;
 

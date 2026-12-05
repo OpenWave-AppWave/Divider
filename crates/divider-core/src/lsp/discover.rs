@@ -354,8 +354,10 @@ mod tests {
             None
         );
         assert_eq!(which_in("./abs-ls", None, &dir), None, "no relative paths");
-        let mut off = LspSettings::default();
-        off.enabled = false;
+        let off = LspSettings {
+            enabled: false,
+            ..Default::default()
+        };
         assert_eq!(
             d.find("python", &off, changed, Some(&path), later),
             Lookup::Disabled

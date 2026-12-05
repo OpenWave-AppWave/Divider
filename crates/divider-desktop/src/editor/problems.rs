@@ -323,8 +323,8 @@ mod tests {
             merge(&[a.clone(), b.clone()], &[b.clone(), c.clone()]),
             [a.clone(), b, c.clone()]
         );
-        assert_eq!(merge(&[], &[c.clone()]), [c]);
-        assert_eq!(merge(&[a.clone()], &[]), [a]);
+        assert_eq!(merge(&[], std::slice::from_ref(&c)), [c]);
+        assert_eq!(merge(std::slice::from_ref(&a), &[]), [a]);
     }
 
     #[test]
