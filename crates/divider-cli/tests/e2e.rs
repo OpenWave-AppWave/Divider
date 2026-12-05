@@ -2030,3 +2030,143 @@ async fn files_over_ssh() {
         "{logs}"
     );
 }
+
+/// Spec 017 T021/T026 (sshd variant of the local test): a scripted agent
+/// session on a host reached through ssh reports two turns by OSC 7501;
+/// `changes.turns`, the turn lists and a patch over the `changes.diff`
+/// stream match; `divider changes --host --root` prints JSON and the turn's
+/// patch; the owner's index, HEAD, branch and config stay byte-identical.
+#[tokio::test(flavor = "multi_thread")]
+async fn changes_over_ssh() {
+    use divider_client::changes::{ChangeKind, Scope, TurnState};
+    let mut sshd = Sshd::start();
+    let h = sshd.home("changes", &[], "", true);
+    let repo = h.dir.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "o")
+            .env("GIT_AUTHOR_EMAIL", "o@x")
+            .env("GIT_COMMITTER_NAME", "o")
+            .env("GIT_COMMITTER_EMAIL", "o@x")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    };
+    git(&["init", "-q", "-b", "main"]);
+    std::fs::write(repo.join("a.txt"), "one\ntwo\n").unwrap();
+    git(&["add", "-A"]);
+    git(&["commit", "-q", "-m", "first"]);
+    let owner = || {
+        let g = repo.join(".git");
+        ["index", "HEAD", "refs/heads/main", "config"].map(|f| std::fs::read(g.join(f)).unwrap())
+    };
+    let before = owner();
+    let root = std::fs::canonicalize(&repo).unwrap().display().to_string();
+    let client = connect(&sshd, &h).await;
+    assert!(client.has_changes());
+    let info = client
+        .create_session(CreateParams {
+            name: Some("agent".into()),
+            command: vec!["sh".into(), "-c".into(), "stty raw -echo; exec cat".into()],
+            cwd: Some(root.clone()),
+            cols: COLS,
+            rows: ROWS,
+        })
+        .await
+        .unwrap();
+    let att = client.attach("agent", COLS, ROWS).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let ns = format!("{}-{}", client.info().lineage, info.id);
+    let until = |n: u64, state: TurnState| {
+        let (c, root, ns) = (client.clone(), root.clone(), ns.clone());
+        async move {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                let turns = c
+                    .changes_turns(&root)
+                    .await
+                    .unwrap()
+                    .namespaces
+                    .into_iter()
+                    .find(|n| n.ns == ns)
+                    .map(|n| n.turns)
+                    .unwrap_or_default();
+                if turns.iter().any(|t| t.turn == n && t.state == state) {
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "turn {n} not {state:?}: {turns:?}"
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    };
+    let osc = |state: &str| format!("\x1b]7501;state={state}:app=scripted\x07").into_bytes();
+    let edits: [&dyn Fn(); 2] = [
+        &|| std::fs::write(repo.join("a.txt"), "one\nTWO-OVER-SSH\n").unwrap(),
+        &|| std::fs::write(repo.join("b.txt"), "new over ssh\n").unwrap(),
+    ];
+    for (i, edit) in edits.iter().enumerate() {
+        let n = i as u64 + 1;
+        att.send_input(&osc("working"));
+        until(n, TurnState::Running).await;
+        edit();
+        att.send_input(&osc("done"));
+        until(n, TurnState::Ended).await;
+    }
+    let turn = |n: u64| Scope::Turn {
+        ns: ns.clone(),
+        turn: n,
+    };
+    let l1 = client.changes_list(&root, &turn(1)).await.unwrap();
+    assert_eq!(l1.entries.len(), 1, "{:?}", l1.entries);
+    assert_eq!(
+        (l1.entries[0].path.as_str(), l1.entries[0].kind),
+        ("a.txt", ChangeKind::Modified)
+    );
+    let l2 = client.changes_list(&root, &turn(2)).await.unwrap();
+    assert_eq!(l2.entries.len(), 1, "{:?}", l2.entries);
+    assert_eq!(l2.entries[0].path, "b.txt");
+    let d = client
+        .changes_diff(&root, &turn(1), "a.txt", None)
+        .await
+        .unwrap();
+    assert!(d.patch.contains("+TWO-OVER-SSH"), "{}", d.patch);
+    let head = client.changes_list(&root, &Scope::Head).await.unwrap();
+    assert_eq!(head.root, root);
+    assert_eq!(head.entries.len(), 2, "{:?}", head.entries);
+
+    // The CLI from outside the session: JSON when piped, the turn's patch.
+    let json: serde_json::Value = serde_json::from_str(&cli(
+        &sshd,
+        &["changes", "--host", &h.alias, "--root", &root],
+    ))
+    .unwrap();
+    assert_eq!(json["root"], root.as_str());
+    let id = info.id.to_string();
+    let patch = cli(
+        &sshd,
+        &[
+            "changes",
+            "--host",
+            &h.alias,
+            "--root",
+            &root,
+            "--session",
+            &id,
+            "--turn",
+            "1",
+            "--patch",
+        ],
+    );
+    assert!(patch.starts_with("diff --git a/a.txt b/a.txt\n"), "{patch}");
+    assert!(patch.contains("+TWO-OVER-SSH"), "{patch}");
+
+    assert_eq!(owner(), before, "the owner's git state is untouched");
+    client.kill_session("agent").await.unwrap();
+}
