@@ -1826,6 +1826,7 @@ dependencies = [
 name = "divider-desktop"
 version = "0.0.1"
 dependencies = [
+ "anyhow",
  "divider-client",
  "divider-launcher",
  "ghostty-vt",

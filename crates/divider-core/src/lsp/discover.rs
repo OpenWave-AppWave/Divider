@@ -147,7 +147,7 @@ pub struct Found {
 /// What a lookup found.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Lookup {
-    Found(Found),
+    Found(Box<Found>),
     /// No candidate's command exists; the first candidate's name and every
     /// command looked up.
     NoServer {
@@ -216,10 +216,10 @@ pub fn lookup(language: &str, settings: &LspSettings, path: Option<&OsStr>) -> L
     let mut tried = Vec::new();
     for c in &cands {
         if let Some(program) = which_in(&c.command[0], path, &cwd) {
-            return Lookup::Found(Found {
+            return Lookup::Found(Box::new(Found {
                 candidate: c.clone(),
                 program,
-            });
+            }));
         }
         tried.push(c.command[0].clone());
     }

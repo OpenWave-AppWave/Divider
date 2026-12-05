@@ -51,6 +51,8 @@ pub enum PaletteCommand {
     SearchFiles,
     /// Show or hide the explorer card (spec 015).
     ToggleFiles,
+    /// An editor command for the most recently focused editor card (spec 016).
+    Editor(crate::ui::editor::EditorCommand),
 }
 
 const COMMANDS: [(&str, PaletteCommand); 13] = [
@@ -75,6 +77,7 @@ enum Section {
     Agents,
     Hosts,
     Commands,
+    Editor,
     Updates,
     NewOn,
     KeyHosts,
@@ -200,6 +203,11 @@ pub fn open(
                 .map(|(label, _)| CommandItem::new().label(*label))
                 .chain(std::iter::once(CommandItem::new().label(toggle))),
         );
+        let editor_group = CommandGroup::new().label("Editor").items(
+            crate::ui::editor::COMMANDS
+                .iter()
+                .map(|(label, _)| CommandItem::new().label(*label)),
+        );
         let update_group = CommandGroup::new().label("Updates").items(
             updates
                 .iter()
@@ -239,6 +247,8 @@ pub fn open(
         }
         command = command.group(commands);
         sections.push(Section::Commands);
+        command = command.group(editor_group);
+        sections.push(Section::Editor);
         if !update_commands.is_empty() {
             command = command.group(update_group);
             sections.push(Section::Updates);
@@ -276,6 +286,11 @@ pub fn open(
                                     .get(path.row)
                                     .map_or(PaletteCommand::ImagePasteKeys, |(_, c)| *c);
                                 ws.run_command(command, window, cx);
+                            }
+                            Some(Section::Editor) => {
+                                if let Some((_, c)) = crate::ui::editor::COMMANDS.get(path.row) {
+                                    ws.run_command(PaletteCommand::Editor(*c), window, cx);
+                                }
                             }
                             Some(Section::Updates) => {
                                 if let Some(command) = update_commands.get(path.row) {

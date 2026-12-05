@@ -14,11 +14,11 @@ use anyhow::Result;
 use divider_client::lsp::encoding::Encoding;
 use divider_client::lsp::{Resolved, ServerState, Status, path_to_uri, uri_to_path};
 use divider_client::{Client, HostPlatform, LspConn, LspEvent};
+use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::input::{
     CodeActionProvider, CompletionProvider, DefinitionProvider, EditorState, HoverProvider, Rope,
 };
 use gpui_kit::component::notification::Notification;
-use gpui_kit::component::WindowExt as _;
 use gpui_kit::*;
 use ropey::LineType;
 use serde_json::{Value, json};
@@ -26,7 +26,7 @@ use serde_json::{Value, json};
 use crate::editor::problems::{self, ProblemsModel, server_key};
 use crate::editor::sync::{self, DocSync};
 use crate::editor::workspace_edit::{self, OpenDoc};
-use crate::ui::editor::Document;
+use crate::ui::editor::{Document, EditorRegistry};
 use crate::ui::files::run;
 
 /// A server and root.
@@ -49,7 +49,11 @@ struct Conn {
 
 impl Conn {
     fn ready(&self) -> bool {
-        self.conn.is_some() && self.status.as_ref().is_some_and(|s| s.state == ServerState::Ready)
+        self.conn.is_some()
+            && self
+                .status
+                .as_ref()
+                .is_some_and(|s| s.state == ServerState::Ready)
     }
 }
 
@@ -63,6 +67,7 @@ pub struct LspHub {
     pub problems: ProblemsModel,
     /// From the host paths the daemon gave (Unix `/…`, Windows `C:\…`).
     platform: HostPlatform,
+    registry: WeakEntity<EditorRegistry>,
     _tasks: Vec<Task<()>>,
 }
 
@@ -77,15 +82,6 @@ pub fn platform_of(path: &str) -> HostPlatform {
     }
 }
 
-/// A char column → the server's column on `rope`'s line.
-fn lsp_pos(rope: &Rope, line: u32, character: u32, enc: Encoding) -> (u32, u32) {
-    if enc == Encoding::Utf32 {
-        return (line, character);
-    }
-    let text = line_text(rope, line);
-    (line, divider_client::lsp::encoding::to_lsp(&text, character as usize, enc))
-}
-
 /// A server column on `rope`'s line → the char column (what gpui-kit's
 /// positions count).
 pub fn char_pos(rope: &Rope, line: u32, character: u32, enc: Encoding) -> (u32, u32) {
@@ -93,7 +89,10 @@ pub fn char_pos(rope: &Rope, line: u32, character: u32, enc: Encoding) -> (u32, 
         return (line, character);
     }
     let text = line_text(rope, line);
-    (line, divider_client::lsp::encoding::from_lsp(&text, character, enc) as u32)
+    (
+        line,
+        divider_client::lsp::encoding::from_lsp(&text, character, enc) as u32,
+    )
 }
 
 fn line_text(rope: &Rope, line: u32) -> String {
@@ -107,7 +106,7 @@ fn line_text(rope: &Rope, line: u32) -> String {
 
 /// Converts every `range` object in `v` (LSP ranges of this document)
 /// from the server's encoding to char columns.
-fn ranges_to_chars(v: &mut Value, rope: &Rope, enc: Encoding) {
+pub(crate) fn ranges_to_chars(v: &mut Value, rope: &Rope, enc: Encoding) {
     if enc == Encoding::Utf32 {
         return;
     }
@@ -129,11 +128,32 @@ fn ranges_to_chars(v: &mut Value, rope: &Rope, enc: Encoding) {
     }
 }
 
-/// An LSP request on the client runtime, as a gpui task.
-fn request(conn: &Arc<LspConn>, method: &str, params: Value, cx: &App) -> Task<Result<Value>> {
+/// Aborts the runtime task when dropped: a dropped LSP request future sends
+/// `$/cancelRequest` (a newer completion request cancels the older one).
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// An LSP request on the client runtime, as a gpui task; dropping the task
+/// cancels the request.
+pub(crate) fn request(
+    conn: &Arc<LspConn>,
+    method: &str,
+    params: Value,
+    cx: &App,
+) -> Task<Result<Value>> {
     let (conn, method) = (conn.clone(), method.to_owned());
-    let rx = run(async move { conn.request(&method, params).await });
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let handle = crate::remote::runtime().spawn(async move {
+        let _ = tx.send(conn.request(&method, params).await);
+    });
+    let guard = AbortOnDrop(handle.abort_handle());
     cx.background_spawn(async move {
+        let _guard = guard;
         match rx.await {
             Ok(Ok(v)) => Ok(v),
             Ok(Err(e)) => Err(anyhow::anyhow!(e.to_string())),
@@ -149,7 +169,6 @@ pub struct Providers {
     enc: Encoding,
     triggers: Vec<String>,
     code_action_resolve: bool,
-    key: Key,
     hub: WeakEntity<LspHub>,
     path: String,
 }
@@ -186,18 +205,6 @@ impl CompletionProvider for Providers {
         })
     }
 
-    fn resolve_completions(
-        &self,
-        indices: Vec<usize>,
-        completions: Rc<std::cell::RefCell<Box<[gpui_kit::base::input::Completion]>>>,
-        cx: &mut App,
-    ) -> Task<Result<bool>> {
-        let _ = (indices, completions, cx);
-        // Items arrive complete enough (labels, edits); documentation is
-        // not resolved (no hook to show it), see research R11.
-        Task::ready(Ok(false))
-    }
-
     fn is_completion_trigger(&self, _offset: usize, new_text: &str, _: &mut App) -> bool {
         if self.triggers.iter().any(|t| new_text.ends_with(t.as_str())) {
             return true;
@@ -217,7 +224,8 @@ impl HoverProvider for Providers {
         _: &mut Window,
         cx: &mut App,
     ) -> Task<Result<Option<lsp_types::Hover>>> {
-        let params = json!({"textDocument": {"uri": self.uri}, "position": self.position(text, offset)});
+        let params =
+            json!({"textDocument": {"uri": self.uri}, "position": self.position(text, offset)});
         let t = request(&self.conn, "textDocument/hover", params, cx);
         let (rope, enc) = (text.clone(), self.enc);
         cx.background_spawn(async move {
@@ -232,7 +240,7 @@ impl HoverProvider for Providers {
 }
 
 /// `Location | Location[] | LocationLink[]` as links.
-fn links(v: Value) -> Vec<lsp_types::LocationLink> {
+pub(crate) fn links(v: Value) -> Vec<lsp_types::LocationLink> {
     let items = match v {
         Value::Array(a) => a,
         Value::Null => Vec::new(),
@@ -263,7 +271,8 @@ impl DefinitionProvider for Providers {
         _: &mut Window,
         cx: &mut App,
     ) -> Task<Result<Vec<lsp_types::LocationLink>>> {
-        let params = json!({"textDocument": {"uri": self.uri}, "position": self.position(text, offset)});
+        let params =
+            json!({"textDocument": {"uri": self.uri}, "position": self.position(text, offset)});
         let t = request(&self.conn, "textDocument/definition", params, cx);
         let (rope, enc, uri) = (text.clone(), self.enc, self.uri.clone());
         cx.background_spawn(async move {
@@ -296,7 +305,10 @@ impl CodeActionProvider for Providers {
         cx: &mut App,
     ) -> Task<Result<Vec<lsp_types::CodeAction>>> {
         let rope = state.read(cx).text().clone();
-        let (start, end) = (self.position(&rope, range.start), self.position(&rope, range.end));
+        let (start, end) = (
+            self.position(&rope, range.start),
+            self.position(&rope, range.end),
+        );
         let diagnostics: Vec<Value> = self
             .hub
             .upgrade()
@@ -355,7 +367,11 @@ impl CodeActionProvider for Providers {
         cx: &mut App,
     ) -> Task<Result<()>> {
         let _ = state;
-        let (conn, hub, resolve) = (self.conn.clone(), self.hub.clone(), self.code_action_resolve);
+        let (conn, hub, resolve) = (
+            self.conn.clone(),
+            self.hub.clone(),
+            self.code_action_resolve,
+        );
         let title = action.title.clone();
         let handle = window.window_handle();
         cx.spawn(async move |cx| {
@@ -389,7 +405,7 @@ impl CodeActionProvider for Providers {
 }
 
 impl LspHub {
-    pub fn new() -> LspHub {
+    pub fn new(registry: WeakEntity<EditorRegistry>) -> LspHub {
         LspHub {
             client: None,
             host: String::new(),
@@ -398,8 +414,30 @@ impl LspHub {
             docs: Vec::new(),
             problems: ProblemsModel::default(),
             platform: HostPlatform::Unix,
+            registry,
             _tasks: Vec::new(),
         }
+    }
+
+    /// Each open document's revision (stale workspace edits are dropped by it).
+    pub fn revisions(&self, cx: &App) -> HashMap<String, u64> {
+        self.docs
+            .iter()
+            .filter_map(WeakEntity::upgrade)
+            .map(|d| {
+                let d = d.read(cx);
+                (d.path.clone(), d.revision)
+            })
+            .collect()
+    }
+
+    /// The position encoding of the server whose root holds `path` (UTF-16 when none).
+    pub fn encoding_for(&self, path: &str) -> Encoding {
+        self.conns
+            .iter()
+            .filter(|((_, root), c)| c.status.is_some() && path.starts_with(root.as_str()))
+            .max_by_key(|((_, root), _)| root.len())
+            .map_or(Encoding::Utf16, |(_, c)| c.encoding)
     }
 
     pub fn platform(&self) -> HostPlatform {
@@ -451,7 +489,9 @@ impl LspHub {
         }
         let path = doc.read(cx).path.clone();
         self.platform = platform_of(&path);
-        if let Some(key) = origin.filter(|(_, root)| crate::editor::model::stays_with_origin(&path, root)) {
+        if let Some(key) =
+            origin.filter(|(_, root)| crate::editor::model::stays_with_origin(&path, root))
+        {
             return self.use_server(doc, key, window, cx);
         }
         let cached = self
@@ -477,7 +517,13 @@ impl LspHub {
         }));
     }
 
-    fn resolved_for(&mut self, doc: &Entity<Document>, r: Resolved, window: &mut Window, cx: &mut Context<Self>) {
+    fn resolved_for(
+        &mut self,
+        doc: &Entity<Document>,
+        r: Resolved,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let host = crate::remote::host_label(&self.host);
         if let Some(words) = crate::editor::resolved_words(&r, &host) {
             doc.update(cx, |d, cx| d.set_words(Some(words), cx));
@@ -489,7 +535,13 @@ impl LspHub {
         }
     }
 
-    fn use_server(&mut self, doc: &Entity<Document>, key: Key, window: &mut Window, cx: &mut Context<Self>) {
+    fn use_server(
+        &mut self,
+        doc: &Entity<Document>,
+        key: Key,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         doc.update(cx, |d, _| d.lsp_key = Some(key.clone()));
         if !self.conns.contains_key(&key) {
             self.conns.insert(
@@ -515,8 +567,12 @@ impl LspHub {
     }
 
     fn ensure_conn(&mut self, key: &Key, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(client) = self.client.clone() else { return };
-        let Some(c) = self.conns.get_mut(key) else { return };
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let Some(c) = self.conns.get_mut(key) else {
+            return;
+        };
         if c.conn.is_some() || c.opening || c.stopped {
             return;
         }
@@ -540,13 +596,19 @@ impl LspHub {
                         if let Some(c) = hub.conns.get_mut(&key) {
                             c.opening = false;
                         }
-                        hub.set_words_for(&key, Some((format!("{} failed", key.0), true, Some(text))), cx);
+                        hub.set_words_for(
+                            &key,
+                            Some((format!("{} failed", key.0), true, Some(text))),
+                            cx,
+                        );
                     });
                     None
                 }
                 Err(_) => None,
             };
-            let Some((conn, mut events)) = conn else { return };
+            let Some((conn, mut events)) = conn else {
+                return;
+            };
             let _ = hub.update(cx, |hub, _| {
                 if let Some(c) = hub.conns.get_mut(&key) {
                     c.conn = Some(conn);
@@ -612,10 +674,15 @@ impl LspHub {
                     return;
                 };
                 let enc = self.conns.get(key).map_or(Encoding::Utf16, |c| c.encoding);
-                if let Some(d) = self.docs_of(key, cx).into_iter().find(|d| d.read(cx).path == path) {
+                if let Some(d) = self
+                    .docs_of(key, cx)
+                    .into_iter()
+                    .find(|d| d.read(cx).path == path)
+                {
                     d.update(cx, |d, cx| d.set_diagnostics(&p, enc, cx));
                 }
-                self.problems.publish(&server_key(&key.0, &key.1), path, problems);
+                self.problems
+                    .publish(&server_key(&key.0, &key.1), path, problems);
                 cx.emit(());
                 cx.notify();
             }
@@ -649,7 +716,10 @@ impl LspHub {
                             if let (Some(old), Value::Object(o)) = (c.progress.get(&token), &mut v)
                                 && !o.contains_key("title")
                             {
-                                o.insert("title".into(), json!(old.split(' ').next().unwrap_or("")));
+                                o.insert(
+                                    "title".into(),
+                                    json!(old.split(' ').next().unwrap_or("")),
+                                );
                             }
                             if let Some(w) = crate::editor::progress_words(&v) {
                                 c.progress.insert(token, w);
@@ -664,7 +734,8 @@ impl LspHub {
                 if m["type"].as_u64() == Some(1) {
                     window.push_notification(Notification::error(format!("{}: {text}", key.0)), cx);
                 } else if m["type"].as_u64() == Some(2) {
-                    window.push_notification(Notification::warning(format!("{}: {text}", key.0)), cx);
+                    window
+                        .push_notification(Notification::warning(format!("{}: {text}", key.0)), cx);
                 }
             }
             LspEvent::ApplyEdit { id, params } => {
@@ -695,7 +766,8 @@ impl LspHub {
                     let key = key.clone();
                     self._tasks.push(cx.spawn_in(window, async move |hub, cx| {
                         cx.background_executor().timer(Duration::from_secs(2)).await;
-                        let _ = hub.update_in(cx, |hub, window, cx| hub.ensure_conn(&key, window, cx));
+                        let _ =
+                            hub.update_in(cx, |hub, window, cx| hub.ensure_conn(&key, window, cx));
                     }));
                 }
                 self.refresh_words(key, cx);
@@ -711,6 +783,7 @@ impl LspHub {
         let caps = c.capabilities.clone();
         let enc = c.encoding;
         let hub = cx.entity().downgrade();
+        let registry = self.registry.clone();
         doc.update(cx, |d, cx| {
             let Some(editor) = d.editor() else { return };
             let text = editor.read(cx).text().to_string();
@@ -730,14 +803,21 @@ impl LspHub {
                 .unwrap_or_default();
             let p = Rc::new(Providers {
                 conn: conn.clone(),
-                uri,
+                uri: uri.clone(),
                 enc,
                 triggers,
-                key: key.clone(),
                 code_action_resolve: caps.pointer("/codeActionProvider/resolveProvider") == Some(&json!(true)),
                 hub: hub.clone(),
                 path: d.path.clone(),
             });
+            let show = crate::ui::editor::show_document_handler(
+                registry.clone(),
+                d.host.clone(),
+                d.client.clone(),
+                uri,
+                Some(key.clone()),
+                platform,
+            );
             editor.update(cx, |e, _| {
                 let lsp = e.lsp_mut();
                 if !caps["completionProvider"].is_null() {
@@ -752,7 +832,7 @@ impl LspHub {
                 if caps.get("codeActionProvider").is_some_and(|h| !h.is_null() && *h != json!(false)) {
                     lsp.code_action_providers = vec![p.clone()];
                 }
-                lsp.show_document = Some(crate::ui::editor::show_document_handler(Some(p.key.clone())));
+                lsp.show_document = Some(show);
             });
         });
     }
@@ -760,8 +840,15 @@ impl LspHub {
     /// Sends `didChange` for one edit batch.
     pub fn changed(&self, doc: &mut Document, edits: &[(sync::Edit, &Rope)], revision: u64) {
         let platform = self.platform();
-        let Some(key) = doc.lsp_key.clone() else { return };
-        let Some(conn) = self.conns.get(&key).filter(|c| c.ready()).and_then(|c| c.conn.clone()) else {
+        let Some(key) = doc.lsp_key.clone() else {
+            return;
+        };
+        let Some(conn) = self
+            .conns
+            .get(&key)
+            .filter(|c| c.ready())
+            .and_then(|c| c.conn.clone())
+        else {
             return;
         };
         let Some(s) = doc.sync.as_mut() else { return };
@@ -769,21 +856,6 @@ impl LspHub {
         if changes.is_empty() {
             return;
         }
-        let _ = conn.notify(
-            "textDocument/didChange",
-            json!({"textDocument": {"uri": Self::uri(&doc.path, platform), "version": revision}, "contentChanges": changes}),
-        );
-    }
-
-    /// The whole text after a reload (the next sync starts from it).
-    pub fn replaced(&self, doc: &mut Document, text: &Rope, revision: u64) {
-        let platform = self.platform();
-        let Some(key) = doc.lsp_key.clone() else { return };
-        let Some(conn) = self.conns.get(&key).filter(|c| c.ready()).and_then(|c| c.conn.clone()) else {
-            return;
-        };
-        let Some(s) = doc.sync.as_mut() else { return };
-        let changes = s.replace_all(text);
         let _ = conn.notify(
             "textDocument/didChange",
             json!({"textDocument": {"uri": Self::uri(&doc.path, platform), "version": revision}, "contentChanges": changes}),
@@ -799,9 +871,13 @@ impl LspHub {
         let platform = self.platform();
         let Some(key) = key else { return };
         if let Some(conn) = self.conns.get(&key).and_then(|c| c.conn.clone()) {
-            let _ = conn.notify("textDocument/didClose", json!({"textDocument": {"uri": Self::uri(path, platform)}}));
+            let _ = conn.notify(
+                "textDocument/didClose",
+                json!({"textDocument": {"uri": Self::uri(path, platform)}}),
+            );
         }
-        self.docs.retain(|d| d.upgrade().is_some_and(|d| d.read(cx).path != path));
+        self.docs
+            .retain(|d| d.upgrade().is_some_and(|d| d.read(cx).path != path));
         if self.docs_of(&key, cx).is_empty() {
             // The last holder drops the conn (and its stream) with its editor.
             self.conns.remove(&key);
@@ -811,12 +887,25 @@ impl LspHub {
     fn notify_doc(&self, doc: &Document, method: &str) {
         let platform = self.platform();
         let Some(key) = &doc.lsp_key else { return };
-        if let Some(conn) = self.conns.get(key).filter(|c| c.ready()).and_then(|c| c.conn.clone()) {
-            let _ = conn.notify(method, json!({"textDocument": {"uri": Self::uri(&doc.path, platform)}}));
+        if let Some(conn) = self
+            .conns
+            .get(key)
+            .filter(|c| c.ready())
+            .and_then(|c| c.conn.clone())
+        {
+            let _ = conn.notify(
+                method,
+                json!({"textDocument": {"uri": Self::uri(&doc.path, platform)}}),
+            );
         }
     }
 
-    fn set_words_for(&mut self, key: &Key, words: Option<(String, bool, Option<String>)>, cx: &mut Context<Self>) {
+    fn set_words_for(
+        &mut self,
+        key: &Key,
+        words: Option<(String, bool, Option<String>)>,
+        cx: &mut Context<Self>,
+    ) {
         for d in self.docs_of(key, cx) {
             let w = words.clone();
             d.update(cx, |d, cx| d.set_words(w, cx));
@@ -840,7 +929,10 @@ impl LspHub {
 
     /// The conn and encoding of a document, when its server is ready.
     pub fn conn_of(&self, doc: &Document) -> Option<(Arc<LspConn>, Encoding, Value)> {
-        let c = self.conns.get(doc.lsp_key.as_ref()?).filter(|c| c.ready())?;
+        let c = self
+            .conns
+            .get(doc.lsp_key.as_ref()?)
+            .filter(|c| c.ready())?;
         Some((c.conn.clone()?, c.encoding, c.capabilities.clone()))
     }
 
@@ -852,10 +944,16 @@ impl LspHub {
     }
 
     /// "Restart language server": stop it, then open again.
-    pub fn restart(&mut self, doc: &Document, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(key) = doc.lsp_key.clone() else { return };
-        let id = self.server_of(doc).map(|s| s.0);
-        let Some(client) = self.client.clone() else { return };
+    pub fn restart(
+        &mut self,
+        key: Key,
+        id: Option<u32>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
         if let Some(c) = self.conns.get_mut(&key) {
             c.stopped = false;
             c.conn = None;
@@ -897,12 +995,16 @@ impl LspHub {
                 return;
             }
         };
-        let docs: Vec<Entity<Document>> = self.docs.iter().filter_map(WeakEntity::upgrade).collect();
+        let docs: Vec<Entity<Document>> =
+            self.docs.iter().filter_map(WeakEntity::upgrade).collect();
         let open = |path: &str| -> Option<OpenDoc> {
             let d = docs.iter().find(|d| d.read(cx).path == path)?.read(cx);
             let revision = d.revision;
             Some(OpenDoc {
-                revision_at_request: revisions.as_ref().and_then(|r| r.get(path).copied()).unwrap_or(revision),
+                revision_at_request: revisions
+                    .as_ref()
+                    .and_then(|r| r.get(path).copied())
+                    .unwrap_or(revision),
                 revision,
                 modified: d.is_modified(cx),
             })
@@ -910,7 +1012,10 @@ impl LspHub {
         let plan = match workspace_edit::plan(files, open) {
             Ok(p) => p,
             Err(name) => {
-                window.push_notification(Notification::warning(format!("{name} changed meanwhile; try again")), cx);
+                window.push_notification(
+                    Notification::warning(format!("{name} changed meanwhile; try again")),
+                    cx,
+                );
                 return;
             }
         };
@@ -918,12 +1023,19 @@ impl LspHub {
         for (f, save) in plan.open {
             if let Some(d) = docs.iter().find(|d| d.read(cx).path == f.path) {
                 let enc = self.conn_of(d.read(cx)).map_or(Encoding::Utf16, |c| c.1);
-                d.update(cx, |d, cx| d.apply_text_edits(&f.edits, enc, save, window, cx));
+                d.update(cx, |d, cx| {
+                    d.apply_text_edits(&f.edits, enc, save, window, cx)
+                });
             }
         }
-        let Some(client) = self.client.clone() else { return };
+        let Some(client) = self.client.clone() else {
+            return;
+        };
         if plan.unopened.is_empty() {
-            window.push_notification(Notification::info(workspace_edit::summary(&head, changed, &[])), cx);
+            window.push_notification(
+                Notification::info(workspace_edit::summary(&head, changed, &[])),
+                cx,
+            );
             return;
         }
         let enc_unopened = Encoding::Utf16;
@@ -938,8 +1050,15 @@ impl LspHub {
                     let Some(f) = queue.next() else { break };
                     let client = client.clone();
                     set.spawn(async move {
-                        let name = f.path.rsplit(['/', '\\']).next().unwrap_or(&f.path).to_owned();
-                        let read = client.read_file(&f.path, crate::editor::text::EDIT_MAX_BYTES as u64).await;
+                        let name = f
+                            .path
+                            .rsplit(['/', '\\'])
+                            .next()
+                            .unwrap_or(&f.path)
+                            .to_owned();
+                        let read = client
+                            .read_file(&f.path, crate::editor::text::EDIT_MAX_BYTES as u64)
+                            .await;
                         let Ok(divider_client::ReadFile::Content(c)) = read else {
                             return Err(name);
                         };
@@ -956,7 +1075,9 @@ impl LspHub {
                             .map_err(|_| name)
                     });
                 }
-                let Some(r) = set.join_next().await else { break };
+                let Some(r) = set.join_next().await else {
+                    break;
+                };
                 match r {
                     Ok(Ok(())) => done += 1,
                     Ok(Err(name)) => skipped.push(name),
@@ -966,18 +1087,17 @@ impl LspHub {
             (done, skipped)
         });
         cx.spawn_in(window, async move |_, cx| {
-            let Ok((done, skipped)) = rx.await else { return };
+            let Ok((done, skipped)) = rx.await else {
+                return;
+            };
             changed += done;
             let _ = cx.update(|window, cx| {
-                window.push_notification(Notification::info(workspace_edit::summary(&head, changed, &skipped)), cx);
+                window.push_notification(
+                    Notification::info(workspace_edit::summary(&head, changed, &skipped)),
+                    cx,
+                );
             });
         })
         .detach();
-    }
-}
-
-impl Default for LspHub {
-    fn default() -> Self {
-        Self::new()
     }
 }

@@ -15,6 +15,7 @@ default = ["gui"]
 gui = [
     "dep:gpui-kit",
     "dep:lsp-types",
+    "dep:anyhow",
     # Syntax highlighting for the editor (spec 016 research R6, R21): 15 grammars + JSON.
     "gpui-kit/tree-sitter-rust",
     "gpui-kit/tree-sitter-toml",
@@ -65,8 +66,9 @@ image = { version = "0.25", default-features = false, features = ["png", "bmp", 
 # editor (sync, workspace edits), unified patches for Compare.
 ropey = { version = "=2.0.0-beta.1", features = ["metric_chars", "metric_lines_lf", "metric_utf16"] }
 similar = "2.7"
-# gpui-kit's provider traits take LSP types.
+# gpui-kit's provider traits take LSP types and return anyhow results.
 lsp-types = { version = "0.97", optional = true }
+anyhow = { version = "1", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [

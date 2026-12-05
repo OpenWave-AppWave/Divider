@@ -1,10 +1,9 @@
 //! Remote files in the desktop (spec 015), the platform-independent part: the explorer's model,
-//! quick open, the search panel, transfers, the file card's view rules and drag-out's
-//! temporary copies. The GPUI views are in `ui::files`.
+//! quick open, the search panel, transfers and drag-out's temporary copies. The GPUI views are
+//! in `ui::files`; files open in the editor (spec 016, `crate::editor`).
 
 pub mod drag_out;
 pub mod explorer;
-pub mod file_card;
 pub mod quick_open;
 pub mod search;
 pub mod transfers;

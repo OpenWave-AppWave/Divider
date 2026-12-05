@@ -10,7 +10,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use divider_client::{
-    Client, Conflict, CreateKind, Entry, FsChanged, PromptPolicy, Prompter, ReadFile, SearchItem,
+    Client, Conflict, CreateKind, Entry, FsChanged, PromptPolicy, Prompter, SearchItem,
     SearchParams,
 };
 use gpui_kit::base::actions::Confirm;
@@ -18,8 +18,7 @@ use gpui_kit::base::{h_flex, v_flex};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::command::{Command, CommandItem, CommandState};
-use gpui_kit::component::dock::{Panel, PanelEvent};
-use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState, Position};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::list::ListItem;
 use gpui_kit::component::menu::PopupMenuItem;
 use gpui_kit::component::notification::Notification;
@@ -29,16 +28,19 @@ use gpui_kit::component::{Icon, IconName, Selectable as _, Sizable as _, WindowE
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::editor::model::OpenMode;
+use crate::editor::problems::{Problem, Severity};
 use crate::files::explorer::{self as model, ExplorerModel, NodeKind, Root};
-use crate::files::file_card::{self as card_model, Phase, View};
 use crate::files::quick_open::{QuickOpen as QuickModel, Recent, split_line};
 use crate::files::search::{SearchModel, Step};
 use crate::files::transfers::{
     self as tx, Candidate, Choice, Direction, State as TxState, TransferList,
 };
-use crate::files::{drag_out, human_size, older_host};
+use crate::files::{drag_out, older_host};
 use crate::glass::Surface;
-use crate::ui::theme::{GAP, Look, MONO_FAMILY, TEXT_BODY, TEXT_SMALL, overlay_dialog};
+use crate::ui::editor::{EditorRegistry, Goto, OpenRequest};
+use crate::ui::marks::severity_mark;
+use crate::ui::theme::{Look, MONO_FAMILY, TEXT_BODY, TEXT_SMALL, overlay_dialog};
 
 gpui_kit::actions!(
     divider_files,
@@ -105,12 +107,12 @@ fn error_text(e: &divider_client::Error) -> String {
 /// What the explorer asks the workspace for.
 #[derive(Clone, Debug)]
 pub enum ExplorerEvent {
-    /// Show `path` of `host` in a file card (reused, or to the side), at `line`.
+    /// Open `path` of `host` in the editor (preview, pinned or to the side), at `line`.
     Open {
         host: String,
         path: String,
         line: Option<u32>,
-        side: bool,
+        mode: OpenMode,
     },
 }
 
@@ -118,6 +120,7 @@ pub enum ExplorerEvent {
 enum Mode {
     Files,
     Search,
+    Problems,
 }
 
 /// An explorer row being dragged (inside the tree: move; out of the window: drag-out).
@@ -173,6 +176,9 @@ pub struct ExplorerView {
     focus: FocusHandle,
     changes: Option<Task<()>>,
     _tasks: Vec<Task<()>>,
+    /// The window's editors: the Problems view reads the explorer host's hub.
+    pub registry: Option<Entity<EditorRegistry>>,
+    problems_collapsed: std::collections::HashSet<String>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -276,6 +282,8 @@ impl ExplorerView {
             focus: cx.focus_handle(),
             changes: None,
             _tasks: tasks,
+            registry: None,
+            problems_collapsed: std::collections::HashSet::new(),
             _subscriptions: subscriptions,
         }
     }
@@ -524,7 +532,7 @@ impl ExplorerView {
 
     // ----- opening -------------------------------------------------------------------------
 
-    fn open(&mut self, path: &str, line: Option<u32>, side: bool, cx: &mut Context<Self>) {
+    pub fn open(&mut self, path: &str, line: Option<u32>, mode: OpenMode, cx: &mut Context<Self>) {
         if let Some(root) = self.root() {
             self.recent.opened(&root, path);
         }
@@ -532,11 +540,17 @@ impl ExplorerView {
             host: self.model.host.clone(),
             path: path.to_owned(),
             line,
-            side,
+            mode,
         });
     }
 
-    fn activate(&mut self, path: &str, side: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn activate(
+        &mut self,
+        path: &str,
+        mode: OpenMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(entry) = self.model.entry(path).cloned() else {
             return;
         };
@@ -547,7 +561,7 @@ impl ExplorerView {
             return;
         }
         let _ = window;
-        self.open(path, None, side, cx);
+        self.open(path, None, mode, cx);
     }
 
     // ----- file actions --------------------------------------------------------------------
@@ -1411,11 +1425,11 @@ impl ExplorerView {
             m = m
                 .item(act(
                     "Open",
-                    Rc::new(move |v, _, cx| v.open(&p1, None, false, cx)),
+                    Rc::new(move |v, _, cx| v.open(&p1, None, OpenMode::Preview, cx)),
                 ))
                 .item(act(
                     "Open to the side",
-                    Rc::new(move |v, _, cx| v.open(&p2, None, true, cx)),
+                    Rc::new(move |v, _, cx| v.open(&p2, None, OpenMode::ToTheSide, cx)),
                 ))
                 .separator();
         }
@@ -1483,7 +1497,7 @@ impl ExplorerView {
     }
 
     fn header(&self, look: &Look, cx: &mut Context<Self>) -> impl IntoElement {
-        let tab = |id: &'static str, label: &'static str, mode: Mode, active: bool| {
+        let tab = |id: &'static str, label: String, mode: Mode, active: bool| {
             Button::new(id)
                 .ghost()
                 .small()
@@ -1505,15 +1519,21 @@ impl ExplorerView {
             .flex_none()
             .child(tab(
                 "files-tab-files",
-                "Files",
+                "Files".into(),
                 Mode::Files,
                 self.mode == Mode::Files,
             ))
             .child(tab(
                 "files-tab-search",
-                "Search",
+                "Search".into(),
                 Mode::Search,
                 self.mode == Mode::Search,
+            ))
+            .child(tab(
+                "files-tab-problems",
+                self.problems_label(cx),
+                Mode::Problems,
+                self.mode == Mode::Problems,
             ))
             .child(div().flex_1())
             .child(
@@ -1688,8 +1708,14 @@ impl ExplorerView {
                 let path = e.path.clone();
                 row = row.on_click(move |ev, window, cx| {
                     if ev.click_count() >= 1 && !is_dir {
-                        let side = window.modifiers().control;
-                        let _ = this_click.update(cx, |view, cx| view.open(&path, None, side, cx));
+                        let mode = if window.modifiers().control {
+                            OpenMode::ToTheSide
+                        } else if ev.click_count() >= 2 {
+                            OpenMode::Pinned
+                        } else {
+                            OpenMode::Preview
+                        };
+                        let _ = this_click.update(cx, |view, cx| view.open(&path, None, mode, cx));
                     }
                 });
                 let dragged = DraggedEntry {
@@ -1889,7 +1915,7 @@ impl ExplorerView {
                                 .child(div().w(px(36.)).flex_none().child(m.line.to_string()))
                                 .child(h_flex().flex_1().min_w_0().overflow_hidden().children(segs))
                                 .on_click(cx.listener(move |view, _, _, cx| {
-                                    view.open(&path, Some(line_no), false, cx);
+                                    view.open(&path, Some(line_no), OpenMode::Preview, cx);
                                 }))
                                 .into_any_element()
                         })
@@ -1962,6 +1988,313 @@ impl ExplorerView {
                     .overflow_y_scroll()
                     .children(results),
             )
+    }
+}
+
+/// A row of the Problems list.
+enum ProblemRow {
+    File {
+        path: String,
+        count: usize,
+        collapsed: bool,
+    },
+    Problem(Problem),
+}
+
+impl ExplorerView {
+    // ----- problems (spec 016) --------------------------------------------------------------
+
+    /// Shows the Problems view (Ctrl+Shift+M); toggles back to Files when it already shows.
+    pub fn toggle_problems(&mut self, cx: &mut Context<Self>) -> bool {
+        self.mode = if self.mode == Mode::Problems {
+            Mode::Files
+        } else {
+            Mode::Problems
+        };
+        cx.notify();
+        self.mode == Mode::Problems
+    }
+
+    /// The window's editors (for Problems); the view follows their changes.
+    pub fn set_registry(&mut self, registry: Entity<EditorRegistry>, cx: &mut Context<Self>) {
+        self._subscriptions
+            .push(cx.observe(&registry, |_, _, cx| cx.notify()));
+        self.registry = Some(registry);
+    }
+
+    fn hub(&self, cx: &App) -> Option<Entity<crate::ui::editor_lsp::LspHub>> {
+        self.registry
+            .as_ref()?
+            .read(cx)
+            .hub_of(&self.model.host)
+            .cloned()
+    }
+
+    /// "Problems 12".
+    fn problems_label(&self, cx: &App) -> String {
+        let n = self.hub(cx).map_or(0, |h| h.read(cx).problems.listed());
+        if n == 0 {
+            "Problems".into()
+        } else {
+            format!("Problems {n}")
+        }
+    }
+
+    fn open_problem(&mut self, p: &Problem, cx: &mut Context<Self>) {
+        let (Some(registry), Some(hub)) = (self.registry.clone(), self.hub(cx)) else {
+            return;
+        };
+        let enc = hub.read(cx).encoding_for(&p.path);
+        let request = OpenRequest {
+            host: self.model.host.clone(),
+            path: p.path.clone(),
+            client: self.client.clone(),
+            goto: Some(Goto {
+                start: p.start,
+                end: Some(p.end),
+                enc,
+            }),
+            mode: OpenMode::Preview,
+            origin: None,
+        };
+        registry.update(cx, |r, cx| r.open(request, cx));
+    }
+
+    fn problems_view(&self, look: &Look, cx: &mut Context<Self>) -> impl IntoElement {
+        let hub = self.hub(cx);
+        let host = crate::remote::host_label(&self.model.host);
+        let (counts, filters, rows, total, notes, any_server) = match &hub {
+            Some(h) => {
+                let m = &h.read(cx).problems;
+                let (groups, total) = m.groups();
+                let mut rows: Vec<ProblemRow> = Vec::new();
+                for g in groups {
+                    let collapsed = self.problems_collapsed.contains(g.path);
+                    rows.push(ProblemRow::File {
+                        path: g.path.to_owned(),
+                        count: g.problems.len(),
+                        collapsed,
+                    });
+                    if !collapsed {
+                        rows.extend(
+                            g.problems
+                                .into_iter()
+                                .map(|p| ProblemRow::Problem(p.clone())),
+                        );
+                    }
+                }
+                let shown = rows
+                    .iter()
+                    .filter(|r| matches!(r, ProblemRow::Problem(_)))
+                    .count();
+                (
+                    m.counts(),
+                    m.filters,
+                    rows,
+                    total.max(shown),
+                    m.truncation_notes(),
+                    h.read(cx).has_servers() || m.has_servers(),
+                )
+            }
+            None => (
+                (0, 0, 0),
+                crate::editor::problems::Filters::default(),
+                Vec::new(),
+                0,
+                Vec::new(),
+                false,
+            ),
+        };
+        let toggle = |id: &'static str, sev: Severity, n: usize, on: bool, word: &'static str| {
+            let hub = hub.clone();
+            Button::new(id)
+                .ghost()
+                .xsmall()
+                .child(
+                    h_flex()
+                        .gap(px(4.))
+                        .items_center()
+                        .child(severity_mark(sev, look))
+                        .child(n.to_string()),
+                )
+                .when(on, |b| b.selected(true))
+                .tooltip(format!("{word}: {n}"))
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    if let Some(h) = &hub {
+                        h.update(cx, |h, cx| {
+                            let f = &mut h.problems.filters;
+                            match sev {
+                                Severity::Error => f.errors = !f.errors,
+                                Severity::Warning => f.warnings = !f.warnings,
+                                _ => f.info = !f.info,
+                            }
+                            cx.notify();
+                        });
+                    }
+                    cx.notify();
+                }))
+        };
+        let shown = rows
+            .iter()
+            .filter(|r| matches!(r, ProblemRow::Problem(_)))
+            .count();
+        let mut lines: Vec<String> = notes;
+        if total > shown && shown >= crate::editor::problems::ROWS_MAX {
+            lines.insert(0, format!("Showing the first 10,000 of {total} problems"));
+        }
+        let empty = rows.is_empty().then(|| {
+            div()
+                .px(px(10.))
+                .py(px(6.))
+                .text_size(px(TEXT_SMALL))
+                .text_color(look.muted)
+                .child(if any_server {
+                    "No problems".to_owned()
+                } else {
+                    format!("No language servers running on {host}")
+                })
+        });
+        let rows = Rc::new(rows);
+        let list = {
+            let rows = rows.clone();
+            uniform_list(
+                "problems-list",
+                rows.len(),
+                cx.processor(move |view, range: std::ops::Range<usize>, _, cx| {
+                    let look = Look::get(cx).clone();
+                    range
+                        .map(|i| view.problem_row(i, &rows[i], &look, cx))
+                        .collect::<Vec<_>>()
+                }),
+            )
+            .flex_1()
+        };
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .gap(px(4.))
+            .child(
+                h_flex()
+                    .px(px(10.))
+                    .gap(px(4.))
+                    .child(toggle(
+                        "problems-errors",
+                        Severity::Error,
+                        counts.0,
+                        filters.errors,
+                        "Errors",
+                    ))
+                    .child(toggle(
+                        "problems-warnings",
+                        Severity::Warning,
+                        counts.1,
+                        filters.warnings,
+                        "Warnings",
+                    ))
+                    .child(toggle(
+                        "problems-info",
+                        Severity::Info,
+                        counts.2,
+                        filters.info,
+                        "Info",
+                    )),
+            )
+            .children(lines.into_iter().map(|l| {
+                div()
+                    .px(px(10.))
+                    .text_size(px(TEXT_SMALL))
+                    .text_color(look.muted)
+                    .child(l)
+            }))
+            .children(empty)
+            .child(list)
+    }
+
+    fn problem_row(
+        &self,
+        i: usize,
+        row: &ProblemRow,
+        look: &Look,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        match row {
+            ProblemRow::File {
+                path,
+                count,
+                collapsed,
+            } => {
+                let p = path.clone();
+                h_flex()
+                    .id(("problem-file", i))
+                    .h(px(28.))
+                    .px(px(10.))
+                    .gap(px(6.))
+                    .items_center()
+                    .text_size(px(TEXT_BODY))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(look.hover))
+                    .child(
+                        Icon::new(if *collapsed {
+                            IconName::ChevronRight
+                        } else {
+                            IconName::ChevronDown
+                        })
+                        .xsmall(),
+                    )
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(model::name_of(path).to_owned()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .truncate()
+                            .text_color(look.muted)
+                            .child(model::parent_of(path).unwrap_or("").to_owned()),
+                    )
+                    .child(div().text_color(look.muted).child(count.to_string()))
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        if !view.problems_collapsed.remove(&p) {
+                            view.problems_collapsed.insert(p.clone());
+                        }
+                        cx.notify();
+                    }))
+                    .into_any_element()
+            }
+            ProblemRow::Problem(p) => {
+                let tip = format!("{}: {}", p.severity.word(), p.message);
+                let problem = p.clone();
+                h_flex()
+                    .id(("problem", i))
+                    .h(px(28.))
+                    .pl(px(28.))
+                    .pr(px(10.))
+                    .gap(px(6.))
+                    .items_center()
+                    .text_size(px(TEXT_SMALL))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(look.hover))
+                    .child(severity_mark(p.severity, look))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(p.message.lines().next().unwrap_or("").to_owned()),
+                    )
+                    .children(
+                        p.origin()
+                            .map(|o| div().flex_none().text_color(look.muted).child(o)),
+                    )
+                    .child(div().flex_none().text_color(look.muted).child(p.place()))
+                    .tooltip(move |window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+                    })
+                    .on_click(cx.listener(move |view, _, _, cx| view.open_problem(&problem, cx)))
+                    .into_any_element()
+            }
+        }
     }
 
     fn footer(&self, look: &Look, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -2132,6 +2465,8 @@ impl Render for ExplorerView {
                 .into_any_element()
         } else if self.mode == Mode::Search {
             self.search_view(&look, cx).into_any_element()
+        } else if self.mode == Mode::Problems {
+            self.problems_view(&look, cx).into_any_element()
         } else {
             v_flex()
                 .flex_1()
@@ -2183,7 +2518,12 @@ impl Render for ExplorerView {
                 if let Some(p) = view.selected_path(cx)
                     && view.model.entry(&p).is_some_and(|e| !e.is_dir())
                 {
-                    view.activate(&p, a.secondary, window, cx);
+                    let mode = if a.secondary {
+                        OpenMode::ToTheSide
+                    } else {
+                        OpenMode::Preview
+                    };
+                    view.activate(&p, mode, window, cx);
                     cx.stop_propagation();
                 }
             }))
@@ -2200,7 +2540,7 @@ impl Render for ExplorerView {
             }))
             .on_action(cx.listener(|view, _: &OpenToSide, window, cx| {
                 if let Some(p) = view.selected_path(cx) {
-                    view.activate(&p, true, window, cx);
+                    view.activate(&p, OpenMode::ToTheSide, window, cx);
                 }
             }))
             .on_drag_move::<ExternalPaths>(cx.listener(
@@ -2214,333 +2554,6 @@ impl Render for ExplorerView {
             .child(self.header(&look, cx))
             .child(body)
             .children(self.footer(&look, cx))
-    }
-}
-
-// ----- file card ---------------------------------------------------------------------------
-
-/// What a file card tells the workspace.
-#[derive(Clone, Debug)]
-pub enum FileCardEvent {
-    Focused,
-    DownloadTo(String, String),
-}
-
-pub struct FileCard {
-    pub host: String,
-    pub path: String,
-    client: Option<Client>,
-    etag: Option<String>,
-    view: View,
-    phase: Phase,
-    reloaded: Option<Instant>,
-    editor: Entity<EditorState>,
-    line: Option<u32>,
-    _tasks: Vec<Task<()>>,
-}
-
-impl EventEmitter<PanelEvent> for FileCard {}
-impl EventEmitter<FileCardEvent> for FileCard {}
-
-impl Focusable for FileCard {
-    fn focus_handle(&self, cx: &App) -> FocusHandle {
-        self.editor.focus_handle(cx)
-    }
-}
-
-impl gpui_kit::component::dock::BasePanel for FileCard {
-    fn panel_name(&self) -> &'static str {
-        "FileCard"
-    }
-}
-
-impl Panel for FileCard {
-    fn title(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        model::name_of(&self.path).to_owned()
-    }
-
-    fn title_bar(&self, _: &App) -> bool {
-        false
-    }
-
-    fn inner_padding(&self, _: &App) -> bool {
-        false
-    }
-}
-
-impl FileCard {
-    pub fn new(
-        host: String,
-        path: String,
-        line: Option<u32>,
-        client: Option<Client>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let editor = cx.new(|cx| {
-            EditorState::new(window, cx)
-                .line_number(true)
-                .soft_wrap(false)
-        });
-        let mut card = Self {
-            host,
-            path,
-            client,
-            etag: None,
-            view: View::Text {
-                content: String::new(),
-                lossy: false,
-            },
-            phase: Phase::Live,
-            reloaded: None,
-            editor,
-            line,
-            _tasks: Vec::new(),
-        };
-        card.start(window, cx);
-        card
-    }
-
-    /// Shows another file in this card (the watch moves).
-    pub fn retarget(
-        &mut self,
-        host: String,
-        path: String,
-        line: Option<u32>,
-        client: Option<Client>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if host == self.host && path == self.path {
-            self.line = line;
-            self.scroll(window, cx);
-            return;
-        }
-        self.unwatch();
-        self.host = host;
-        self.path = path;
-        self.line = line;
-        self.client = client;
-        self.etag = None;
-        self.phase = Phase::Live;
-        self.start(window, cx);
-    }
-
-    fn unwatch(&self) {
-        if let Some(client) = self.client.clone() {
-            let path = vec![self.path.clone()];
-            run(async move { client.fs_unwatch(&path).await });
-        }
-    }
-
-    fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self._tasks.clear();
-        let Some(client) = self.client.clone() else {
-            self.phase = Phase::Disconnected;
-            return;
-        };
-        let path = vec![self.path.clone()];
-        let c = client.clone();
-        run(async move { c.fs_watch(&path).await });
-        let mut changes = client.fs_changes();
-        let (send, recv) = smol::channel::unbounded::<()>();
-        let watched = self.path.clone();
-        crate::remote::runtime().spawn(async move {
-            loop {
-                match changes.recv().await {
-                    Ok(c) if c.rescan || c.paths.contains(&watched) => {}
-                    Ok(_) => continue,
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-                    Err(_) => return,
-                }
-                if send.send(()).await.is_err() {
-                    return;
-                }
-            }
-        });
-        self._tasks.push(cx.spawn_in(window, async move |this, cx| {
-            while recv.recv().await.is_ok() {
-                if this
-                    .update_in(cx, |card, window, cx| card.load(true, window, cx))
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        }));
-        self.load(false, window, cx);
-    }
-
-    fn load(&mut self, reload: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(client) = self.client.clone() else {
-            return;
-        };
-        let path = self.path.clone();
-        let rx = run(async move { client.read_file(&path, card_model::TEXT_MAX).await });
-        let expected = self.path.clone();
-        cx.spawn_in(window, async move |this, cx| {
-            let Ok(result) = rx.await else { return };
-            let _ = this.update_in(cx, |card, window, cx| {
-                if card.path != expected {
-                    return;
-                }
-                match result {
-                    Ok(read) => card.show(read, reload, window, cx),
-                    Err(divider_client::Error::Rpc(e))
-                        if e.code == divider_client::code::FS_NOT_FOUND =>
-                    {
-                        card.phase = Phase::Deleted;
-                    }
-                    Err(divider_client::Error::Disconnected) => card.phase = Phase::Disconnected,
-                    Err(e) => card.view = View::Error(error_text(&e)),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    fn show(&mut self, read: ReadFile, reload: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let (view, etag) = card_model::view_of(read);
-        if reload && etag == self.etag {
-            return;
-        }
-        let keep = if reload {
-            let pos = self.editor.read(cx).cursor_position();
-            Some(pos.line)
-        } else {
-            None
-        };
-        self.etag = etag;
-        if let View::Text { content, .. } = &view {
-            self.editor
-                .update(cx, |e, cx| e.set_value(content.clone(), window, cx));
-            if let Some(line) = keep {
-                self.line = Some(card_model::keep_line(line, content) + 1);
-            }
-        }
-        self.view = view;
-        self.phase = if reload { Phase::Reloaded } else { Phase::Live };
-        if reload {
-            self.reloaded = Some(Instant::now());
-        }
-        self.scroll(window, cx);
-    }
-
-    fn scroll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(line) = self.line {
-            let line = line.saturating_sub(1);
-            self.editor.update(cx, |e, cx| {
-                e.set_cursor_position(Position { line, character: 0 }, window, cx);
-            });
-        }
-    }
-}
-
-impl Drop for FileCard {
-    fn drop(&mut self) {
-        self.unwatch();
-    }
-}
-
-impl Render for FileCard {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let look = Look::get(cx).clone();
-        let name = model::name_of(&self.path).to_owned();
-        let folder = model::parent_of(&self.path).unwrap_or("").to_owned();
-        let lossy = matches!(self.view, View::Text { lossy: true, .. });
-        let (phrase, error) =
-            card_model::phrase(&self.phase, lossy, self.reloaded.map(|t| t.elapsed()));
-        let header = h_flex()
-            .h(px(42.))
-            .px(px(14.))
-            .gap(px(8.))
-            .items_center()
-            .flex_none()
-            .text_size(px(TEXT_BODY))
-            .child(Icon::new(IconName::File).small())
-            .child(div().font_weight(FontWeight::SEMIBOLD).child(name))
-            .child(
-                div()
-                    .flex_1()
-                    .truncate()
-                    .text_color(look.muted)
-                    .child(folder),
-            )
-            .child(
-                div()
-                    .text_color(look.muted)
-                    .child(crate::remote::host_label(&self.host)),
-            )
-            .child(
-                div()
-                    .text_size(px(TEXT_SMALL))
-                    .text_color(if error { look.error } else { look.muted })
-                    .child(phrase),
-            );
-        let body: AnyElement = match &self.view {
-            View::Text { .. } => Editor::new(&self.editor)
-                .readonly(true)
-                .bordered(false)
-                .h_full()
-                .into_any_element(),
-            View::Binary { size } | View::TooLarge { size } => {
-                let title = if matches!(self.view, View::Binary { .. }) {
-                    format!("Binary file · {}", human_size(*size))
-                } else {
-                    format!("Too large to preview · {}", human_size(*size))
-                };
-                let (host, path) = (self.host.clone(), self.path.clone());
-                v_flex()
-                    .size_full()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(12.))
-                    .child(
-                        div()
-                            .text_size(px(16.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(title),
-                    )
-                    .child(
-                        Button::new("file-download")
-                            .primary()
-                            .label("Download to…")
-                            .on_click(cx.listener(move |_, _, _, cx| {
-                                cx.emit(FileCardEvent::DownloadTo(host.clone(), path.clone()));
-                            })),
-                    )
-                    .into_any_element()
-            }
-            View::Error(e) => div()
-                .p(px(16.))
-                .text_color(look.error)
-                .child(e.clone())
-                .into_any_element(),
-        };
-        div()
-            .size_full()
-            .p(px(GAP / 2.))
-            .key_context("FileCard")
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|_, _, _, cx| cx.emit(FileCardEvent::Focused)),
-            )
-            .child(
-                look.card(Surface::Content)
-                    .size_full()
-                    .flex()
-                    .flex_col()
-                    .overflow_hidden()
-                    .child(header)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_h_0()
-                            .font_family(MONO_FAMILY)
-                            .child(body),
-                    ),
-            )
     }
 }
 
@@ -2698,7 +2711,12 @@ pub fn open_quick(explorer: Entity<ExplorerView>, window: &mut Window, cx: &mut 
                         let line = quick_c
                             .upgrade()
                             .and_then(|q| split_line(&q.read(cx).model.query).1);
-                        let _ = explorer_c.update(cx, |e, cx| e.open(&target, line, side, cx));
+                        let mode = if side {
+                            OpenMode::ToTheSide
+                        } else {
+                            OpenMode::Preview
+                        };
+                        let _ = explorer_c.update(cx, |e, cx| e.open(&target, line, mode, cx));
                     })
                     .on_cancel(|window, cx| window.close_dialog(cx))
                     .footer(move |_, _, _| {

@@ -377,4 +377,16 @@ mod tests {
             assert!(text - ratio > 3.0, "{mode:?} floor too close to text");
         }
     }
+
+    /// Spec 016: diagnostic underlines and the Problems × use the error colour as a 1 px mark
+    /// on the editor's content surface (non-text contrast ≥ 3:1).
+    #[test]
+    fn the_error_mark_reads_on_the_content_surface() {
+        for mode in [Mode::Dark, Mode::Light] {
+            for glass in [Glass::new(TERMINAL_MIN, false), Glass::new(0.7, true)] {
+                let ratio = worst_contrast(mode, glass, Surface::Content, mode.tokens().error);
+                assert!(ratio >= 3.0, "{mode:?} error mark {ratio:.2}");
+            }
+        }
+    }
 }

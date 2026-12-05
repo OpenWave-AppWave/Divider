@@ -233,3 +233,41 @@ pub fn eye_mark(color: Hsla) -> impl IntoElement {
         .size_full(),
     )
 }
+
+/// A problem's severity (spec 016 "Problems view"): × in the error colour, a hollow triangle in
+/// the text colour, a hollow square in muted; drawn, never glyphs.
+pub fn severity_mark(severity: crate::editor::problems::Severity, look: &Look) -> impl IntoElement {
+    use crate::editor::problems::Severity;
+    let (error, text, muted) = (look.error, look.text, look.muted);
+    div().size(px(MARK_SIZE)).flex_none().child(
+        canvas(
+            |_, _, _| (),
+            move |bounds, (), window, _| {
+                let c = bounds.center();
+                match severity {
+                    Severity::Error => stroke(window, 1.8, error, |path| {
+                        path.move_to(at(c, -4., -4.));
+                        path.line_to(at(c, 4., 4.));
+                        path.move_to(at(c, 4., -4.));
+                        path.line_to(at(c, -4., 4.));
+                    }),
+                    Severity::Warning => stroke(window, 1.3, text, |path| {
+                        path.move_to(at(c, 0., -5.));
+                        path.line_to(at(c, 5., 4.));
+                        path.line_to(at(c, -5., 4.));
+                        path.close();
+                    }),
+                    Severity::Info | Severity::Hint => window.paint_quad(quad(
+                        Bounds::new(at(c, -4., -4.), gpui_kit::size(px(8.), px(8.))),
+                        px(1.),
+                        transparent_black(),
+                        px(1.3),
+                        muted,
+                        BorderStyle::Solid,
+                    )),
+                }
+            },
+        )
+        .size_full(),
+    )
+}

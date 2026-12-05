@@ -21,6 +21,7 @@ use gpui_kit::*;
 
 use divider_client::{Grant, PromptPolicy, Prompter};
 
+use crate::editor::model::{OpenMode, Target};
 use crate::glass::{Glass, Surface};
 use crate::hostprefs::{self, PrefsFile};
 use crate::hosts_flow::{self, OpenTarget, OwnerStep};
@@ -29,7 +30,11 @@ use crate::remote::{HostCommand, HostEvent, RemoteSource, host_label};
 use crate::roster::{HostState, Mark, Roster, Row, RowKey};
 use crate::settings::{Settings, UpdateSettings};
 use crate::terminal::TerminalEvent;
-use crate::ui::files::{self as files_ui, ExplorerEvent, ExplorerView, FileCard, FileCardEvent};
+use crate::ui::editor::{
+    self as editor_ui, CardEvent, Document, EditorCard, EditorCommand, EditorRegistry, Goto,
+    OpenRequest, RegistryEvent,
+};
+use crate::ui::files::{self as files_ui, ExplorerEvent, ExplorerView};
 use crate::ui::hosts_view;
 use crate::ui::marks::status_mark;
 use crate::ui::palette_view::{self, PaletteCommand};
@@ -92,6 +97,7 @@ pub fn key_bindings(demo: bool) -> Vec<KeyBinding> {
         KeyBinding::new(keys::FOCUS_DOWN, FocusDown, None),
     ];
     bindings.extend(files_ui::key_bindings());
+    bindings.extend(editor_ui::key_bindings());
     if demo {
         bindings.push(KeyBinding::new("f2", ToggleMode, None));
         bindings.push(KeyBinding::new("f3", ToggleSolid, None));
@@ -150,9 +156,13 @@ pub struct Workspace {
     /// The explorer card and whether it shows (spec 015).
     explorer: Entity<ExplorerView>,
     explorer_visible: bool,
-    /// Read-only file cards in the dock, and the order they were focused in (newest last).
-    file_cards: Vec<Entity<FileCard>>,
+    /// Editor cards in the dock, and the order they were focused in (newest last).
+    editor_cards: Vec<Entity<EditorCard>>,
     card_focus: Vec<EntityId>,
+    /// The window's documents, language hubs and opens from servers (spec 016).
+    registry: Entity<EditorRegistry>,
+    /// The owner chose "Don't save" (or saved everything) for this close.
+    closing: bool,
     _tasks: Vec<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -267,10 +277,36 @@ impl Workspace {
                     host,
                     path,
                     line,
-                    side,
-                } => this.open_file(host, path, *line, *side, window, cx),
+                    mode,
+                } => {
+                    let request = OpenRequest {
+                        host: host.clone(),
+                        path: path.clone(),
+                        client: this.explorer.read(cx).client(),
+                        goto: line.map(Goto::line),
+                        mode: *mode,
+                        origin: None,
+                    };
+                    this.open_document(request, window, cx);
+                }
             },
         ));
+        let registry = cx.new(|_| EditorRegistry::new());
+        explorer.update(cx, |e, cx| e.set_registry(registry.clone(), cx));
+        subscriptions.push(cx.subscribe_in(
+            &registry,
+            window,
+            |this, _, event: &RegistryEvent, window, cx| match event {
+                RegistryEvent::Open(request) => this.open_document(request.clone(), window, cx),
+            },
+        ));
+        {
+            let ws = cx.weak_entity();
+            window.on_window_should_close(cx, move |window, cx| {
+                ws.update(cx, |ws, cx| ws.should_close(window, cx))
+                    .unwrap_or(true)
+            });
+        }
         let idle = if kind == Kind::Live {
             Settings::load().vault_idle_lock_minutes
         } else {
@@ -361,8 +397,10 @@ impl Workspace {
             updates,
             explorer,
             explorer_visible: explorer_settings.visible && kind != Kind::Bench,
-            file_cards: Vec::new(),
+            editor_cards: Vec::new(),
             card_focus: Vec::new(),
+            registry,
+            closing: false,
             _tasks: vec![prompts, hosts, saver],
             _subscriptions: subscriptions,
         };
@@ -585,6 +623,11 @@ impl Workspace {
         if focused.is_some() {
             self.explorer
                 .update(cx, |e, cx| e.focus_session(focused, cx));
+            let explorer = (
+                self.explorer.read(cx).host().to_owned(),
+                self.explorer.read(cx).root(),
+            );
+            self.registry.update(cx, |r, _| r.explorer = explorer);
         }
         self.roster.update(cx, |state, cx| {
             if state.selected != selected {
@@ -595,64 +638,88 @@ impl Workspace {
         cx.notify();
     }
 
-    // ----- files (spec 015) -------------------------------------------------------------------
+    // ----- files and the editor (specs 015, 016) ------------------------------------------------
 
-    /// Shows `path` of `host`: in the most recently focused file card, or a new card (to the
-    /// side of the focused card).
-    fn open_file(
+    /// `editor::open` (spec 016 contracts/desktop.md "Opening files"): an open document is
+    /// focused; else the most recently focused editor card (or a new one to the side).
+    fn open_document(&mut self, request: OpenRequest, window: &mut Window, cx: &mut Context<Self>) {
+        let explorer = (
+            self.explorer.read(cx).host().to_owned(),
+            self.explorer.read(cx).root(),
+        );
+        self.registry.update(cx, |r, _| r.explorer = explorer);
+        for card in self.editor_cards.clone() {
+            let found = card.read(cx).find(&request.host, &request.path, cx);
+            if let Some(doc) = found {
+                card.update(cx, |c, cx| c.show(&doc, request.mode, window, cx));
+                doc.update(cx, |d, cx| d.go(request.goto, window, cx));
+                return;
+            }
+        }
+        let open: Vec<EntityId> = self.editor_cards.iter().map(|c| c.entity_id()).collect();
+        let card = match crate::editor::model::target_card(request.mode, &self.card_focus, &open) {
+            Target::Card(id) => self
+                .editor_cards
+                .iter()
+                .find(|c| c.entity_id() == id)
+                .cloned(),
+            Target::NewCard => None,
+        };
+        let card = card.unwrap_or_else(|| self.new_editor_card(window, cx));
+        let mode = if request.mode == OpenMode::ToTheSide {
+            OpenMode::Pinned
+        } else {
+            request.mode
+        };
+        let hub = self
+            .registry
+            .update(cx, |r, cx| r.hub(&request.host, request.client.clone(), cx));
+        let registry = self.registry.downgrade();
+        let doc = cx.new(|cx| Document::new(&request, hub, registry, window, cx));
+        card.update(cx, |c, cx| c.add(doc, mode, window, cx));
+        cx.notify();
+    }
+
+    /// A new editor card split right of the focused card.
+    fn new_editor_card(
         &mut self,
-        host: &str,
-        path: &str,
-        line: Option<u32>,
-        side: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
-        let client = self.explorer.read(cx).client();
-        let open: Vec<EntityId> = self.file_cards.iter().map(|c| c.entity_id()).collect();
-        let reuse = (!side)
-            .then(|| crate::files::file_card::reuse(&self.card_focus, &open))
-            .flatten()
-            .and_then(|id| {
-                self.file_cards
-                    .iter()
-                    .find(|c| c.entity_id() == id)
-                    .cloned()
-            });
-        if let Some(card) = reuse {
-            card.update(cx, |c, cx| {
-                c.retarget(host.to_owned(), path.to_owned(), line, client, window, cx);
-            });
-            card.read(cx).focus_handle(cx).focus(window, cx);
-            return;
-        }
-        let card =
-            cx.new(|cx| FileCard::new(host.to_owned(), path.to_owned(), line, client, window, cx));
+    ) -> Entity<EditorCard> {
+        let registry = self.registry.downgrade();
+        let card = cx.new(|cx| EditorCard::new(registry, cx));
         let id = card.entity_id();
         self._pane_subscriptions.push(cx.subscribe_in(
             &card,
             window,
-            move |this, _, event: &FileCardEvent, window, cx| match event {
-                FileCardEvent::Focused => {
+            move |this, card, event: &CardEvent, window, cx| match event {
+                CardEvent::Focused => {
                     this.card_focus.retain(|c| *c != id);
                     this.card_focus.push(id);
                 }
-                FileCardEvent::DownloadTo(_, path) => {
+                CardEvent::Empty => {
+                    this.editor_cards.retain(|c| c.entity_id() != id);
+                    this.card_focus.retain(|c| *c != id);
+                    let card = card.clone();
+                    this.dock
+                        .update(cx, |dock, cx| dock.remove_panel(card, window, cx));
+                    cx.notify();
+                }
+                CardEvent::DownloadTo(path) => {
                     let path = path.clone();
                     this.explorer
                         .update(cx, |e, cx| e.download_to(path, window, cx));
                 }
+                CardEvent::Terminal { host, cwd, command } => {
+                    let (host, cwd, command) = (host.clone(), cwd.clone(), command.clone());
+                    this.add_project_session(&host, &cwd, command, Vec::new(), window, cx);
+                }
             },
         ));
-        self._pane_subscriptions
-            .push(cx.observe_release(&card, move |this, _, _| {
-                this.file_cards.retain(|c| c.entity_id() != id);
-                this.card_focus.retain(|c| *c != id);
-            }));
         let anchor = self.focused_node(cx);
         let panel = panel_handle(card.clone());
-        let first = self.panes.is_empty() && self.file_cards.is_empty();
-        self.file_cards.push(card.clone());
+        let first = self.panes.is_empty() && self.editor_cards.is_empty();
+        self.editor_cards.push(card.clone());
         self.card_focus.push(id);
         self.dock.update(cx, |dock, cx| {
             if first {
@@ -677,8 +744,76 @@ impl Workspace {
                 );
             }
         });
-        card.read(cx).focus_handle(cx).focus(window, cx);
-        cx.notify();
+        card
+    }
+
+    /// Modified documents of every card.
+    fn modified_names(&self, cx: &App) -> Vec<String> {
+        self.editor_cards
+            .iter()
+            .flat_map(|c| c.read(cx).modified_names(cx))
+            .collect()
+    }
+
+    /// Window close: "Save changes to N files?" while documents are modified.
+    fn should_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let names = self.modified_names(cx);
+        if self.closing || names.is_empty() {
+            return true;
+        }
+        self.confirm_unsaved(
+            names,
+            Rc::new(|window, _| window.remove_window()),
+            window,
+            cx,
+        );
+        false
+    }
+
+    /// Asks about modified documents, then runs `then` ("Don't save", or after every save
+    /// landed; a failing save cancels).
+    fn confirm_unsaved(
+        &mut self,
+        names: Vec<String>,
+        then: editor_ui::Act,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ws = cx.entity().downgrade();
+        let (ws_save, then_save) = (ws.clone(), then.clone());
+        let save_all = Rc::new(move |window: &mut Window, cx: &mut App| {
+            let Some(w) = ws_save.upgrade() else { return };
+            let cards = w.read(cx).editor_cards.clone();
+            for c in &cards {
+                c.update(cx, |c, cx| c.save_all(window, cx));
+            }
+            let (ws, then) = (ws_save.clone(), then_save.clone());
+            let handle = window.window_handle();
+            cx.spawn(async move |cx| {
+                // Saves land within seconds; a failing one leaves its document modified.
+                for _ in 0..300 {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(100))
+                        .await;
+                    let done = ws
+                        .read_with(cx, |w, cx| w.modified_names(cx).is_empty())
+                        .unwrap_or(true);
+                    if done {
+                        let _ = handle.update(cx, |_, window, cx| {
+                            let _ = ws.update(cx, |w, _| w.closing = true);
+                            then(window, cx);
+                        });
+                        return;
+                    }
+                }
+            })
+            .detach();
+        });
+        let discard = Rc::new(move |window: &mut Window, cx: &mut App| {
+            let _ = ws.update(cx, |w, _| w.closing = true);
+            then(window, cx);
+        });
+        editor_ui::confirm_close(names, save_all, discard, window, cx);
     }
 
     fn toggle_explorer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -692,6 +827,20 @@ impl Workspace {
             if let Err(error) = settings.save() {
                 window.push_notification(format!("Setting not saved: {error}"), cx);
             }
+        }
+        cx.notify();
+    }
+
+    /// Ctrl+Shift+M: the explorer card in Problems mode (toggles back when it shows).
+    fn show_problems(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let was_visible = self.explorer_visible;
+        self.explorer_visible = true;
+        let shown = self.explorer.update(cx, |e, cx| e.toggle_problems(cx));
+        if !shown && was_visible {
+            self.explorer.update(cx, |e, cx| e.focus_tree(window, cx));
+        } else if !shown {
+            // It was hidden: show Problems rather than toggling away.
+            self.explorer.update(cx, |e, cx| e.toggle_problems(cx));
         }
         cx.notify();
     }
@@ -1173,6 +1322,24 @@ impl Workspace {
             PaletteCommand::GoToFile => files_ui::open_quick(self.explorer.clone(), window, cx),
             PaletteCommand::SearchFiles => self.show_search(window, cx),
             PaletteCommand::ToggleFiles => self.toggle_explorer(window, cx),
+            PaletteCommand::Editor(EditorCommand::ShowProblems) => self.show_problems(window, cx),
+            PaletteCommand::Editor(EditorCommand::SaveAll) => {
+                for c in self.editor_cards.clone() {
+                    c.update(cx, |c, cx| c.save_all(window, cx));
+                }
+            }
+            PaletteCommand::Editor(command) => {
+                let card = self
+                    .card_focus
+                    .iter()
+                    .rev()
+                    .find_map(|id| self.editor_cards.iter().find(|c| c.entity_id() == *id))
+                    .cloned();
+                match card {
+                    Some(card) => card.update(cx, |c, cx| c.command(command, window, cx)),
+                    None => window.push_notification(Notification::info("Open a file first"), cx),
+                }
+            }
             PaletteCommand::ImagePasteKeys => {
                 let on = !crate::paste::image_paste_keys();
                 crate::paste::set_image_paste_keys(on);
@@ -1639,6 +1806,15 @@ impl Workspace {
     /// "Restart to update": the confirm when the vault is open or the new version cannot show
     /// some running sessions, then the restart.
     pub fn restart_to_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let names = self.modified_names(cx);
+        if !names.is_empty() && !self.closing {
+            let ws = cx.entity().downgrade();
+            let again = Rc::new(move |window: &mut Window, cx: &mut App| {
+                let _ = ws.update(cx, |w, cx| w.restart_to_update(window, cx));
+            });
+            self.confirm_unsaved(names, again, window, cx);
+            return;
+        }
         let UpdateState::Ready {
             version,
             min_protocol,
@@ -1891,11 +2067,11 @@ impl Workspace {
     fn empty(&self, cx: &App) -> bool {
         self.stashed.is_some()
             || (self.panes.is_empty()
-                && self.file_cards.is_empty()
+                && self.editor_cards.is_empty()
                 && self.roster.read(cx).roster.is_empty())
     }
 
-    fn title_bar(&self, look: &Look, cx: &mut Context<Self>) -> impl IntoElement {
+    fn title_bar(&self, look: &Look, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (needs_you, specs) = {
             let roster = &self.roster.read(cx).roster;
             let specs: Vec<(EntityId, SharedString, Mark)> = if self.stashed.is_some() {
@@ -1916,13 +2092,17 @@ impl Workspace {
             };
             (roster.counts().needs_you > 0, specs)
         };
-        let tabs: Vec<AnyElement> = specs
+        let mut tabs: Vec<AnyElement> = specs
             .into_iter()
             .map(|(id, label, mark)| {
                 let active = self.selected == Some(id);
                 tab(id, label, mark, active, look, cx)
             })
             .collect();
+        for card in &self.editor_cards {
+            let active = card.read(cx).outer_focus().contains_focused(window, cx);
+            tabs.push(editor_tab(card, active, look, cx));
+        }
         let app_mark = div()
             .flex_none()
             .size(px(14.))
@@ -2186,6 +2366,55 @@ fn tab(
     }
 }
 
+/// An editor card's title-bar tab: file icon, active file name, the drawn modified dot; the
+/// tooltip lists the card's files.
+fn editor_tab(
+    card: &Entity<EditorCard>,
+    active: bool,
+    look: &Look,
+    cx: &mut Context<Workspace>,
+) -> AnyElement {
+    let c = card.read(cx);
+    let (label, modified, files) = (c.title_text(cx), c.active_modified(cx), c.file_list(cx));
+    let id = card.entity_id();
+    let card = card.downgrade();
+    h_flex()
+        .id(ElementId::Name(
+            format!("editor-title-{}", id.as_u64()).into(),
+        ))
+        .flex_none()
+        .max_w(px(200.))
+        .h(px(28.))
+        .px(px(10.))
+        .gap(px(8.))
+        .items_center()
+        .rounded(px(RADIUS_SM))
+        .cursor_pointer()
+        .text_color(if active { look.text } else { look.muted })
+        .when(active, |s| {
+            s.bg(look.chip())
+                .border_1()
+                .border_color(look.edge_outer)
+                .shadow(vec![look.catch_light_edge()])
+        })
+        .when(!active, |s| {
+            s.hover(|s| s.text_color(look.text).bg(look.hover))
+        })
+        .child(gpui_kit::component::Icon::new(IconName::File).xsmall())
+        .child(div().min_w_0().truncate().child(label))
+        .when(modified, |s| {
+            s.child(div().flex_none().size(px(8.)).rounded_full().bg(look.text))
+        })
+        .tooltip(move |window, cx| Tooltip::new(files.clone()).build(window, cx))
+        .on_click(move |_, window, cx| {
+            if let Some(card) = card.upgrade() {
+                let handle = card.read(cx).focus_handle(cx);
+                window.focus(&handle, cx);
+            }
+        })
+        .into_any_element()
+}
+
 /// Rows of horizontal splits, `columns` panes each.
 fn grid_layout(panes: &[Entity<TerminalPane>], columns: usize, cx: &App) -> DockLayout {
     let mut rows = DockLayout::v_split();
@@ -2247,6 +2476,11 @@ impl Render for Workspace {
                     this.toggle_explorer(window, cx);
                 }),
             )
+            .on_action(
+                cx.listener(|this, _: &editor_ui::ShowProblems, window, cx| {
+                    this.show_problems(window, cx);
+                }),
+            )
             .on_action(cx.listener(Self::on_palette))
             .on_action(cx.listener(Self::toggle_mode))
             .on_action(cx.listener(Self::toggle_solid))
@@ -2276,7 +2510,7 @@ impl Render for Workspace {
             }))
             .font_family(UI_FAMILY)
             .text_color(look.text)
-            .child(self.title_bar(&look, cx))
+            .child(self.title_bar(&look, window, cx))
             .child(
                 h_flex()
                     .flex_1()

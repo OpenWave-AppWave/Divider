@@ -186,23 +186,18 @@ impl LspService {
         if let Some(e) = fixed {
             return e;
         }
-        #[cfg(windows)]
-        {
-            let _ = refresh;
-            env::resolve_windows()
+        let mut cached = self.env.lock().await;
+        let stale = cached
+            .as_ref()
+            .is_none_or(|(_, at)| refresh && at.elapsed() >= discover::MISS_RECHECK);
+        if stale {
+            #[cfg(windows)]
+            let e = env::resolve_windows();
+            #[cfg(unix)]
+            let e = env::resolve(&env::login_shell(), &self.home, env::SHELL_TIMEOUT).await;
+            *cached = Some((e, Instant::now()));
         }
-        #[cfg(unix)]
-        {
-            let mut cached = self.env.lock().await;
-            let stale = cached
-                .as_ref()
-                .is_none_or(|(_, at)| refresh && at.elapsed() >= discover::MISS_RECHECK);
-            if stale {
-                let e = env::resolve(&env::login_shell(), &self.home, env::SHELL_TIMEOUT).await;
-                *cached = Some((e, Instant::now()));
-            }
-            cached.as_ref().expect("resolved").0.clone()
-        }
+        cached.as_ref().expect("resolved").0.clone()
     }
 
     fn resolve_path(&self, raw: &str) -> Result<PathBuf, RpcError> {

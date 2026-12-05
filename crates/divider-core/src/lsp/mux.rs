@@ -187,7 +187,7 @@ impl Mux {
     fn add_alias(&mut self, real: String, client: String) {
         self.aliases.retain(|(r, _)| *r != real);
         self.aliases.push((real, client));
-        self.aliases.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        self.aliases.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
     }
 
     /// A request of the daemon's own (`initialize`, `shutdown`).

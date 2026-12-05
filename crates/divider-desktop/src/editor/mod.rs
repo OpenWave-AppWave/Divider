@@ -5,6 +5,7 @@
 
 pub mod compare;
 pub mod edits;
+pub mod large;
 pub mod model;
 pub mod problems;
 pub mod sync;
