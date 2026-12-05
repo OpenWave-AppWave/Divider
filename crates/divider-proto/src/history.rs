@@ -581,6 +581,31 @@ pub struct RecordResult {
     pub record: bool,
 }
 
+/// Milliseconds since the Unix epoch.
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// `40s`, `5m`, `3h`, `2d`: a past duration, coarse.
+pub fn short_ago(ms: u64) -> String {
+    let s = ms / 1000;
+    match s {
+        0..60 => format!("{s}s"),
+        60..3600 => format!("{}m", s / 60),
+        3600..86_400 => format!("{}h", s / 3600),
+        _ => format!("{}d", s / 86_400),
+    }
+}
+
+/// `HH:MM` (UTC) of a time.
+pub fn clock_utc(ms: u64) -> String {
+    let m = (ms / 60_000) % 1440;
+    format!("{:02}:{:02}", m / 60, m % 60)
+}
+
 /// Message of `history.forget` on a transcript.
 pub const TRANSCRIPT_FORGET: &str = "transcripts belong to the agent; Divider never deletes them";
 

@@ -1,0 +1,10 @@
+{"timestamp":"2026-12-01T10:00:00.000Z","type":"session_meta","payload":{"id":"0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b","timestamp":"2026-12-01T10:00:00.000Z","cwd":"/tmp","originator":"codex_cli_rs","cli_version":"0.46.0","instructions":null,"git":{"commit_hash":"abc","branch":"main"}}}
+{"timestamp":"2026-12-01T10:00:00.100Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>\n  <cwd>/tmp</cwd>\n</environment_context>"}]}}
+{"timestamp":"2026-12-01T10:00:00.200Z","type":"response_item","payload":{"type":"message","role":"developer","content":[{"type":"input_text","text":"system lorem"}]}}
+{"timestamp":"2026-12-01T10:00:01.000Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Run the migration for orders_v2"}]}}
+{"timestamp":"2026-12-01T10:00:01.500Z","type":"turn_context","payload":{"cwd":"/tmp","approval_policy":"on-request","model":"gpt-5"}}
+{"timestamp":"2026-12-01T10:00:02.000Z","type":"response_item","payload":{"type":"reasoning","summary":[{"type":"summary_text","text":"hidden-reasoning-019"}],"encrypted_content":"gAAAA"}}
+{"timestamp":"2026-12-01T10:00:03.000Z","type":"response_item","payload":{"type":"function_call","name":"shell","arguments":"{\"command\":[\"bash\",\"-lc\",\"psql -f migrate.sql\"]}","call_id":"call_1"}}
+{"timestamp":"2026-12-01T10:00:04.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"call_1","output":"{\"output\":\"CREATE TABLE orders_v2\",\"metadata\":{\"exit_code\":0}}"}}
+{"timestamp":"2026-12-01T10:00:05.000Z","type":"event_msg","payload":{"type":"token_count","info":null}}
+{"timestamp":"2026-12-01T10:00:06.000Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Migration applied"}]}}

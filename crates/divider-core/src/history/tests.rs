@@ -698,3 +698,206 @@ fn symlinked_folder_is_refused() {
     assert_eq!(mode & 0o777, 0o700);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+// ---- Transcripts (T025-T029) ----
+
+const FIX: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src/history/testdata");
+
+struct Homes {
+    claude: PathBuf,
+    claude_sub: PathBuf,
+    omp: PathBuf,
+    omp_sub: PathBuf,
+    codex: PathBuf,
+}
+
+fn put(src: &str, dst: &std::path::Path) {
+    std::fs::create_dir_all(dst.parent().unwrap()).unwrap();
+    std::fs::copy(format!("{FIX}/{src}"), dst).unwrap();
+}
+
+fn homes(store: &Store) -> Homes {
+    let h = store.user_home.clone().unwrap();
+    let claude = h.join(".claude/projects/-tmp/5b1c0e2a.jsonl");
+    let claude_sub = h.join(".claude/projects/-tmp/5b1c0e2a/subagents/agent-a1b2.jsonl");
+    let omp = h.join(".omp/agent/sessions/--tmp--/2026-12-01_01a2.jsonl");
+    let omp_sub = h.join(".omp/agent/sessions/--tmp--/2026-12-01_01a2/sub.jsonl");
+    let codex = h.join(".codex/sessions/2026/12/01/rollout-2026-12-01T10-00-00-0199a1b2.jsonl");
+    put("claude/session.jsonl", &claude);
+    put("claude/subagent.jsonl", &claude_sub);
+    put("omp/session.jsonl", &omp);
+    put("omp/subagent.jsonl", &omp_sub);
+    put("codex/rollout-sample.jsonl", &codex);
+    Homes {
+        claude,
+        claude_sub,
+        omp,
+        omp_sub,
+        codex,
+    }
+}
+
+/// `(sid, pos, part, role, text)` of every verified hit of `q`.
+fn hits(store: &Store, q: &str) -> Vec<(String, u64, u32, Option<i64>, String)> {
+    let Ok(Some(mut r)) = Reader::open(&store.dir) else {
+        return Vec::new();
+    };
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut out = Vec::new();
+    let fq = divider_proto::history::fold(q);
+    r.scan(q, &cancel, |c| {
+        if let Some(t) = &c.chunk.text
+            && divider_proto::history::fold(t).contains(&fq)
+        {
+            out.push((
+                c.source.sid.clone(),
+                c.chunk.pos,
+                c.chunk.part,
+                c.chunk.role,
+                t.clone(),
+            ));
+        }
+        true
+    })
+    .unwrap();
+    out
+}
+
+fn canon(p: &std::path::Path) -> String {
+    format!("t:{}", p.canonicalize().unwrap().display())
+}
+
+#[test]
+fn transcripts_are_extracted_per_agent() {
+    let (store, root) = store("tx");
+    let h = homes(&store);
+    indexer::run_once(&store);
+    // Claude: text, tool call, tool result (role tool); thinking not indexed.
+    let c = hits(&store, "orders_v2");
+    let claude: Vec<_> = c.iter().filter(|x| x.0 == canon(&h.claude)).collect();
+    assert_eq!(claude.len(), 2, "{c:?}");
+    assert_eq!(
+        claude.iter().map(|x| x.3).collect::<Vec<_>>(),
+        [Some(2), Some(0)]
+    );
+    assert!(hits(&store, "hidden-thought").is_empty());
+    assert_eq!(hits(&store, "psql -c").len(), 1);
+    // Codex: injected context and developer prompt skipped; reasoning too.
+    assert!(hits(&store, "environment_context").is_empty());
+    assert!(hits(&store, "hidden-reasoning").is_empty());
+    let cx: Vec<_> = c.iter().filter(|x| x.0 == canon(&h.codex)).collect();
+    assert_eq!(cx.len(), 2, "user message + tool output: {c:?}");
+    // omp: thinking excluded, tool call and result indexed.
+    assert!(hits(&store, "secret-thinking").is_empty());
+    assert_eq!(hits(&store, "lorem_ipsum").len(), 1);
+    assert_eq!(hits(&store, "crates/x.rs").len(), 1);
+    // Metadata, resume, sub-agent parents.
+    let reader = Reader::open(&store.dir).unwrap().unwrap();
+    let info = |p: &std::path::Path| {
+        let sid = SourceId::parse(&canon(p)).unwrap();
+        let row = reader.source(sid.as_str()).unwrap();
+        super::search::transcript_info(&sid, row.kind, row.next_pos, &row.meta)
+    };
+    let ci = info(&h.claude);
+    assert_eq!(ci.name, "Lorem ipsum orders_v2 dolor sit amet");
+    assert_eq!(
+        ci.resume.unwrap().argv,
+        ["claude", "--resume", "5b1c0e2a-1111-4c3d-9e8f-000000000001"]
+    );
+    let oi = info(&h.omp);
+    assert_eq!(oi.name, "Lorem title about handover");
+    assert_eq!(oi.resume.unwrap().argv[..2], ["omp", "--resume"]);
+    assert_eq!(
+        info(&h.codex).resume.unwrap().argv[..2],
+        ["codex", "resume"]
+    );
+    let sub = info(&h.claude_sub);
+    assert!(sub.resume.is_none());
+    assert_eq!(sub.parent.unwrap().as_str(), canon(&h.claude));
+    assert!(info(&h.omp_sub).resume.is_none());
+    // Skipped: one non-JSON line and one message without content (Claude).
+    let st = store.state();
+    assert_eq!(
+        (st.skipped.claude, st.skipped.omp, st.skipped.codex),
+        (2, 0, 0)
+    );
+    assert_eq!(st.transcripts_indexed, 5);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn transcript_append_partial_truncate_and_rewrite() {
+    use std::io::Write;
+    let (store, root) = store("txgrow");
+    let h = homes(&store);
+    indexer::run_once(&store);
+    // A partial last line is not ingested until completed.
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&h.omp)
+        .unwrap();
+    f.write_all(br#"{"type":"message","timestamp":"2026-12-01T10:00:05.000Z","message":{"role":"user","content":"appended-019 x"#).unwrap();
+    drop(f);
+    indexer::run_once(&store);
+    assert!(hits(&store, "appended-019").is_empty());
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&h.omp)
+        .unwrap();
+    f.write_all(b"\"}}\n").unwrap();
+    drop(f);
+    indexer::run_once(&store);
+    assert_eq!(hits(&store, "appended-019").len(), 1);
+    // Rewritten with the same size and new text: re-indexed from 0.
+    let text = std::fs::read_to_string(&h.codex).unwrap();
+    std::fs::write(
+        &h.codex,
+        text.replace("Migration applied", "Migration REVERTD"),
+    )
+    .unwrap();
+    indexer::run_once(&store);
+    assert!(hits(&store, "Migration applied").is_empty());
+    assert_eq!(hits(&store, "Migration REVERTD").len(), 1);
+    assert_eq!(
+        hits(&store, "orders_v2")
+            .iter()
+            .filter(|x| x.0 == canon(&h.codex))
+            .count(),
+        2
+    );
+    // Truncated: re-read; a gone file: its rows go.
+    std::fs::write(&h.claude, "").unwrap();
+    indexer::run_once(&store);
+    assert!(hits(&store, "psql -c").is_empty());
+    std::fs::remove_file(&h.omp).unwrap();
+    indexer::run_once(&store);
+    assert!(hits(&store, "lorem_ipsum").is_empty());
+    // Switch off: transcript rows go at the next pass.
+    let mut s = HistorySettings::default();
+    s.transcripts = false;
+    store.set_settings(s);
+    indexer::run_once(&store);
+    assert!(hits(&store, "orders_v2").is_empty());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn symlink_escape_is_refused_before_open() {
+    let (store, root) = store("txlink");
+    let outside = root.join("outside.jsonl");
+    std::fs::copy(format!("{FIX}/omp/session.jsonl"), &outside).unwrap();
+    let dir = store
+        .user_home
+        .clone()
+        .unwrap()
+        .join(".omp/agent/sessions/--x--");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::os::unix::fs::symlink(&outside, dir.join("evil.jsonl")).unwrap();
+    crate::usage::files::OPENED.lock().unwrap().clear();
+    indexer::run_once(&store);
+    assert!(hits(&store, "handover flood").is_empty());
+    let opened = crate::usage::files::OPENED.lock().unwrap().clone();
+    assert!(!opened.iter().any(|p| p == &outside.canonicalize().unwrap()));
+    let _ = std::fs::remove_dir_all(&root);
+}

@@ -145,6 +145,17 @@ divider changes --turns --session reviewer   # a helper's turns; then --turn N
 
 Divider snapshots the repo at every turn; nothing touches git's index or branches.
 
+## Recall past work
+
+`divider search TEXT` finds TEXT in the recorded output of Divider sessions on this host (also
+ended ones, up to 30 days) and in Claude Code, Codex and omp transcripts. It matches literally,
+ignoring case, at least 3 characters; newest first. Narrow it with --sessions / --transcripts,
+--agent claude, --project DIR, --since 2d. JSON when piped: each hit has a "ref".
+`divider history show REF` prints the lines around a hit (--around 30 for more).
+Secrets: known key values and common token formats appear as «key:NAME» / «secret»; do not try
+to recover them. Sessions started with --no-record leave no history.
+Exit codes: 0 hits · 3 no matches.
+
 ## Exit codes
 
 0 ok · 1 error · 2 usage · 3 no such session · 4 name taken · 5 not ready for input ·

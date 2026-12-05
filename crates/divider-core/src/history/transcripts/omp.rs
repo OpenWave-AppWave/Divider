@@ -14,7 +14,8 @@ pub fn parse(line: &[u8]) -> Parsed {
             return Parsed::Meta {
                 id: v["id"].as_str().map(str::to_owned),
                 cwd: v["cwd"].as_str().map(str::to_owned),
-                title: v["title"].as_str().map(str::to_owned),
+                // The `title` line (rewritten in place) is authoritative.
+                title: None,
             };
         }
         Some("title") => {

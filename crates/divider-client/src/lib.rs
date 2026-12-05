@@ -10,6 +10,7 @@ pub mod bootstrap;
 pub mod changes;
 mod error;
 mod files;
+pub mod history;
 mod hosts;
 mod link;
 mod local;
@@ -458,6 +459,12 @@ impl Client {
         // An older daemon would start it here instead (spec 011).
         if options.on.is_some() && !self.info().has(capability::HOSTS) {
             return Err(self.hosts_unsupported());
+        }
+        // `record` goes only to daemons with history (spec 019); an older
+        // daemon records nothing anyway.
+        let mut options = options;
+        if !self.info().has(capability::HISTORY) {
+            options.record = None;
         }
         let mut p = serde_json::to_value(params).expect("params serialize");
         if let (Some(p), Value::Object(o)) = (
@@ -1453,6 +1460,7 @@ impl Shared {
             capability::LSP,
             capability::CHANGES,
             capability::PORTS,
+            capability::HISTORY,
         ];
         let first = hello(PROTOCOL_VERSION, caps.map(String::from).to_vec());
         match link.call(method::HELLO, first).await {

@@ -23,6 +23,14 @@ impl Guard {
     pub fn new(dir: PathBuf) -> Guard {
         Guard {
             dir,
+            // Tests of dependent crates run real daemons (spec 015 rule).
+            #[cfg(feature = "testkit")]
+            fixed: Mutex::new(
+                std::env::var("DIVIDER_TEST_FREE_SPACE")
+                    .ok()
+                    .and_then(|v| v.parse().ok()),
+            ),
+            #[cfg(not(feature = "testkit"))]
             fixed: Mutex::new(None),
             cached: Mutex::new(None),
             paused: Mutex::new(false),

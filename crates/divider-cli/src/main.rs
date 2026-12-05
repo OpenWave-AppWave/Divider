@@ -6,6 +6,7 @@ mod attach;
 mod changes;
 mod detach;
 mod files;
+mod history;
 mod hostaccess;
 #[cfg(unix)]
 mod keep;
@@ -116,11 +117,20 @@ enum Command {
         /// Start it on this host, as seen by the serving daemon (spec 011)
         #[arg(long, value_name = "HOST")]
         on: Option<String>,
+        /// Do not record this session's text into history (spec 019)
+        #[arg(long)]
+        no_record: bool,
         #[arg(last = true)]
         command: Vec<String>,
     },
     /// Run a program in a new session (foreground: its output and exit code)
     Run(agent::RunArgs),
+    /// Find text in recorded session output and agent transcripts on a host
+    #[command(after_help = history::HELP)]
+    Search(history::SearchArgs),
+    /// History state and disk use; show, forget, record
+    #[command(after_help = history::HELP)]
+    History(history::HistoryArgs),
     /// Type text into a session as one message (paste, then Enter)
     Send(agent::SendArgs),
     /// Press keys in a session (enter, esc, up, ctrl+c, …)
@@ -475,6 +485,7 @@ async fn run(cli: &Cli) -> Result<ExitCode, Error> {
             outlive_parent,
             keys,
             on,
+            no_record,
             command,
         } => {
             let host = match one(host, host_flag) {
@@ -491,6 +502,9 @@ async fn run(cli: &Cli) -> Result<ExitCode, Error> {
             options.parent = target::own_session(host.as_deref());
             options.on = on.clone();
             options.outlive = *outlive_parent;
+            if *no_record {
+                options.record = Some(false);
+            }
             let mut cwd = cwd.clone();
             if !keys.is_empty() {
                 match vault::session_keys(&client, host.as_deref(), cwd.as_deref(), keys, &input)
@@ -555,6 +569,12 @@ async fn run(cli: &Cli) -> Result<ExitCode, Error> {
                 }
                 r => r,
             };
+        }
+        Command::Search(a) => {
+            return Ok(history::search(a, async |h| hosts.connect(h).await).await);
+        }
+        Command::History(a) => {
+            return Ok(history::history(a, async |h| hosts.connect(h).await).await);
         }
         Command::Vault { action } => return vault::run(action, &hosts, &input).await,
         Command::Send(a) => {
