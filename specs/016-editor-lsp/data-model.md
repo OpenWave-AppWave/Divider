@@ -49,7 +49,8 @@ server is configured for the language (even if not `available`); `tried` = comma
 when `no_server`.
 
 `ServerInfo {id: u32, name, root, languages: [string], state: ServerState, pid: u32?, started_ms:
-u64, streams: u32, documents: u32, diagnostics: u32, rss: u64? /* Linux */, message: string?}`;
+u64, streams: u32, documents: u32, diagnostics: u32, rss: u64? /* Linux */, message: string?, log:
+string? /* the server's log file on the host */}`;
 `ServerState = "starting" | "ready" | "restarting" | "failed" | "stopping"`.
 
 ### Stream `lsp`
@@ -140,8 +141,10 @@ clamped and logged.
 ## Desktop (`crates/divider-desktop/src/editor/`)
 
 Pure logic in `editor/text.rs`, `editor/sync.rs`, `editor/model.rs`, `editor/workspace_edit.rs`,
-`editor/problems.rs` (built without the `gui` feature, on `ropey` and `lsp-types`, so the Linux host
-tests them — GPUI's Linux backend cannot build there); views and gpui-kit wiring in the other files.
+`editor/problems.rs`, `editor/edits.rs`, `editor/large.rs` (built without the `gui` feature, on
+`ropey` and `lsp-types`, so the Linux host tests them — GPUI's Linux backend cannot build there); the
+GPUI views live with the other views in `ui/`: `ui/editor.rs` (documents, card, registry, actions),
+`ui/editor_lsp.rs` (hub and providers), `ui/editor_large.rs` (large view).
 
 ### Document (`Entity` per file per window)
 

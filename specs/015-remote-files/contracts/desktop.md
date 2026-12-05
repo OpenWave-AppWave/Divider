@@ -119,6 +119,8 @@ changed for Windows", "· 3 links skipped") with button "Show in folder" (`cx.re
 
 ## File card
 
+Superseded by spec 016: the editor card (`specs/016-editor-lsp/contracts/desktop.md`) replaces it.
+
 - Dock card like a terminal pane; title-bar tab = file icon + file name (tooltip: path on host).
 - Header (42 px, spec 008 pane header metrics): name SemiBold · relative folder · host (muted) ·
   right: state phrase — "Read-only" (muted) normally, "Reloaded · 3s" (muted, after an automatic

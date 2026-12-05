@@ -98,18 +98,23 @@ mapping tables per stream (complexity for a guarantee the request-time check giv
   {contentFormat: [markdown, plaintext]}`; `definition {linkSupport: true}`; `references {}`;
   `rename {prepareSupport: true}`; `formatting {}`; `codeAction {codeActionLiteralSupport {all
   kinds}, isPreferredSupport: true, dataSupport: true, resolveSupport {properties: [edit]}}`;
-  `publishDiagnostics {relatedInformation: true, tagSupport [1, 2], versionSupport: false}`.
+  `publishDiagnostics {relatedInformation: true, tagSupport [1, 2], versionSupport: false}`;
+  `diagnostic {dynamicRegistration: false, relatedDocumentSupport: false}` (pull diagnostics, added
+  during implementation, see Decisions 21).
 - `workspace`: `applyEdit: true`, `workspaceEdit {documentChanges: true}` (no
   `resourceOperations`: servers do not send file creates/renames/deletes), `configuration: true`,
-  `workspaceFolders: true`, `executeCommand {}`; **no** `didChangeWatchedFiles` (R8).
+  `workspaceFolders: true`, `executeCommand {}`, `diagnostics {refreshSupport: true}`; **no**
+  `didChangeWatchedFiles` (R8).
 - `window {workDoneProgress: true}`; `processId` = the daemon's pid; `clientInfo {name: "Divider",
   version}`; `rootUri` + one workspace folder = the root; `initializationOptions` from settings.
 - Not advertised: snippets (gpui-kit inserts plain text only — no snippet code in
-  `input/editor/lsp/completions.rs`), pull diagnostics, semantic tokens (tree-sitter highlights),
-  signature help, inlay hints, symbols.
+  `input/editor/lsp/completions.rs`), semantic tokens (tree-sitter highlights), signature help, inlay
+  hints, symbols.
 
-**Rationale**: servers fall back to plain text and push diagnostics; the daemon never has to
-negotiate per client, and every client handles everything advertised.
+**Rationale**: servers fall back to plain text; the daemon never has to negotiate per client, and
+every client handles everything advertised. Pull diagnostics were first left out, but TypeScript 7
+(`tsc --lsp`, 7.0.2) publishes no diagnostics at all to a client without them, and rust-analyzer
+moves its own diagnostics to pull when the client offers it.
 
 ## R4 — Position encodings
 
@@ -572,3 +577,36 @@ spec 015 and conservative defaults.)
 20. ADR-029 records the lasting parts: capability, stream kind and priority, multiplexing and
     document rules, URI canon, discovery and roots, lifecycle and handover behaviour, error codes
     100–105.
+
+### Decisions taken during implementation (owner away)
+
+21. **Pull diagnostics** (supersedes "push diagnostics only" in 3): the client capability
+    `textDocument.diagnostic` and `workspace.diagnostics.refreshSupport` are advertised and
+    `textDocument/diagnostic` is forwarded; the daemon answers `workspace/diagnostic/refresh` itself
+    and sends `$/divider/diagnosticRefresh` to every stream. Pulled results go to the requesting stream
+    only (not cached; clients pull again after a reconnect). The desktop pulls 300 ms after an open or
+    change and on refresh, keeps pushed and pulled lists apart per server and file and shows them
+    merged (rust-analyzer pulls its own diagnostics and pushes `cargo check`'s). Push keeps working.
+    Verified live: TypeScript 7.0.2 (pull only; it did not notice a change to an unopened file on
+    disk within 60 s — it relies on the client's `didChangeWatchedFiles`, R8) and rust-analyzer
+    1.100.1 (pull, and new diagnostics 9 ms after another file changed on disk). Clients other than
+    the desktop (none today) get push only.
+22. GUI views live in `ui/` with the other views (`ui/editor.rs`, `ui/editor_lsp.rs`,
+    `ui/editor_large.rs`); pure logic stays in `editor/` and is tested on the Linux host. Task paths
+    such as `editor/card.rs`, `editor/lsp_hub.rs`, `editor/large_view.rs` map to these files.
+23. `ServerInfo.log` (the server's log file on the host) was added for "Open server log" in the path
+    bar menu.
+24. Key context `Editor` (nested in gpui-kit's `Input`); on macOS the editor keeps Cmd+D, Cmd+W and
+    Cmd+Alt+arrows (`MAC_EDITOR_EXCEPTIONS`): VS Code's meaning wins in an editor, the global actions
+    stay in the palette and in terminals.
+25. Known limitations (smaller than planned, recorded so nobody assumes them): references and several
+    definitions open a picker overlay, not the Search view; rename uses a dialog, not a popover at the
+    symbol; the large view reloads without a debounce; "Open in terminal editor" on Unix hosts only;
+    no `additionalTextEdits` (auto-imports) on completion because gpui-kit 0.11 has no
+    completion-acceptance hook; Problems has ↑/↓/Enter but no ←/→.
+26. Core changes for native Windows hosts found by `scripts/xwin.sh clippy`: the login environment is
+    cached on Windows too, `Lookup::Found` boxed in discovery, `sort_by_key` in the multiplexer.
+27. Tests: the applyEdit/cancel e2e was racy, not the daemon — the fake server answered completion at
+    once, so the daemon (correctly) dropped a `$/cancelRequest` for an answered request; the fake
+    server now holds chosen methods unanswered. The real-server test projects carry `[workspace]` so a
+    temp dir inside a Cargo workspace does not break rust-analyzer's project load.

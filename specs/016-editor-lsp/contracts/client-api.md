@@ -41,6 +41,7 @@ pub enum LspEvent {
     Diagnostics(Value),              // PublishDiagnosticsParams
     Progress(Value),                 // ProgressParams
     Message(Value),                  // ShowMessageParams
+    DiagnosticRefresh,               // $/divider/diagnosticRefresh: pull open documents again
     ApplyEdit { id: Value, params: Value },
     Closed(Option<Error>),           // stream ended (None = END after `stopped`)
 }

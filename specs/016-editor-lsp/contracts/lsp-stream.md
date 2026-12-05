@@ -39,7 +39,7 @@ first a `$/divider/status` with the current state (`starting`, or `ready` with c
 
 | Message | Daemon action |
 |---|---|
-| requests `textDocument/completion`, `completionItem/resolve`, `textDocument/hover`, `textDocument/definition`, `textDocument/references`, `textDocument/prepareRename`, `textDocument/rename`, `textDocument/formatting`, `textDocument/codeAction`, `codeAction/resolve`, `workspace/executeCommand` | id replaced by the daemon's id, forwarded; the response gets the client's id back. Before `ready`: error `ServerNotInitialized` (-32002). `workspace/executeCommand` also marks this stream as the target of `workspace/applyEdit` for 10 s. |
+| requests `textDocument/completion`, `completionItem/resolve`, `textDocument/hover`, `textDocument/definition`, `textDocument/references`, `textDocument/prepareRename`, `textDocument/rename`, `textDocument/formatting`, `textDocument/codeAction`, `codeAction/resolve`, `workspace/executeCommand`, `textDocument/diagnostic` | id replaced by the daemon's id, forwarded; the response gets the client's id back. Before `ready`: error `ServerNotInitialized` (-32002). `workspace/executeCommand` also marks this stream as the target of `workspace/applyEdit` for 10 s. Pulled diagnostics go to the requesting stream only (not cached). |
 | `$/cancelRequest {id}` | mapped to the daemon id and forwarded (unknown ids ignored) |
 | `textDocument/didOpen` | Documents rule below; `version` replaced |
 | `textDocument/didChange` | Documents rule; `version` replaced |
@@ -86,13 +86,15 @@ versioned document identifiers are passed unchanged and clients ignore those ver
 | `workspace/applyEdit` request | to the stream marked by `workspace/executeCommand` within 10 s, with a daemon id; its response mapped back; no such stream → the daemon answers `{applied: false, failureReason: "no editor is waiting for this edit"}` |
 | `$/divider/status` | on attach; on every state change (`starting`, `ready` with `capabilities`, `positionEncoding`, `serverInfo`, `restarted`; `restarting`, `failed` with `message` and `data` of code 102, `stopped`) |
 | `$/divider/documentTaken`, `$/divider/truncated` | as above |
+| `$/divider/diagnosticRefresh {}` | sent to every attached stream when the server asks `workspace/diagnostic/refresh`; clients pull their open documents again |
 
 Server-to-client requests the daemon answers itself (never forwarded): `workspace/configuration`
 (per item: the `section`'s value from host settings `[lsp.servers.<name>.settings]`, the whole table
 without section, else `null`), `client/registerCapability` and `client/unregisterCapability` (`null`,
 recorded), `window/workDoneProgress/create` (`null`), `workspace/workspaceFolders` (`[{uri: root,
 name: <folder name>}]`), `window/showMessageRequest` (`null`), `window/showDocument` (`{success:
-false}`), others → `MethodNotFound`. `window/logMessage` and `telemetry/event` go to the server log;
+false}`), `workspace/diagnostic/refresh` (`null`, plus `$/divider/diagnosticRefresh` to every
+stream), others → `MethodNotFound`. `window/logMessage` and `telemetry/event` go to the server log;
 other server notifications are dropped.
 
 ## Attach and detach

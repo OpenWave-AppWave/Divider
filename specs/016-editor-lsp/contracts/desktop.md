@@ -123,8 +123,9 @@ folder) and "Edit anyway" (only when ≤ 4 MiB; reopens as editor). Keys: Ctrl+F
 input, "Match case" toggle, Enter/Shift+Enter next/previous, "N matches" up to 100,000, matched text
 drawn SemiBold text colour on a 22 % text-mix fill like the terminal selection), Ctrl+G go to line,
 click / Shift+click / Shift+arrows select whole lines, Ctrl+C copies them, PageUp/PageDown/Home/End.
-Reload on change when ≤ 16 MiB (1 s debounce, line position kept), else phrase "Changed on disk" with
-a "Reload" button.
+Reload on change when ≤ 16 MiB (line position kept), else phrase "Changed on disk" with a "Reload"
+button. Known limitations: reloads are not debounced (each change event reads the file again), and
+"Open in terminal editor" is offered on Unix hosts only (015's editor command is a Unix shell line).
 
 ## Language features
 
@@ -149,13 +150,18 @@ a "Reload" button.
 **Diagnostics**: `Diagnostics` events → for open documents, converted to buffer positions and set
 through `diagnostics_mut()` (wavy underlines; colours: error = error token, warning = text, info and
 hint = muted); hovering shows severity word + message + `source(code)`; all go to `ProblemsModel`.
+Servers with `diagnosticProvider` are also pulled (`textDocument/diagnostic`, no `previousResultId`)
+300 ms after a document opens or changes (a newer pull of the document cancels the older one) and
+on `DiagnosticRefresh`; for such a server the pushed and pulled lists of a file are kept apart and
+shown merged (identical entries once); a closed document's pulled entries are dropped. Push keeps
+working for every server.
 
 **Completion** (`CompletionProvider`): trigger = server `triggerCharacters` or an identifier
 character after an identifier start; Ctrl+Space (`ShowCompletions`); request with `context
 {triggerKind, triggerCharacter}`; items with `textEdit` converted to buffer offsets, otherwise
 `insertText`/`label` replacing the word before the cursor; `completionItem/resolve` for the selected
-item when the server supports it; `additionalTextEdits` applied on acceptance (research R11 note).
-A newer request cancels the older one.
+item when the server supports it. `additionalTextEdits` (auto-imports) are **not** applied: gpui-kit
+0.11 has no completion-acceptance hook (known limitation). A newer request cancels the older one.
 
 **Hover** (`HoverProvider` + keyboard): mouse hover (gpui-kit) and Ctrl+K Ctrl+I (popover anchored
 at the cursor, overlay surface 97 %, Esc closes) showing diagnostics at the position first, then the
@@ -167,13 +173,13 @@ hover markdown.
 definition found" (muted, 3 s, in the path bar).
 
 **References** (Shift+F12): `textDocument/references {includeDeclaration: true}` → one → open; several
-→ explorer card switches to Search, header "References to <word> · N in M files" and a ghost button
-"Back to search" (restores the previous query and results); rows as 015's search results (line number,
-line text with the reference range SemiBold); line text from open buffers else `lsp.lines`.
+→ the same picker overlay as definitions ("file:line" + line text from open buffers else
+`lsp.lines`). Known limitation: not the Search view with "Back to search" planned above.
 
 **Rename** (F2): `prepareRename` when supported (range + placeholder; refusal → note "This symbol
-can't be renamed"); popover at the symbol (input pre-filled and selected, Enter rename, Esc cancel,
-error text inline) → `textDocument/rename` (30 s) → apply (Workspace edits). No result → note.
+can't be renamed"); a dialog (input pre-filled and selected, Enter rename, Esc cancel) →
+`textDocument/rename` (30 s) → apply (Workspace edits). No result → note. Known limitation: a dialog,
+not a popover at the symbol.
 
 **Code actions** (Ctrl+. and gpui-kit's menu): `textDocument/codeAction` for the selection (or cursor)
 with the overlapping diagnostics; perform: `codeAction/resolve` when `edit` is missing and the server
@@ -207,7 +213,9 @@ card in Problems mode (toggles back when already shown).
   / "(more than 20,000 from <server>)".
 - Activate (click, Enter) → `editor::open(… position = range start, select range)`.
 - Empty: "No problems" (muted) — or "No language servers running on <host>" when the hub has none.
-- Keyboard: ↑/↓, ←/→ collapse/expand a file, Enter open.
+- Keyboard (explorer focused, Problems shown): ↑/↓ choose a row (scrolled into view), Enter on a file
+  row folds/unfolds it, on a problem opens it; a click also chooses the row. ←/→ are not bound (known
+  limitation).
 - Marks: error × in the error colour, warning hollow triangle in the text colour, info hollow square in
   muted — drawn like the status marks (13 px box), never glyphs; the severity is also in the accessible
   name and tooltip ("Error: …").
@@ -229,7 +237,7 @@ has focus; macOS uses Cmd for Ctrl and the noted exceptions.
 | Ctrl+PageDown / Ctrl+PageUp | Cmd+Alt+Right / Cmd+Alt+Left | Next / previous tab |
 | Ctrl+F / Ctrl+H | Cmd+F / Cmd+Alt+F | Find / replace (gpui-kit; macOS replace rebound from Cmd+Shift+F) |
 | Ctrl+G | Ctrl+G | Go to line (input popover "Line[:column]") |
-| Ctrl+D | Cmd+D | Add selection to next match (exception: Cmd+D splits elsewhere, 008) |
+| Ctrl+D | Cmd+D | Add selection to next match; repeated presses add every next match, wrapping (exception: Cmd+D splits elsewhere, 008) |
 | Ctrl+/ | Cmd+/ | Toggle line comment (language table token; no token → nothing) |
 | Ctrl+Space | Ctrl+Space | Completions |
 | Ctrl+. | Cmd+. | Code actions |
@@ -256,8 +264,9 @@ Previous problem, Show problems, Toggle soft wrap, Toggle format on save, Restar
 Open server log, Reopen with editor (large view ≤ 4 MiB).
 
 `keys.rs` tests: no editor key in the terminal context; editor keys pairwise distinct; editor ∩
-`WORKSPACE` = ∅ on Windows/Linux and = {Cmd+D, Cmd+Alt+Up/Down} on macOS (documented exceptions);
-`PROBLEMS` distinct from every global key and never `ctrl-k`.
+`WORKSPACE` = ∅ on Windows/Linux and = `MAC_EDITOR_EXCEPTIONS` on macOS (Cmd+D, Cmd+W,
+Cmd+Alt+Up/Down/Left/Right: VS Code's meaning wins in an editor, the global action stays in the
+palette and in terminals); `PROBLEMS` distinct from every global key and never `ctrl-k`.
 
 ## Closing and quitting
 
