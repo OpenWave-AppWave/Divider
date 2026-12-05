@@ -52,7 +52,7 @@ pub fn identity(pid: u32, address: IpAddr, port: u16) -> u64 {
 /// This platform's source.
 pub fn platform() -> Box<dyn Source> {
     #[cfg(target_os = "linux")]
-    return Box::new(linux::Linux::new());
+    return Box::new(linux::Linux::detect());
     #[cfg(target_os = "macos")]
     return Box::new(macos::Mac::detect());
     #[cfg(windows)]
@@ -84,10 +84,14 @@ impl Source for Unsupported {
     }
 }
 
+/// A fixture's sockets, changeable by the test while the table runs.
+#[cfg(any(test, feature = "testkit"))]
+pub type FixtureSockets = std::sync::Arc<std::sync::Mutex<io::Result<Vec<(Socket, super::Owner)>>>>;
+
 /// Fixed sockets with fixed owners (tests).
 #[cfg(any(test, feature = "testkit"))]
 pub struct Fixture {
-    pub sockets: std::sync::Arc<std::sync::Mutex<io::Result<Vec<(Socket, super::Owner)>>>>,
+    pub sockets: FixtureSockets,
     pub delay: Duration,
     pub scans: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }

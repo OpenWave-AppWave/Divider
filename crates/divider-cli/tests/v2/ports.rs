@@ -558,10 +558,8 @@ async fn forwarding_policy() {
     assert!(fwd.paused());
     now.retain(|(s, _)| s.port < base + 10 || s.port >= base + 30);
     set(now.clone());
-    ev.until("resumed", 8, |all| {
-        all.iter().any(|e| *e == ForwardEvent::Resumed)
-    })
-    .await;
+    ev.until("resumed", 8, |all| all.contains(&ForwardEvent::Resumed))
+        .await;
 
     // The switch: off forwards nothing new; on forwards silently.
     fwd.set_auto(false).await;

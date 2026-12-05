@@ -282,6 +282,8 @@ mod tests {
 
     #[test]
     fn marker_rules() {
+        // Windows adds `jobs`, so the update is needed there.
+        #[allow(clippy::needless_update)]
         let ctx = Ctx {
             sessions: HashMap::from([(1, Some(10)), (9, None)]),
             endpoints: vec!["/run/own.sock".into()],

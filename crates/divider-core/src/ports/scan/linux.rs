@@ -14,7 +14,7 @@ pub struct Linux {
 }
 
 impl Linux {
-    pub fn new() -> Linux {
+    pub fn detect() -> Linux {
         let ephemeral = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
             .ok()
             .and_then(|s| parse_range(&s))
@@ -184,7 +184,7 @@ mod tests {
         assert_eq!(parse_range("32768\t60999\n"), Some((32768, 60999)));
         assert_eq!(parse_range("9 3"), None);
         assert_eq!(parse_range("x"), None);
-        let real = Linux::new().ephemeral();
+        let real = Linux::detect().ephemeral();
         assert!(real.0 <= real.1);
     }
 }
