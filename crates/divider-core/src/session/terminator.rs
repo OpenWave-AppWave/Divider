@@ -73,7 +73,7 @@ impl Terminator {
 }
 
 #[cfg(windows)]
-mod job {
+pub(crate) mod job {
     use std::io;
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 

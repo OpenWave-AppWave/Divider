@@ -1,5 +1,11 @@
 //! The GPUI application: window, glass title bar, sidebar, dock, the Obserwatorium look.
 
+pub mod changes;
+pub mod editor;
+pub mod editor_large;
+pub mod editor_lsp;
+pub mod files;
+pub mod hosts_view;
 pub mod marks;
 pub mod palette_view;
 pub mod pane;
@@ -7,6 +13,8 @@ pub mod platform;
 pub mod prompt;
 pub mod sidebar;
 pub mod theme;
+pub mod updates_view;
+pub mod vault;
 pub mod workspace;
 
 use std::borrow::Cow;
@@ -19,6 +27,26 @@ use crate::glass::Glass;
 use crate::settings::Settings;
 use crate::ui::theme::Look;
 use crate::ui::workspace::{Kind, Workspace};
+
+gpui_kit::assets::icon_assets!(ExtraIcons, [Key, Pin, PinOff]);
+
+/// The component icon bundle plus the icons spec 011 adds (sign-in key, pin toggle).
+struct AppAssets;
+
+impl AssetSource for AppAssets {
+    fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        match ExtraIcons.load(path)? {
+            Some(bytes) => Ok(Some(bytes)),
+            None => gpui_kit::assets::Assets.load(path),
+        }
+    }
+
+    fn list(&self, path: &str) -> Result<Vec<SharedString>> {
+        let mut all = gpui_kit::assets::Assets.list(path)?;
+        all.extend(ExtraIcons.list(path)?);
+        Ok(all)
+    }
+}
 
 /// The bundled fonts (Geist 1.9.2, SIL OFL 1.1, `assets/fonts`).
 const FONTS: &[&[u8]] = &[
@@ -34,7 +62,7 @@ const FONTS: &[&[u8]] = &[
 /// Opens the window and runs until it closes (or the benchmark exits the process).
 pub fn run(options: Options) {
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(AppAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
             if let Err(error) = cx
@@ -60,6 +88,9 @@ pub fn run(options: Options) {
             };
             // The demo and the benchmark always show the default glass; only normal use reads
             // the owner's slider value.
+            if kind == Kind::Live {
+                crate::paste::set_image_paste_keys(Settings::load().image_paste_keys);
+            }
             let level = match kind {
                 Kind::Live => Settings::load().terminal_level(),
                 Kind::Demo | Kind::Bench => crate::glass::TERMINAL_DEFAULT,
@@ -77,12 +108,24 @@ pub fn run(options: Options) {
                 let bench = options.bench.clone();
                 let replays = options.replays.clone();
                 let remote = options.remote.clone();
+                let rolled_back = options.rolled_back.clone();
                 let workspace = cx.new(|cx| {
                     let mut workspace = Workspace::new(kind, opaque, level, window, cx);
                     if kind == Kind::Live {
+                        workspace.set_rolled_back(rolled_back);
+                        // After "Restart to update": the previous run's panes (spec 013).
+                        let restart = crate::updater::restart_path().and_then(|p| {
+                            crate::updater::take_restart(&p, crate::roster::now_ms())
+                        });
                         if replays.is_empty() && remote.is_none() {
-                            // This computer: its daemon's sessions outlive the app (spec 006).
-                            workspace.reopen("local", true, window, cx);
+                            match restart {
+                                Some(record) if !record.panes.is_empty() => {
+                                    workspace.watch_local(cx);
+                                    workspace.restore(record, window, cx);
+                                }
+                                // This computer: its daemon's sessions outlive the app (spec 006).
+                                _ => workspace.reopen("local", window, cx),
+                            }
                         } else {
                             workspace.watch_local(cx);
                         }
@@ -92,6 +135,8 @@ pub fn run(options: Options) {
                         for path in &replays {
                             workspace.add_replay(path, window, cx);
                         }
+                        // Pinned and recent hosts, watched quietly (spec 011 startup policy).
+                        workspace.start_hosts(cx);
                     }
                     workspace
                 });

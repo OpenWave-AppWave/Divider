@@ -9,6 +9,8 @@ related_targets: ["crates/divider-desktop"]
 
 Scope: the desktop app's main window on Windows 11 (primary), macOS, Linux — title bar with space/tab strip, sidebar (hosts → agents with status), dock of live terminal panes, status bar, overlays (palette, menus, dialogs). Mode: Operate. Also governs the TUI palette mapping (DESIGN.md TUI rules) once rebuilt.
 
+Spec 017 additions: the explorer card's Changes mode (since-HEAD list and turn timeline on the sidebar tint) and diff cards (content cards, gpui-kit `Diff`). Diff tints are the only colour in them and come from existing palette values (ANSI green added, error removed); counts and sizes stay muted, signs and gutters carry the meaning, no warm hue (DESIGN.md "Diffs").
+
 Audience and job: developers running many coding agents across servers and this computer; first glance answers "who needs me", then they answer one agent in its terminal. Long sessions, large monitor, dark or light following the OS.
 
 Constraints: GPUI window-level blur only (Acrylic on Windows 11 via local patch, NSVisualEffectView on macOS, opaque fallback); no per-element backdrop blur, 2-stop gradients only, inset/multiple shadows available; terminals need high contrast; 144 Hz budget; standard controls (gpui-kit), no costume. Owner steer: more glass and transparency than v0's "subtle" plan, while text stays crisp. Owner rejects: neon/glowing edges, rainbow at scale, heavy chrome, muddy glass.

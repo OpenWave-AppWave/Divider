@@ -6,14 +6,20 @@
 //! `session::pty` and `handover` (moving sessions to a new build, Unix);
 //! `relay` shows other running daemons' sessions (spec 009).
 
+pub mod changes;
 pub mod conpty;
 pub mod daemon;
+pub mod fs;
 #[cfg(unix)]
 pub mod handover;
+pub mod hostlink;
 pub mod ipc;
 pub mod layout;
+pub mod lsp;
+pub mod paste;
 pub mod paths;
 pub mod proxy;
+pub mod prune;
 pub mod relay;
 pub mod ring;
 pub mod server;
@@ -21,6 +27,9 @@ pub mod session;
 pub mod settings;
 pub mod status;
 pub mod streams;
+pub mod upload;
+pub mod usage;
+pub mod vault;
 pub mod vt;
 
 #[cfg(any(test, feature = "testkit"))]

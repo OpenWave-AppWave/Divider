@@ -56,6 +56,7 @@ fn helper_shell(id: u64, script: &str, helper: Helper) -> Session {
             exec: None,
             helper: Some(helper),
             ended: None,
+            keys: Vec::new(),
         },
         hub,
     )
@@ -498,4 +499,64 @@ fn helper_reports_reach_an_idle_parent_agent_once() {
     assert!(recorded(&f).is_empty());
     parent.send(Cmd::Kill);
     _helper.send(Cmd::Kill);
+}
+
+fn paste(s: &Session, text: &str) -> Answer {
+    request(s, |reply| Cmd::Paste {
+        reply,
+        text: text.into(),
+    })
+}
+
+#[test]
+fn paste_has_no_enter_skips_the_draft_and_waits_for_a_sends_enter() {
+    let dir = Dir::new("ownpaste");
+    // Bracketed: one paste, no Enter, not held behind the owner's draft.
+    let f = dir.file("bracketed");
+    let s = shell(420, &format!("{PASTE_ON}; {RECORD}"), &f);
+    let mut owner = Client::attach(&s, 1, (COLS, ROWS), None);
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(s.info().last_input_ms, 0);
+    // A terminal reply is not owner input.
+    s.send(Cmd::Input {
+        sub: 1,
+        data: b"\x1b[1;1R".to_vec(),
+    });
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(s.info().last_input_ms, 0, "a reply is not input");
+    s.send(Cmd::Input {
+        sub: 1,
+        data: b"ab".to_vec(),
+    });
+    wait_until("typed", || s.info().last_input_ms > 0);
+    let typed_at = s.info().last_input_ms;
+    std::thread::sleep(Duration::from_millis(5));
+    let r = answer(&mut paste(&s, "/p/x.png ")).unwrap();
+    assert_eq!(r["bracketed"].as_bool(), Some(true));
+    assert_eq!(r["session"].as_u64(), Some(420));
+    assert!(s.info().last_input_ms > typed_at);
+    wait_recorded(&f, b"\x1b[1;1Rab\x1b[200~/p/x.png \x1b[201~");
+    owner.drain();
+    s.send(Cmd::Kill);
+
+    // Plain: during a send's paste-Enter gap, the paste follows the Enter.
+    let f = dir.file("plain");
+    let s = shell(421, RECORD, &f);
+    std::thread::sleep(Duration::from_millis(400));
+    let mut sent = send(&s, "hi", false, 10 * SEC);
+    wait_until("send's paste written", || recorded(&f) == b"hi");
+    let before = s.info().last_input_ms;
+    assert_eq!(before, 0, "session.send is not owner input");
+    let mut p = paste(&s, "a\nb");
+    answer(&mut sent).unwrap();
+    let r = answer(&mut p).unwrap();
+    assert_eq!(r["bracketed"].as_bool(), Some(false));
+    wait_recorded(&f, b"hi\ra\rb");
+    s.send(Cmd::Kill);
+
+    // An exited program: refused.
+    let s = spawn(422, &["true"]);
+    wait_until("exit", || s.info().state == SessionState::Exited);
+    assert_eq!(answer(&mut paste(&s, "x")).unwrap_err().code, code::EXITED);
+    s.send(Cmd::Kill);
 }

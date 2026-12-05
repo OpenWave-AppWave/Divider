@@ -1,0 +1,28 @@
+---
+source: crates/divider-cli/src/tui/view/tests.rs
+expression: term.backend()
+---
+" ≡ vps · divider  ◆ web  +                                                    ◆ 1  ✓ 1  connecting… "
+"╭ Sessions ──────────────────╮╭ ◆ api · claude · Waiting for you╮╭ ◔ web · codex · Working · 4m ───╮"
+"│divider                    ◆││claude                           ││$ npm run dev                    │"
+"│◆ api claude              2m││Allow Bash(ls)? [y/n]            ││ready on :3000                   │"
+"│◔ web codex               4m││                                 ││$                                │"
+"│└ ✓ tests cla╭ Changes · /home/ana/api · main ──────────────────────────────────────╮             │"
+"│~            │CHANGED 3                                                             │             │"
+"│○ shell      │M src/main.rs                                                   +12 −3│             │"
+"│◌ old        │R src/new.rs ← src/old.rs                                        +0 −0│             │"
+"│             │M assets/logo.png                                               binary│             │"
+"│             │UNTRACKED 1                                                           │             │"
+"│             │? notes.md                                                      2.1 KB│             │"
+"│             │TURNS · claude-1                                                      │             │"
+"│             │◔ 12  working                                                         │             │"
+"│             │  11  4m   3 files  +30 −2  overlap: reviewer                         │             │"
+"│             │  10  4m   no file changes                                            │             │"
+"│             │                                                                      │             │"
+"│             │                                                                      │             │"
+"│             ╰──────────────────────────────────────────────────────────────────────╯             │"
+"│                            ││                                 ││                                 │"
+"│                            ││                                 ││                                 │"
+"│                            ││                                 ││                                 │"
+"╰────────────────────────────╯╰─────────────────────────────────╯╰─────────────────────────────────╯"
+" ↑↓ move   enter open   r refresh                                                         esc close "

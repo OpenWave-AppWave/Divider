@@ -1,0 +1,16 @@
+[package]
+name = "divider-launcher"
+description = "Divider.exe: starts the current desktop version and rolls back a version that cannot start (spec 013)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# std only: the launcher must stay tiny and outlive a crashing app.
+[dependencies]
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "divider-launcher"
+path = "src/main.rs"

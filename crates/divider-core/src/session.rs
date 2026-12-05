@@ -29,7 +29,8 @@ use crate::{Outbox, log, now_ms, vt};
 
 mod agent;
 pub(crate) mod pty;
-mod terminator;
+pub(crate) mod terminator;
+pub(crate) use agent::report_text;
 pub use agent::{Helper, Reply};
 use pty::Pty;
 use terminator::{Master, Terminator};
@@ -77,6 +78,8 @@ pub struct Spawn {
     /// Told this session's id when its program ends (the daemon ends its
     /// helpers).
     pub ended: Option<tokio::sync::mpsc::UnboundedSender<u64>>,
+    /// Keys the session holds (spec 010), listed in `SessionInfo.keys`.
+    pub keys: Vec<divider_proto::rpc::KeyBadge>,
 }
 
 pub struct Attach {
@@ -128,14 +131,24 @@ pub enum Cmd {
         request_id: u64,
         out: Outbox,
     },
-    /// `status.report` (a hook event), validated by the server.
-    Hook(ReportParams),
+    /// `status.report` (a hook event), validated by the server. With an
+    /// acknowledgement: a raised turn is published at once and its number
+    /// sent back (spec 017 hook wait); `None` when the turn did not rise.
+    Hook(
+        ReportParams,
+        Option<tokio::sync::oneshot::Sender<Option<u64>>>,
+    ),
     /// `session.send` (spec 004), validated by the server.
     Send {
         reply: Reply,
         text: String,
         force: bool,
         timeout: Duration,
+    },
+    /// `session.paste` (spec 012): a paste without Enter.
+    Paste {
+        reply: Reply,
+        text: String,
     },
     /// `session.keys`.
     Keys {
@@ -224,6 +237,8 @@ impl Handed {
 /// The daemon's handle to a session.
 pub struct Session {
     pub id: u64,
+    /// The program's process (usage discovery looks at its tree).
+    pub pid: Option<u32>,
     tx: Sender<Cmd>,
     meta: Arc<Mutex<SessionInfo>>,
 }
@@ -435,8 +450,22 @@ fn read_loop(
     let _ = tx.send(Cmd::Eof);
 }
 
+/// Environment strings zeroized on drop.
+struct WipeOnDrop(Vec<(String, String)>);
+
+impl Drop for WipeOnDrop {
+    fn drop(&mut self) {
+        for (_, v) in &mut self.0 {
+            zeroize::Zeroize::zeroize(v);
+        }
+    }
+}
+
 impl Session {
-    pub fn spawn(spec: Spawn, hub: Arc<Hub>) -> std::io::Result<Session> {
+    pub fn spawn(mut spec: Spawn, hub: Arc<Hub>) -> std::io::Result<Session> {
+        // Env-mode key values and placeholders (spec 010) are wiped however
+        // this returns; after the spawn they live only in the program.
+        let env = WipeOnDrop(std::mem::take(&mut spec.env));
         let size = PtySize {
             rows: spec.rows,
             cols: spec.cols,
@@ -461,11 +490,7 @@ impl Session {
                 c
             }
         };
-        let start = spec
-            .cwd
-            .as_ref()
-            .map(PathBuf::from)
-            .or_else(crate::paths::home_dir);
+        let start = start_dir(spec.cwd.as_deref());
         if let Some(dir) = &start {
             cmd.cwd(dir);
         }
@@ -478,16 +503,15 @@ impl Session {
             ghostty_vt::build_info::pinned_version(),
         );
         cmd.env("DIVIDER_SESSION", spec.id.to_string());
-        for (k, v) in &spec.env {
+        for (k, v) in &env.0 {
             cmd.env(k, v);
         }
         // The daemon runs with umask 077; programs get the login's umask.
         #[cfg(unix)]
         cmd.umask(SESSION_UMASK.get().copied());
-        let child = pty
-            .slave
-            .spawn_command(cmd)
-            .map_err(std::io::Error::other)?;
+        let child = pty.slave.spawn_command(cmd);
+        drop(env);
+        let child = child.map_err(std::io::Error::other)?;
         drop(pty.slave);
         let pid = child.process_id();
         let reader = pty
@@ -522,6 +546,10 @@ impl Session {
             outlive: spec.helper.as_ref().is_some_and(|h| h.outlive),
             project: start.as_deref().map(project_of).unwrap_or_default(),
             instance: None,
+            keys: spec.keys,
+            remote: None,
+            origin: None,
+            last_input_ms: 0,
         };
         let (tx, rx) = mpsc::channel();
         let io = Io::start(spec.id, Pty::Native(pty.master), reader, writer, wait, &tx)?;
@@ -651,6 +679,16 @@ impl Session {
         self.meta.lock().expect("meta").name = name;
     }
 
+    /// Who started the session from another host (spec 011), sanitised.
+    pub fn set_origin(&self, origin: &str) {
+        self.meta.lock().expect("meta").origin = Some(divider_proto::rpc::clean_origin(origin));
+    }
+
+    /// The keys the session now holds (after a revoke, spec 010).
+    pub fn set_keys(&self, keys: Vec<divider_proto::rpc::KeyBadge>) {
+        self.meta.lock().expect("meta").keys = keys;
+    }
+
     /// Sends a command to the owner; a finished owner ignores it.
     pub fn send(&self, cmd: Cmd) {
         let _ = self.tx.send(cmd);
@@ -716,14 +754,14 @@ fn launch(
                 last_publish: None,
                 infer_due: None,
                 fg_polled: None,
-                fg_pgid: None,
+                fg_seen: None,
                 agent: init.agent,
                 ended,
             }
             .run(rx),
             Err(e) => log!("session {id}: emulator: {e}"),
         })?;
-    Ok(Session { id, tx, meta })
+    Ok(Session { id, pid, tx, meta })
 }
 
 struct Sub {
@@ -780,8 +818,8 @@ struct Owner {
     /// When the screen rules run next.
     infer_due: Option<Instant>,
     fg_polled: Option<Instant>,
-    /// Foreground process group last looked at.
-    fg_pgid: Option<i32>,
+    /// Foreground process group last looked at, and its names.
+    fg_seen: Option<(i32, Vec<String>)>,
     /// Spec 004: sends, draft, waits, reports.
     agent: agent::AgentIo,
     ended: Option<tokio::sync::mpsc::UnboundedSender<u64>>,
@@ -836,7 +874,10 @@ impl Owner {
                 notify(
                     &s,
                     method::SESSION_DETACHED,
-                    DetachedNotice { channel: s.channel },
+                    DetachedNotice {
+                        channel: s.channel,
+                        reason: None,
+                    },
                 );
             }
         }
@@ -873,7 +914,10 @@ impl Owner {
                     notify(
                         &s,
                         method::SESSION_DETACHED,
-                        DetachedNotice { channel: s.channel },
+                        DetachedNotice {
+                            channel: s.channel,
+                            reason: None,
+                        },
                     );
                 }
                 self.update_attached();
@@ -889,7 +933,11 @@ impl Owner {
                     }
                 } else {
                     self.activate(sub, None);
-                    self.meta.lock().expect("meta").last_activity_ms = now_ms();
+                    let mut meta = self.meta.lock().expect("meta");
+                    let now = now_ms();
+                    meta.last_activity_ms = now;
+                    meta.last_input_ms = now;
+                    drop(meta);
                     self.agent.draft.input(&data);
                 }
                 if self.exit.is_none() && !data.is_empty() {
@@ -934,15 +982,27 @@ impl Owner {
                     let _ = out.send((Priority::Control, frame));
                 }
             }
-            Cmd::Hook(p) => self
-                .tracker
-                .hook(p.state, p.kind, p.message, p.agent, now_ms()),
+            Cmd::Hook(p, ack) => {
+                let before = self.tracker.status().turn;
+                self.tracker
+                    .hook(p.state, p.kind, p.message, p.agent, now_ms());
+                if let Some(ack) = ack {
+                    self.sync_status();
+                    let turn = self.tracker.status().turn;
+                    let rose = turn > before;
+                    if rose && self.publish_due.is_some() {
+                        self.publish_now();
+                    }
+                    let _ = ack.send(rose.then_some(turn));
+                }
+            }
             Cmd::Send {
                 reply,
                 text,
                 force,
                 timeout,
             } => self.send_text(reply, text, force, timeout),
+            Cmd::Paste { reply, text } => self.paste(reply, text),
             Cmd::Keys { reply, keys } => self.press_keys(reply, keys),
             Cmd::Read { reply, lines } => self.read(reply, lines),
             Cmd::Wait {
@@ -1179,18 +1239,30 @@ impl Owner {
         self.events = events;
     }
 
-    /// Which agent runs in the foreground (cached per process group).
+    /// Which agent runs in the foreground (cached per process group and,
+    /// on Unix, per name: a process keeps its pid across exec, so a job
+    /// polled between its fork and its exec, or `exec claude`, is seen
+    /// again once it runs the new program).
     fn poll_foreground(&mut self) {
         self.fg_polled = Some(Instant::now());
         let Some(pgid) = agent_status::fg::leader(self.master.as_ref(), self.pid) else {
             return;
         };
-        if self.fg_pgid == Some(pgid) {
+        #[cfg(not(windows))]
+        let names = agent_status::fg::names(pgid);
+        #[cfg(not(windows))]
+        let same = |(p, n): &(i32, Vec<String>)| *p == pgid && *n == names;
+        // Windows: every program is a new process; reading names takes a
+        // process snapshot.
+        #[cfg(windows)]
+        let same = |(p, _): &(i32, Vec<String>)| *p == pgid;
+        if self.fg_seen.as_ref().is_some_and(same) {
             return;
         }
-        self.fg_pgid = Some(pgid);
+        #[cfg(windows)]
         let names = agent_status::fg::names(pgid);
         let agent = agent_status::agent_of(names.iter().map(String::as_str));
+        self.fg_seen = Some((pgid, names));
         self.tracker.set_process_agent(agent);
     }
 
@@ -1535,6 +1607,11 @@ pub(crate) fn project_of(dir: &Path) -> String {
         .unwrap_or(dir)
         .to_string_lossy()
         .into_owned()
+}
+
+/// The folder a session starts in: `cwd`, else the home folder.
+pub(crate) fn start_dir(cwd: Option<&str>) -> Option<PathBuf> {
+    cwd.map(PathBuf::from).or_else(crate::paths::home_dir)
 }
 
 /// A session without a command on Windows: the first `pwsh.exe` (a real

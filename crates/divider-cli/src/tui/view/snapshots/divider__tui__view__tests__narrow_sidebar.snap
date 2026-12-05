@@ -25,4 +25,4 @@ expression: term.backend()
 "│                            │                                                 │"
 "│                            │                                                 │"
 "╰────────────────────────────╯─────────────────────────────────────────────────╯"
-" ^B prefix   ^B v split   ^B ←→ move   ^B c new tab   ^B g goto       ^B q quit "
+" ^B prefix   ^B v split   ^B ←→ move   ^B c new tab   ^B ? keys       ^B q quit "

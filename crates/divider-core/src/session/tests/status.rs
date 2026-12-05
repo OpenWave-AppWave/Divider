@@ -19,10 +19,20 @@ fn temp_dir(name: &str) -> PathBuf {
     dir
 }
 
+/// Written by `cp`, never through a descriptor of this process: a child
+/// forked by a parallel test would inherit it and exec would fail with
+/// "Text file busy" (ETXTBSY).
 fn script(dir: &std::path::Path, name: &str, body: &str) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let path = dir.join(name);
-    std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    let source = dir.join(format!("{name}.src"));
+    std::fs::write(&source, format!("#!/bin/sh\n{body}\n")).unwrap();
+    let copied = std::process::Command::new("cp")
+        .arg(&source)
+        .arg(&path)
+        .status()
+        .unwrap();
+    assert!(copied.success());
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
     path
 }
@@ -101,7 +111,7 @@ fn states(
 fn subscribed(id: u64, command: &[&str]) -> (Session, UnboundedReceiver<(Priority, Vec<u8>)>) {
     let hub = Arc::new(Hub::default());
     let (out, rx) = unbounded_channel();
-    hub.subscribe(1, &out);
+    hub.subscribe(1, &out, None);
     std::mem::forget(out);
     (spawn_with(id, command, Vec::new(), hub), rx)
 }
@@ -279,12 +289,17 @@ fn an_agent_killed_mid_turn_leaves_no_working_state() {
 #[test]
 fn a_foreground_agent_that_exits_clears_working_and_a_prompt_clears_too() {
     let dir = temp_dir("fg");
-    // `claude` here is a stand-in that reports working and exits.
-    // Long enough to be seen by the 1 s foreground check under test load.
+    // `claude` here is a stand-in that reports working and stays in the
+    // foreground until the test has seen it (a gate file), then exits. A
+    // fixed sleep raced the 1 s foreground check under parallel test load.
+    let gate = dir.join("gate");
     let agent = script(
         &dir,
         "claude",
-        r"printf '\033]7501;state=working\007'; sleep 3",
+        &format!(
+            r"printf '\033]7501;state=working\007'; i=0; while [ ! -e '{}' ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done",
+            gate.display()
+        ),
     );
     let cmd = format!("set -m; {}; printf 'back\\n'; sleep 30", agent.display());
     let (s, _rx) = subscribed(26, &["sh", "-c", &cmd]);
@@ -292,6 +307,7 @@ fn a_foreground_agent_that_exits_clears_working_and_a_prompt_clears_too() {
         let st = s.info().status;
         st.state == AgentState::Working && st.agent.as_deref() == Some("claude")
     });
+    std::fs::write(&gate, b"").unwrap();
     wait_until("cleared when the agent left the foreground", || {
         let st = s.info().status;
         st.state == AgentState::Unknown && st.agent.is_none()
@@ -368,7 +384,7 @@ fn claude_gets_session_only_hooks_from_path_bash_and_argv() {
     ];
     for (i, (command, enabled, want)) in cases.into_iter().enumerate() {
         let argv: Vec<String> = command.iter().map(|s| s.to_string()).collect();
-        let (mut env, exec) = hooks::session_setup(Some(&files), enabled, &argv);
+        let (mut env, exec) = hooks::session_setup(Some(&files), enabled, true, &argv);
         let path = format!("{}:{system_path}", fake.display());
         match env.iter_mut().find(|(k, _)| k == "PATH") {
             Some((_, v)) => *v = format!("{}:{path}", files.bin_dir.display()),
@@ -389,6 +405,7 @@ fn claude_gets_session_only_hooks_from_path_bash_and_argv() {
                 exec,
                 helper: None,
                 ended: None,
+                keys: Vec::new(),
             },
             hub,
         )
@@ -415,13 +432,16 @@ fn claude_gets_session_only_hooks_from_path_bash_and_argv() {
 fn hook_events_report_through_the_owner() {
     let (s, mut rx) = subscribed(40, &["sh", "-c", "sleep 30"]);
     let report = |state, kind| {
-        s.send(Cmd::Hook(divider_proto::rpc::ReportParams {
-            session: "40".into(),
-            state,
-            kind,
-            message: Some("Permission to use Bash".into()),
-            agent: Some("claude".into()),
-        }));
+        s.send(Cmd::Hook(
+            divider_proto::rpc::ReportParams {
+                session: "40".into(),
+                state,
+                kind,
+                message: Some("Permission to use Bash".into()),
+                agent: Some("claude".into()),
+            },
+            None,
+        ));
         std::thread::sleep(Duration::from_millis(80));
     };
     use divider_proto::rpc::{BlockedKind, ReportState};

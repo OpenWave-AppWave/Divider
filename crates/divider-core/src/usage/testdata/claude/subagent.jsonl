@@ -1,0 +1,2 @@
+{"type":"user","uuid":"su-1","isSidechain":true,"message":{"role":"user","content":"xxxx"}}
+{"type":"assistant","uuid":"sa-1","requestId":"req_9","isSidechain":true,"message":{"id":"msg_S","model":"claude-haiku-4-5","role":"assistant","content":[],"usage":{"input_tokens":3,"cache_creation_input_tokens":500,"cache_read_input_tokens":0,"output_tokens":21}}}

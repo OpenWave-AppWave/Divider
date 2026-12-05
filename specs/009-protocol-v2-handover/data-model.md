@@ -43,7 +43,8 @@ Wire types: `crates/divider-proto` (`frame.rs`, `rpc.rs`, `stream.rs`). Daemon t
 
 ### Stream constants (`divider_proto::stream`)
 
-`MIN_WINDOW = 256 KiB`, `MAX_WINDOW = 1 MiB`, `DEFAULT_WINDOW = 256 KiB`, `MAX_DATA = 64 KiB`,
+`MIN_WINDOW = 256 KiB`, `MAX_WINDOW = 1 MiB`, `DEFAULT_WINDOW = 1 MiB` (256 KiB until spec 015
+T044), `MAX_DATA = 64 KiB`,
 `MAX_CLOSE_MESSAGE = 4 KiB`, `DAEMON_IDS = 2^31`, close codes `END, CANCEL, ERROR, REFUSED`.
 `SendCredit` (available bytes, `take(n)`, `grant(n)`), `RecvWindow` (window, unconsumed,
 outstanding; `received(n) -> Result`, `consumed(n) -> Option<grant>`).

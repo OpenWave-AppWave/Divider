@@ -4,26 +4,44 @@
 //! subscriber never misses or reorders a change around its snapshot.
 
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock, mpsc};
 
 use divider_proto::Priority;
 use divider_proto::rpc::{
     self, Message, RemovedNotice, SessionStatus, StatusEntry, StatusSnapshot, method,
 };
 
+use crate::usage::{Event, Usage};
 use crate::{Outbox, log};
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct Hub {
     inner: Mutex<Inner>,
+    /// The usage worker hears every status change (spec 014).
+    usage: OnceLock<mpsc::Sender<Event>>,
+}
+
+impl std::fmt::Debug for Hub {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Hub").finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Default)]
 struct Inner {
     /// Live sessions only: publications for other ids are ignored.
     statuses: BTreeMap<u64, SessionStatus>,
-    /// (connection id, its outbox)
-    subs: Vec<(u64, Outbox)>,
+    /// (connection id, its outbox, wants usage)
+    subs: Vec<(u64, Outbox, bool)>,
+    /// In-daemon observers (spec 017): every change, unthrottled.
+    observers: Vec<tokio::sync::mpsc::UnboundedSender<Observed>>,
+}
+
+/// What an in-daemon observer hears, in publication order.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Observed {
+    Changed(u64, SessionStatus),
+    Removed(u64),
 }
 
 impl Inner {
@@ -33,11 +51,27 @@ impl Inner {
             Err(e) => return log!("status notification dropped: {e}"),
         };
         self.subs
-            .retain(|(_, out)| out.send((Priority::Control, frame.clone())).is_ok());
+            .retain(|(_, out, _)| out.send((Priority::Control, frame.clone())).is_ok());
+    }
+
+    fn observe(&mut self, e: &Observed) {
+        self.observers.retain(|o| o.send(e.clone()).is_ok());
     }
 }
 
 impl Hub {
+    /// Tells the usage worker about status changes from now on.
+    pub(crate) fn set_usage(&self, tx: mpsc::Sender<Event>) {
+        let _ = self.usage.set(tx);
+    }
+
+    /// Hands an event to the usage worker (relays: other daemons' usage).
+    pub(crate) fn usage_event(&self, e: Event) {
+        if let Some(tx) = self.usage.get() {
+            let _ = tx.send(e);
+        }
+    }
+
     /// A new session (before its program starts).
     pub fn add(&self, session: u64) {
         self.lock()
@@ -51,6 +85,11 @@ impl Hub {
             return;
         };
         *slot = status.clone();
+        self.usage_event(Event::Status {
+            session,
+            agent: status.agent.clone(),
+            state: status.state,
+        });
         let msg = Message::notification(
             method::STATUS_CHANGED,
             StatusEntry {
@@ -59,20 +98,38 @@ impl Hub {
             },
         );
         g.broadcast(&msg);
+        g.observe(&Observed::Changed(session, status.clone()));
     }
 
     pub fn remove(&self, session: u64) {
         let mut g = self.lock();
         if g.statuses.remove(&session).is_some() {
+            self.usage_event(Event::Removed(session));
             g.broadcast(&Message::notification(
                 method::STATUS_REMOVED,
                 RemovedNotice { session },
             ));
+            g.observe(&Observed::Removed(session));
         }
     }
 
-    /// Queues the snapshot on `out` and adds the connection (once).
-    pub fn subscribe(&self, conn: u64, out: &Outbox) {
+    /// An in-daemon observer: every live session's status now, then each
+    /// change in publication order (registered under the publication lock,
+    /// so nothing is missed or reordered).
+    pub fn observe(&self) -> tokio::sync::mpsc::UnboundedReceiver<Observed> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut g = self.lock();
+        for (&session, status) in &g.statuses {
+            let _ = tx.send(Observed::Changed(session, status.clone()));
+        }
+        g.observers.push(tx);
+        rx
+    }
+
+    /// Queues the snapshot on `out` and adds the connection (once); with
+    /// `usage`, the usage snapshot follows and usage changes are pushed to
+    /// it (spec 014).
+    pub fn subscribe(&self, conn: u64, out: &Outbox, usage: Option<&Usage>) {
         let mut g = self.lock();
         let snapshot = StatusSnapshot {
             sessions: g
@@ -90,13 +147,47 @@ impl Hub {
             }
             Err(e) => log!("status snapshot dropped: {e}"),
         }
-        if !g.subs.iter().any(|(c, _)| *c == conn) {
-            g.subs.push((conn, out.clone()));
+        if let Some(u) = usage {
+            let msg = Message::notification(method::USAGE_SNAPSHOT, u.snapshot());
+            match rpc::control_frame(&msg) {
+                Ok(frame) => {
+                    let _ = out.send((Priority::Control, frame));
+                }
+                Err(e) => log!("usage snapshot dropped: {e}"),
+            }
+        }
+        match g.subs.iter_mut().find(|(c, _, _)| *c == conn) {
+            Some(sub) => sub.2 = usage.is_some(),
+            None => g.subs.push((conn, out.clone(), usage.is_some())),
         }
     }
 
     pub fn unsubscribe(&self, conn: u64) {
-        self.lock().subs.retain(|(c, _)| *c != conn);
+        self.lock().subs.retain(|(c, _, _)| *c != conn);
+    }
+
+    /// Whether a connection watches usage (probes run only then).
+    pub fn usage_watchers(&self) -> bool {
+        self.lock().subs.iter().any(|s| s.2)
+    }
+
+    /// Pushes what changed in `usage` to the connections watching it, at
+    /// most once per call (the usage worker calls it once a second).
+    pub(crate) fn flush_usage(&self, usage: &Usage) {
+        let mut g = self.lock();
+        let Some(msg) = usage.take_changes() else {
+            return;
+        };
+        if !g.subs.iter().any(|s| s.2) {
+            return;
+        }
+        let frame = match rpc::control_frame(&msg) {
+            Ok(f) => f,
+            Err(e) => return log!("usage notification dropped: {e}"),
+        };
+        g.subs.retain(|(_, out, usage)| {
+            !*usage || out.send((Priority::Control, frame.clone())).is_ok()
+        });
     }
 
     /// Drops every subscriber (a handover closes all connections).
@@ -145,13 +236,43 @@ mod tests {
     }
 
     #[test]
+    fn an_observer_hears_the_present_then_every_change_in_order() {
+        let hub = Arc::new(Hub::default());
+        hub.add(1);
+        hub.publish(1, &status(3));
+        // Publications racing the registration are neither lost nor
+        // reordered: each turn comes once, ascending, after the snapshot.
+        let h = hub.clone();
+        let writer = std::thread::spawn(move || {
+            for turn in 4..2000 {
+                h.publish(1, &status(turn));
+            }
+        });
+        let mut rx = hub.observe();
+        writer.join().unwrap();
+        hub.remove(1);
+        let mut turns = Vec::new();
+        let mut removed = false;
+        while let Ok(e) = rx.try_recv() {
+            match e {
+                Observed::Changed(1, s) => turns.push(s.turn),
+                Observed::Removed(1) => removed = true,
+                other => panic!("{other:?}"),
+            }
+        }
+        assert!(removed);
+        assert!(turns.windows(2).all(|w| w[1] == w[0] + 1), "{turns:?}");
+        assert_eq!(turns.last(), Some(&1999));
+    }
+
+    #[test]
     fn snapshot_then_changes_and_removal() {
         let hub = Hub::default();
         hub.add(1);
         hub.publish(1, &status(1));
         hub.publish(9, &status(1)); // not a live session: ignored
         let (out, mut rx) = unbounded_channel();
-        hub.subscribe(7, &out);
+        hub.subscribe(7, &out, None);
         hub.add(2);
         hub.publish(2, &status(5));
         hub.remove(1);
@@ -168,7 +289,7 @@ mod tests {
         assert_eq!(snap[0]["status"]["turn"], 1);
         assert_eq!(got[1].1["session"], 2);
         // Subscribing again re-sends a snapshot, without duplicate changes.
-        hub.subscribe(7, &out);
+        hub.subscribe(7, &out, None);
         hub.publish(2, &status(6));
         let names: Vec<_> = notes(&mut rx).into_iter().map(|(m, _)| m).collect();
         assert_eq!(names, ["status.snapshot", "status.changed"]);
@@ -195,7 +316,7 @@ mod tests {
             .collect();
         std::thread::sleep(std::time::Duration::from_millis(1));
         let (out, mut rx) = unbounded_channel();
-        hub.subscribe(1, &out);
+        hub.subscribe(1, &out, None);
         for w in writers {
             w.join().unwrap();
         }
