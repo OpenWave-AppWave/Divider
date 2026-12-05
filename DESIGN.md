@@ -175,6 +175,25 @@ legibility. Needs-you and done rows never dim; exited rows sit on the floor.
   a close button (the session keeps running).
 - **Pane header**: 42 px — mark · agent · project · host · cwd · status phrase ("Waiting for you · 2m"
   in red-light, "Working · 4m", "Done · 1m", connection states; disconnected in error colour).
+  After the cwd, up to two **port links** (spec 018): gpui-kit ghost xsmall buttons
+  `localhost:5173` (text colour) for the session's forwarded, direct or this-computer ports, by
+  port, then `+n` opening the Ports view filtered to the session; tooltip = full URL and
+  `node 41233`. They shrink and clip before the cwd (which keeps ≥ 120 px).
+- **Ports view** (spec 018): overlay glass, 680 px, list ≤ 50 % of the window height. Filter input
+  ("Filter by port, session or process"), per host an 11 px SemiBold uppercase label, rows, a
+  muted chevron row `Other listeners (n)`, then "Forward a port…" (host menu when > 1 host, port
+  input `3000` / `3000:9000`, primary "Forward"; inline error = × in red-light + muted text) and
+  the switch "Forward new ports automatically". **Port row**: 46 px, two lines, sidebar row
+  metrics. Line 1: `localhost:5173` (13 px SemiBold) · `→ 5173` (muted) when mapped. Line 2
+  (12 px muted): status mark (13 px, or an empty slot) · session name · `node 41233` · state
+  phrase (`forwarded · 2 connections`, `waiting for vps`, `announced, not listening yet`,
+  `not forwarded`, `stopped`, `reachable directly`, `on this computer`; other listeners: the
+  reason) · `manual`. Right: ghost icon buttons with tooltips and accessible labels — Open in
+  browser, Copy URL, Stop forwarding or Forward. Every state is words, never colour alone.
+- **Port notification**: gpui-kit notification, title `Port 5173 forwarded` (`opened` on this
+  computer or WSL direct), message `vite in claude-2 on vps · localhost:5174 → 5173`, one
+  action "Open" (or "Show ports" for a group); started ports of one host within 1 s share one
+  notification. The browser opens only from a click.
 - **Command palette** (Ctrl Shift K, ⌘ K on macOS): gpui-kit `Command`, 600 px, overlay glass; Agents (needs you →
   working → done → idle, two-line rows with mark and host), Hosts, Commands; footer key hint.
   "Show usage" opens a read-only 600 px overlay: accounts (label, one muted line per window with

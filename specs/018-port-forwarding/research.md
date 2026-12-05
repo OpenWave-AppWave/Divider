@@ -341,3 +341,21 @@ only through the integrator; conservative choices, each recorded here):
    unbounded queue.
 9. **Connection states (011)** are used as `Client::state()`; "waiting for vps" is
    `state != Connected`.
+10. **A printed URL skips the 2 s wait, not the ephemeral exclusion**: a session's own listener
+    whose port a session printed is eligible at once (the server says it is ready), but a
+    listener in the system's ephemeral range stays `ephemeral` even with a URL — test servers
+    bound to port 0 often print their URL too. A URL that claims another user's or an outside
+    listener (`attribution: url`) is eligible, as R4 says.
+11. **Unknown port on `port.connect` forces a fresh scan**: the table is rescanned when older
+    than 1 s, and once more at once when the port is not in it (a server that started since the
+    last scan, or Divider's own port, which is then refused), instead of refusing a just-started
+    server.
+12. **Desktop wiring**: the host watcher creates the host's `Forwarder` after its first
+    connection (reading the switch from a process-wide flag set from `desktop.json`), restores
+    `desktop-ports`, and relays events to the window; notification grouping, texts, view rows and
+    the layout value live in `divider-desktop/src/ports.rs` (tested without GPUI). The Ports
+    view's Delete key stops a forward only while the filter is empty (it edits the filter
+    otherwise); its footer errors use the forwarder's message as is.
+13. **TUI list layout**: the 72-column picker box is kept (spec 005); columns are port 7, mark 2,
+    name 13, process 13, then URL or address and the note, so `http://localhost:5173/ ·
+    announced` fits; the key hints stay in the hint bar like the other pickers.
