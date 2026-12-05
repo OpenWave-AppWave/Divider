@@ -147,6 +147,9 @@ pub fn material(mode: Mode) -> (Rgb, f32) {
     }
 }
 
+/// Opacity of the faint track under a usage meter (spec 014 Limits block); the fill is text.
+pub const METER_TRACK_ALPHA: f32 = 0.4;
+
 /// What a text pixel on `surface` sits on in the two worst cases (white and black wallpaper).
 #[must_use]
 pub fn worst_backdrops(mode: Mode, glass: Glass, surface: Surface) -> [Rgb; 2] {
@@ -290,6 +293,23 @@ mod tests {
     }
 
     #[test]
+    fn usage_meter_fill_stands_out_from_its_track() {
+        for mode in [Mode::Dark, Mode::Light] {
+            let t = mode.tokens();
+            for (name, glass) in cases() {
+                for bg in worst_backdrops(mode, glass, Surface::Sidebar) {
+                    let track = crate::palette::over(t.faint, METER_TRACK_ALPHA, bg);
+                    let ratio = crate::palette::contrast(t.text, track);
+                    assert!(
+                        ratio >= GRAPHIC_MIN,
+                        "{mode:?} {name} meter fill: {ratio:.2}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn ansi_text_colours_pass_on_the_terminal_layer() {
         for mode in [Mode::Dark, Mode::Light] {
             let ansi = crate::palette::ansi16(mode);
@@ -355,6 +375,18 @@ mod tests {
             assert!(ratio >= TEXT_MIN, "{mode:?} floor {ratio:.2}");
             let text = worst_contrast(mode, thinnest, Surface::Sidebar, tokens.text);
             assert!(text - ratio > 3.0, "{mode:?} floor too close to text");
+        }
+    }
+
+    /// Spec 016: diagnostic underlines and the Problems × use the error colour as a 1 px mark
+    /// on the editor's content surface (non-text contrast ≥ 3:1).
+    #[test]
+    fn the_error_mark_reads_on_the_content_surface() {
+        for mode in [Mode::Dark, Mode::Light] {
+            for glass in [Glass::new(TERMINAL_MIN, false), Glass::new(0.7, true)] {
+                let ratio = worst_contrast(mode, glass, Surface::Content, mode.tokens().error);
+                assert!(ratio >= 3.0, "{mode:?} error mark {ratio:.2}");
+            }
         }
     }
 }

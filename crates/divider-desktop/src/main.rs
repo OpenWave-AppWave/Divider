@@ -12,7 +12,7 @@ fn main() {
         Ok(Command::Run(options)) => divider_desktop::ui::run(options),
         Ok(Command::Help) => message(cli::USAGE, false),
         Ok(Command::Version) => message(
-            &format!("divider-desktop {}", env!("CARGO_PKG_VERSION")),
+            &format!("divider-desktop {}", divider_client::version::VERSION),
             false,
         ),
         Err(error) => {

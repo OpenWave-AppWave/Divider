@@ -23,9 +23,22 @@ pub const FOCUS_UP: &str = pick("cmd-alt-up", "alt-up");
 pub const FOCUS_DOWN: &str = pick("cmd-alt-down", "alt-down");
 /// Terminal "clear", moved off the palette key.
 pub const TERMINAL_CLEAR: &str = pick("cmd-shift-k", "ctrl-shift-l");
+/// Quick open everywhere (spec 015): Ctrl+Shift+P, Cmd+P on macOS.
+pub const QUICK_OPEN: &str = pick("cmd-p", "ctrl-shift-p");
+/// Quick open outside terminals (explorer, file cards, empty state only): Ctrl+P stays
+/// readline's previous-history in terminals.
+pub const QUICK_OPEN_LOCAL: &str = "ctrl-p";
+/// Search in files (spec 015).
+pub const SEARCH: &str = pick("cmd-shift-f", "ctrl-shift-f");
+/// Show / hide the explorer card (spec 015).
+pub const EXPLORER: &str = pick("cmd-shift-e", "ctrl-shift-e");
+/// Key contexts where `QUICK_OPEN_LOCAL` is bound (never the terminal's).
+pub const QUICK_OPEN_LOCAL_CONTEXTS: [&str; 3] = ["Explorer", "Editor", "EmptyState"];
+/// The Problems view (spec 016), global.
+pub const PROBLEMS: &str = pick("cmd-shift-m", "ctrl-shift-m");
 
 /// Every global workspace key.
-pub const WORKSPACE: [&str; 8] = [
+pub const WORKSPACE: [&str; 12] = [
     PALETTE,
     SPLIT_RIGHT,
     SPLIT_DOWN,
@@ -34,6 +47,86 @@ pub const WORKSPACE: [&str; 8] = [
     FOCUS_RIGHT,
     FOCUS_UP,
     FOCUS_DOWN,
+    QUICK_OPEN,
+    SEARCH,
+    EXPLORER,
+    PROBLEMS,
+];
+
+/// The editor's key context (spec 016 contracts/desktop.md "Keys"): bound only
+/// while an editor or large view has focus, so terminals get every key.
+pub const EDITOR_CONTEXT: &str = "Editor";
+
+/// Editor actions with keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditorKey {
+    Save,
+    SaveAll,
+    CloseTab,
+    NextTab,
+    PreviousTab,
+    Replace,
+    GoToLine,
+    AddNextMatch,
+    ToggleComment,
+    Completions,
+    ShowHover,
+    GoToDefinition,
+    FindReferences,
+    Rename,
+    Format,
+    NextProblem,
+    PreviousProblem,
+    Fold,
+    Unfold,
+    SoftWrap,
+    AddCursorAbove,
+    AddCursorBelow,
+}
+
+/// The editor key table (Windows/Linux keys; macOS uses Cmd and the noted
+/// exceptions). Find, code actions and undo/redo are gpui-kit's own keys.
+pub const EDITOR: &[(&str, EditorKey)] = &[
+    (pick("cmd-s", "ctrl-s"), EditorKey::Save),
+    (pick("cmd-k s", "ctrl-k s"), EditorKey::SaveAll),
+    (pick("cmd-w", "ctrl-w"), EditorKey::CloseTab),
+    (pick("cmd-f4", "ctrl-f4"), EditorKey::CloseTab),
+    ("ctrl-tab", EditorKey::NextTab),
+    ("ctrl-shift-tab", EditorKey::PreviousTab),
+    (pick("cmd-alt-right", "ctrl-pagedown"), EditorKey::NextTab),
+    (pick("cmd-alt-left", "ctrl-pageup"), EditorKey::PreviousTab),
+    // gpui-kit's macOS replace key is Cmd+Shift+F (project search here).
+    (pick("cmd-alt-f", "ctrl-h"), EditorKey::Replace),
+    ("ctrl-g", EditorKey::GoToLine),
+    (pick("cmd-d", "ctrl-d"), EditorKey::AddNextMatch),
+    (pick("cmd-/", "ctrl-/"), EditorKey::ToggleComment),
+    ("ctrl-space", EditorKey::Completions),
+    (pick("cmd-k cmd-i", "ctrl-k ctrl-i"), EditorKey::ShowHover),
+    ("f12", EditorKey::GoToDefinition),
+    ("shift-f12", EditorKey::FindReferences),
+    ("f2", EditorKey::Rename),
+    ("shift-alt-f", EditorKey::Format),
+    ("f8", EditorKey::NextProblem),
+    ("shift-f8", EditorKey::PreviousProblem),
+    (pick("cmd-alt-[", "ctrl-shift-["), EditorKey::Fold),
+    (pick("cmd-alt-]", "ctrl-shift-]"), EditorKey::Unfold),
+    ("alt-z", EditorKey::SoftWrap),
+    (pick("cmd-alt-up", "ctrl-alt-up"), EditorKey::AddCursorAbove),
+    (
+        pick("cmd-alt-down", "ctrl-alt-down"),
+        EditorKey::AddCursorBelow,
+    ),
+];
+
+/// macOS editor keys that are also global keys (VS Code's meaning wins in an
+/// editor; the global action stays in the palette and in terminals).
+pub const MAC_EDITOR_EXCEPTIONS: [&str; 6] = [
+    "cmd-d",
+    "cmd-w",
+    "cmd-alt-up",
+    "cmd-alt-down",
+    "cmd-alt-left",
+    "cmd-alt-right",
 ];
 
 #[cfg(test)]
@@ -56,12 +149,62 @@ mod tests {
     }
 
     #[test]
+    fn file_keys_stay_out_of_the_terminal() {
+        assert!(
+            !WORKSPACE.contains(&QUICK_OPEN_LOCAL),
+            "ctrl-p is never global"
+        );
+        assert!(!QUICK_OPEN_LOCAL_CONTEXTS.contains(&"Terminal"));
+        if !MAC {
+            assert_eq!(
+                (QUICK_OPEN, SEARCH, EXPLORER),
+                ("ctrl-shift-p", "ctrl-shift-f", "ctrl-shift-e")
+            );
+        }
+    }
+
+    #[test]
     fn workspace_keys_are_distinct() {
         for (i, a) in WORKSPACE.iter().enumerate() {
             for b in &WORKSPACE[i + 1..] {
                 assert_ne!(a, b);
             }
             assert_ne!(*a, TERMINAL_CLEAR);
+        }
+    }
+
+    #[test]
+    fn editor_keys() {
+        for (i, (a, _)) in EDITOR.iter().enumerate() {
+            for (b, _) in &EDITOR[i + 1..] {
+                assert_ne!(a, b, "editor keys are distinct");
+            }
+            assert_ne!(*a, TERMINAL_CLEAR);
+        }
+        let overlap: Vec<&str> = EDITOR
+            .iter()
+            .map(|(k, _)| *k)
+            .filter(|k| WORKSPACE.contains(k))
+            .collect();
+        if MAC {
+            assert!(
+                overlap.iter().all(|k| MAC_EDITOR_EXCEPTIONS.contains(k)),
+                "{overlap:?}"
+            );
+        } else {
+            assert!(overlap.is_empty(), "{overlap:?}");
+        }
+        assert_ne!(PROBLEMS, "ctrl-k");
+        assert!(!QUICK_OPEN_LOCAL_CONTEXTS.contains(&"Terminal"));
+        assert_ne!(EDITOR_CONTEXT, "Terminal");
+        // Every action in the table has a key.
+        for k in [
+            EditorKey::Save,
+            EditorKey::Rename,
+            EditorKey::SoftWrap,
+            EditorKey::ShowHover,
+        ] {
+            assert!(EDITOR.iter().any(|(_, a)| *a == k));
         }
     }
 }

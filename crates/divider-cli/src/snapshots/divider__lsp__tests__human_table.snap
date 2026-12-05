@@ -1,0 +1,9 @@
+---
+source: crates/divider-cli/src/lsp.rs
+expression: "table(&servers, Some(\"/home/kc\"))"
+---
+ID  SERVER                      STATE     PID    CLIENTS  DOCS  MEMORY  ROOT
+1   rust-analyzer               ready     41233  2        5     1.4 GB  ~/src/divider
+3   typescript-language-server  starting  41502  1        1     -       ~/src/site
+4   pyright-langserver          failed    -      0        0     -       /srv/py
+    pyright-langserver failed to start: exited (exit status: 1).

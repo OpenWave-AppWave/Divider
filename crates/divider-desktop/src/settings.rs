@@ -1,4 +1,6 @@
-//! Desktop settings file (research R15): the glass opacity slider, persisted across runs.
+//! Desktop settings file (research R15): the glass opacity slider, persisted across runs, the
+//! key vault's idle lock (spec 010 contracts/ui.md), image paste on Ctrl+V / Alt+V (spec 012)
+//! and automatic updates (spec 013 data-model.md "Desktop").
 //!
 //! `%APPDATA%\Divider\desktop.json` on Windows, `$XDG_CONFIG_HOME/divider/desktop.json` (else
 //! `~/.config/divider/desktop.json`) elsewhere. A missing or unreadable file means the defaults.
@@ -10,11 +12,109 @@ use serde::{Deserialize, Serialize};
 use crate::glass::{TERMINAL_DEFAULT, TERMINAL_MAX, TERMINAL_MIN};
 
 /// What the file holds.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Settings {
     /// Terminal layer opacity in percent (70–100).
     #[serde(default = "default_opacity")]
     pub terminal_opacity: u8,
+    /// Minutes without a vault action before the unlocked vault is forgotten (1–1440).
+    #[serde(default = "default_idle_lock")]
+    pub vault_idle_lock_minutes: u32,
+    /// Ctrl+V / Alt+V paste an image or copied files (no text) as an upload.
+    #[serde(default = "default_true")]
+    pub image_paste_keys: bool,
+    /// Where and how the app looks for updates.
+    #[serde(default)]
+    pub updates: UpdateSettings,
+    /// The explorer card (spec 015).
+    #[serde(default)]
+    pub explorer: ExplorerSettings,
+    /// The editor (spec 016).
+    #[serde(default)]
+    pub editor: EditorSettings,
+}
+
+/// `editor` (spec 016 data-model.md "Settings").
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EditorSettings {
+    /// Format with the language server before saving.
+    #[serde(default)]
+    pub format_on_save: bool,
+    /// Wrap long lines (Alt+Z).
+    #[serde(default)]
+    pub soft_wrap: bool,
+}
+
+/// `explorer` (spec 015 data-model.md "Settings").
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExplorerSettings {
+    #[serde(default = "default_true")]
+    pub visible: bool,
+    /// Card width in pixels (200–480).
+    #[serde(default = "default_explorer_width")]
+    pub width: u16,
+    /// Recently opened roots per host, newest first (≤ 10 each).
+    #[serde(default)]
+    pub recent_roots: std::collections::BTreeMap<String, Vec<String>>,
+}
+
+pub const EXPLORER_WIDTH_MIN: u16 = 200;
+pub const EXPLORER_WIDTH_MAX: u16 = 480;
+const RECENT_ROOTS: usize = 10;
+
+fn default_explorer_width() -> u16 {
+    280
+}
+
+impl Default for ExplorerSettings {
+    fn default() -> Self {
+        Self {
+            visible: true,
+            width: default_explorer_width(),
+            recent_roots: Default::default(),
+        }
+    }
+}
+
+impl ExplorerSettings {
+    /// Puts `root` first in `host`'s recent roots (≤ 10).
+    pub fn remember_root(&mut self, host: &str, root: &str) {
+        let list = self.recent_roots.entry(host.to_owned()).or_default();
+        list.retain(|r| r != root);
+        list.insert(0, root.to_owned());
+        list.truncate(RECENT_ROOTS);
+    }
+}
+
+/// `updates` (spec 013): no source by default, so nothing is checked.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateSettings {
+    /// A folder, `file://` or `http(s)://` address of the release folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub channel: divider_client::update::Channel,
+    /// Check at start and every 6 hours (when a source is set).
+    #[serde(default = "default_true")]
+    pub auto_check: bool,
+}
+
+impl Default for UpdateSettings {
+    fn default() -> Self {
+        Self {
+            source: None,
+            channel: divider_client::update::Channel::Stable,
+            auto_check: true,
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_idle_lock() -> u32 {
+    crate::vault_flow::DEFAULT_IDLE_LOCK_MINUTES
 }
 
 fn default_opacity() -> u8 {
@@ -32,6 +132,11 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             terminal_opacity: default_opacity(),
+            vault_idle_lock_minutes: default_idle_lock(),
+            image_paste_keys: true,
+            updates: UpdateSettings::default(),
+            explorer: ExplorerSettings::default(),
+            editor: EditorSettings::default(),
         }
     }
 }
@@ -44,12 +149,17 @@ impl Settings {
         settings.terminal_opacity = settings
             .terminal_opacity
             .clamp(percent(TERMINAL_MIN), percent(TERMINAL_MAX));
+        settings.vault_idle_lock_minutes = settings.vault_idle_lock_minutes.clamp(1, 1440);
+        settings.explorer.width = settings
+            .explorer
+            .width
+            .clamp(EXPLORER_WIDTH_MIN, EXPLORER_WIDTH_MAX);
         settings
     }
 
     /// The terminal level as a fraction.
     #[must_use]
-    pub fn terminal_level(self) -> f32 {
+    pub fn terminal_level(&self) -> f32 {
         f32::from(self.terminal_opacity) / 100.0
     }
 
@@ -58,6 +168,7 @@ impl Settings {
     pub fn with_terminal_level(self, level: f32) -> Self {
         Self {
             terminal_opacity: percent(level.clamp(TERMINAL_MIN, TERMINAL_MAX)),
+            ..self
         }
     }
 
@@ -68,11 +179,11 @@ impl Settings {
     }
 
     /// Writes the file at `path`, creating its directory.
-    pub fn save_to(self, path: &Path) -> std::io::Result<()> {
+    pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let text = serde_json::to_string_pretty(&self).map_err(std::io::Error::other)?;
+        let text = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
         std::fs::write(path, text)
     }
 
@@ -83,7 +194,7 @@ impl Settings {
     }
 
     /// Writes the user's settings file.
-    pub fn save(self) -> std::io::Result<()> {
+    pub fn save(&self) -> std::io::Result<()> {
         match path() {
             Some(path) => self.save_to(&path),
             None => Err(std::io::Error::other("no settings directory")),
@@ -112,6 +223,51 @@ pub fn path() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn editor_settings_default_and_round_trip() {
+        let old = Settings::parse(r#"{"terminal_opacity": 80, "explorer": {"visible": false}}"#);
+        assert_eq!(old.editor, EditorSettings::default());
+        assert!(!old.editor.format_on_save && !old.editor.soft_wrap);
+        let mut s = old.clone();
+        s.editor.soft_wrap = true;
+        let back = Settings::parse(&serde_json::to_string(&s).unwrap());
+        assert_eq!(back, s);
+        assert!(!back.explorer.visible, "other fields kept");
+    }
+
+    #[test]
+    fn explorer_settings_default_clamp_and_round_trip() {
+        let old = Settings::parse(r#"{"terminal_opacity": 80}"#);
+        assert_eq!(old.explorer, ExplorerSettings::default());
+        assert!(old.explorer.visible && old.explorer.width == 280);
+        let wide = Settings::parse(r#"{"explorer": {"width": 2000}}"#);
+        assert_eq!(wide.explorer.width, EXPLORER_WIDTH_MAX);
+        let mut s = Settings::default();
+        for i in 0..12 {
+            s.explorer.remember_root("vps", &format!("/p{i}"));
+        }
+        s.explorer.remember_root("vps", "/p5");
+        let roots = &s.explorer.recent_roots["vps"];
+        assert_eq!((roots.len(), roots[0].as_str()), (10, "/p5"));
+        let text = serde_json::to_string(&s).unwrap();
+        assert_eq!(Settings::parse(&text), s);
+    }
+
+    #[test]
+    fn idle_lock_defaults_clamps_and_survives_the_slider() {
+        assert_eq!(Settings::parse("{}").vault_idle_lock_minutes, 15);
+        assert_eq!(
+            Settings::parse(r#"{"vault_idle_lock_minutes": 0}"#).vault_idle_lock_minutes,
+            1
+        );
+        assert_eq!(
+            Settings::parse(r#"{"vault_idle_lock_minutes": 30}"#)
+                .with_terminal_level(0.9)
+                .vault_idle_lock_minutes,
+            30
+        );
+    }
 
     #[test]
     fn parse_clamps_and_defaults() {
@@ -145,6 +301,50 @@ mod tests {
                 .terminal_opacity,
             93
         );
+    }
+
+    #[test]
+    fn image_paste_keys_default_on_and_round_trip_off() {
+        // A file from before spec 012 has no field: on.
+        assert!(Settings::parse(r#"{"terminal_opacity": 90}"#).image_paste_keys);
+        let dir = std::env::temp_dir().join(format!("divider-settings-ip-{}", std::process::id()));
+        let file = dir.join("desktop.json");
+        let off = Settings {
+            image_paste_keys: false,
+            ..Settings::default()
+        };
+        off.save_to(&file).unwrap();
+        assert!(!Settings::load_from(&file).image_paste_keys);
+        assert!(
+            !Settings::load_from(&file)
+                .with_terminal_level(0.8)
+                .image_paste_keys
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn updates_default_and_round_trip_keep_other_fields() {
+        let d = Settings::parse(r#"{"terminal_opacity": 90}"#);
+        assert_eq!(d.updates, UpdateSettings::default());
+        assert!(d.updates.auto_check && d.updates.source.is_none());
+        let dir = std::env::temp_dir().join(format!("divider-settings-up-{}", std::process::id()));
+        let file = dir.join("desktop.json");
+        let s = Settings {
+            updates: UpdateSettings {
+                source: Some("C:\\divider-feed".into()),
+                channel: divider_client::update::Channel::Preview,
+                auto_check: false,
+            },
+            ..Settings::default().with_terminal_level(0.9)
+        };
+        s.save_to(&file).unwrap();
+        let back = Settings::load_from(&file);
+        assert_eq!(back, s);
+        assert_eq!(back.terminal_opacity, 90);
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains("\"preview\""), "{text}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

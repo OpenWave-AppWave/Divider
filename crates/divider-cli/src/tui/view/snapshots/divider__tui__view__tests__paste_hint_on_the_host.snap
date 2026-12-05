@@ -1,0 +1,28 @@
+---
+source: crates/divider-cli/src/tui/view/tests.rs
+expression: term.backend()
+---
+" ≡ vps · divider  ◆ web  +                                                                                            ◆ 1  ✓ 1  connecting… "
+"╭ Sessions ──────────────────╮╭ ◆ api · claude · Waiting for you · 2m ──────────────╮╭ ◔ web · codex · Working · 4m ───────────────────────╮"
+"│divider                    ◆││claude                                               ││$ npm run dev                                        │"
+"│◆ api claude              2m││Allow Bash(ls)? [y/n]                                ││ready on :3000                                       │"
+"│◔ web codex               4m││                                                     ││$                                                    │"
+"│└ ✓ tests claude          1m││                                                     ││                                                     │"
+"│~                          ○││                                                     ││                                                     │"
+"│○ shell                   1h││                                                     ││                                                     │"
+"│◌ old                     1h││                                                     ││                                                     │"
+"│                            ││                                                     ││                                                     │"
+"│                            ││                                                     ││                                                     │"
+"│                            ││                                                     ││                                                     │"
+"│                            ││                                                     ││                                                     │"
+"│                            ││                                                     ││                                                     │"
+"│                            ││                                                     ││                                                     │"
+"│                            ││                                                     ││                                                     │"
+"│                            ││                                                     ││                                                     │"
+"│                            ││                                                     ││                                                     │"
+"│                            ││                                                     ││                                                     │"
+"│                            ││                                                     ││                                                     │"
+"│                            ││                                                     ││                                                     │"
+"│                            ││                                                     ││                                                     │"
+"╰────────────────────────────╯╰─────────────────────────────────────────────────────╯╰─────────────────────────────────────────────────────╯"
+" ^B prefix   ^B ? keys   That file is on your computer. Run there: divider paste --host vps1 "C:\Users\ana\shot.png"              ^B q quit "

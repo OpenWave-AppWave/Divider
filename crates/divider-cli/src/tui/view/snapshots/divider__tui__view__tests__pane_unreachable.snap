@@ -1,0 +1,28 @@
+---
+source: crates/divider-cli/src/tui/view/tests.rs
+expression: term.backend()
+---
+" ≡ vps · build:app  ○ logs  +                                                                     ◆ 1  ✓ 1  connecting… "
+"╭ Sessions ──────────────────╮╭ ○ logs ← vps/1 api · on build · host unreachable — click to reattach ──────────────────╮"
+"│divider                    ◆││                                                                                        │"
+"│◆ api claude              2m││                                                                                        │"
+"│◔ web codex               4m││                                                                                        │"
+"│└ ✓ tests claude          1m││                                                                                        │"
+"│~                          ○││                                                                                        │"
+"│○ shell                   1h││                                                                                        │"
+"│◌ old                     1h││                                                                                        │"
+"│build:app                  ○││                                                                                        │"
+"│○ logs ← vps/1 api @build 1h││                                                                                        │"
+"│                            ││                                                                                        │"
+"│                            ││                                                                                        │"
+"│                            ││                                                                                        │"
+"│                            ││                                                                                        │"
+"│                            ││                                                                                        │"
+"│                            ││                                                                                        │"
+"│                            ││                                                                                        │"
+"│                            ││                                                                                        │"
+"│                            ││                                                                                        │"
+"│                            ││                                                                                        │"
+"│                            ││                                                                                        │"
+"╰────────────────────────────╯╰────────────────────────────────────────────────────────────────────────────────────────╯"
+" ^B prefix   ^B v split   ^B ←→ move   ^B c new tab   ^B g goto   ^B i inbox   ^B f file   ^B ? keys          ^B q quit "
