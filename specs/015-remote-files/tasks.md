@@ -275,9 +275,12 @@ unfinished task.
   hand quickstart §2–§5 to the owner — `artifacts/015/`. Done as: the `0.0.1-preview.207` release
   (`artifacts/feed`), with `artifacts/001` (desktop) and `artifacts/002` (all hosts) refreshed from
   it; no separate `artifacts/015` (same binaries; research implementation decision 13).
-- [ ] T044 SC-005 throughput: profile a large upload and download through ssh (client link → ssh
+- [x] T044 SC-005 throughput: profile a large upload and download through ssh (client link → ssh
   stdin → host proxy → daemon and back), find the per-chunk wait, reach ≥ 80 % of `scp`; rerun
   `big_transfers_keep_up_with_scp` at 1 GiB in a release build — research.md R20.
+  Done as: no per-chunk wait on the path; software SHA-256 on aarch64, a whole-file flush at the
+  end and a 256 KiB window (research implementation decision 14). 1 GiB release: upload 80–81 %,
+  download 88–89 % of scp on disk; 88–89 % / 101–102 % with both ends on tmpfs; echo within 2×.
 
 ## Dependencies & order
 

@@ -98,8 +98,9 @@ volume serial number, `ino` = 64-bit file index (`GetFileInformationByHandle`), 
 
 **Rationale**: research-m2 Q2 ("(dev, inode, size, mtime_ns) plus a content hash; mtime alone is
 unreliable"). The 2-second racy window is git's racy-clean rule: same-size writes within one
-timestamp tick are caught by hashing. SHA-256 is already a dependency (`sha2` 0.10, hardware
-accelerated on x86/aarch64); 16 hex digits make an accidental collision irrelevant.
+timestamp tick are caught by hashing. SHA-256 is already a dependency (`sha2`, hardware
+accelerated on x86 and, since 0.11 (T044), on aarch64); 16 hex digits make an accidental collision
+irrelevant.
 
 **Alternatives**: xxhash (new dependency for a few ms on ≤ 16 MiB); mtime-only (fails SC-008);
 always hashing (needless reads for every save of an unchanged big file).
@@ -556,12 +557,16 @@ release builds; "release" below is a release test build without LTO):
   MiB release / 256 MiB debug instead of 1 GiB (the disk had < 2.2 GB free; `DIVIDER_BIG_MIB` sets
   the size): upload 72 / 74 MB/s vs scp 287 / 224 MB/s (**25 %** / 33 %), download 132 / 125 MB/s
   vs scp 287 / 251 MB/s (**46 %** / 50 %); keystroke echo median 1.67 ms quiet, 1.60 ms during the
-  upload, 1.17 ms during the download (≤ 2×, met). **The 80 % throughput budget is not met.**
+  upload, 1.17 ms during the download (≤ 2×, met). The 80 % throughput budget was not met then.
   Announcing 1 MiB windows instead of 256 KiB (`DEFAULT_WINDOW`, tried and reverted) left the
-  upload unchanged and raised the download to 56 %, so the window is not the main limit; the
-  release build is no faster than the debug one, so it is not CPU in Divider's own code either
-  [INFERENCE: a per-chunk wait on the client link → ssh stdin → host proxy path, ~0.9 ms per
-  64 KiB on upload]. Left for a follow-up with profiling (015 tasks T044).
+  upload unchanged and raised the download to 56 %. The guessed cause (a per-chunk wait on the
+  client link → ssh stdin → host proxy path) was wrong: see implementation decision 14 (T044).
+  **After T044**, 1 GiB, release test build, same sshd: upload 241 / 241 MB/s vs scp 300 / 299
+  MB/s (**80 %** / **81 %**), download 267 / 261 MB/s vs scp 299 / 296 MB/s (**89 %** / **88 %**);
+  echo median 1.50 / 1.59 ms quiet, 1.63 / 1.64 ms uploading, 2.45 / 2.37 ms downloading. With
+  both ends' files on tmpfs (`DIVIDER_BIG_DIR=/dev/shm`, the link without the disk): upload 264 /
+  260 MB/s vs scp 297 / 297 MB/s (89 % / 88 %), download 305 / 303 MB/s vs scp 300 / 296 MB/s
+  (101 % / 102 %), echo 1.57–1.62 ms quiet, ≤ 1.61 ms uploading, ≤ 2.12 ms downloading. **Met.**
 
 ## Decisions
 
@@ -675,3 +680,37 @@ Re-check of the plan against the merged specs 009–014 (2026-12-04, before any 
     separate `artifacts/015`. SC-005's throughput budget is not met (R20); T044 tracks it. The
     release's macOS hosts first failed to link: `notify`'s FSEvents backend needs CoreServices, so
     `scripts/macos-sdk-stubs.sh` now writes that stub too.
+14. **T044, transfer throughput (2026-12-05)**. Measured with timestamps around each phase
+    (128 MiB, `big_transfers_keep_up_with_scp`, `perf` is not installed on the VPS). Before: upload
+    = client pre-hash 517 ms + sending 962 ms (864 ms of it waiting for credit) + commit 383 ms,
+    against scp's ~700 ms; download = receiving 612 ms + final fsync 342 ms. Causes and fixes:
+    - **SHA-256 in software.** `sha2` 0.10 uses the ARMv8 SHA instructions only with its `asm`
+      feature, so on aarch64 every hash ran at ~250 MB/s: the client's pre-hash (`WriteParams.sha256`
+      goes before the first byte) and the daemon's hash of each received chunk, which ran inline on
+      the runtime and held back credit. Now `sha2` 0.11 (already in the lock file through
+      `rust-i18n`), which detects the instructions at run time: 1.6 GB/s on the VPS's Neoverse-N1
+      (x86 used SHA-NI before and still does). Hashing loops read 256 KiB at a time instead of
+      `io::copy`'s 8 KiB (0.11 dropped `io::Write` for hashers).
+    - **The whole file was flushed at the end.** Linux keeps a large write in dirty pages until the
+      commit's fsync, so the fsync wrote it all after the transfer (≈ 3 s per GiB on this volume).
+      The daemon's upload and the client's download now start writeback every 8 MiB
+      (`sync_file_range(SYNC_FILE_RANGE_WRITE)`, no waiting; Linux only, as other systems write
+      dirty pages back on their own), so the final fsync waits for the tail: 383 → 65 ms and
+      342 → 49 ms at 128 MiB. Durability is unchanged (the fsync before rename stays).
+    - **Credit window.** `DEFAULT_WINDOW` 256 KiB → 1 MiB (009's maximum; old peers accept it):
+      with the hashing fixed, the sender still spent ~85 % of the send loop waiting for credit at
+      256 KiB. A 4 MiB experiment (outside the contract) was much slower on upload and was not
+      pursued. Echo stays within budget (R20): a full window of Bulk bytes in the OS buffers adds
+      under 1 ms during a download.
+    - **Daemon writes off the runtime.** `fs.write` hands chunks to one blocking thread (bounded
+      channel of 16) that writes and hashes, so receiving, granting credit and terminal traffic do
+      not wait for the disk. The thread holds the `upload_id` until it has dropped the part, so a
+      resume after a disconnect never races the last writes.
+    - **Pre-hash overlap.** The client reads the next 1 MiB while a second thread hashes (0.94 →
+      0.68 s per GiB).
+    **Ceilings on this VPS**: the pre-hash is sequential and before the first byte by contract (≈
+    0.68 s per GiB, ~20 % of scp's time at 300 MB/s); removing it needs a protocol change (the
+    digest after the data). The volume writes ~265 MB/s with fsync (`dd conv=fdatasync`), below
+    the loopback ssh link (~300 MB/s), while scp's copy is deleted before it reaches the disk, so
+    on disk Divider cannot pass ~88 % of scp; `DIVIDER_BIG_DIR=/dev/shm` measures the link alone.
+    Numbers in R20.

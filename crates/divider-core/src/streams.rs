@@ -482,7 +482,7 @@ mod tests {
         assert!(frames(&mut rx).is_empty());
         // Data beyond the granted window (the handler does not run between
         // these calls, so nothing is granted back) aborts with ERROR.
-        for _ in 0..5 {
+        for _ in 0..=stream::DEFAULT_WINDOW as usize / stream::MAX_DATA {
             t.data(1, vec![0; stream::MAX_DATA]);
         }
         let errs = frames(&mut rx);

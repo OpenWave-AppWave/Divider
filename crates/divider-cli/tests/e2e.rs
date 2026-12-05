@@ -1637,8 +1637,10 @@ async fn paste_upload_keeps_echo_fast_and_small_pastes_quick() {
 /// Spec 015 T041 (SC-005): an upload and a download of a large file through
 /// the local sshd against `scp` of the same file, keystroke echo in another
 /// session measured during each. `DIVIDER_BIG_MIB` sets the size (default
-/// 1024; about twice that must be free). The 80 % throughput and 2× echo
-/// budgets are asserted in release builds.
+/// 1024; about twice that must be free). `DIVIDER_BIG_DIR` puts the files of
+/// both ends in that folder instead (a tmpfs such as `/dev/shm` measures the
+/// link rather than the disk: Divider fsyncs what it writes, scp does not).
+/// The 80 % throughput and 2× echo budgets are asserted in release builds.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "long: run with --ignored; writes 2 × DIVIDER_BIG_MIB (default 1024) MiB"]
 async fn big_transfers_keep_up_with_scp() {
@@ -1650,6 +1652,17 @@ async fn big_transfers_keep_up_with_scp() {
     let size = mib << 20;
     let mut sshd = Sshd::start();
     let home = sshd.home("big", &[], "", true);
+    let files = std::env::var_os("DIVIDER_BIG_DIR")
+        .filter(|d| !d.is_empty())
+        .map(|d| {
+            let d = std::path::PathBuf::from(d).join(format!("divider-big-{}", std::process::id()));
+            std::fs::create_dir_all(d.join("remote")).unwrap();
+            d
+        });
+    let (local_dir, remote_dir) = match &files {
+        Some(d) => (d.clone(), d.join("remote")),
+        None => (sshd.dir.clone(), home.dir.clone()),
+    };
     let client = connect(&sshd, &home).await;
     create(&client, "cat", &["sh", "-c", "stty raw -echo; exec cat"]).await;
     let mut att = client.attach("cat", COLS, ROWS).await.unwrap();
@@ -1657,7 +1670,7 @@ async fn big_transfers_keep_up_with_scp() {
     let quiet = echo_ms(&mut att, 20).await;
     let sha = |p: &std::path::Path| {
         let mut h = Sha256::new();
-        std::io::copy(&mut std::fs::File::open(p).unwrap(), &mut h).unwrap();
+        h.update(std::fs::read(p).unwrap());
         h.finalize()
     };
     // `-O`: the scp protocol (the test sshd has no sftp subsystem).
@@ -1674,7 +1687,7 @@ async fn big_transfers_keep_up_with_scp() {
         t.elapsed()
     };
     // Incompressible (ssh does not compress by default either).
-    let local = sshd.dir.join("big.bin");
+    let local = local_dir.join("big.bin");
     {
         let mut rng = Rng::new(15_005);
         let mut chunk: Vec<u8> = (0..1 << 20).map(|_| rng.next_u64() as u8).collect();
@@ -1684,13 +1697,13 @@ async fn big_transfers_keep_up_with_scp() {
             f.write_all(&chunk).unwrap();
         }
     }
-    let remote = home.dir.join("big.bin");
+    let remote = remote_dir.join("big.bin");
     let at = |p: &std::path::Path| format!("{}:{}", home.alias, p.display());
-    let scp_up = scp(&local.to_string_lossy(), &at(&home.dir.join("scp.bin")));
-    std::fs::remove_file(home.dir.join("scp.bin")).unwrap();
+    let scp_up = scp(&local.to_string_lossy(), &at(&remote_dir.join("scp.bin")));
+    std::fs::remove_file(remote_dir.join("scp.bin")).unwrap();
     let up = {
         let (client, local) = (client.clone(), local.clone());
-        let dest = home.dir.to_string_lossy().into_owned();
+        let dest = remote_dir.to_string_lossy().into_owned();
         tokio::spawn(async move {
             let t = Instant::now();
             client
@@ -1704,7 +1717,7 @@ async fn big_transfers_keep_up_with_scp() {
     let up = up.await.unwrap();
     assert_eq!(sha(&local), sha(&remote));
     std::fs::remove_file(&local).unwrap();
-    let back = sshd.dir.join("back");
+    let back = local_dir.join("back");
     std::fs::create_dir(&back).unwrap();
     let scp_down = scp(&at(&remote), &back.join("scp.bin").to_string_lossy());
     std::fs::remove_file(back.join("scp.bin")).unwrap();
@@ -1730,6 +1743,9 @@ async fn big_transfers_keep_up_with_scp() {
     assert_eq!(sha(&back.join("big.bin")), sha(&remote));
     let _ = std::fs::remove_file(back.join("big.bin"));
     let _ = std::fs::remove_file(&remote);
+    if let Some(d) = &files {
+        let _ = std::fs::remove_dir_all(d);
+    }
     let rate = |d: Duration| size as f64 / 1e6 / d.as_secs_f64();
     let share = |ours: Duration, scp: Duration| 100.0 * scp.as_secs_f64() / ours.as_secs_f64();
     println!(

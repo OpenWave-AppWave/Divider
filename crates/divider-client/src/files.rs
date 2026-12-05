@@ -350,6 +350,74 @@ fn set_hidden(path: &Path) {
     let _ = path;
 }
 
+/// Downloaded bytes handed to the disk at a time (see [`start_writeback`]).
+const WRITEBACK_STEP: u64 = 8 << 20;
+
+/// Starts writing `file`'s bytes `[from, to)` to disk without waiting, so
+/// the fsync at the end waits for the tail only: Linux otherwise keeps a
+/// large download in dirty pages until that fsync. Other systems write
+/// dirty pages back on their own within about a second.
+#[cfg(target_os = "linux")]
+fn start_writeback(file: &std::fs::File, from: u64, to: u64) {
+    use std::os::fd::AsRawFd;
+    // Advisory: on an error the final fsync does all the work.
+    // SAFETY: plain syscall on an open descriptor; no memory is passed.
+    unsafe {
+        libc::sync_file_range(
+            file.as_raw_fd(),
+            from as _,
+            (to - from) as _,
+            libc::SYNC_FILE_RANGE_WRITE,
+        );
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn start_writeback(_: &std::fs::File, _: u64, _: u64) {}
+
+/// SHA-256 of a local file as lowercase hex. A second thread hashes while
+/// this one reads the next buffer: the hash is sent before the first byte
+/// (`WriteParams.sha256`), so its time adds to every upload.
+fn hash_local(path: &Path) -> std::io::Result<String> {
+    const BUF: usize = 1 << 20;
+    let mut f = std::fs::File::open(path)?;
+    let (full_tx, full_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(2);
+    let (free_tx, free_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    for _ in 0..3 {
+        let _ = free_tx.send(vec![0; BUF]);
+    }
+    std::thread::scope(|s| {
+        let hasher = s.spawn(move || {
+            let mut h = Sha256::new();
+            for buf in full_rx {
+                h.update(&buf);
+                let _ = free_tx.send(buf);
+            }
+            h
+        });
+        let mut read = Ok(());
+        for mut buf in free_rx.iter() {
+            buf.resize(BUF, 0);
+            match f.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    buf.truncate(n);
+                    if full_tx.send(buf).is_err() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    read = Err(e);
+                    break;
+                }
+            }
+        }
+        drop(full_tx);
+        let h = hasher.join().expect("hasher");
+        read.map(|()| hex(&h.finalize()))
+    })
+}
+
 /// The first free local destination for `name` in `dir`.
 fn free_local(dir: &Path, name: &str, is_dir: bool) -> Result<PathBuf, Error> {
     for n in 0..=999 {
@@ -667,13 +735,9 @@ impl Client {
         let size = m.len();
         let sha = {
             let path = abs.clone();
-            tokio::task::spawn_blocking(move || -> std::io::Result<String> {
-                let mut h = Sha256::new();
-                std::io::copy(&mut std::fs::File::open(path)?, &mut h)?;
-                Ok(hex(&h.finalize()))
-            })
-            .await
-            .map_err(|e| Error::Protocol(e.to_string()))??
+            tokio::task::spawn_blocking(move || hash_local(&path))
+                .await
+                .map_err(|e| Error::Protocol(e.to_string()))??
         };
         let params = WriteParams {
             path: dest.clone(),
@@ -950,10 +1014,15 @@ impl Client {
                 set_hidden(part);
             }
             let mut done = f.metadata()?.len();
+            let mut flushed = done;
             while let Some(c) = r.chunk().await {
                 let c = c?;
                 f.write_all(&c)?;
                 done += c.len() as u64;
+                if done - flushed >= WRITEBACK_STEP {
+                    start_writeback(&f, flushed, done);
+                    flushed = done;
+                }
                 progress(Progress {
                     done,
                     total: Some(size),

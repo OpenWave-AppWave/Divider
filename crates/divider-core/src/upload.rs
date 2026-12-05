@@ -4,11 +4,36 @@
 //! final name. A dropped, failed or cancelled upload leaves no file.
 
 use std::fs::File;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use sha2::{Digest, Sha256};
+
+/// Written bytes handed to the disk at a time (see [`start_writeback`]).
+const WRITEBACK_STEP: u64 = 8 << 20;
+
+/// Starts writing `file`'s bytes `[from, to)` to disk without waiting, so
+/// the fsync at the end waits for the tail only: Linux otherwise keeps a
+/// large upload in dirty pages until that fsync. Other systems write dirty
+/// pages back on their own within about a second.
+#[cfg(target_os = "linux")]
+fn start_writeback(file: &File, from: u64, to: u64) {
+    use std::os::fd::AsRawFd;
+    // Advisory: on an error the final fsync does all the work.
+    // SAFETY: plain syscall on an open descriptor; no memory is passed.
+    unsafe {
+        libc::sync_file_range(
+            file.as_raw_fd(),
+            from as _,
+            (to - from) as _,
+            libc::SYNC_FILE_RANGE_WRITE,
+        );
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn start_writeback(_: &File, _: u64, _: u64) {}
 
 /// Image kinds a paste may declare (their magic bytes are checked).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,6 +156,8 @@ pub struct Upload {
     file: File,
     want: u64,
     got: u64,
+    /// Bytes whose writeback was started.
+    flushed: u64,
     hasher: Sha256,
     sha: [u8; 32],
     kind: Option<ImageKind>,
@@ -166,6 +193,7 @@ impl Upload {
             file,
             want: size,
             got: 0,
+            flushed: 0,
             hasher: Sha256::new(),
             sha,
             kind,
@@ -208,11 +236,19 @@ impl Upload {
         {
             let mut hasher = Sha256::new();
             let mut f = File::open(&temp)?;
-            std::io::copy(&mut f, &mut hasher)?;
+            let mut buf = vec![0u8; 256 * 1024];
+            loop {
+                let n = f.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+            }
             let file = std::fs::OpenOptions::new().append(true).open(&temp)?;
             let mut u = Upload::with(temp, file, size, sha, None);
             u.hasher = hasher;
             u.got = m.len();
+            u.flushed = m.len();
             return Ok(u);
         }
         match std::fs::remove_file(&temp) {
@@ -264,6 +300,10 @@ impl Upload {
         self.file.write_all(chunk).map_err(UploadError::Io)?;
         self.hasher.update(chunk);
         self.got += chunk.len() as u64;
+        if self.got - self.flushed >= WRITEBACK_STEP {
+            start_writeback(&self.file, self.flushed, self.got);
+            self.flushed = self.got;
+        }
         Ok(())
     }
 

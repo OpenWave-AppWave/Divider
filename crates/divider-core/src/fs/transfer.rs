@@ -623,22 +623,43 @@ pub async fn write(svc: Arc<FsService>, params: Value, io: StreamIo) {
 
 async fn receive_file(
     mut io: StreamIo,
-    mut upload: Upload,
+    upload: Upload,
     target: PathBuf,
     commit: Commit,
     mode: Option<u32>,
     what: String,
-    _active: Active,
+    active: Active,
 ) {
     let offset = upload.offset();
     if io.send(&line(&WriteStart { offset })).await.is_err() {
         return;
     }
-    while let Some(chunk) = io.recv().await {
-        if let Err(e) = upload.write(&chunk) {
-            upload.discard();
-            return fail(&mut io, &what, &upload_error(e, &target));
+    // Disk writes and hashing run on a blocking thread, overlapped with
+    // receiving and off the runtime the terminals share. Dropped with this
+    // task (a disconnect), the thread writes what it was handed, then drops
+    // the upload before its `upload_id` is free again (a resume can follow).
+    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(16);
+    let writer = tokio::task::spawn_blocking(move || {
+        let mut upload = upload;
+        let mut written = Ok(());
+        while let Some(chunk) = rx.blocking_recv() {
+            written = upload.write(&chunk);
+            if written.is_err() {
+                break;
+            }
         }
+        (upload, written, active)
+    });
+    while let Some(chunk) = io.recv().await {
+        if tx.send(chunk).await.is_err() {
+            break;
+        }
+    }
+    drop(tx);
+    let (mut upload, written, _active) = writer.await.expect("writer");
+    if let Err(e) = written {
+        upload.discard();
+        return fail(&mut io, &what, &upload_error(e, &target));
     }
     if io.is_aborted() {
         // The client's CANCEL: nothing is kept.
