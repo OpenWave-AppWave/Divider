@@ -32,6 +32,8 @@ use crate::workloads::engine_options;
 pub enum PaneEvent {
     /// "Sign in" in the header: an owner action on the host (`retry_now(Initial)`).
     SignIn(String),
+    /// The header's `+n`: the Ports view filtered to this session (its name).
+    ShowPorts(String),
 }
 
 /// The header's status phrase.
@@ -78,6 +80,8 @@ pub struct TerminalPane {
     paste_job: Option<PasteJob>,
     /// External files dragged over the terminal: how many (the drop target shows).
     drop_files: Option<usize>,
+    /// The session's forwarded ports in the header (spec 018): links and how many more.
+    ports: (Vec<crate::ports::PaneLink>, usize),
     _subscriptions: Vec<Subscription>,
 }
 
@@ -232,6 +236,7 @@ impl TerminalPane {
             pastes: paste::Queue::default(),
             paste_job: None,
             drop_files: None,
+            ports: (Vec::new(), 0),
             _subscriptions: subscriptions,
         }
     }
@@ -435,6 +440,59 @@ impl TerminalPane {
             let focused = self.terminal.read(cx).focus_handle().is_focused(window);
             link.set_focused(focused && window.is_window_active());
         }
+    }
+
+    /// The session's forwarded ports for the header; re-renders only when they changed.
+    pub fn set_ports(
+        &mut self,
+        ports: (Vec<crate::ports::PaneLink>, usize),
+        cx: &mut Context<Self>,
+    ) {
+        if self.ports != ports {
+            self.ports = ports;
+            cx.notify();
+        }
+    }
+
+    /// After the cwd: up to two `localhost:<port>` links, then `+n` (the Ports view filtered to
+    /// the session). They shrink and clip before the cwd does.
+    fn port_links(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (links, more) = &self.ports;
+        if links.is_empty() && *more == 0 {
+            return None;
+        }
+        let name = self.row.as_ref().map(Row::display_name).unwrap_or_default();
+        let more = (*more > 0).then(|| {
+            Button::new("pane-ports-more")
+                .ghost()
+                .xsmall()
+                .label(format!("+{more}"))
+                .tooltip("Show ports")
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    cx.stop_propagation();
+                    cx.emit(PaneEvent::ShowPorts(name.clone()));
+                }))
+        });
+        Some(
+            h_flex()
+                .min_w_0()
+                .overflow_hidden()
+                .gap(px(2.))
+                .children(links.iter().map(|link| {
+                    let url = link.url.clone();
+                    Button::new(ElementId::Name(format!("pane-port-{}", link.port).into()))
+                        .ghost()
+                        .xsmall()
+                        .label(link.label.clone())
+                        .tooltip(link.tooltip.clone())
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            cx.open_url(&url);
+                        })
+                }))
+                .children(more)
+                .into_any_element(),
+        )
     }
 
     /// The row this pane shows; re-renders only when it changed.
@@ -687,6 +745,7 @@ impl Render for TerminalPane {
             .phrase(&look)
             .map(|phrase| self.phrase_element(phrase, &look, cx));
         let pasting = self.paste_element(&look, cx);
+        let links = self.port_links(cx);
         // The drop target shows while files are dragged over the terminal (spec 012).
         let dropping = self.drop_files.filter(|_| cx.has_active_drag());
         let drop_label =
@@ -744,11 +803,12 @@ impl Render for TerminalPane {
             .child(
                 div()
                     .flex_1()
-                    .min_w_0()
+                    .min_w(px(120.))
                     .truncate()
                     .text_color(look.muted)
                     .child(rest),
             )
+            .children(links)
             .children(badge)
             .children(pasting)
             .children(phrase);

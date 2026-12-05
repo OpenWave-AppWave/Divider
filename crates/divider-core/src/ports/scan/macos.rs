@@ -14,7 +14,7 @@ pub struct Mac {
 }
 
 impl Mac {
-    pub fn new() -> Mac {
+    pub fn detect() -> Mac {
         let first = sysctl_u16(c"net.inet.ip.portrange.first");
         let last = sysctl_u16(c"net.inet.ip.portrange.last");
         let ephemeral = match (first, last) {

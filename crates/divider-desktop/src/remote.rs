@@ -20,6 +20,8 @@ use std::io;
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use divider_client::ports::forward::{Forward, ForwardEvent, Forwarder, HostKind as PortHost};
+use divider_client::ports::local::LocalPort;
 use divider_client::{
     AttachEvent, AuditEntry, Client, ConnectOptions, ConnectionState, CreateOptions, CreateParams,
     Grant, HostAddress, PromptPolicy, Prompter, SessionInfo, StatusEvent, StatusFeed,
@@ -317,6 +319,118 @@ pub enum HostEvent {
         host: String,
         event: StatusEvent,
     },
+    /// The host's port forwarder (spec 018), once after its first connection; it outlives
+    /// reconnects (the client reconnects inside).
+    Ports {
+        host: String,
+        forwarder: PortsHandle,
+    },
+    /// What the host's forwarder reports.
+    Port {
+        host: String,
+        event: ForwardEvent,
+    },
+    /// A stored manual forward could not be restored.
+    PortRestoreFailed {
+        host: String,
+        port: u16,
+        reason: String,
+    },
+}
+
+/// A host's forwarder in a [`HostEvent`].
+#[derive(Clone)]
+pub struct PortsHandle(pub Forwarder);
+
+impl std::fmt::Debug for PortsHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PortsHandle")
+    }
+}
+
+/// Relays `forwarder`'s events to the window after restoring the manual forwards stored in the
+/// host's layout (`desktop-ports`); a closed window closes the forwarder.
+async fn relay_ports(
+    host: String,
+    client: Client,
+    forwarder: Forwarder,
+    events: smol::channel::Sender<HostEvent>,
+) {
+    let mut feed = forwarder.subscribe();
+    if client.has_ports() {
+        let saved = crate::ports::Saved::from_value(
+            client
+                .get_layout(crate::ports::LAYOUT_KEY)
+                .await
+                .ok()
+                .flatten(),
+        );
+        for (port, local) in saved.restore() {
+            if let Err(e) = forwarder.forward(port, local).await {
+                let _ = events.try_send(HostEvent::PortRestoreFailed {
+                    host: host.clone(),
+                    port,
+                    reason: crate::ports::error_text(&e),
+                });
+            }
+        }
+    }
+    loop {
+        let event = match feed.recv().await {
+            Ok(event) => event,
+            // Missed events: the window re-reads the forwarder's lists.
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => ForwardEvent::ListChanged,
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+        };
+        if events
+            .try_send(HostEvent::Port {
+                host: host.clone(),
+                event,
+            })
+            .is_err()
+        {
+            forwarder.close().await;
+            return;
+        }
+    }
+}
+
+/// Writes `forwarder`'s manual forwards to `host`'s layout store.
+async fn save_manual(host: &str, forwarder: &Forwarder) -> Result<(), divider_client::Error> {
+    let client = existing(host).ok_or(divider_client::Error::Disconnected)?;
+    let saved = crate::ports::Saved::of(&forwarder.forwards());
+    client
+        .set_layout(crate::ports::LAYOUT_KEY, saved.to_value())
+        .await
+}
+
+/// A manual forward from the Ports view, then the stored list rewritten.
+pub async fn forward_manual(
+    host: String,
+    forwarder: Forwarder,
+    remote: u16,
+    local: LocalPort,
+) -> Result<Forward, divider_client::Error> {
+    let forward = forwarder.forward(remote, local).await?;
+    save_manual(&host, &forwarder).await?;
+    Ok(forward)
+}
+
+/// "Stop forwarding"; a manual forward is also dropped from the stored list.
+pub async fn stop_forward(
+    host: String,
+    forwarder: Forwarder,
+    remote: u16,
+) -> Result<(), divider_client::Error> {
+    let manual = forwarder
+        .forwards()
+        .iter()
+        .any(|f| f.remote == remote && f.origin == divider_client::ports::forward::Origin::Manual);
+    forwarder.stop(remote);
+    if manual {
+        save_manual(&host, &forwarder).await?;
+    }
+    Ok(())
 }
 
 /// How often the watcher re-lists sessions (names, cwd, exits, new sessions).
@@ -429,6 +543,24 @@ pub async fn watch_host(
     else {
         return;
     };
+    let forwarder = Forwarder::new(
+        client.clone(),
+        PortHost::of(&host),
+        crate::ports::auto_forward(),
+    );
+    if !send(HostEvent::Ports {
+        host: host.clone(),
+        forwarder: PortsHandle(forwarder.clone()),
+    }) {
+        forwarder.close().await;
+        return;
+    }
+    tokio::spawn(relay_ports(
+        host.clone(),
+        client.clone(),
+        forwarder,
+        events.clone(),
+    ));
     let mut state = client.state();
     let (retried, mut retries) = mpsc::unbounded_channel();
     let mut feed: Option<StatusFeed> = None;

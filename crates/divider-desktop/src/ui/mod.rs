@@ -10,6 +10,7 @@ pub mod marks;
 pub mod palette_view;
 pub mod pane;
 pub mod platform;
+pub mod ports_view;
 pub mod prompt;
 pub mod sidebar;
 pub mod theme;
@@ -90,6 +91,7 @@ pub fn run(options: Options) {
             // the owner's slider value.
             if kind == Kind::Live {
                 crate::paste::set_image_paste_keys(Settings::load().image_paste_keys);
+                crate::ports::set_auto_forward(Settings::load().ports_auto_forward);
             }
             let level = match kind {
                 Kind::Live => Settings::load().terminal_level(),

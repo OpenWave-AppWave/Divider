@@ -57,9 +57,13 @@ pub enum PaletteCommand {
     RefreshChanges,
     /// An editor command for the most recently focused editor card (spec 016).
     Editor(crate::ui::editor::EditorCommand),
+    /// The Ports view (spec 018).
+    Ports,
+    /// Automatic port forwarding on or off (spec 018).
+    PortsAutoForward,
 }
 
-const COMMANDS: [(&str, PaletteCommand); 15] = [
+const COMMANDS: [(&str, PaletteCommand); 16] = [
     ("New terminal on this computer", PaletteCommand::NewLocal),
     ("Split right", PaletteCommand::SplitRight),
     ("Split down", PaletteCommand::SplitDown),
@@ -75,6 +79,7 @@ const COMMANDS: [(&str, PaletteCommand); 15] = [
     ("Show or hide files", PaletteCommand::ToggleFiles),
     ("Show changes", PaletteCommand::ShowChanges),
     ("Refresh changes", PaletteCommand::RefreshChanges),
+    ("Ports…", PaletteCommand::Ports),
 ];
 
 /// The palette's groups, in order.
@@ -201,13 +206,17 @@ pub fn open(
                 .iter()
                 .map(|(entry, state)| host_item(entry, state, &look)),
         );
-        // The setting's entry follows the fixed commands, worded by its state.
-        let toggle = crate::paste::toggle_label(crate::paste::image_paste_keys());
+        // The settings' entries follow the fixed commands, worded by their state.
+        let toggles = [
+            crate::paste::toggle_label(crate::paste::image_paste_keys()),
+            crate::ports::toggle_label(crate::ports::auto_forward()),
+        ];
         let commands = CommandGroup::new().label("Commands").items(
             COMMANDS
                 .iter()
-                .map(|(label, _)| CommandItem::new().label(*label))
-                .chain(std::iter::once(CommandItem::new().label(toggle))),
+                .map(|(label, _)| *label)
+                .chain(toggles)
+                .map(|label| CommandItem::new().label(label)),
         );
         let editor_group = CommandGroup::new().label("Editor").items(
             crate::ui::editor::COMMANDS
@@ -288,9 +297,15 @@ pub fn open(
                                 }
                             }
                             Some(Section::Commands) => {
+                                let toggles = [
+                                    PaletteCommand::ImagePasteKeys,
+                                    PaletteCommand::PortsAutoForward,
+                                ];
                                 let command = COMMANDS
                                     .get(path.row)
-                                    .map_or(PaletteCommand::ImagePasteKeys, |(_, c)| *c);
+                                    .map(|(_, c)| *c)
+                                    .or_else(|| toggles.get(path.row - COMMANDS.len()).copied());
+                                let Some(command) = command else { return };
                                 ws.run_command(command, window, cx);
                             }
                             Some(Section::Editor) => {

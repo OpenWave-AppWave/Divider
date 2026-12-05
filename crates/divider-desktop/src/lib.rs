@@ -17,6 +17,7 @@ pub mod hosts_flow;
 pub mod keys;
 pub mod palette;
 pub mod paste;
+pub mod ports;
 pub mod remote;
 pub mod replay;
 pub mod roster;

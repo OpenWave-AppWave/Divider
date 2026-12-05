@@ -42,6 +42,7 @@ use crate::ui::hosts_view;
 use crate::ui::marks::status_mark;
 use crate::ui::palette_view::{self, PaletteCommand};
 use crate::ui::pane::{PaneEvent, SourceKind, TerminalPane};
+use crate::ui::ports_view;
 use crate::ui::sidebar::{RosterState, Sidebar, SidebarEvent, now_ms};
 use crate::ui::theme::{
     self, GAP, Look, RADIUS_SM, TEXT_BODY, TEXT_SMALL, UI_FAMILY, overlay_dialog,
@@ -56,6 +57,9 @@ use crate::vault_flow::DEFAULT_IDLE_LOCK_MINUTES;
 
 /// Unsaved `hosts.json` changes are written this often (and at exit).
 const PREFS_EVERY: std::time::Duration = std::time::Duration::from_millis(hostprefs::SAVE_EVERY_MS);
+
+/// The id kind of port notifications (one per host and port), so a gone port dismisses its own.
+struct PortNote;
 
 gpui_kit::actions!(
     divider,
@@ -144,6 +148,10 @@ pub struct Workspace {
     /// Watched hosts and the command channel of each one's watcher.
     watchers: HashMap<String, smol::channel::Sender<HostCommand>>,
     host_events: smol::channel::Sender<HostEvent>,
+    /// Each watched host's port forwarder, once it connected (spec 018).
+    forwarders: HashMap<String, divider_client::ports::forward::Forwarder>,
+    /// Port notifications waiting in their grouping window.
+    port_notes: crate::ports::Notes,
     /// Last window title set (the badge).
     title: String,
     /// Holds keyboard focus when no terminal shows (empty state), so the actions still reach
@@ -260,7 +268,13 @@ impl Workspace {
             ),
             cx.on_app_quit(|this, _| {
                 this.save_prefs(true);
-                async {}
+                // Every forward's listener closes with the app.
+                let forwarders: Vec<_> = this.forwarders.values().cloned().collect();
+                async move {
+                    for forwarder in forwarders {
+                        forwarder.close().await;
+                    }
+                }
             }),
             cx.on_release(|this, _| this.save_prefs(true)),
         ];
@@ -401,6 +415,8 @@ impl Workspace {
             opacity,
             watchers: HashMap::new(),
             host_events,
+            forwarders: HashMap::new(),
+            port_notes: crate::ports::Notes::default(),
             title: String::new(),
             focus: cx.focus_handle(),
             prompter,
@@ -569,6 +585,23 @@ impl Workspace {
     }
 
     fn apply_host_event(&mut self, event: HostEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let event = match event {
+            HostEvent::Ports { host, forwarder } => {
+                self.forwarders.insert(host, forwarder.0);
+                self.sync(cx);
+                return;
+            }
+            HostEvent::Port { host, event } => {
+                self.port_event(&host, &event, window, cx);
+                return;
+            }
+            HostEvent::PortRestoreFailed { host, port, reason } => {
+                let text = crate::ports::restore_failed_text(port, &host_label(&host), &reason);
+                window.push_notification(text, cx);
+                return;
+            }
+            other => other,
+        };
         self.note_daemon(&event);
         if let HostEvent::Sessions { host, sessions } = &event
             && self.prefs.prefs.record_sessions(host, sessions, now_ms())
@@ -584,6 +617,9 @@ impl Workspace {
                     state.roster.apply_sessions(host, sessions);
                 }
                 HostEvent::Status { host, event } => state.roster.apply_status(host, event),
+                HostEvent::Ports { .. }
+                | HostEvent::Port { .. }
+                | HostEvent::PortRestoreFailed { .. } => {}
             }
             if state.roster != before {
                 cx.notify();
@@ -596,6 +632,247 @@ impl Workspace {
         }
     }
 
+    // ----- ports (spec 018) ---------------------------------------------------------------------
+
+    /// The roster model (the Ports view resolves session names and marks from it).
+    pub fn roster_state<'a>(&self, cx: &'a App) -> &'a RosterState {
+        self.roster.read(cx)
+    }
+
+    /// What the Ports view shows of every host with a forwarder, in sidebar order.
+    pub fn host_ports(&self, cx: &App) -> Vec<crate::ports::HostPorts> {
+        self.roster
+            .read(cx)
+            .roster
+            .hosts()
+            .into_iter()
+            .filter_map(|(host, label, _)| {
+                let f = self.forwarders.get(&host)?;
+                let ports = f.ports();
+                let stopped = ports
+                    .iter()
+                    .filter(|p| f.stopped(p))
+                    .map(|p| p.port)
+                    .collect();
+                Some(crate::ports::HostPorts {
+                    kind: f.kind(),
+                    connected: crate::remote::is_connected(&host),
+                    unsupported: f.unsupported(),
+                    scan_error: f.scan_error(),
+                    forwards: f.forwards(),
+                    ports,
+                    stopped,
+                    host,
+                    label,
+                })
+            })
+            .collect()
+    }
+
+    /// Forwards across hosts (the status line count).
+    fn port_count(&self) -> usize {
+        self.forwarders.values().map(|f| f.forwards().len()).sum()
+    }
+
+    /// One forwarder event: notifications (grouped per host within 1 s), panes and views redraw.
+    fn port_event(
+        &mut self,
+        host: &str,
+        event: &divider_client::ports::forward::ForwardEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let label = host_label(host);
+        let step = {
+            let roster = &self.roster.read(cx).roster;
+            let name = |id: u64| {
+                roster
+                    .get(&RowKey::Session {
+                        host: host.to_owned(),
+                        id,
+                    })
+                    .map(Row::display_name)
+            };
+            self.port_notes.event(host, &label, event, &name, now_ms())
+        };
+        match step {
+            crate::ports::NoteStep::Show(note) => self.show_port_note(note, window, cx),
+            crate::ports::NoteStep::Wait => {
+                cx.spawn_in(window, async move |this, cx| {
+                    let wait = crate::ports::GROUP_MS + 50;
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(wait))
+                        .await;
+                    let _ = this.update_in(cx, |ws, window, cx| ws.flush_port_notes(window, cx));
+                })
+                .detach();
+            }
+            crate::ports::NoteStep::Dismiss(key) => {
+                window.remove_notification1::<PortNote>(SharedString::from(key), cx);
+            }
+            crate::ports::NoteStep::Nothing => {}
+        }
+        self.sync(cx);
+    }
+
+    fn flush_port_notes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let host = |h: &str| {
+            (
+                host_label(h),
+                divider_client::ports::forward::HostKind::of(h),
+            )
+        };
+        for note in self.port_notes.due(now_ms(), &host) {
+            self.show_port_note(note, window, cx);
+        }
+    }
+
+    /// An in-app notification; "Open" opens the URL then dismisses it, "Show ports" opens the
+    /// Ports view. Nothing opens without a click.
+    fn show_port_note(
+        &mut self,
+        note: crate::ports::Note,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = SharedString::from(note.key());
+        let mut shown = Notification::new()
+            .id1::<PortNote>(key.clone())
+            .title(note.title.clone())
+            .message(note.message.clone());
+        if let Some(label) = note.action.label() {
+            let workspace = cx.entity().downgrade();
+            shown = shown
+                .action(move |_, _, _| {
+                    let (workspace, note, key) = (workspace.clone(), note.clone(), key.clone());
+                    Button::new("port-note-action")
+                        .label(label)
+                        .on_click(move |_, window, cx| {
+                            let show = note.activate(&mut |url| cx.open_url(url));
+                            window.remove_notification1::<PortNote>(key.clone(), cx);
+                            if show {
+                                let _ = workspace
+                                    .update(cx, |ws, cx| ws.open_ports_view(None, window, cx));
+                            }
+                        })
+                })
+                .autohide(true);
+        }
+        window.push_notification(shown, cx);
+    }
+
+    /// The Ports view, optionally filtered (a pane's `+n`).
+    pub fn open_ports_view(
+        &mut self,
+        filter: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if window.has_active_dialog(cx) {
+            window.close_dialog(cx);
+        }
+        ports_view::open(cx.entity(), filter, window, cx);
+    }
+
+    /// A manual forward on the client runtime (the footer awaits it for inline errors).
+    pub fn forward_task(
+        &self,
+        host: &str,
+        remote: u16,
+        local: divider_client::ports::local::LocalPort,
+    ) -> Option<
+        tokio::task::JoinHandle<
+            Result<divider_client::ports::forward::Forward, divider_client::Error>,
+        >,
+    > {
+        let forwarder = self.forwarders.get(host)?.clone();
+        Some(
+            crate::remote::runtime().spawn(crate::remote::forward_manual(
+                host.to_owned(),
+                forwarder,
+                remote,
+                local,
+            )),
+        )
+    }
+
+    /// "Forward" on a listed port; a failure is a notification.
+    pub fn forward_port(
+        &mut self,
+        host: &str,
+        port: u16,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(task) =
+            self.forward_task(host, port, divider_client::ports::local::LocalPort::Same)
+        else {
+            return;
+        };
+        let label = host_label(host);
+        cx.spawn_in(window, async move |_, cx| {
+            if let Ok(Err(e)) = task.await {
+                let text = format!(
+                    "Port {port} on {label} not forwarded: {}",
+                    crate::ports::error_text(&e)
+                );
+                let _ = cx.update(|window, cx| window.push_notification(text, cx));
+            }
+        })
+        .detach();
+    }
+
+    /// "Stop forwarding"; a manual forward also leaves the host's stored list.
+    pub fn stop_port(
+        &mut self,
+        host: &str,
+        port: u16,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(forwarder) = self.forwarders.get(host).cloned() else {
+            return;
+        };
+        let task = crate::remote::runtime().spawn(crate::remote::stop_forward(
+            host.to_owned(),
+            forwarder,
+            port,
+        ));
+        cx.spawn_in(window, async move |_, cx| {
+            if let Ok(Err(e)) = task.await {
+                let text = format!("Forwards not saved: {}", crate::ports::error_text(&e));
+                let _ = cx.update(|window, cx| window.push_notification(text, cx));
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// "Copy URL".
+    pub fn copy_port_url(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(url.to_owned()));
+        window.push_notification(format!("Copied {url}"), cx);
+    }
+
+    /// The automatic forwarding switch: every forwarder at once (existing forwards stay), saved.
+    pub fn set_ports_auto(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        crate::ports::set_auto_forward(on);
+        for forwarder in self.forwarders.values() {
+            let forwarder = forwarder.clone();
+            crate::remote::runtime().spawn(async move { forwarder.set_auto(on).await });
+        }
+        if self.kind == Kind::Live {
+            let settings = Settings {
+                ports_auto_forward: on,
+                ..Settings::load()
+            };
+            if let Err(error) = settings.save() {
+                window.push_notification(format!("Setting not saved: {error}"), cx);
+            }
+        }
+        cx.notify();
+    }
+
     /// The roster key of `pane`.
     fn key_of(pane: &Entity<TerminalPane>, cx: &App) -> RowKey {
         pane.read(cx)
@@ -605,26 +882,46 @@ impl Workspace {
 
     /// Pushes rows into panes, keeps the selection in the roster model, redraws.
     fn sync(&mut self, cx: &mut Context<Self>) {
-        type PaneUpdate = (Entity<TerminalPane>, Option<Row>, crate::roster::HostState);
+        type PaneUpdate = (
+            Entity<TerminalPane>,
+            Option<Row>,
+            crate::roster::HostState,
+            (Vec<crate::ports::PaneLink>, usize),
+        );
+        let hosts = if self.forwarders.is_empty() {
+            Vec::new()
+        } else {
+            self.host_ports(cx)
+        };
         let rows: Vec<PaneUpdate> = {
             let roster = &self.roster.read(cx).roster;
             self.panes
                 .iter()
                 .map(|pane| {
                     let p = pane.read(cx);
-                    let row = p.session_key().and_then(|key| roster.get(&key).cloned());
+                    let key = p.session_key();
+                    let row = key.as_ref().and_then(|key| roster.get(key).cloned());
                     let state = match p.kind() {
                         SourceKind::Remote(host) => roster.host_state(host),
                         _ => crate::roster::HostState::Idle,
                     };
-                    (pane.clone(), row, state)
+                    let links = match &key {
+                        Some(RowKey::Session { host, id }) => hosts
+                            .iter()
+                            .find(|h| &h.host == host)
+                            .map(|h| crate::ports::pane_links(h, *id))
+                            .unwrap_or_default(),
+                        _ => (Vec::new(), 0),
+                    };
+                    (pane.clone(), row, state, links)
                 })
                 .collect()
         };
-        for (pane, row, state) in rows {
+        for (pane, row, state, links) in rows {
             pane.update(cx, |pane, cx| {
                 pane.set_row(row, cx);
                 pane.set_host_state(state, cx);
+                pane.set_ports(links, cx);
             });
         }
         let selected = self
@@ -1222,12 +1519,16 @@ impl Workspace {
                 }
             },
         ));
-        self._pane_subscriptions
-            .push(
-                cx.subscribe(pane, |this, _, event: &PaneEvent, cx| match event {
-                    PaneEvent::SignIn(host) => this.host_command(host, HostCommand::SignIn, cx),
-                }),
-            );
+        self._pane_subscriptions.push(cx.subscribe_in(
+            pane,
+            window,
+            |this, _, event: &PaneEvent, window, cx| match event {
+                PaneEvent::SignIn(host) => this.host_command(host, HostCommand::SignIn, cx),
+                PaneEvent::ShowPorts(name) => {
+                    this.open_ports_view(Some(name.clone()), window, cx);
+                }
+            },
+        ));
     }
 
     /// Closes the pane `id`: its session keeps running on the host (constitution I).
@@ -1465,6 +1766,10 @@ impl Workspace {
                         window.push_notification(format!("Setting not saved: {error}"), cx);
                     }
                 }
+            }
+            PaletteCommand::Ports => self.open_ports_view(None, window, cx),
+            PaletteCommand::PortsAutoForward => {
+                self.set_ports_auto(!crate::ports::auto_forward(), window, cx);
             }
         }
     }
@@ -1903,7 +2208,10 @@ impl Workspace {
                     self.updates.hosts.remove(host);
                 }
             }
-            HostEvent::Status { .. } => {}
+            HostEvent::Status { .. }
+            | HostEvent::Ports { .. }
+            | HostEvent::Port { .. }
+            | HostEvent::PortRestoreFailed { .. } => {}
         }
     }
 
@@ -2290,6 +2598,7 @@ impl Workspace {
             roster.host_summary()
         };
         let sessions = roster.session_summary();
+        let ports = crate::ports::status_text(self.port_count());
         let hover = look.text;
         let summary = h_flex()
             .gap(px(4.))
@@ -2301,7 +2610,19 @@ impl Workspace {
                     .child(hosts)
                     .on_click(cx.listener(|this, _, window, cx| this.open_hosts_view(window, cx))),
             )
-            .child(format!("· {sessions}"));
+            .child(format!("· {sessions}"))
+            .when_some(ports, |s, ports| {
+                s.child(
+                    div()
+                        .id("status-ports")
+                        .cursor_pointer()
+                        .hover(move |s| s.text_color(hover))
+                        .child(ports)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_ports_view(None, window, cx);
+                        })),
+                )
+            });
         let item = |mark: Mark, n: usize, label: &str, color: Hsla| {
             (n > 0).then(|| {
                 h_flex()

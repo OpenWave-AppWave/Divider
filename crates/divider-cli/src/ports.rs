@@ -283,11 +283,11 @@ pub async fn forward(hosts: &crate::Connector, args: &ForwardArgs) -> Result<Exi
                     if forward.direct {
                         line(&format!("port {} on {host}: reachable directly (WSL)", forward.remote));
                     } else {
-                        line(&format!(
+                        line(format!(
                             "+ localhost:{} → {host}:{}  {who}",
                             forward.local_port(),
                             forward.remote
-                        ).trim_end().to_owned());
+                        ).trim_end());
                     }
                 }
                 Ok(ForwardEvent::Stopped { remote, why: StopReason::Gone }) => {

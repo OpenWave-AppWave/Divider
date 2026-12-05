@@ -101,12 +101,6 @@ mod imp {
 
     pub struct Win;
 
-    impl Win {
-        pub fn new() -> Win {
-            Win
-        }
-    }
-
     fn table(family: u32) -> io::Result<Vec<u8>> {
         let mut size: u32 = 16 * 1024;
         for _ in 0..8 {
@@ -205,7 +199,7 @@ mod imp {
         // SAFETY: an open handle and four writable FILETIMEs.
         let ok =
             unsafe { GetProcessTimes(p.as_raw_handle().cast(), &mut c, &mut e, &mut k, &mut u) };
-        (ok != 0).then(|| (c.dwHighDateTime as u64) << 32 | c.dwLowDateTime as u64)
+        (ok != 0).then_some((c.dwHighDateTime as u64) << 32 | c.dwLowDateTime as u64)
     }
 
     /// Session by parent chain: an ancestor must have started before its

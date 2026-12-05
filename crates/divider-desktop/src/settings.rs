@@ -35,6 +35,9 @@ pub struct Settings {
     /// Agent changes (spec 017).
     #[serde(default)]
     pub changes: ChangesSettings,
+    /// Forward ports that sessions open or print automatically (spec 018).
+    #[serde(default = "default_true")]
+    pub ports_auto_forward: bool,
 }
 
 /// `changes` (spec 017 data-model.md "Settings").
@@ -158,6 +161,7 @@ impl Default for Settings {
             explorer: ExplorerSettings::default(),
             editor: EditorSettings::default(),
             changes: ChangesSettings::default(),
+            ports_auto_forward: true,
         }
     }
 }
@@ -355,6 +359,18 @@ mod tests {
                 .image_paste_keys
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn ports_auto_forward_default_on_and_round_trip_off() {
+        // A file from before spec 018 has no field: on.
+        assert!(Settings::parse(r#"{"terminal_opacity": 90}"#).ports_auto_forward);
+        let off = Settings {
+            ports_auto_forward: false,
+            ..Settings::default()
+        };
+        let text = serde_json::to_string(&off).unwrap();
+        assert_eq!(Settings::parse(&text), off);
     }
 
     #[test]

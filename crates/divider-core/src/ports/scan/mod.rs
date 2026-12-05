@@ -54,9 +54,9 @@ pub fn platform() -> Box<dyn Source> {
     #[cfg(target_os = "linux")]
     return Box::new(linux::Linux::new());
     #[cfg(target_os = "macos")]
-    return Box::new(macos::Mac::new());
+    return Box::new(macos::Mac::detect());
     #[cfg(windows)]
-    return Box::new(windows::Win::new());
+    return Box::new(windows::Win);
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     return Box::new(Unsupported);
 }
