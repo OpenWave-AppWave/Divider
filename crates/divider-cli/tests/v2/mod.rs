@@ -60,6 +60,7 @@ fn spawn(id: u64, command: &str) -> Session {
             helper: None,
             ended: None,
             keys: Vec::new(),
+            history: None,
         },
         Arc::new(Hub::default()),
     )
@@ -120,9 +121,14 @@ async fn freeze_thaw_and_restore_keep_the_stream_whole() {
     let seq = state.info.seq;
     let (pid, id) = (state.pid, state.info.id);
     let (ended, _rx) = tokio::sync::mpsc::unbounded_channel();
-    let restored = Session::restore_all(vec![(*state, saved)], &Arc::new(Hub::default()), &ended)
-        .unwrap()
-        .remove(0);
+    let restored = Session::restore_all(
+        vec![(*state, saved)],
+        &Arc::new(Hub::default()),
+        &ended,
+        None,
+    )
+    .unwrap()
+    .remove(0);
     assert_eq!(restored.id, id);
     assert_eq!(restored.info().seq, seq, "the ring moved whole");
     seq_after(&restored, seq).await;

@@ -108,6 +108,10 @@ pub enum Action {
     Inbox,
     /// The host's ports (spec 018); the TUI lists, never forwards.
     Ports,
+    /// History search on this host (spec 019).
+    History,
+    /// The focused session's recording: on/off, forget (spec 019).
+    Record,
     /// Find a file and open it in the host's editor (spec 015).
     Find,
     /// What changed in the repository since the last commit and per turn
@@ -241,6 +245,20 @@ pub const BINDINGS: &[Binding] = &[
         key_label: "P",
         hint: "ports",
         help: "ports of the host's sessions",
+    },
+    Binding {
+        keys: &[c('/')],
+        action: Action::History,
+        key_label: "/",
+        hint: "history",
+        help: "search history of sessions and agent transcripts",
+    },
+    Binding {
+        keys: &[c('W')],
+        action: Action::Record,
+        key_label: "W",
+        hint: "record",
+        help: "record history of this session on/off, forget it",
     },
     Binding {
         keys: &[c('f')],

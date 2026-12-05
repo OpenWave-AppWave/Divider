@@ -1483,3 +1483,94 @@ fn ports_list_empty_and_unsupported() {
     assert!(!line(&term, 0).contains("port"), "no chip");
     insta::assert_snapshot!("ports_unsupported", term.backend());
 }
+
+/// Spec 019 contracts/tui.md "Tests": history mode under 3 characters, the
+/// list with mixed sources and the host state, Tab, the viewer with a gap
+/// line, the `W` prompt and the `· not recording` title.
+#[test]
+fn history_list_viewer_and_record_prompt() {
+    use crate::tui::history::{HistoryMsg, HistoryView};
+    use divider_client::history::{self as h, HostSearch, SearchLine};
+    let (mut app, mut term) = workspace(120, 24, Depth::TrueColor);
+    app.mode = Mode::History(Box::default());
+    for c in "or".chars() {
+        app.on_key(key(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+    draw(&mut app, &mut term);
+    insta::assert_snapshot!("history_short", term.backend());
+    for c in "ders_v2".chars() {
+        app.on_key(key(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+    let Mode::History(v) = &mut app.mode else {
+        panic!()
+    };
+    assert!(v.due.is_some(), "debounced search");
+    v.due = None;
+    v.sent = 1;
+    let ended = h::SourceId::parse("s:4f1c9a7e2b3d5f60-7").unwrap();
+    let tr = h::SourceId::parse("t:/root/.omp/agent/sessions/x/a.jsonl").unwrap();
+    let lines = [
+        SearchLine::Source(serde_json::from_value(json!({"id": ended, "kind": "session",
+            "agent": "claude", "name": "migrate", "project": "/srv/shop", "started_ms": NOW - 9_000_000,
+            "ended_ms": NOW - 7_200_000, "last_pos": 1300, "first_pos": 1})).unwrap()),
+        SearchLine::Hit(serde_json::from_value(json!({"source": ended, "pos": 1234, "ts_ms": NOW,
+            "text": "ERROR: relation \"orders_v2\" does not exist", "ranges": [[17, 26]]})).unwrap()),
+        SearchLine::Source(serde_json::from_value(json!({"id": tr, "kind": "transcript",
+            "agent": "omp", "name": "shop work", "cwd": "/srv/shop", "started_ms": NOW - 259_200_000,
+            "last_pos": 80, "first_pos": 0})).unwrap()),
+        SearchLine::Hit(serde_json::from_value(json!({"source": tr, "pos": 57, "ts_ms": NOW,
+            "role": "agent", "text": "… ran psql against orders_v2 and …", "ranges": [[21, 30]]})).unwrap()),
+    ];
+    for line in lines {
+        app.handle(Msg::History(HistoryMsg::Line { seq: 1, line }));
+    }
+    app.handle(Msg::History(HistoryMsg::Done {
+        seq: 1,
+        state: HostSearch::Indexing {
+            hits: 2,
+            more: false,
+            pct: 42,
+        },
+    }));
+    draw(&mut app, &mut term);
+    insta::assert_snapshot!("history_list", term.backend());
+    app.on_key(key(KeyCode::Tab, KeyModifiers::NONE));
+    let Mode::History(v) = &app.mode else {
+        panic!()
+    };
+    assert_eq!(v.kind_label(), "sessions");
+    let _: &HistoryView = v;
+    // The viewer: a gap line before the target, the target selected.
+    let read: h::ReadResult = serde_json::from_value(json!({
+        "source": {"id": ended, "kind": "session", "name": "migrate", "started_ms": 1,
+                   "last_pos": 1235, "first_pos": 1},
+        "lines": [{"pos": 1233, "ts_ms": 1, "text": "before"},
+                  {"pos": 1234, "ts_ms": 1, "text": "ERROR: relation \"orders_v2\" does not exist"},
+                  {"pos": 1235, "ts_ms": 1, "text": "after"}],
+        "marks": [{"line": 1234, "kind": "gap", "value": "not_recording"}],
+        "more_before": true, "more_after": false}))
+    .unwrap();
+    app.handle(Msg::History(HistoryMsg::Read {
+        target: Some(1234),
+        result: Ok(read),
+    }));
+    assert!(matches!(app.mode, Mode::Viewer(_)));
+    draw(&mut app, &mut term);
+    insta::assert_snapshot!("history_viewer", term.backend());
+    app.on_key(key(KeyCode::Char('q'), KeyModifiers::NONE));
+    assert!(matches!(app.mode, Mode::Normal));
+    // ^B W: the recording prompt of the focused session.
+    app.act(Action::Record);
+    draw(&mut app, &mut term);
+    assert!(
+        line(&term, 23).contains("o recording on/off (now on)"),
+        "{}",
+        line(&term, 23)
+    );
+    app.on_key(key(KeyCode::Esc, KeyModifiers::NONE));
+    // A session that is not recorded says so in its pane title.
+    let focused = app.layout.tab().unwrap().focused().session;
+    app.sessions.get_mut(&focused).unwrap().record = false;
+    draw(&mut app, &mut term);
+    assert!((0..24).any(|y| line(&term, y).contains("· not recording")));
+}

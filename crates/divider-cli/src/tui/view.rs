@@ -267,6 +267,8 @@ impl App {
             Mode::Finder(_) => cursor = self.draw_finder(buf),
             Mode::Changes(_) => self.draw_changes(buf),
             Mode::Ports(_) => self.draw_ports(buf),
+            Mode::History(_) => cursor = self.draw_history(buf),
+            Mode::Viewer(_) => self.draw_viewer(buf),
             Mode::Help => self.draw_help(buf),
             Mode::Keys(_) => self.draw_checklist(buf),
             Mode::Grants(_) => self.draw_grants(buf),
@@ -678,6 +680,9 @@ impl App {
                 if !agent.is_empty() {
                     spans.push(Span::styled(format!(" · {agent}"), t.muted()));
                 }
+                if !s.record {
+                    spans.push(Span::styled(" · not recording", t.muted()));
+                }
                 if let Some(r) = &s.remote {
                     spans.push(Span::styled(format!(" · on {}", r.host), t.muted()));
                 }
@@ -820,6 +825,8 @@ impl App {
                     Action::Goto,
                     Action::Inbox,
                     Action::Ports,
+                    Action::History,
+                    Action::Record,
                     Action::Find,
                     Action::Changes,
                     Action::Attach,
@@ -870,6 +877,44 @@ impl App {
                 item("↑↓".into(), "move", None),
                 item("enter".into(), "open in $EDITOR", None),
                 item("esc".into(), "close", cancel.clone()),
+            ],
+            Mode::History(_) => vec![
+                item("↑↓".into(), "move", None),
+                item("enter".into(), "open", None),
+                item("^R".into(), "resume", None),
+                item("tab".into(), "filter", None),
+                item("esc".into(), "close", cancel.clone()),
+            ],
+            Mode::Viewer(v) if v.confirm_forget => vec![item(
+                format!("forget everything recorded from {}?", v.source.name),
+                "y/N",
+                None,
+            )],
+            Mode::Viewer(_) => vec![
+                item("↑↓".into(), "move", None),
+                item("y".into(), "copy line", None),
+                item("r".into(), "resume", None),
+                item("F".into(), "forget", None),
+                item("q".into(), "close", cancel.clone()),
+            ],
+            Mode::Record(r) if r.confirm_forget => vec![item(
+                format!("forget everything recorded from {}?", r.name),
+                "y/N",
+                cancel.clone(),
+            )],
+            Mode::Record(r) => vec![
+                item(format!("history of {}:", r.name), "", None),
+                item(
+                    "o".into(),
+                    if r.record {
+                        "recording on/off (now on)"
+                    } else {
+                        "recording on/off (now off)"
+                    },
+                    None,
+                ),
+                item("f".into(), "forget recorded history", None),
+                item("esc".into(), "cancel", cancel.clone()),
             ],
             Mode::Attach(_) => vec![
                 item("↑↓".into(), "move", None),
@@ -1912,6 +1957,172 @@ impl App {
 
 /// Sessions with each helper right under its parent: (depth, session).
 /// Roots: needs you first, then most recent.
+impl App {
+    /// History search (spec 019 contracts/tui.md "List"); returns where the
+    /// query cursor is.
+    fn draw_history(&mut self, buf: &mut Buffer) -> Option<(u16, u16)> {
+        use super::history::Row;
+        let t = self.theme;
+        let Mode::History(v) = &self.mode else {
+            return None;
+        };
+        let rows = v.rows.clone();
+        let (query, cursor, kind) = (v.query.clone(), v.cursor, v.kind_label());
+        let problem = v.problem.clone();
+        let status = v.status();
+        let short = v.query.trim().chars().count() < 3;
+        let lines = (rows.len() as u16 + 3).max(4);
+        let title = format!(" History · {} ", self.host);
+        let inner = self.picker_box(buf, &title, lines);
+        if inner.height < 3 {
+            return None;
+        }
+        let w = usize::from(inner.width);
+        let tab = format!("Tab: {kind}");
+        buf.set_stringn(
+            inner.right().saturating_sub(tab.width() as u16),
+            inner.y,
+            &tab,
+            w,
+            t.muted(),
+        );
+        let q = format!("/ {query}");
+        buf.set_stringn(inner.x, inner.y, fit(&q, w), w, t.text());
+        let qx = inner.x + (q.width() as u16).min(inner.width.saturating_sub(1));
+        let body_y = inner.y + 1;
+        let body_h = inner.height.saturating_sub(2);
+        let say = |buf: &mut Buffer, text: &str| {
+            buf.set_stringn(inner.x, body_y, text, w, t.muted());
+        };
+        if let Some(p) = problem {
+            say(buf, &p);
+        } else if short {
+            say(buf, "type at least 3 characters");
+        } else if rows.is_empty() {
+            say(buf, "no matches yet");
+        }
+        let start = cursor.saturating_sub(usize::from(body_h).saturating_sub(1));
+        let now = self.now_ms;
+        for (i, (y, row)) in (body_y..body_y + body_h)
+            .zip(rows.iter().enumerate().skip(start).map(|(i, r)| (i, r)))
+            .map(|(y, (i, r))| (i, (y, r)))
+        {
+            let selected = i == cursor;
+            let pointer = seg(if selected { "›" } else { " " }, t.text());
+            let segs = match row {
+                Row::Source(s) => {
+                    let (glyph, style) = match (s.kind, s.live_session) {
+                        (divider_client::history::SourceKind::Transcript, _) => ("▤", t.muted()),
+                        (_, Some(id)) => {
+                            let m = self.mark_of(id);
+                            (m.glyph(), t.mark(m))
+                        }
+                        _ => ("◌", t.faint()),
+                    };
+                    let what = match s.kind {
+                        divider_client::history::SourceKind::Transcript => {
+                            format!(
+                                "{} transcript · {}",
+                                s.agent.clone().unwrap_or_default(),
+                                s.cwd.clone().unwrap_or_default()
+                            )
+                        }
+                        _ => format!("{} · {}", s.name, s.project.clone().unwrap_or_default()),
+                    };
+                    let right = match (s.live_session, s.ended_ms) {
+                        (Some(_), _) => "live".to_owned(),
+                        (None, Some(e)) => format!("ended {}", age(now, e)),
+                        (None, None) => age(now, s.started_ms),
+                    };
+                    let left = format!("{glyph} {what}");
+                    let gap = w.saturating_sub(left.width() + right.width() + 2);
+                    vec![
+                        pointer,
+                        seg(format!("{glyph} "), style),
+                        seg(fit(&what, w.saturating_sub(right.width() + 4)), t.strong()),
+                        seg(" ".repeat(gap), t.text()),
+                        seg(right, t.muted()),
+                    ]
+                }
+                Row::Hit(hit) => {
+                    let gutter = match hit.role {
+                        None if hit.on_screen => "on screen".to_owned(),
+                        None => hit.pos.to_string(),
+                        Some(r) => format!("#{} {}", hit.pos, r.as_str()),
+                    };
+                    let mut segs = vec![pointer, seg(format!("    {gutter:<6} "), t.muted())];
+                    let mut at = 0usize;
+                    let text = &hit.text;
+                    for &(a, b) in &hit.ranges {
+                        let (a, b) = (a as usize, b as usize);
+                        if a < at
+                            || b > text.len()
+                            || !text.is_char_boundary(a)
+                            || !text.is_char_boundary(b)
+                        {
+                            continue;
+                        }
+                        segs.push(seg(text[at..a].to_owned(), t.text()));
+                        segs.push(seg(
+                            text[a..b].to_owned(),
+                            t.text().add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
+                        ));
+                        at = b;
+                    }
+                    segs.push(seg(text[at..].to_owned(), t.text()));
+                    segs
+                }
+            };
+            self.segs(buf, inner.x, y, inner.right(), segs);
+        }
+        buf.set_stringn(inner.x, inner.bottom() - 1, fit(&status, w), w, t.muted());
+        Some((qx, inner.y))
+    }
+
+    /// The history viewer (spec 019 contracts/tui.md "Viewer pane").
+    fn draw_viewer(&mut self, buf: &mut Buffer) {
+        let t = self.theme;
+        let Mode::Viewer(v) = &self.mode else {
+            return;
+        };
+        let area = self.geo.body;
+        Clear.render(area, buf);
+        let title = format!(" history: {} ", v.source.name);
+        let block = Block::bordered()
+            .border_type(BorderType::Rounded)
+            .border_style(t.faint())
+            .title(Span::styled(title, t.strong()));
+        let inner = block.inner(area);
+        block.render(area, buf);
+        let w = usize::from(inner.width);
+        let lines: Vec<(bool, String)> = v
+            .lines
+            .iter()
+            .enumerate()
+            .skip(v.top)
+            .take(usize::from(inner.height))
+            .map(|(i, (pos, text))| {
+                (
+                    i == v.cursor,
+                    if pos.is_none() {
+                        format!("  {text}")
+                    } else {
+                        text.clone()
+                    },
+                )
+            })
+            .collect();
+        for (y, (selected, text)) in (inner.y..).zip(lines) {
+            let style = if selected {
+                t.text().add_modifier(Modifier::REVERSED)
+            } else {
+                t.text()
+            };
+            buf.set_stringn(inner.x, y, fit(&text, w), w, style);
+        }
+    }
+}
+
 fn tree<'a>(sessions: &[&'a SessionInfo]) -> Vec<(usize, &'a SessionInfo)> {
     let known = |id: u64| sessions.iter().any(|s| s.id == id);
     let order = |s: &&&SessionInfo| (Mark::of(s).group(), std::cmp::Reverse(changed(s)), s.id);
