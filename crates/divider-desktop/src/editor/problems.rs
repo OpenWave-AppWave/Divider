@@ -289,6 +289,14 @@ pub fn server_key(server: &str, root: &str) -> String {
     format!("{server}\u{0}{root}")
 }
 
+/// A server's pushed and pulled diagnostics of one file as one list; a
+/// diagnostic in both (a server that does both for the same check) once.
+pub fn merge(pushed: &[Value], pulled: &[Value]) -> Vec<Value> {
+    let mut all = pushed.to_vec();
+    all.extend(pulled.iter().filter(|d| !pushed.contains(d)).cloned());
+    all
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -304,6 +312,19 @@ mod tests {
             source: Some("rustc".into()),
             code: Some("E1".into()),
         }
+    }
+
+    #[test]
+    fn merge_keeps_both_sources_once() {
+        let a = json!({"message": "a"});
+        let b = json!({"message": "b"});
+        let c = json!({"message": "c"});
+        assert_eq!(
+            merge(&[a.clone(), b.clone()], &[b.clone(), c.clone()]),
+            [a.clone(), b, c.clone()]
+        );
+        assert_eq!(merge(&[], &[c.clone()]), [c]);
+        assert_eq!(merge(&[a.clone()], &[]), [a]);
     }
 
     #[test]

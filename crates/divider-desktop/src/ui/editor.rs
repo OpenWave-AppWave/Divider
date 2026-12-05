@@ -671,6 +671,10 @@ impl Document {
             .collect();
         let hub = self.hub.clone();
         hub.read(cx).changed(self, &edits, self.revision);
+        if let Some(key) = self.lsp_key.clone() {
+            let path = self.path.clone();
+            hub.update(cx, |h, cx| h.pull_later(path, key, cx));
+        }
         if let (Some((_, rope)), Some(m)) = (ev.edits().last(), &self.model) {
             self.modified = !rope_eq(rope, &m.saved);
         }
@@ -954,7 +958,8 @@ impl Document {
         let key = self.lsp_key.take();
         let hub = self.hub.clone();
         let path = self.path.clone();
-        hub.update(cx, |h, cx| h.closed(&path, key, cx));
+        let doc = cx.entity_id();
+        hub.update(cx, |h, cx| h.closed(doc, &path, key, cx));
         self.sync = None;
         self._subscriptions.clear();
         self.force_edit = force_edit;
@@ -1001,7 +1006,8 @@ impl Document {
         let key = self.lsp_key.take();
         let hub = self.hub.clone();
         let path = self.path.clone();
-        hub.update(cx, |h, cx| h.closed(&path, key, cx));
+        let doc = cx.entity_id();
+        hub.update(cx, |h, cx| h.closed(doc, &path, key, cx));
         self._watch.clear();
         if let Some(client) = self.client.clone() {
             let p = vec![self.path.clone()];

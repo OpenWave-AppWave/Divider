@@ -35,6 +35,16 @@ pub type Key = (String, String);
 /// `no_server` answers are asked again after this long.
 const RESOLVE_AGAIN: Duration = Duration::from_secs(60);
 
+/// Diagnostics are pulled this long after a document opened or changed.
+const PULL_AFTER: Duration = Duration::from_millis(300);
+
+/// The server answers `textDocument/diagnostic` (pull diagnostics).
+fn pulls_diagnostics(capabilities: &Value) -> bool {
+    capabilities
+        .get("diagnosticProvider")
+        .is_some_and(|d| !d.is_null() && *d != json!(false))
+}
+
 /// One `lsp` stream.
 struct Conn {
     conn: Option<Arc<LspConn>>,
@@ -69,6 +79,11 @@ pub struct LspHub {
     platform: HostPlatform,
     registry: WeakEntity<EditorRegistry>,
     _tasks: Vec<Task<()>>,
+    /// Per server key and path, the last pushed and pulled diagnostics of
+    /// servers that answer pulls (shown merged).
+    diags: HashMap<(String, String), [Vec<Value>; 2]>,
+    /// The pending pull per document path; a newer one drops (cancels) it.
+    pulls: HashMap<String, Task<()>>,
 }
 
 impl EventEmitter<()> for LspHub {}
@@ -415,6 +430,8 @@ impl LspHub {
             problems: ProblemsModel::default(),
             platform: HostPlatform::Unix,
             registry,
+            diags: HashMap::new(),
+            pulls: HashMap::new(),
             _tasks: Vec::new(),
         }
     }
@@ -453,6 +470,8 @@ impl LspHub {
         self.client = client;
         self.host = host;
         self.conns.clear();
+        self.diags.clear();
+        self.pulls.clear();
         self.resolved.clear();
         self.problems = ProblemsModel::default();
         cx.notify();
@@ -663,28 +682,29 @@ impl LspHub {
                     // A (re)started server: its problems are replaced and every
                     // document is sent again.
                     self.problems.reset_server(&server_key(&key.0, &key.1));
+                    let sk = server_key(&key.0, &key.1);
+                    self.diags.retain(|(s, _), _| *s != sk);
                     for d in self.docs_of(key, cx) {
                         self.open_doc(&d, key, cx);
                     }
                 }
                 self.refresh_words(key, cx);
             }
-            LspEvent::Diagnostics(p) => {
-                let Some((path, problems)) = problems::parse_publish(&p, platform) else {
+            LspEvent::Diagnostics(mut p) => {
+                let Some(uri) = p["uri"].as_str().map(str::to_owned) else {
                     return;
                 };
-                let enc = self.conns.get(key).map_or(Encoding::Utf16, |c| c.encoding);
-                if let Some(d) = self
-                    .docs_of(key, cx)
-                    .into_iter()
-                    .find(|d| d.read(cx).path == path)
-                {
-                    d.update(cx, |d, cx| d.set_diagnostics(&p, enc, cx));
+                let list = match p.get_mut("diagnostics") {
+                    Some(Value::Array(a)) => std::mem::take(a),
+                    _ => Vec::new(),
+                };
+                self.diagnostics(key, &uri, false, list, cx);
+            }
+            LspEvent::DiagnosticRefresh => {
+                for d in self.docs_of(key, cx) {
+                    let path = d.read(cx).path.clone();
+                    self.pull_later(path, key.clone(), cx);
                 }
-                self.problems
-                    .publish(&server_key(&key.0, &key.1), path, problems);
-                cx.emit(());
-                cx.notify();
             }
             LspEvent::Truncated(uri) => {
                 let path = uri.and_then(|u| uri_to_path(&u, platform));
@@ -775,6 +795,92 @@ impl LspHub {
         }
     }
 
+    /// One server's diagnostics of a file (`pulled`: a `textDocument/diagnostic`
+    /// answer, else `publishDiagnostics`) to the document and Problems. For
+    /// servers that answer pulls, pushed and pulled lists are kept apart and
+    /// shown merged (rust-analyzer pulls its own and pushes `cargo check`'s).
+    fn diagnostics(
+        &mut self,
+        key: &Key,
+        uri: &str,
+        pulled: bool,
+        list: Vec<Value>,
+        cx: &mut Context<Self>,
+    ) {
+        let platform = self.platform();
+        let Some(path) = uri_to_path(uri, platform) else {
+            return;
+        };
+        let sk = server_key(&key.0, &key.1);
+        let list = if self
+            .conns
+            .get(key)
+            .is_some_and(|c| pulls_diagnostics(&c.capabilities))
+        {
+            let slot = self.diags.entry((sk.clone(), path.clone())).or_default();
+            slot[usize::from(pulled)] = list;
+            let merged = problems::merge(&slot[0], &slot[1]);
+            if slot.iter().all(Vec::is_empty) {
+                self.diags.remove(&(sk.clone(), path.clone()));
+            }
+            merged
+        } else {
+            list
+        };
+        let p = json!({"uri": uri, "diagnostics": list});
+        let Some((_, found)) = problems::parse_publish(&p, platform) else {
+            return;
+        };
+        let enc = self.conns.get(key).map_or(Encoding::Utf16, |c| c.encoding);
+        if let Some(d) = self
+            .docs_of(key, cx)
+            .into_iter()
+            .find(|d| d.read(cx).path == path)
+        {
+            d.update(cx, |d, cx| d.set_diagnostics(&p, enc, cx));
+        }
+        self.problems.publish(&sk, path, found);
+        cx.emit(());
+        cx.notify();
+    }
+
+    /// Pulls `path`'s diagnostics after `PULL_AFTER` when its server answers
+    /// `textDocument/diagnostic`; a newer pull of the path drops (and
+    /// cancels) the older one. Pushed diagnostics keep arriving beside it.
+    pub fn pull_later(&mut self, path: String, key: Key, cx: &mut Context<Self>) {
+        if !self
+            .conns
+            .get(&key)
+            .is_some_and(|c| c.ready() && pulls_diagnostics(&c.capabilities))
+        {
+            return;
+        }
+        let uri = Self::uri(&path, self.platform());
+        let task = cx.spawn(async move |hub, cx| {
+            cx.background_executor().timer(PULL_AFTER).await;
+            let params = json!({"textDocument": {"uri": uri}});
+            let Ok(Some(req)) = hub.update(cx, |hub, cx| {
+                let conn = hub.conns.get(&key).filter(|c| c.ready())?.conn.clone()?;
+                Some(request(&conn, "textDocument/diagnostic", params, cx))
+            }) else {
+                return;
+            };
+            // Errors (e.g. `ServerCancelled` while the server is busy) wait
+            // for the next change or refresh.
+            let Ok(mut r) = req.await else { return };
+            // No `previousResultId` is sent, so the answer is a full report.
+            if r["kind"] != "full" {
+                return;
+            }
+            let items = match r.get_mut("items") {
+                Some(Value::Array(a)) => std::mem::take(a),
+                _ => Vec::new(),
+            };
+            let _ = hub.update(cx, |hub, cx| hub.diagnostics(&key, &uri, true, items, cx));
+        });
+        self.pulls.insert(path, task);
+    }
+
     /// `didOpen` with the document's current text, and the providers.
     fn open_doc(&mut self, doc: &Entity<Document>, key: &Key, cx: &mut Context<Self>) {
         let platform = self.platform();
@@ -835,6 +941,8 @@ impl LspHub {
                 lsp.show_document = Some(show);
             });
         });
+        let path = doc.read(cx).path.clone();
+        self.pull_later(path, key.clone(), cx);
     }
 
     /// Sends `didChange` for one edit batch.
@@ -866,18 +974,30 @@ impl LspHub {
         self.notify_doc(doc, "textDocument/didSave");
     }
 
-    /// The document closed: `didClose`; the stream closes with its last document.
-    pub fn closed(&mut self, path: &str, key: Option<Key>, cx: &mut Context<Self>) {
+    /// The document `doc` closed: `didClose`; the stream closes with its last
+    /// document. Called while `doc` is being updated, so it is not read.
+    pub fn closed(&mut self, doc: EntityId, path: &str, key: Option<Key>, cx: &mut Context<Self>) {
         let platform = self.platform();
         let Some(key) = key else { return };
+        let uri = Self::uri(path, platform);
         if let Some(conn) = self.conns.get(&key).and_then(|c| c.conn.clone()) {
             let _ = conn.notify(
                 "textDocument/didClose",
-                json!({"textDocument": {"uri": Self::uri(path, platform)}}),
+                json!({"textDocument": {"uri": uri}}),
             );
         }
         self.docs
-            .retain(|d| d.upgrade().is_some_and(|d| d.read(cx).path != path));
+            .retain(|d| d.entity_id() != doc && d.upgrade().is_some());
+        self.pulls.remove(path);
+        // Pulled diagnostics belong to open documents; pushed ones stay.
+        let sk = server_key(&key.0, &key.1);
+        if self
+            .diags
+            .get(&(sk, path.to_owned()))
+            .is_some_and(|s| !s[1].is_empty())
+        {
+            self.diagnostics(&key, &uri, true, Vec::new(), cx);
+        }
         if self.docs_of(&key, cx).is_empty() {
             // The last holder drops the conn (and its stream) with its editor.
             self.conns.remove(&key);

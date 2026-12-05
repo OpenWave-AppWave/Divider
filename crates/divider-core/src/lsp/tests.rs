@@ -658,9 +658,56 @@ fn runs(cmd: &str) -> bool {
         .is_ok_and(|o| o.status.success())
 }
 
-/// T030 with a real server: ready, hover in an open file, and new
-/// diagnostics for it after another (not open) file changes on disk (the
-/// server's own file watching, research R8).
+/// The open file's (`uri`) first diagnostics containing `want`, pushed or —
+/// from a server with `diagnosticProvider` (`pull`) — pulled every 500 ms.
+async fn diagnostics_with(
+    h: &mut Harness,
+    uri: &str,
+    pull: bool,
+    want: &str,
+    within: Duration,
+) -> Option<String> {
+    let deadline = std::time::Instant::now() + within;
+    for id in 1000.. {
+        if pull {
+            h.send(
+                1,
+                json!({"jsonrpc": "2.0", "id": id, "method": "textDocument/diagnostic",
+                    "params": {"textDocument": {"uri": uri}}}),
+            );
+        }
+        let got = tokio::time::timeout(
+            Duration::from_secs(5),
+            h.next(1, |v| {
+                (pull && v["id"] == id)
+                    || (v["method"] == "textDocument/publishDiagnostics"
+                        && v["params"]["uri"] == uri)
+            }),
+        )
+        .await;
+        if let Ok(v) = got {
+            let text = if v["id"] == id {
+                assert_eq!(v["result"]["kind"], "full", "{v}");
+                v["result"]["items"].to_string()
+            } else {
+                v["params"]["diagnostics"].to_string()
+            };
+            if text.contains(want) {
+                return Some(text);
+            }
+        }
+        if std::time::Instant::now() > deadline {
+            return None;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    None
+}
+
+/// T030 with a real server: ready, hover in an open file, its first
+/// diagnostics (containing `open_want`), and new diagnostics for it after
+/// another (not open) file changes on disk (`want`: the server's own file
+/// watching, research R8).
 #[allow(clippy::too_many_arguments)]
 async fn real_server_watches(
     name: &str,
@@ -669,6 +716,7 @@ async fn real_server_watches(
     files: &[(&str, &str)],
     open: (&str, &str),
     hover: (u32, u32, &str),
+    open_want: &str,
     change: (&str, &str),
     want: Option<&str>,
 ) {
@@ -687,8 +735,9 @@ async fn real_server_watches(
     let started = std::time::Instant::now();
     h.open(1, server, &root);
     let ready = h.status(1, "ready").await;
+    let pull = !ready["params"]["capabilities"]["diagnosticProvider"].is_null();
     eprintln!(
-        "{server} ready in {} ms, positionEncoding {}",
+        "{server} ready in {} ms, positionEncoding {}, pull diagnostics {pull}",
         started.elapsed().as_millis(),
         ready["params"]["positionEncoding"]
     );
@@ -712,40 +761,24 @@ async fn real_server_watches(
         assert!(std::time::Instant::now() < deadline, "no hover: {r}");
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
-    let first = tokio::time::timeout(
-        Duration::from_secs(10),
-        h.next(1, |v| {
-            v["method"] == "textDocument/publishDiagnostics" && v["params"]["uri"] == uri.as_str()
-        }),
-    )
-    .await;
-    eprintln!(
-        "{server}: diagnostics of the open file: {:?}",
-        first.map(|d| d["params"]["diagnostics"].clone())
+    let first = diagnostics_with(&mut h, &uri, pull, open_want, Duration::from_secs(30)).await;
+    eprintln!("{server}: diagnostics of the open file: {first:?}");
+    assert!(
+        open_want.is_empty() || first.is_some(),
+        "{server}: no diagnostics with {open_want:?}"
     );
     let Some(want) = want else {
-        // Pull-diagnostics-only servers publish nothing (research R8).
         h.svc.stop_all("test").await;
         return;
     };
     let changed = std::time::Instant::now();
     std::fs::write(root.join(change.0), change.1).unwrap();
-    let d = tokio::time::timeout(
-        Duration::from_secs(30),
-        h.next(1, |v| {
-            v["method"] == "textDocument/publishDiagnostics"
-                && v["params"]["uri"] == uri.as_str()
-                && v["params"]["diagnostics"].to_string().contains(want)
-        }),
-    )
-    .await;
-    match d {
-        Ok(d) => eprintln!(
-            "{server}: new diagnostics {} ms after the change: {}",
+    match diagnostics_with(&mut h, &uri, pull, want, Duration::from_secs(60)).await {
+        Some(d) => eprintln!(
+            "{server}: new diagnostics {} ms after the change: {d}",
             changed.elapsed().as_millis(),
-            d["params"]["diagnostics"][0]["message"]
         ),
-        Err(_) => panic!("{server} did not report diagnostics after another file changed"),
+        None => panic!("{server} did not report diagnostics after another file changed"),
     }
     h.svc.stop_all("test").await;
 }
@@ -787,6 +820,7 @@ async fn real_typescript_language_server_watches_files() {
         ],
         ("a.ts", "typescript"),
         (1, 6, "number"),
+        "",
         (
             "b.ts",
             "export function f(): string {\n  return \"x\";\n}\n",
@@ -803,7 +837,11 @@ const TS_FILES: &[(&str, &str)] = &[
         "a.ts",
         "import { f } from \"./b\";\nconst x: number = f();\nconsole.log(x);\n",
     ),
-    ("b.ts", "export function f(): number {\n  return 1;\n}\n"),
+    // `f` returns a string: `a.ts` has an error at once.
+    (
+        "b.ts",
+        "export function f(): string {\n  return \"x\";\n}\n",
+    ),
 ];
 
 /// TypeScript 7's native compiler as a server added in host settings.
@@ -831,12 +869,11 @@ async fn real_typescript_native_watches_files() {
         TS_FILES,
         ("a.ts", "typescript"),
         (1, 6, "number"),
-        (
-            "b.ts",
-            "export function f(): string {\n  return \"x\";\n}\n",
-        ),
-        // TypeScript 7 publishes no diagnostics to a client without pull
-        // diagnostics (verified with 7.0.2): hover and the rest only.
+        // Pulled: TypeScript 7 publishes nothing to a client with pull
+        // diagnostics (verified with 7.0.2).
+        "not assignable",
+        ("b.ts", ""),
+        // It does not watch files itself (no `didChangeWatchedFiles`, R8).
         None,
     )
     .await;
@@ -857,7 +894,8 @@ async fn real_rust_analyzer_watches_files() {
         &[
             (
                 "Cargo.toml",
-                "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+                // `[workspace]`: out of any workspace above the temp dir.
+                "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n",
             ),
             (
                 "src/main.rs",
@@ -867,11 +905,14 @@ async fn real_rust_analyzer_watches_files() {
         ],
         ("src/main.rs", "rust"),
         (2, 9, "i32"),
+        "",
         (
             "src/other.rs",
             "pub fn f() -> &'static str {\n    \"x\"\n}\n",
         ),
-        Some("mismatched"),
+        // Pulled (rust-analyzer's own "expected i32, found …") or pushed
+        // (`cargo check`'s "mismatched types … expected `i32`").
+        Some("expected"),
     )
     .await;
 }

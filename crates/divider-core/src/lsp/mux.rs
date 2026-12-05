@@ -724,6 +724,10 @@ impl Mux {
                 Value::Null
             }
             "window/showDocument" => json!({"success": false}),
+            "workspace/diagnostic/refresh" => {
+                self.broadcast(&notification(lsp::DIAGNOSTIC_REFRESH, json!({})));
+                Value::Null
+            }
             "workspace/applyEdit" => {
                 let target = self
                     .last_command
@@ -1117,11 +1121,19 @@ mod tests {
                 json!([{"uri": "file:///w/p", "name": "p"}]),
             ),
             ("window/showDocument", json!({"success": false})),
+            ("workspace/diagnostic/refresh", json!(null)),
         ] {
             m.server(req(json!(6), method, json!({"registrations": []})), now());
             assert_eq!(to_server(&m.take())[0]["result"], want, "{method}");
         }
         assert_eq!(m.registrations().len(), 1);
+        m.server(
+            req(json!(9), "workspace/diagnostic/refresh", json!(null)),
+            now(),
+        );
+        let out = m.take();
+        assert_eq!(to_stream(&out, A)[0]["method"], lsp::DIAGNOSTIC_REFRESH);
+        assert_eq!(to_stream(&out, B)[0]["method"], lsp::DIAGNOSTIC_REFRESH);
         m.server(
             req(
                 json!(7),

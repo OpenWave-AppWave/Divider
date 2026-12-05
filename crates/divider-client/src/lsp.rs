@@ -48,6 +48,9 @@ pub enum LspEvent {
     Progress(Value),
     /// `ShowMessageParams`.
     Message(Value),
+    /// The server asked for diagnostics to be pulled again
+    /// (`workspace/diagnostic/refresh`).
+    DiagnosticRefresh,
     /// A forwarded `workspace/applyEdit`; answer with `respond`.
     ApplyEdit {
         id: Value,
@@ -312,6 +315,7 @@ fn dispatch(msg: Value, pending: &Pending) -> Option<LspEvent> {
                 (divider_proto::lsp::TRUNCATED, None) => Some(LspEvent::Truncated(
                     params.get("uri").and_then(Value::as_str).map(str::to_owned),
                 )),
+                (divider_proto::lsp::DIAGNOSTIC_REFRESH, None) => Some(LspEvent::DiagnosticRefresh),
                 ("textDocument/publishDiagnostics", None) => Some(LspEvent::Diagnostics(params)),
                 ("$/progress", None) => Some(LspEvent::Progress(params)),
                 ("window/showMessage", None) => Some(LspEvent::Message(params)),

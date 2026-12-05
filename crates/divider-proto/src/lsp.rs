@@ -34,6 +34,8 @@ pub const RESTART_WINDOW_SECS: u64 = 300;
 pub const STATUS: &str = "$/divider/status";
 pub const DOCUMENT_TAKEN: &str = "$/divider/documentTaken";
 pub const TRUNCATED: &str = "$/divider/truncated";
+/// The server sent `workspace/diagnostic/refresh`: pull diagnostics again.
+pub const DIAGNOSTIC_REFRESH: &str = "$/divider/diagnosticRefresh";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolveParams {
@@ -200,6 +202,7 @@ pub const ALLOWED_REQUESTS: &[&str] = &[
     "textDocument/codeAction",
     "codeAction/resolve",
     "workspace/executeCommand",
+    "textDocument/diagnostic",
 ];
 
 /// The fixed client capabilities of every server's `initialize` (research R3).
@@ -235,14 +238,16 @@ pub fn client_capabilities() -> Value {
                 "relatedInformation": true,
                 "tagSupport": {"valueSet": [1, 2]},
                 "versionSupport": false
-            }
+            },
+            "diagnostic": {"dynamicRegistration": false, "relatedDocumentSupport": false}
         },
         "workspace": {
             "applyEdit": true,
             "workspaceEdit": {"documentChanges": true},
             "configuration": true,
             "workspaceFolders": true,
-            "executeCommand": {}
+            "executeCommand": {},
+            "diagnostics": {"refreshSupport": true}
         },
         "window": {"workDoneProgress": true}
     })
