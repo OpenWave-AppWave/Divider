@@ -139,7 +139,22 @@ pub struct TerminalState {
     scroll: ScrollAccumulator,
     pub(crate) cursor: Blink,
     frames: Option<Task<()>>,
+    /// A located history line waiting for its scroll to land (spec 019).
+    reveal: Option<Reveal>,
+    /// Clears a history highlight after a while.
+    highlight_timer: Option<Task<()>>,
     _subscriptions: [Subscription; 3],
+}
+
+/// A pending [`TerminalState::reveal`].
+struct Reveal {
+    /// The scroll position when it was asked for; a frame with another offset has landed.
+    before: crate::terminal::frame::ScrollMetrics,
+    target: usize,
+    needle: String,
+    query: String,
+    answer: tokio::sync::oneshot::Sender<bool>,
+    _timeout: Task<()>,
 }
 
 impl TerminalState {
@@ -188,6 +203,8 @@ impl TerminalState {
             scroll: ScrollAccumulator::default(),
             cursor: Blink::new(),
             frames: None,
+            reveal: None,
+            highlight_timer: None,
             _subscriptions: [
                 cx.on_focus_in(&focus, window, |state: &mut Self, _, cx| {
                     state.focus_changed(true, cx);
@@ -258,6 +275,14 @@ impl TerminalState {
             .selection
             .and_then(|selection| selection.refresh(&self.frame, &snapshot.frame));
         self.frame = Arc::clone(&snapshot.frame);
+        if self
+            .reveal
+            .as_ref()
+            .is_some_and(|r| r.before.offset != self.frame.scroll.offset)
+            && let Some(reveal) = self.reveal.take()
+        {
+            self.finish_reveal(reveal, cx);
+        }
         self.at_prompt = snapshot.at_prompt;
         if snapshot.title != self.title.as_ref() {
             self.title = snapshot.title.clone().into();
@@ -628,6 +653,79 @@ impl TerminalState {
     #[must_use]
     pub fn is_scrolled(&self) -> bool {
         !self.frame.scroll.at_bottom()
+    }
+
+    /// Scrolls so the row `rows_from_end` rows above the last one is centred, then selects the
+    /// first match of `query` on the line holding `needle` near it (spec 019 jump to line). The
+    /// answer is whether the line was found on screen; the highlight goes with the next key or
+    /// click, or after [`crate::history::HIGHLIGHT_FOR`].
+    pub fn reveal(
+        &mut self,
+        rows_from_end: u32,
+        needle: String,
+        query: String,
+        cx: &mut Context<Self>,
+    ) -> tokio::sync::oneshot::Receiver<bool> {
+        let (answer, rx) = tokio::sync::oneshot::channel();
+        let before = self.frame.scroll;
+        let Some((target, offset)) =
+            crate::history::centred_offset(before.total_rows, before.viewport_rows, rows_from_end)
+        else {
+            let _ = answer.send(false);
+            return rx;
+        };
+        let delta = offset.cast_signed() - before.offset.cast_signed();
+        // A scroll that never shows up in a frame (nothing to move) settles after a second.
+        let timeout = cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(1))
+                .await;
+            let _ = this.update(cx, |state, cx| {
+                if let Some(reveal) = state.reveal.take() {
+                    state.finish_reveal(reveal, cx);
+                }
+            });
+        });
+        let reveal = Reveal {
+            before,
+            target,
+            needle,
+            query,
+            answer,
+            _timeout: timeout,
+        };
+        if delta == 0 {
+            self.finish_reveal(reveal, cx);
+        } else {
+            self.reveal = Some(reveal);
+            self.scroll(ScrollRequest::Lines(delta), cx);
+        }
+        rx
+    }
+
+    fn finish_reveal(&mut self, reveal: Reveal, cx: &mut Context<Self>) {
+        let estimate = reveal.target.saturating_sub(self.frame.scroll.offset);
+        let cells =
+            crate::history::match_cells(&self.frame.rows, estimate, &reveal.needle, &reveal.query);
+        if let Some(((c0, r0), (c1, r1))) = cells {
+            let mut mark = Selection::new(Cell::new(c0, r0), self.frame.content_revision, false);
+            mark.extend(Cell::new(c1, r1));
+            mark.finish();
+            self.selection = Some(mark);
+            self.highlight_timer = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(crate::history::HIGHLIGHT_FOR)
+                    .await;
+                let _ = this.update(cx, |state, cx| {
+                    if state.selection == Some(mark) {
+                        state.selection = None;
+                        cx.notify();
+                    }
+                });
+            }));
+            cx.notify();
+        }
+        let _ = reveal.answer.send(cells.is_some());
     }
 
     /// The focus handle.

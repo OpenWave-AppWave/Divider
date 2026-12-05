@@ -9,8 +9,8 @@ use std::time::Duration;
 use clap::{Args, Subcommand};
 use divider_client::history::{
     self as h, ForgetTarget, HistoryState, Hit, HostEvent, HostSearch, HostTarget, IndexState,
-    KindFilter, MarkKind, MultiSearch, PausedReason, ReadResult, SearchParams, SourceId,
-    SourceInfo, SourceKind, is_unsupported,
+    KindFilter, MultiSearch, PausedReason, ReadResult, SearchParams, SourceId, SourceInfo,
+    SourceKind, is_unsupported, mark_text,
 };
 use divider_client::{Client, Error, code};
 use serde_json::json;
@@ -633,17 +633,6 @@ async fn show(client: &Client, host: &str, s: &ShowArgs) -> ExitCode {
         }
     }
     ExitCode::SUCCESS
-}
-
-/// The text of a gap or cut mark.
-pub fn mark_text(kind: MarkKind, value: &str) -> Option<&'static str> {
-    Some(match (kind, value) {
-        (MarkKind::Gap, "not_recording") => "──── not recorded ────",
-        (MarkKind::Gap, "disk") => "──── disk almost full ────",
-        (MarkKind::Gap, _) => "──── lines lost ────",
-        (MarkKind::Cut, _) => "──── earlier lines removed (size limit) ────",
-        _ => return None,
-    })
 }
 
 /// `history show` lines: journal lines with gap marks, or messages.

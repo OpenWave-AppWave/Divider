@@ -22,7 +22,7 @@ use ghostty_vt::{Event, Terminal};
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 
 use crate::history::files::SessionMeta;
-use crate::history::journal::{self, Journal};
+use crate::history::journal::Journal;
 use crate::ring::{RING_BYTES, Ring};
 use crate::status::hub::Hub;
 use crate::status::scan::{self, Scanner};
@@ -253,7 +253,7 @@ pub struct Handed {
     agent: agent::Bookkeeping,
     /// The journal (spec 019); absent from builds without history.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub history: Option<journal::Handed>,
+    pub history: Option<crate::history::journal::Handed>,
 }
 
 #[cfg(unix)]
@@ -307,7 +307,11 @@ struct Init {
 enum JournalInit {
     New(Arc<crate::history::Store>, SessionMeta),
     #[cfg(unix)]
-    Restored(Arc<crate::history::Store>, SessionMeta, journal::Handed),
+    Restored(
+        Arc<crate::history::Store>,
+        SessionMeta,
+        crate::history::journal::Handed,
+    ),
 }
 
 impl JournalInit {

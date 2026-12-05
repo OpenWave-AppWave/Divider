@@ -142,7 +142,7 @@ impl Viewer {
         for l in &r.lines {
             if r.source.kind == SourceKind::Session {
                 for m in r.marks.iter().filter(|m| m.line == l.pos) {
-                    if let Some(t) = crate::history::mark_text(m.kind, &m.value) {
+                    if let Some(t) = h::mark_text(m.kind, &m.value) {
                         lines.push((None, t.to_owned()));
                     }
                 }

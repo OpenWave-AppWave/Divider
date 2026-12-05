@@ -102,6 +102,8 @@ pub struct Row {
     pub note: Option<&'static str>,
     /// Keys the session holds (`SessionInfo.keys`: names and modes, never values).
     pub keys: Vec<KeyBadge>,
+    /// Whether the session is recorded into history (`SessionInfo.record`, spec 019).
+    pub record: bool,
     /// Clients attached to the session (other windows, the TUI, this window's panes).
     pub attached: u32,
     /// From the `hosts.json` cache of a host that is not connected (data-model `Row.cached`).
@@ -181,6 +183,7 @@ impl Row {
             status_ms: 0,
             note: None,
             keys: session.keys.clone(),
+            record: session.record,
             attached: session.attached,
             cached: false,
             remote: session.remote.clone(),
@@ -241,6 +244,7 @@ impl Row {
             status_ms: 0,
             note: Some(note).filter(|n| !n.is_empty()),
             keys: Vec::new(),
+            record: true,
             attached: 0,
             cached: false,
             remote: None,
@@ -1255,6 +1259,13 @@ impl Roster {
             && row.state == AgentState::Done
         {
             row.seen = true;
+        }
+    }
+
+    /// The session's recording state after `session.record` (the next list confirms it).
+    pub fn set_record(&mut self, key: &RowKey, record: bool) {
+        if let Some(row) = self.rows.get_mut(key) {
+            row.record = record;
         }
     }
 

@@ -45,9 +45,12 @@ pub const NEXT_CHANGE: &str = "f7";
 pub const PREVIOUS_CHANGE: &str = "shift-f7";
 /// Revert the current change (opens the confirmation).
 pub const REVERT_CHANGE: &str = "alt-r";
+/// Search history (spec 019). Ctrl+Shift+F (the contract's first choice) is spec 015's search in
+/// files, so history takes Ctrl+Shift+H ("history"), Cmd+Shift+H on macOS.
+pub const HISTORY: &str = pick("cmd-shift-h", "ctrl-shift-h");
 
 /// Every global workspace key.
-pub const WORKSPACE: [&str; 13] = [
+pub const WORKSPACE: [&str; 14] = [
     PALETTE,
     SPLIT_RIGHT,
     SPLIT_DOWN,
@@ -61,6 +64,7 @@ pub const WORKSPACE: [&str; 13] = [
     EXPLORER,
     PROBLEMS,
     CHANGES,
+    HISTORY,
 ];
 
 /// The editor's key context (spec 016 contracts/desktop.md "Keys"): bound only
@@ -242,6 +246,21 @@ mod tests {
         for key in [QUICK_OPEN, QUICK_OPEN_LOCAL, SEARCH, EXPLORER] {
             assert_ne!(CHANGES, key);
             assert_ne!(REVERT_CHANGE, key);
+        }
+    }
+
+    #[test]
+    fn history_key_is_global_and_free() {
+        assert!(WORKSPACE.contains(&HISTORY));
+        assert_ne!(HISTORY, SEARCH, "search in files keeps its key");
+        assert_ne!(HISTORY, PALETTE);
+        assert_ne!(HISTORY, TERMINAL_CLEAR);
+        assert!(EDITOR.iter().all(|(k, _)| *k != HISTORY));
+        for key in ["ctrl-shift-c", "ctrl-shift-v", "ctrl-shift-a"] {
+            assert_ne!(HISTORY, key, "terminal copy/paste/select-all keys");
+        }
+        if !MAC {
+            assert_eq!(HISTORY, "ctrl-shift-h");
         }
     }
 }

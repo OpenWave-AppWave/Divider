@@ -150,6 +150,10 @@ pub fn material(mode: Mode) -> (Rgb, f32) {
 /// Opacity of the faint track under a usage meter (spec 014 Limits block); the fill is text.
 pub const METER_TRACK_ALPHA: f32 = 0.4;
 
+/// History search matches (spec 019): text at this opacity behind the matched characters (the
+/// terminal selection mix), drawn SemiBold in text colour on the overlay and content surfaces.
+pub const MATCH_ALPHA: f32 = 0.22;
+
 /// What a text pixel on `surface` sits on in the two worst cases (white and black wallpaper).
 #[must_use]
 pub fn worst_backdrops(mode: Mode, glass: Glass, surface: Surface) -> [Rgb; 2] {
@@ -421,6 +425,31 @@ mod tests {
                 delta_e(green, t.red_light) >= 0.06,
                 "{mode:?} green vs red-light"
             );
+        }
+    }
+
+    /// Spec 019: a history match (text SemiBold over text at [`MATCH_ALPHA`]) stays readable on
+    /// the overlay (results) and the content surface (viewer card, terminal), worst case.
+    #[test]
+    fn history_match_highlight_keeps_text_readable() {
+        use crate::palette::{contrast, over};
+        for mode in [Mode::Dark, Mode::Light] {
+            let t = mode.tokens();
+            for (name, glass) in cases()
+                .into_iter()
+                .chain([("thinnest", Glass::new(TERMINAL_MIN, false))])
+            {
+                for surface in [Surface::Overlay, Surface::Content] {
+                    for bg in worst_backdrops(mode, glass, surface) {
+                        let mark = over(t.text, MATCH_ALPHA, bg);
+                        let r = contrast(t.text, mark);
+                        assert!(
+                            r >= TEXT_MIN,
+                            "{mode:?} {name} match on {surface:?}: {r:.2}"
+                        );
+                    }
+                }
+            }
         }
     }
 }

@@ -2004,7 +2004,7 @@ impl App {
         let start = cursor.saturating_sub(usize::from(body_h).saturating_sub(1));
         let now = self.now_ms;
         for (i, (y, row)) in (body_y..body_y + body_h)
-            .zip(rows.iter().enumerate().skip(start).map(|(i, r)| (i, r)))
+            .zip(rows.iter().enumerate().skip(start))
             .map(|(y, (i, r))| (i, (y, r)))
         {
             let selected = i == cursor;

@@ -190,6 +190,17 @@ fn memchr_nl(b: &[u8]) -> Option<usize> {
     b.iter().position(|&c| c == b'\n')
 }
 
+/// The text of a gap or cut mark in a journal (`None` for time marks).
+pub fn mark_text(kind: MarkKind, value: &str) -> Option<&'static str> {
+    Some(match (kind, value) {
+        (MarkKind::Gap, "not_recording") => "──── not recorded ────",
+        (MarkKind::Gap, "disk") => "──── disk almost full ────",
+        (MarkKind::Gap, _) => "──── lines lost ────",
+        (MarkKind::Cut, _) => "──── earlier lines removed (size limit) ────",
+        _ => return None,
+    })
+}
+
 /// A host's state in one search (data-model.md HostSearch).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostSearch {
