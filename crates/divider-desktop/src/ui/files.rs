@@ -28,6 +28,7 @@ use gpui_kit::component::{Icon, IconName, Selectable as _, Sizable as _, WindowE
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::changes::diff_card::DiffTarget;
 use crate::editor::model::OpenMode;
 use crate::editor::problems::{Problem, Severity};
 use crate::files::explorer::{self as model, ExplorerModel, NodeKind, Root};
@@ -38,6 +39,7 @@ use crate::files::transfers::{
 };
 use crate::files::{drag_out, older_host};
 use crate::glass::Surface;
+use crate::ui::changes::{ChangesEvent, ChangesView};
 use crate::ui::editor::{EditorRegistry, Goto, OpenRequest};
 use crate::ui::marks::severity_mark;
 use crate::ui::theme::{Look, MONO_FAMILY, TEXT_BODY, TEXT_SMALL, overlay_dialog};
@@ -109,7 +111,7 @@ fn error_text(e: &divider_client::Error) -> String {
 }
 
 /// What the explorer asks the workspace for.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub enum ExplorerEvent {
     /// Open `path` of `host` in the editor (preview, pinned or to the side), at `line`.
     Open {
@@ -118,6 +120,12 @@ pub enum ExplorerEvent {
         line: Option<u32>,
         mode: OpenMode,
     },
+    /// Open a diff card (spec 017): the most recently focused one, or a new one to the side.
+    OpenDiff {
+        target: DiffTarget,
+        client: Option<Client>,
+        to_side: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -125,6 +133,7 @@ enum Mode {
     Files,
     Search,
     Problems,
+    Changes,
 }
 
 /// An explorer row being dragged (inside the tree: move; out of the window: drag-out).
@@ -187,6 +196,10 @@ pub struct ExplorerView {
     problems_selected: Option<usize>,
     problems_scroll: UniformListScrollHandle,
     _subscriptions: Vec<Subscription>,
+    /// The Changes mode (spec 017).
+    changes_view: Entity<ChangesView>,
+    /// The card is on screen (the workspace shows it).
+    shown: bool,
 }
 
 impl EventEmitter<ExplorerEvent> for ExplorerView {}
@@ -198,8 +211,13 @@ impl Focusable for ExplorerView {
 }
 
 impl ExplorerView {
-    /// Keyboard focus into the tree (arrow keys, F2, Delete).
+    /// Keyboard focus into the tree (arrow keys, F2, Delete), or the Changes list.
     pub fn focus_tree(&self, window: &mut Window, cx: &mut App) {
+        if self.mode == Mode::Changes {
+            let tree = self.changes_view.read(cx).tree();
+            tree.update(cx, |tree, cx| tree.focus(window, cx));
+            return;
+        }
         self.tree.update(cx, |tree, cx| tree.focus(window, cx));
     }
 
@@ -214,7 +232,21 @@ impl ExplorerView {
         let include = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Files to include, e.g. src/**, *.rs")
         });
+        let changes_view = cx.new(ChangesView::new);
         let subscriptions = vec![
+            cx.subscribe(
+                &changes_view,
+                |this, _, event: &ChangesEvent, cx| match event {
+                    ChangesEvent::OpenDiff { target, to_side } => {
+                        cx.emit(ExplorerEvent::OpenDiff {
+                            target: target.clone(),
+                            client: this.client.clone(),
+                            to_side: *to_side,
+                        })
+                    }
+                    ChangesEvent::OpenFile { abs } => this.open(abs, None, OpenMode::Pinned, cx),
+                },
+            ),
             cx.subscribe(&tree, |this, _, event: &TreeEvent, cx| match event {
                 TreeEvent::Expanded(id) => this.expanded(id.to_string(), cx),
                 TreeEvent::Collapsed(id) => this.collapsed(id.to_string(), cx),
@@ -294,6 +326,8 @@ impl ExplorerView {
             problems_selected: None,
             problems_scroll: UniformListScrollHandle::new(),
             _subscriptions: subscriptions,
+            changes_view,
+            shown: true,
         }
     }
 
@@ -324,12 +358,54 @@ impl ExplorerView {
         if host != self.model.host {
             self.switch_host(&host, cx);
         }
-        let Some(path) = model::session_root(&project, &cwd) else {
-            return;
-        };
-        if self.model.focus_session(Some((&key, path))) {
+        if let Some(path) = model::session_root(&project, &cwd)
+            && self.model.focus_session(Some((&key, path)))
+        {
             self.reload_all(cx);
         }
+        // The focused session leads the Changes timeline even when the root stays.
+        self.sync_changes(cx);
+    }
+
+    /// Hands the Changes mode the explorer's host, client, root and focused session, and
+    /// whether it is on screen (it watches only then).
+    fn sync_changes(&mut self, cx: &mut Context<Self>) {
+        let active = self.shown && self.mode == Mode::Changes;
+        let focused = match &self.model.root {
+            Some(Root::Following { session, .. }) => {
+                session.rsplit('/').next().and_then(|s| s.parse().ok())
+            }
+            _ => None,
+        };
+        let (host, client, root, connected) = (
+            self.model.host.clone(),
+            self.client.clone(),
+            self.root(),
+            self.model.connected,
+        );
+        self.changes_view.update(cx, |v, cx| {
+            v.sync(&host, client, root, focused, connected, active, cx);
+        });
+    }
+
+    /// The workspace showed or hid the card.
+    pub fn set_shown(&mut self, shown: bool, cx: &mut Context<Self>) {
+        self.shown = shown;
+        self.sync_changes(cx);
+    }
+
+    /// Ctrl+Shift+G: Changes mode with the list focused.
+    pub fn show_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.mode = Mode::Changes;
+        self.shown = true;
+        self.sync_changes(cx);
+        self.focus_tree(window, cx);
+        cx.notify();
+    }
+
+    /// "Refresh changes".
+    pub fn refresh_changes(&mut self, cx: &mut Context<Self>) {
+        self.changes_view.update(cx, |v, cx| v.refresh(cx));
     }
 
     fn switch_host(&mut self, host: &str, cx: &mut Context<Self>) {
@@ -383,6 +459,7 @@ impl ExplorerView {
                     }
                     Err(_) => view.model.connected = false,
                 }
+                view.sync_changes(cx);
                 cx.notify();
             });
         })
@@ -435,6 +512,7 @@ impl ExplorerView {
         }
         self.watch(watched, cx);
         self.rebuild(cx);
+        self.sync_changes(cx);
     }
 
     fn watch(&mut self, paths: Vec<String>, cx: &mut Context<Self>) {
@@ -874,6 +952,7 @@ impl ExplorerView {
 
     pub fn show_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.mode = Mode::Search;
+        self.sync_changes(cx);
         self.query.focus_handle(cx).focus(window, cx);
         cx.notify();
     }
@@ -1517,6 +1596,10 @@ impl ExplorerView {
                     if mode == Mode::Search {
                         view.query.focus_handle(cx).focus(window, cx);
                     }
+                    view.sync_changes(cx);
+                    if mode == Mode::Changes {
+                        view.focus_tree(window, cx);
+                    }
                     cx.notify();
                 }))
         };
@@ -1544,6 +1627,12 @@ impl ExplorerView {
                 Mode::Problems,
                 self.mode == Mode::Problems,
             ))
+            .child(tab(
+                "files-tab-changes",
+                "Changes".into(),
+                Mode::Changes,
+                self.mode == Mode::Changes,
+            ))
             .child(div().flex_1())
             .child(
                 Button::new("files-refresh")
@@ -1551,7 +1640,13 @@ impl ExplorerView {
                     .small()
                     .icon(IconName::RefreshCw)
                     .tooltip("Refresh (F5)")
-                    .on_click(cx.listener(|view, _, _, cx| view.refresh(cx))),
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        if view.mode == Mode::Changes {
+                            view.refresh_changes(cx);
+                        } else {
+                            view.refresh(cx);
+                        }
+                    })),
             )
             .text_color(look.text)
     }
@@ -2020,6 +2115,7 @@ impl ExplorerView {
         } else {
             Mode::Problems
         };
+        self.sync_changes(cx);
         cx.notify();
         self.mode == Mode::Problems
     }
@@ -2501,7 +2597,7 @@ impl ExplorerView {
     }
 }
 
-fn find_item(items: &[TreeItem], id: &str) -> Option<TreeItem> {
+pub(crate) fn find_item(items: &[TreeItem], id: &str) -> Option<TreeItem> {
     for i in items {
         if i.id.as_ref() == id {
             return Some(i.clone());
@@ -2528,6 +2624,8 @@ impl Render for ExplorerView {
             self.search_view(&look, cx).into_any_element()
         } else if self.mode == Mode::Problems {
             self.problems_view(&look, cx).into_any_element()
+        } else if self.mode == Mode::Changes {
+            self.changes_view.clone().into_any_element()
         } else {
             v_flex()
                 .flex_1()
@@ -2577,6 +2675,17 @@ impl Render for ExplorerView {
             .on_action(cx.listener(|view, _: &SelectDown, _, cx| view.step_problem(true, cx)))
             .on_action(cx.listener(|view, _: &SelectUp, _, cx| view.step_problem(false, cx)))
             .capture_action(cx.listener(|view, a: &Confirm, window, cx| {
+                if view.mode == Mode::Changes {
+                    // A file row opens its diff; other rows expand / collapse in the tree.
+                    let secondary = a.secondary;
+                    if view
+                        .changes_view
+                        .update(cx, |c, cx| c.activate(secondary, cx))
+                    {
+                        cx.stop_propagation();
+                    }
+                    return;
+                }
                 if view.mode == Mode::Problems {
                     if let Some(i) = view.problems_selected {
                         view.activate_problem_row(i, cx);
@@ -2597,7 +2706,13 @@ impl Render for ExplorerView {
                     cx.stop_propagation();
                 }
             }))
-            .on_action(cx.listener(|view, _: &RefreshFiles, _, cx| view.refresh(cx)))
+            .on_action(cx.listener(|view, _: &RefreshFiles, _, cx| {
+                if view.mode == Mode::Changes {
+                    view.refresh_changes(cx);
+                } else {
+                    view.refresh(cx);
+                }
+            }))
             .on_action(cx.listener(|view, _: &RenameEntry, window, cx| {
                 if let Some(p) = view.selected_path(cx) {
                     view.rename(p, window, cx);
@@ -2609,7 +2724,9 @@ impl Render for ExplorerView {
                 }
             }))
             .on_action(cx.listener(|view, _: &OpenToSide, window, cx| {
-                if let Some(p) = view.selected_path(cx) {
+                if view.mode == Mode::Changes {
+                    view.changes_view.update(cx, |c, cx| c.activate(true, cx));
+                } else if let Some(p) = view.selected_path(cx) {
                     view.activate(&p, OpenMode::ToTheSide, window, cx);
                 }
             }))

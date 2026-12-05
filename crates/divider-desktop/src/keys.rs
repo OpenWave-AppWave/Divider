@@ -36,9 +36,18 @@ pub const EXPLORER: &str = pick("cmd-shift-e", "ctrl-shift-e");
 pub const QUICK_OPEN_LOCAL_CONTEXTS: [&str; 3] = ["Explorer", "Editor", "EmptyState"];
 /// The Problems view (spec 016), global.
 pub const PROBLEMS: &str = pick("cmd-shift-m", "ctrl-shift-m");
+/// The explorer card in Changes mode (spec 017), global.
+pub const CHANGES: &str = pick("cmd-shift-g", "ctrl-shift-g");
+/// The diff card's key context (F7, Shift+F7, Alt+R only while a diff card has focus).
+pub const DIFF_CONTEXT: &str = "DiffCard";
+/// Next / previous change in a diff card.
+pub const NEXT_CHANGE: &str = "f7";
+pub const PREVIOUS_CHANGE: &str = "shift-f7";
+/// Revert the current change (opens the confirmation).
+pub const REVERT_CHANGE: &str = "alt-r";
 
 /// Every global workspace key.
-pub const WORKSPACE: [&str; 12] = [
+pub const WORKSPACE: [&str; 13] = [
     PALETTE,
     SPLIT_RIGHT,
     SPLIT_DOWN,
@@ -51,6 +60,7 @@ pub const WORKSPACE: [&str; 12] = [
     SEARCH,
     EXPLORER,
     PROBLEMS,
+    CHANGES,
 ];
 
 /// The editor's key context (spec 016 contracts/desktop.md "Keys"): bound only
@@ -205,6 +215,33 @@ mod tests {
             EditorKey::ShowHover,
         ] {
             assert!(EDITOR.iter().any(|(_, a)| *a == k));
+        }
+    }
+
+    #[test]
+    fn change_keys_stay_out_of_the_terminal_and_other_tables() {
+        assert_ne!(CHANGES, "ctrl-k");
+        assert_ne!(CHANGES, TERMINAL_CLEAR);
+        assert_ne!(DIFF_CONTEXT, "Terminal");
+        assert_ne!(DIFF_CONTEXT, EDITOR_CONTEXT);
+        if !MAC {
+            assert_eq!(CHANGES, "ctrl-shift-g");
+        }
+        for key in [NEXT_CHANGE, PREVIOUS_CHANGE, REVERT_CHANGE] {
+            assert!(
+                !WORKSPACE.contains(&key),
+                "{key} is free in the workspace table"
+            );
+            assert!(
+                EDITOR.iter().all(|(k, _)| *k != key),
+                "{key} is not an editor key"
+            );
+            assert_ne!(key, TERMINAL_CLEAR);
+        }
+        // Distinct from spec 015's file keys.
+        for key in [QUICK_OPEN, QUICK_OPEN_LOCAL, SEARCH, EXPLORER] {
+            assert_ne!(CHANGES, key);
+            assert_ne!(REVERT_CHANGE, key);
         }
     }
 }

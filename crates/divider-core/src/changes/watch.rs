@@ -36,10 +36,12 @@ pub enum Trigger {
     Turns,
 }
 
+/// The head list's fingerprint and its entries' folders (blocking).
+pub type ListFn = Box<dyn Fn() -> Option<([u8; 32], Vec<PathBuf>)> + Send + Sync>;
+
 /// What the loop needs from the service.
 pub struct Source {
-    /// The head list's fingerprint and its entries' folders (blocking).
-    pub list: Box<dyn Fn() -> Option<([u8; 32], Vec<PathBuf>)> + Send + Sync>,
+    pub list: ListFn,
     /// A session of this tree is in a turn.
     pub working: Box<dyn Fn() -> bool + Send + Sync>,
     /// Always watched: root, git dir, the branch ref's folder.

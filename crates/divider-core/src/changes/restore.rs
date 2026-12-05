@@ -310,6 +310,8 @@ fn write_atomic(
                 {
                     use std::os::unix::ffi::OsStrExt;
                     std::os::unix::fs::symlink(std::ffi::OsStr::from_bytes(t), &tmp).map_err(io)?;
+                    recheck()?;
+                    crate::fs::platform::replace(&tmp, target).map_err(io)?;
                 }
                 #[cfg(not(unix))]
                 {
@@ -319,8 +321,6 @@ fn write_atomic(
                         format!("{} is a symbolic link", target.display()),
                     ));
                 }
-                recheck()?;
-                crate::fs::platform::replace(&tmp, target).map_err(io)?;
             }
             Content::File { bytes, mode } => {
                 let mut f = std::fs::File::create(&tmp).map_err(io)?;

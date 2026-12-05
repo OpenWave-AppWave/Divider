@@ -32,6 +32,26 @@ pub struct Settings {
     /// The editor (spec 016).
     #[serde(default)]
     pub editor: EditorSettings,
+    /// Agent changes (spec 017).
+    #[serde(default)]
+    pub changes: ChangesSettings,
+}
+
+/// `changes` (spec 017 data-model.md "Settings").
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChangesSettings {
+    /// How diff cards show a file.
+    #[serde(default)]
+    pub diff_mode: DiffMode,
+}
+
+/// `changes.diff_mode`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DiffMode {
+    #[default]
+    Unified,
+    Split,
 }
 
 /// `editor` (spec 016 data-model.md "Settings").
@@ -137,6 +157,7 @@ impl Default for Settings {
             updates: UpdateSettings::default(),
             explorer: ExplorerSettings::default(),
             editor: EditorSettings::default(),
+            changes: ChangesSettings::default(),
         }
     }
 }
@@ -234,6 +255,19 @@ mod tests {
         let back = Settings::parse(&serde_json::to_string(&s).unwrap());
         assert_eq!(back, s);
         assert!(!back.explorer.visible, "other fields kept");
+    }
+
+    #[test]
+    fn diff_mode_default_and_round_trip() {
+        let old = Settings::parse(r#"{"editor": {"soft_wrap": true}}"#);
+        assert_eq!(old.changes.diff_mode, DiffMode::Unified);
+        let mut s = old.clone();
+        s.changes.diff_mode = DiffMode::Split;
+        let text = serde_json::to_string(&s).unwrap();
+        assert!(text.contains(r#""diff_mode":"split""#));
+        let back = Settings::parse(&text);
+        assert_eq!(back, s);
+        assert!(back.editor.soft_wrap, "other fields kept");
     }
 
     #[test]

@@ -49,10 +49,13 @@ impl ResolveError {
     }
 }
 
+/// A resolution and when it was made.
+type Cached = (Instant, Result<Root, ResolveError>);
+
 /// The 10 s resolution cache.
 #[derive(Default)]
 pub struct Roots {
-    cache: Mutex<HashMap<PathBuf, (Instant, Result<Root, ResolveError>)>>,
+    cache: Mutex<HashMap<PathBuf, Cached>>,
 }
 
 impl Roots {

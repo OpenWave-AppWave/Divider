@@ -51,11 +51,15 @@ pub enum PaletteCommand {
     SearchFiles,
     /// Show or hide the explorer card (spec 015).
     ToggleFiles,
+    /// The explorer card in Changes mode (spec 017).
+    ShowChanges,
+    /// Re-read the Changes mode (spec 017).
+    RefreshChanges,
     /// An editor command for the most recently focused editor card (spec 016).
     Editor(crate::ui::editor::EditorCommand),
 }
 
-const COMMANDS: [(&str, PaletteCommand); 13] = [
+const COMMANDS: [(&str, PaletteCommand); 15] = [
     ("New terminal on this computer", PaletteCommand::NewLocal),
     ("Split right", PaletteCommand::SplitRight),
     ("Split down", PaletteCommand::SplitDown),
@@ -69,6 +73,8 @@ const COMMANDS: [(&str, PaletteCommand); 13] = [
     ("Go to file…", PaletteCommand::GoToFile),
     ("Search in files…", PaletteCommand::SearchFiles),
     ("Show or hide files", PaletteCommand::ToggleFiles),
+    ("Show changes", PaletteCommand::ShowChanges),
+    ("Refresh changes", PaletteCommand::RefreshChanges),
 ];
 
 /// The palette's groups, in order.

@@ -539,8 +539,7 @@ pub fn read_refs_in(git: &Git, dir: &Path, prefix: &str) -> Result<Vec<RefRow>, 
     let text = String::from_utf8_lossy(&out.stdout);
     let mut rows = Vec::new();
     let mut parts = text.split('\0');
-    loop {
-        let Some(refname) = parts.next() else { break };
+    while let Some(refname) = parts.next() {
         let refname = refname.trim_start_matches('\n');
         if refname.is_empty() {
             break;

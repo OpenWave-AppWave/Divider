@@ -1332,7 +1332,7 @@ fn changes_overview() {
         matches!(&app.mode, Mode::Changes(o) if o.problem.as_deref() == Some("not connected yet")),
         "opened without a connection"
     );
-    app.mode = Mode::Changes(changes_overlay());
+    app.mode = Mode::Changes(Box::new(changes_overlay()));
     draw(&mut app, &mut term);
     insta::assert_snapshot!("changes_overview", term.backend());
     assert!(
@@ -1359,7 +1359,7 @@ fn changes_overview() {
     l.total = 1;
     o.drill = Some((11, l));
     o.cursor = 0;
-    app.mode = Mode::Changes(o);
+    app.mode = Mode::Changes(Box::new(o));
     draw(&mut app, &mut term);
     insta::assert_snapshot!("changes_turn", term.backend());
     app.on_key(key(KeyCode::Esc, KeyModifiers::NONE));
@@ -1368,10 +1368,10 @@ fn changes_overview() {
     assert!(matches!(app.mode, Mode::Normal));
     // Problems: one line, any key closes.
     for p in [OLDER, "/home/ana/notes is not in a git repository"] {
-        app.mode = Mode::Changes(ChangesOverlay {
+        app.mode = Mode::Changes(Box::new(ChangesOverlay {
             problem: Some(p.into()),
             ..Default::default()
-        });
+        }));
         draw(&mut app, &mut term);
         assert!((0..24).any(|y| line(&term, y).contains(p)), "{p}");
         app.on_key(key(KeyCode::Char('x'), KeyModifiers::NONE));
@@ -1386,7 +1386,7 @@ fn changes_overview() {
         l.total = 5_004;
         l.capped = true;
     }
-    app.mode = Mode::Changes(o);
+    app.mode = Mode::Changes(Box::new(o));
     let mut narrow = Terminal::new(TestBackend::new(60, 24)).unwrap();
     draw(&mut app, &mut narrow);
     insta::assert_snapshot!("changes_narrow_capped", narrow.backend());

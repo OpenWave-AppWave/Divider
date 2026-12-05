@@ -316,7 +316,7 @@ impl App {
                 }
             },
         }
-        self.mode = Mode::Changes(o);
+        self.mode = Mode::Changes(Box::new(o));
         self.load_changes();
     }
 
@@ -392,7 +392,7 @@ impl App {
                 if o.drill.take().is_some() {
                     o.cursor = 0;
                     fix_cursor(&mut o, 1);
-                    self.mode = Mode::Changes(o);
+                    self.mode = Mode::Changes(Box::new(o));
                 }
                 return;
             }
@@ -415,7 +415,7 @@ impl App {
                 fix_cursor(&mut o, -1);
             }
             KeyCode::Char('r') => {
-                self.mode = Mode::Changes(o);
+                self.mode = Mode::Changes(Box::new(o));
                 return self.load_changes();
             }
             KeyCode::Enter => match all.get(o.cursor) {
@@ -444,7 +444,7 @@ impl App {
             },
             _ => {}
         }
-        self.mode = Mode::Changes(o);
+        self.mode = Mode::Changes(Box::new(o));
     }
 
     /// A new tab showing one file's patch in the host's pager.

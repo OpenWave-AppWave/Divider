@@ -77,6 +77,9 @@ struct CaptureReq {
     overlap: Vec<(String, String)>,
 }
 
+/// A cached turn list: (ns, turn key) → (entries, total, capped).
+type CachedList = ((String, String), Arc<(Vec<ChangeEntry>, u32, bool)>);
+
 /// One working tree.
 pub struct Tree {
     pub root: Root,
@@ -85,7 +88,7 @@ pub struct Tree {
     queue: Mutex<VecDeque<CaptureReq>>,
     worker: AtomicBool,
     overlaps: Mutex<Overlaps>,
-    lists: Mutex<VecDeque<((String, String), Arc<(Vec<ChangeEntry>, u32, bool)>)>>,
+    lists: Mutex<VecDeque<CachedList>>,
     /// The last live tree: when, how long it took, its id.
     live: Mutex<Option<(Instant, Duration, String)>>,
     last_sweep: Mutex<Option<Instant>>,

@@ -534,3 +534,36 @@ choice is the conservative one and is listed here for review.)
 14. **CLI**: sizes print as `2.1 KB`; `--turn last` on a namespace without turns exits 3.
 15. **TUI**: the "older Divider" / "not a repository" sentences are shown inside the overlay box
     (one line, any key closes) rather than replacing the hint bar, matching 015's finder.
+16. **Desktop layout**: the rules (Changes model, diff card choices, revert wording) live in
+    `crates/divider-desktop/src/changes/{model,diff_card}.rs` and are tested without GPUI; both
+    GPUI views (the Changes mode and the diff card) are in `ui/changes.rs`, because the crate
+    keeps every GPUI view under `ui/` behind the `gui` feature (as 015 and 016 do).
+17. **Fourth mode**: 016 had already added Problems, so the header reads "Files · Search ·
+    Problems · Changes". Ctrl+Shift+G always selects Changes (no toggle back, unlike
+    Ctrl+Shift+M). The mode watches only while the card is shown with Changes selected.
+18. **Language**: `DiffFile::with_language` is not called: gpui-kit detects the language from
+    the path, which is the "by extension" rule.
+19. **Navigation**: F7 / Shift+F7 walk the daemon's hunks (wrapping) and scroll with
+    `scroll_to_line` rather than `next_change`/`previous_change`, which move relative to the
+    viewport and expose no index; so the card always knows the hunk Alt+R reverts (the first
+    when none was chosen). A click on a line also makes its hunk current. A live re-fetch
+    scrolls back to the last navigated or clicked line (`DiffState` exposes no top line).
+20. **Revert dialog**: no Enter shortcut — Cancel comes first and the revert needs a press on
+    "Revert". Undo stays as long as the notification (gpui-kit's default duration; setting an
+    action turns autohide off, so it is turned back on; the ×2 duration is not configurable).
+    "Revert file…" in the list fetches the diff header first (the `expect` precondition), then
+    shows the same dialog; the list refreshes from `changes.changed`, the card re-fetches.
+21. **Timeline marks**: live sessions draw the hollow ring, ended ones the dashed ring (the
+    session's live status is not looked up in the roster); a running turn draws the tracking arc,
+    still (the list does not animate).
+22. **Keyboard menu**: gpui-kit `Tree` context menus open by pointer only, the same limit as
+    015's explorer; Enter / Ctrl+Enter open diffs and the diff card's buttons revert and open the
+    file, but "Copy path" and "Copy turn diff command" need the pointer.
+23. **Closing**: Ctrl+Shift+W closes the focused diff card (its own handler of the workspace's
+    close action, as editor cards do); "Open file" opens pinned at the mapped line.
+24. **Tint contrast**: gpui-kit draws muted line numbers on the 12 % row tint only and code text
+    on the 30 % inline tint above it; the `glass.rs` test checks each where it is drawn (muted
+    on the 30 % layer would be about 2.5:1, but gpui-kit never draws it there).
+25. **Clippy fixes** found by `scripts/xwin.sh clippy` (toolchain 1.100): an unreachable
+    statement after the non-Unix symlink refusal, complex types (now aliases), a `while let`
+    loop, `contains`, and the TUI's large `Mode::Changes` variant (now boxed).

@@ -6,6 +6,7 @@
 //! build host can test them; the GPUI application is behind `gui`.
 
 pub mod bench;
+pub mod changes;
 pub mod cli;
 pub mod demo;
 pub mod editor;

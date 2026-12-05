@@ -10,7 +10,8 @@ use gpui_kit::base::Placement;
 use gpui_kit::base::{h_flex, v_flex};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dock::{
-    DockArea, DockLayout, DockPlacement, DockSkin, InsertTarget, NodeId, PanelId, panel_handle,
+    DockArea, DockLayout, DockPlacement, DockSkin, InsertTarget, NodeId, Panel, PanelId,
+    panel_handle,
 };
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
@@ -21,6 +22,7 @@ use gpui_kit::*;
 
 use divider_client::{Grant, PromptPolicy, Prompter};
 
+use crate::changes::diff_card::DiffTarget;
 use crate::editor::model::{OpenMode, Target};
 use crate::glass::{Glass, Surface};
 use crate::hostprefs::{self, PrefsFile};
@@ -30,6 +32,7 @@ use crate::remote::{HostCommand, HostEvent, RemoteSource, host_label};
 use crate::roster::{HostState, Mark, Roster, Row, RowKey};
 use crate::settings::{Settings, UpdateSettings};
 use crate::terminal::TerminalEvent;
+use crate::ui::changes::{self as changes_ui, DiffCard, DiffCardEvent};
 use crate::ui::editor::{
     self as editor_ui, CardEvent, Document, EditorCard, EditorCommand, EditorRegistry, Goto,
     OpenRequest, RegistryEvent,
@@ -98,6 +101,7 @@ pub fn key_bindings(demo: bool) -> Vec<KeyBinding> {
     ];
     bindings.extend(files_ui::key_bindings());
     bindings.extend(editor_ui::key_bindings());
+    bindings.extend(changes_ui::key_bindings());
     if demo {
         bindings.push(KeyBinding::new("f2", ToggleMode, None));
         bindings.push(KeyBinding::new("f3", ToggleSolid, None));
@@ -159,6 +163,9 @@ pub struct Workspace {
     /// Editor cards in the dock, and the order they were focused in (newest last).
     editor_cards: Vec<Entity<EditorCard>>,
     card_focus: Vec<EntityId>,
+    /// Diff cards (spec 017) and the order they were focused in (newest last).
+    diff_cards: Vec<Entity<DiffCard>>,
+    diff_focus: Vec<EntityId>,
     /// The window's documents, language hubs and opens from servers (spec 016).
     registry: Entity<EditorRegistry>,
     /// The owner chose "Don't save" (or saved everything) for this close.
@@ -289,6 +296,11 @@ impl Workspace {
                     };
                     this.open_document(request, window, cx);
                 }
+                ExplorerEvent::OpenDiff {
+                    target,
+                    client,
+                    to_side,
+                } => this.open_diff(target.clone(), client.clone(), *to_side, window, cx),
             },
         ));
         let registry = cx.new(|_| EditorRegistry::new());
@@ -399,11 +411,17 @@ impl Workspace {
             explorer_visible: explorer_settings.visible && kind != Kind::Bench,
             editor_cards: Vec::new(),
             card_focus: Vec::new(),
+            diff_cards: Vec::new(),
+            diff_focus: Vec::new(),
             registry,
             closing: false,
             _tasks: vec![prompts, hosts, saver],
             _subscriptions: subscriptions,
         };
+        let shown = workspace.explorer_visible;
+        workspace
+            .explorer
+            .update(cx, |e, cx| e.set_shown(shown, cx));
         if kind == Kind::Live {
             cx.on_next_frame(window, |ws, window, cx| ws.first_frame(window, cx));
         }
@@ -716,11 +734,25 @@ impl Workspace {
                 }
             },
         ));
-        let anchor = self.focused_node(cx);
-        let panel = panel_handle(card.clone());
-        let first = self.panes.is_empty() && self.editor_cards.is_empty();
+        let first =
+            self.panes.is_empty() && self.editor_cards.is_empty() && self.diff_cards.is_empty();
+        self.place_card(&card, first, window, cx);
         self.editor_cards.push(card.clone());
         self.card_focus.push(id);
+        card
+    }
+
+    /// Docks a new card split right of the focused card (or as the only one).
+    fn place_card<P: Panel>(
+        &mut self,
+        card: &Entity<P>,
+        first: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let anchor = self.focused_node(cx);
+        let id = card.entity_id();
+        let panel = panel_handle(card.clone());
         self.dock.update(cx, |dock, cx| {
             if first {
                 dock.set_center(DockLayout::tabs().panel_view(panel, cx), window, cx);
@@ -744,7 +776,73 @@ impl Workspace {
                 );
             }
         });
-        card
+    }
+
+    /// Opens a diff (spec 017 "Reuse"): the most recently focused diff card shows it, or a new
+    /// card to the side (always for "to the side").
+    fn open_diff(
+        &mut self,
+        target: DiffTarget,
+        client: Option<divider_client::Client>,
+        to_side: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let reuse = (!to_side)
+            .then(|| {
+                self.diff_focus
+                    .iter()
+                    .rev()
+                    .find_map(|id| self.diff_cards.iter().find(|c| c.entity_id() == *id))
+                    .cloned()
+            })
+            .flatten();
+        if let Some(card) = reuse {
+            card.update(cx, |c, cx| c.show(target, client, cx));
+            return;
+        }
+        let card = cx.new(|cx| DiffCard::new(target, client, cx));
+        let id = card.entity_id();
+        self._pane_subscriptions.push(cx.subscribe_in(
+            &card,
+            window,
+            move |this, card, event: &DiffCardEvent, window, cx| match event {
+                DiffCardEvent::Focused => {
+                    this.diff_focus.retain(|c| *c != id);
+                    this.diff_focus.push(id);
+                }
+                DiffCardEvent::Closed => {
+                    this.diff_cards.retain(|c| c.entity_id() != id);
+                    this.diff_focus.retain(|c| *c != id);
+                    let card = card.clone();
+                    this.dock
+                        .update(cx, |dock, cx| dock.remove_panel(card, window, cx));
+                    cx.notify();
+                }
+                DiffCardEvent::OpenFile {
+                    host,
+                    abs,
+                    line,
+                    client,
+                } => {
+                    let request = OpenRequest {
+                        host: host.clone(),
+                        path: abs.clone(),
+                        client: client.clone(),
+                        goto: line.map(Goto::line),
+                        mode: OpenMode::Pinned,
+                        origin: None,
+                    };
+                    this.open_document(request, window, cx);
+                }
+            },
+        ));
+        let first =
+            self.panes.is_empty() && self.editor_cards.is_empty() && self.diff_cards.is_empty();
+        self.place_card(&card, first, window, cx);
+        self.diff_cards.push(card);
+        self.diff_focus.push(id);
+        cx.notify();
     }
 
     /// Modified documents of every card.
@@ -818,6 +916,8 @@ impl Workspace {
 
     fn toggle_explorer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.explorer_visible = !self.explorer_visible;
+        let shown = self.explorer_visible;
+        self.explorer.update(cx, |e, cx| e.set_shown(shown, cx));
         if self.explorer_visible {
             self.explorer.update(cx, |e, cx| e.focus_tree(window, cx));
         }
@@ -835,6 +935,7 @@ impl Workspace {
     fn show_problems(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let was_visible = self.explorer_visible;
         self.explorer_visible = true;
+        self.explorer.update(cx, |e, cx| e.set_shown(true, cx));
         let shown = self.explorer.update(cx, |e, cx| e.toggle_problems(cx));
         if !shown && was_visible {
             self.explorer.update(cx, |e, cx| e.focus_tree(window, cx));
@@ -847,7 +948,15 @@ impl Workspace {
 
     fn show_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.explorer_visible = true;
+        self.explorer.update(cx, |e, cx| e.set_shown(true, cx));
         self.explorer.update(cx, |e, cx| e.show_search(window, cx));
+        cx.notify();
+    }
+
+    /// Ctrl+Shift+G: the explorer card in Changes mode, list focused (spec 017).
+    fn show_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.explorer_visible = true;
+        self.explorer.update(cx, |e, cx| e.show_changes(window, cx));
         cx.notify();
     }
 
@@ -1322,6 +1431,10 @@ impl Workspace {
             PaletteCommand::GoToFile => files_ui::open_quick(self.explorer.clone(), window, cx),
             PaletteCommand::SearchFiles => self.show_search(window, cx),
             PaletteCommand::ToggleFiles => self.toggle_explorer(window, cx),
+            PaletteCommand::ShowChanges => self.show_changes(window, cx),
+            PaletteCommand::RefreshChanges => {
+                self.explorer.update(cx, |e, cx| e.refresh_changes(cx));
+            }
             PaletteCommand::Editor(EditorCommand::ShowProblems) => self.show_problems(window, cx),
             PaletteCommand::Editor(EditorCommand::SaveAll) => {
                 for c in self.editor_cards.clone() {
@@ -2068,6 +2181,7 @@ impl Workspace {
         self.stashed.is_some()
             || (self.panes.is_empty()
                 && self.editor_cards.is_empty()
+                && self.diff_cards.is_empty()
                 && self.roster.read(cx).roster.is_empty())
     }
 
@@ -2479,6 +2593,11 @@ impl Render for Workspace {
             .on_action(
                 cx.listener(|this, _: &editor_ui::ShowProblems, window, cx| {
                     this.show_problems(window, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &changes_ui::ShowChanges, window, cx| {
+                    this.show_changes(window, cx);
                 }),
             )
             .on_action(cx.listener(Self::on_palette))

@@ -135,7 +135,7 @@ pub enum Mode {
     /// `f`: find a file, open it in the host's editor (spec 015).
     Finder(super::finder::Finder),
     /// `D`: what changed in the repository (spec 017).
-    Changes(super::changes::ChangesOverlay),
+    Changes(Box<super::changes::ChangesOverlay>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1729,7 +1729,7 @@ impl App {
             Mode::Grants(g) => self.grants_key(g, &ev),
             Mode::Attach(p) => self.attach_key(p, &ev),
             Mode::Finder(f) => self.finder_key(f, &ev),
-            Mode::Changes(o) => self.changes_key(o, &ev),
+            Mode::Changes(o) => self.changes_key(*o, &ev),
         }
     }
 

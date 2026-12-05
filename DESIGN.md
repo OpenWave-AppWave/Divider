@@ -197,6 +197,24 @@ legibility. Needs-you and done rows never dim; exited rows sit on the floor.
   moved toward white or black until it reaches it (default, faint and invisible runs untouched).
 - Selection: text mixed 22 % into the content colour; cursor: text.
 
+## Diffs (spec 017)
+
+- **Tints from existing values**: added lines use the ANSI green (night OKLCH 0.76 0.115 150,
+  dawn 0.50 0.12 150, set as `theme.success`), removed lines the error token (`theme.danger`,
+  cool magenta-red). gpui-kit `Diff` lays them as a 12 % row tint with a 30 % inline-change tint
+  behind code text; text keeps ≥ 4.5:1 on both and muted line numbers on the row tint (tested in
+  `glass.rs`). No warm hue: `theme.warning` is never used (no decoration or span highlight
+  without an explicit colour).
+- **Meaning never by colour alone**: `+`/`−` signs, a line-number gutter per side, kind letters
+  and words in the Changes list ("modified", "renamed from …"), accessible names.
+- **Counts stay grey**: `+12 −3`, sizes and "binary" in lists, turn rows and the CLI table are
+  muted text, never coloured ("Colour lives in marks"); the CLI colours only patch lines
+  (green / magenta, never red or yellow).
+- **Changes mode** sits on the sidebar tint like the explorer (28 px rows, 12 px indent, group
+  headers 11 px SemiBold uppercase); the diff card is a content card with a 42 px pane header
+  (name SemiBold · folder · host · scope muted; Unified | Split, previous / next change, open
+  file, revert). Hunk revert controls are ghost icon buttons in the gutter.
+
 ## Motion
 
 Only the tracking arc moves (≤ 24 frames/s, the sidebar view alone re-renders); everything else

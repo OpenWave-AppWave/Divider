@@ -100,11 +100,14 @@ impl TurnTrack {
     }
 }
 
+/// An open turn: (ns, name, sessions met during it).
+type OpenTurn = (String, String, BTreeSet<(String, String)>);
+
 /// Sessions in a turn per working tree, for `Divider-Overlap`.
 #[derive(Debug, Default)]
 pub struct Overlaps {
-    /// session id → (ns, name, sessions met during the open turn)
-    open: HashMap<u64, (String, String, BTreeSet<(String, String)>)>,
+    /// session id → its open turn
+    open: HashMap<u64, OpenTurn>,
 }
 
 impl Overlaps {

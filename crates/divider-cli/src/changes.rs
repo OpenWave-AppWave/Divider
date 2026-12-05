@@ -182,8 +182,7 @@ async fn go(client: &Client, a: &ChangesArgs, root: &str, json: bool) -> Result<
     };
     let mut list = client.changes_list(root, &scope).await?;
     if !a.paths.is_empty() {
-        list.entries
-            .retain(|e| a.paths.iter().any(|p| *p == e.path));
+        list.entries.retain(|e| a.paths.contains(&e.path));
     }
     if a.patch {
         let diffs = patches(client, &list).await?;

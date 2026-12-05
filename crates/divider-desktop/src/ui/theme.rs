@@ -286,6 +286,9 @@ pub fn install(look: Look, window: &mut Window, cx: &mut App) {
         theme.scrollbar_thumb = text.opacity(0.18);
         theme.scrollbar_thumb_hover = text.opacity(0.28);
         theme.danger = look.error;
+        // Spec 017: added lines in diffs use the ANSI green (removed lines use danger = error);
+        // `warning` (warm) is never passed to `Diff`.
+        theme.success = hsla(crate::palette::ansi16(look.mode)[2], 1.0);
         theme.font_family = UI_FAMILY.into();
         theme.mono_font_family = MONO_FAMILY.into();
         theme.radius = px(RADIUS_SM);

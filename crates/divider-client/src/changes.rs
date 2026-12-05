@@ -7,7 +7,7 @@ use std::sync::Arc;
 pub use divider_proto::changes::{
     ChangeEntry, ChangeKind, ChangesChanged, DiffHeader, Group, HeadInfo, Hunk, ListResult,
     Namespace, Restorable, RestoreParams, RestoreResult, Scope, Side, ToKind, ToSide, Turn,
-    TurnState, TurnsResult,
+    TurnState, TurnsResult, reason, reason_words,
 };
 use divider_proto::changes::{
     DiffParams, ListParams, MAX_PATCH, RootParams, STREAM_CHANGES_DIFF, WatchResult,

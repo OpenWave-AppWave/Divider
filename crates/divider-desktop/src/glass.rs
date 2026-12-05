@@ -389,4 +389,38 @@ mod tests {
             }
         }
     }
+
+    /// Spec 017: diff change backgrounds as gpui-kit's `Diff` composes them, of `success` =
+    /// ANSI green or `danger` = error: the whole row at 12 % (line numbers, muted) and an inline
+    /// change at 30 % over it behind code text. Both keep text readable on the content surface;
+    /// the green stays clear of the status colours.
+    #[test]
+    fn diff_change_tints_keep_text_readable() {
+        use crate::palette::{ansi16, contrast, delta_e, over};
+        for mode in [Mode::Dark, Mode::Light] {
+            let t = mode.tokens();
+            let green = ansi16(mode)[2];
+            for (name, glass) in cases() {
+                for bg in worst_backdrops(mode, glass, Surface::Content) {
+                    for (tint_name, tint) in [("green", green), ("error", t.error)] {
+                        let row = over(tint, 0.12, bg);
+                        let inline = over(tint, 0.30, row);
+                        for (ink, fg, under) in [("text", t.text, inline), ("muted", t.muted, row)]
+                        {
+                            let r = contrast(fg, under);
+                            assert!(
+                                r >= TEXT_MIN,
+                                "{mode:?} {name} {ink} on {tint_name}: {r:.2}"
+                            );
+                        }
+                    }
+                }
+            }
+            assert!(delta_e(green, t.done) >= 0.06, "{mode:?} green vs done");
+            assert!(
+                delta_e(green, t.red_light) >= 0.06,
+                "{mode:?} green vs red-light"
+            );
+        }
+    }
 }
