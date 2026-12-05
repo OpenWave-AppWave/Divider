@@ -33,6 +33,15 @@ struct Inner {
     statuses: BTreeMap<u64, SessionStatus>,
     /// (connection id, its outbox, wants usage)
     subs: Vec<(u64, Outbox, bool)>,
+    /// In-daemon observers (spec 017): every change, unthrottled.
+    observers: Vec<tokio::sync::mpsc::UnboundedSender<Observed>>,
+}
+
+/// What an in-daemon observer hears, in publication order.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Observed {
+    Changed(u64, SessionStatus),
+    Removed(u64),
 }
 
 impl Inner {
@@ -43,6 +52,10 @@ impl Inner {
         };
         self.subs
             .retain(|(_, out, _)| out.send((Priority::Control, frame.clone())).is_ok());
+    }
+
+    fn observe(&mut self, e: &Observed) {
+        self.observers.retain(|o| o.send(e.clone()).is_ok());
     }
 }
 
@@ -85,6 +98,7 @@ impl Hub {
             },
         );
         g.broadcast(&msg);
+        g.observe(&Observed::Changed(session, status.clone()));
     }
 
     pub fn remove(&self, session: u64) {
@@ -95,7 +109,21 @@ impl Hub {
                 method::STATUS_REMOVED,
                 RemovedNotice { session },
             ));
+            g.observe(&Observed::Removed(session));
         }
+    }
+
+    /// An in-daemon observer: every live session's status now, then each
+    /// change in publication order (registered under the publication lock,
+    /// so nothing is missed or reordered).
+    pub fn observe(&self) -> tokio::sync::mpsc::UnboundedReceiver<Observed> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut g = self.lock();
+        for (&session, status) in &g.statuses {
+            let _ = tx.send(Observed::Changed(session, status.clone()));
+        }
+        g.observers.push(tx);
+        rx
     }
 
     /// Queues the snapshot on `out` and adds the connection (once); with
@@ -205,6 +233,36 @@ mod tests {
             turn,
             ..SessionStatus::default()
         }
+    }
+
+    #[test]
+    fn an_observer_hears_the_present_then_every_change_in_order() {
+        let hub = Arc::new(Hub::default());
+        hub.add(1);
+        hub.publish(1, &status(3));
+        // Publications racing the registration are neither lost nor
+        // reordered: each turn comes once, ascending, after the snapshot.
+        let h = hub.clone();
+        let writer = std::thread::spawn(move || {
+            for turn in 4..2000 {
+                h.publish(1, &status(turn));
+            }
+        });
+        let mut rx = hub.observe();
+        writer.join().unwrap();
+        hub.remove(1);
+        let mut turns = Vec::new();
+        let mut removed = false;
+        while let Ok(e) = rx.try_recv() {
+            match e {
+                Observed::Changed(1, s) => turns.push(s.turn),
+                Observed::Removed(1) => removed = true,
+                other => panic!("{other:?}"),
+            }
+        }
+        assert!(removed);
+        assert!(turns.windows(2).all(|w| w[1] == w[0] + 1), "{turns:?}");
+        assert_eq!(turns.last(), Some(&1999));
     }
 
     #[test]

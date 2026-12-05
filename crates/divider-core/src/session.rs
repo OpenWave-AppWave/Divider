@@ -131,8 +131,13 @@ pub enum Cmd {
         request_id: u64,
         out: Outbox,
     },
-    /// `status.report` (a hook event), validated by the server.
-    Hook(ReportParams),
+    /// `status.report` (a hook event), validated by the server. With an
+    /// acknowledgement: a raised turn is published at once and its number
+    /// sent back (spec 017 hook wait); `None` when the turn did not rise.
+    Hook(
+        ReportParams,
+        Option<tokio::sync::oneshot::Sender<Option<u64>>>,
+    ),
     /// `session.send` (spec 004), validated by the server.
     Send {
         reply: Reply,
@@ -977,9 +982,20 @@ impl Owner {
                     let _ = out.send((Priority::Control, frame));
                 }
             }
-            Cmd::Hook(p) => self
-                .tracker
-                .hook(p.state, p.kind, p.message, p.agent, now_ms()),
+            Cmd::Hook(p, ack) => {
+                let before = self.tracker.status().turn;
+                self.tracker
+                    .hook(p.state, p.kind, p.message, p.agent, now_ms());
+                if let Some(ack) = ack {
+                    self.sync_status();
+                    let turn = self.tracker.status().turn;
+                    let rose = turn > before;
+                    if rose && self.publish_due.is_some() {
+                        self.publish_now();
+                    }
+                    let _ = ack.send(rose.then_some(turn));
+                }
+            }
             Cmd::Send {
                 reply,
                 text,

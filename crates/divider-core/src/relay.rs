@@ -143,6 +143,9 @@ pub struct Relay {
     empty_since: Mutex<Option<Instant>>,
     /// The last `daemon.retire` request.
     retire_asked: Mutex<Option<Instant>>,
+    /// The other daemon's lineage (from `hello`): its checkpoint
+    /// namespaces are `<lineage>-<far id>` (spec 017).
+    far_lineage: Mutex<String>,
 }
 
 impl Relay {
@@ -190,6 +193,7 @@ impl Relay {
             retire: AtomicBool::new(false),
             empty_since: Mutex::new(None),
             retire_asked: Mutex::new(None),
+            far_lineage: Mutex::new(String::new()),
         });
         let writer = tokio::spawn(async move {
             let mut queue = SendQueue::default();
@@ -244,6 +248,7 @@ impl Relay {
         });
         relay.tasks.lock().expect("tasks").extend([writer, reader]);
         let hello = relay.hello().await.inspect_err(|_| relay.stop())?;
+        *relay.far_lineage.lock().expect("lineage") = hello.lineage.clone();
         relay
             .vault
             .store(hello.has(capability::VAULT), Ordering::Release);
@@ -355,6 +360,20 @@ impl Relay {
                 Err(e) => return Err(std::io::Error::other(e.to_string())),
             }
         }
+    }
+
+    /// `(<far lineage>-<far id>, local id)` of every session shown
+    /// (spec 017: live namespaces of other daemons).
+    pub fn namespaces(&self) -> Vec<(String, u64)> {
+        let lineage = self.far_lineage.lock().expect("lineage").clone();
+        if lineage.is_empty() {
+            return Vec::new();
+        }
+        let st = self.state.lock().expect("relay");
+        st.foreign_of
+            .iter()
+            .map(|(&local, &far)| (format!("{lineage}-{far}"), local))
+            .collect()
     }
 
     pub fn is_dead(&self) -> bool {

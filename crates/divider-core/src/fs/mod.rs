@@ -46,7 +46,7 @@ type Events = (Vec<PathBuf>, bool);
 pub struct FsService {
     pub home: PathBuf,
     upload_dir: PathBuf,
-    pub hub: watch::WatchHub,
+    pub hub: Arc<watch::WatchHub>,
     indexes: Mutex<index::IndexCache>,
     searches: Arc<search::Limits>,
     /// `upload_id`s of running writes.
@@ -73,12 +73,12 @@ impl FsService {
             upload_dir,
             // The OS watcher's callback must not block: events go through
             // a channel to `start`'s task.
-            hub: watch::WatchHub::new(move || {
+            hub: Arc::new(watch::WatchHub::new(move || {
                 let tx = tx.lock().expect("events").clone();
                 watch::Notify::start(move |paths, rescan| {
                     let _ = tx.send((paths, rescan));
                 })
-            }),
+            })),
             indexes: Mutex::new(index::IndexCache::default()),
             searches: Arc::new(search::Limits::default()),
             active_uploads: Mutex::new(HashSet::new()),

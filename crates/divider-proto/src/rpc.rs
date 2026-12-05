@@ -50,6 +50,9 @@ pub mod capability {
     /// Language servers on the host (spec 016): `lsp.*` methods and stream
     /// kind `lsp`. Used only together with `files` and `streams`.
     pub const LSP: &str = "lsp";
+    /// Agent changes (spec 017): `changes.*` methods, notification
+    /// `changes.changed`, stream kind `changes.diff`. Needs `streams`.
+    pub const CHANGES: &str = "changes";
 }
 
 /// Method and notification names.
@@ -133,6 +136,13 @@ pub mod method {
     pub const LSP_LIST: &str = "lsp.list";
     pub const LSP_STOP: &str = "lsp.stop";
     pub const LSP_LINES: &str = "lsp.lines";
+    pub const CHANGES_LIST: &str = "changes.list";
+    pub const CHANGES_TURNS: &str = "changes.turns";
+    pub const CHANGES_RESTORE: &str = "changes.restore";
+    pub const CHANGES_WATCH: &str = "changes.watch";
+    pub const CHANGES_UNWATCH: &str = "changes.unwatch";
+    /// Notification: a watched working tree's changes or turns changed (spec 017).
+    pub const CHANGES_CHANGED: &str = "changes.changed";
 }
 
 /// Error codes: JSON-RPC's own, then Divider's (positive).
@@ -209,6 +219,20 @@ pub mod code {
     /// `data: {server?}`.
     pub const LSP_DISABLED: i64 = 105;
     // 106–109 reserved for later language-feature work.
+    /// Client side only: the host offers no changes view (spec 017).
+    pub const CHANGES_UNSUPPORTED: i64 = 110;
+    pub const CHANGES_NOT_A_REPOSITORY: i64 = 111;
+    /// `data: {found}` when a too-old git was found.
+    pub const CHANGES_GIT_UNAVAILABLE: i64 = 112;
+    /// `data: {stderr}`.
+    pub const CHANGES_GIT_FAILED: i64 = 113;
+    pub const CHANGES_NO_SUCH_TURN: i64 = 114;
+    /// `data: {current}`.
+    pub const CHANGES_CHANGED_SINCE: i64 = 115;
+    /// `data: {reason}`.
+    pub const CHANGES_NOT_RESTORABLE: i64 = 116;
+    pub const CHANGES_GIT_TIMEOUT: i64 = 117;
+    // 118–119 unused.
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

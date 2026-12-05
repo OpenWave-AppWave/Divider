@@ -6,6 +6,7 @@
 //! `session::pty` and `handover` (moving sessions to a new build, Unix);
 //! `relay` shows other running daemons' sessions (spec 009).
 
+pub mod changes;
 pub mod conpty;
 pub mod daemon;
 pub mod fs;

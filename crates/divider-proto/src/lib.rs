@@ -1,6 +1,7 @@
 //! The Divider wire protocol (ADR-003): length-prefixed binary frames on one
 //! byte stream, with JSON-RPC 2.0 for control.
 
+pub mod changes;
 pub mod frame;
 pub mod fs;
 pub mod hosts;

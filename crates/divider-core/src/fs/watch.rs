@@ -7,7 +7,8 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use divider_proto::fs::{FsChanged, Refused, WATCH_MAX, WatchResult};
@@ -15,6 +16,13 @@ use divider_proto::rpc::{self, method};
 use divider_proto::{Message, Priority};
 
 use crate::Outbox;
+
+/// Ids of in-daemon subscribers (connection ids stay far below).
+const INTERNAL_IDS: u64 = 1 << 62;
+
+/// A batch for an in-daemon subscriber: the watched paths touched, and
+/// whether events were lost (rescan).
+pub type Batch = (Vec<PathBuf>, bool);
 
 /// Notifications are sent this often per connection.
 pub const FLUSH_EVERY: Duration = Duration::from_millis(100);
@@ -35,8 +43,14 @@ struct Watched {
     os_dir: PathBuf,
 }
 
+/// Where a subscriber's batches go.
+enum Sink {
+    Client(Outbox),
+    Internal(tokio::sync::mpsc::UnboundedSender<Batch>),
+}
+
 struct Conn {
-    out: Outbox,
+    sink: Sink,
     pending: BTreeSet<PathBuf>,
     rescan: bool,
     last_sent: HashMap<PathBuf, Instant>,
@@ -54,6 +68,7 @@ struct Inner {
 pub struct WatchHub {
     inner: Mutex<Inner>,
     make_backend: Box<dyn Fn() -> Result<Box<dyn Backend>, String> + Send + Sync>,
+    next_internal: AtomicU64,
 }
 
 impl WatchHub {
@@ -64,11 +79,46 @@ impl WatchHub {
         WatchHub {
             inner: Mutex::new(Inner::default()),
             make_backend: Box::new(make_backend),
+            next_internal: AtomicU64::new(INTERNAL_IDS),
         }
     }
 
     /// Adds `paths` to connection `conn`'s set.
     pub fn watch(&self, conn: u64, out: &Outbox, paths: Vec<PathBuf>) -> WatchResult {
+        self.watch_sink(conn, || Sink::Client(out.clone()), paths)
+    }
+
+    /// An in-daemon subscriber (spec 017): shares the OS watches with
+    /// connections, gets the same 100 ms batches and rescans, and is
+    /// released when the handle drops.
+    pub fn subscribe_internal(self: &Arc<Self>, paths: Vec<PathBuf>) -> WatchSubscription {
+        let id = self.next_internal.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        self.inner.lock().expect("watch hub").conns.insert(
+            id,
+            Conn {
+                sink: Sink::Internal(tx),
+                pending: BTreeSet::new(),
+                rescan: false,
+                last_sent: HashMap::new(),
+            },
+        );
+        let sub = WatchSubscription {
+            hub: Arc::downgrade(self),
+            id,
+            rx,
+            paths: Mutex::new(Vec::new()),
+        };
+        sub.set_paths(paths);
+        sub
+    }
+
+    fn watch_sink(
+        &self,
+        conn: u64,
+        sink: impl FnOnce() -> Sink,
+        paths: Vec<PathBuf>,
+    ) -> WatchResult {
         let mut inner = self.inner.lock().expect("watch hub");
         let mut result = WatchResult::default();
         for path in paths {
@@ -112,7 +162,7 @@ impl WatchHub {
         }
         if !result.watching.is_empty() {
             inner.conns.entry(conn).or_insert_with(|| Conn {
-                out: out.clone(),
+                sink: sink(),
                 pending: BTreeSet::new(),
                 rescan: false,
                 last_sent: HashMap::new(),
@@ -173,6 +223,10 @@ impl WatchHub {
     pub fn flush(&self, now: Instant) -> Vec<(Outbox, FsChanged)> {
         let mut inner = self.inner.lock().expect("watch hub");
         let mut out = Vec::new();
+        inner.conns.retain(|_, c| match &c.sink {
+            Sink::Internal(tx) => !tx.is_closed(),
+            Sink::Client(_) => true,
+        });
         for c in inner.conns.values_mut() {
             let mut due: Vec<PathBuf> = Vec::new();
             c.pending.retain(|p| {
@@ -192,6 +246,20 @@ impl WatchHub {
             if !c.rescan && due.is_empty() {
                 continue;
             }
+            if let Sink::Internal(tx) = &c.sink {
+                let batch = if c.rescan {
+                    c.pending.clear();
+                    (Vec::new(), true)
+                } else {
+                    for p in &due {
+                        c.last_sent.insert(p.clone(), now);
+                    }
+                    (due, false)
+                };
+                c.rescan = false;
+                let _ = tx.send(batch);
+                continue;
+            }
             let changed = if c.rescan {
                 c.pending.clear();
                 FsChanged {
@@ -208,7 +276,9 @@ impl WatchHub {
                 }
             };
             c.rescan = false;
-            out.push((c.out.clone(), changed));
+            if let Sink::Client(o) = &c.sink {
+                out.push((o.clone(), changed));
+            }
         }
         out
     }
@@ -237,6 +307,53 @@ impl WatchHub {
     /// OS watches held.
     pub fn os_watches(&self) -> usize {
         self.inner.lock().expect("watch hub").os.len()
+    }
+}
+
+/// An in-daemon subscription; dropping it releases its watches.
+pub struct WatchSubscription {
+    hub: Weak<WatchHub>,
+    id: u64,
+    /// Batches of touched watched paths.
+    pub rx: tokio::sync::mpsc::UnboundedReceiver<Batch>,
+    paths: Mutex<Vec<PathBuf>>,
+}
+
+impl WatchSubscription {
+    /// Replaces the watched set; returns how many paths are watched.
+    pub fn set_paths(&self, paths: Vec<PathBuf>) -> usize {
+        let Some(hub) = self.hub.upgrade() else {
+            return 0;
+        };
+        let mut mine = self.paths.lock().expect("paths");
+        let gone: Vec<PathBuf> = mine
+            .iter()
+            .filter(|p| !paths.contains(p))
+            .cloned()
+            .collect();
+        let new: Vec<PathBuf> = paths
+            .iter()
+            .filter(|p| !mine.contains(p))
+            .cloned()
+            .collect();
+        {
+            let mut inner = hub.inner.lock().expect("watch hub");
+            for p in &gone {
+                inner.release(self.id, p);
+            }
+        }
+        let r = hub.watch_sink(self.id, || unreachable!("registered at subscribe"), new);
+        mine.retain(|p| !gone.contains(p));
+        mine.extend(r.watching.iter().map(PathBuf::from));
+        mine.len()
+    }
+}
+
+impl Drop for WatchSubscription {
+    fn drop(&mut self) {
+        if let Some(hub) = self.hub.upgrade() {
+            hub.release_conn(self.id);
+        }
     }
 }
 
@@ -503,5 +620,34 @@ mod tests {
             assert!(Instant::now() < end, "no event within 1 s");
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    #[test]
+    fn an_internal_subscriber_shares_watches_and_releases_them_on_drop() {
+        let d = fixture("watch-internal");
+        let (hub, fake) = hub();
+        let hub = Arc::new(hub);
+        let out = outbox();
+        hub.watch(1, &out, vec![d.clone()]);
+        let mut sub = hub.subscribe_internal(vec![d.clone(), d.join("sub")]);
+        // `d` is shared with the connection: one OS watch for it.
+        assert_eq!(hub.os_watches(), 2);
+        let t0 = Instant::now();
+        hub.event(&[d.join("f.txt")], false);
+        let c = changed(hub.flush(t0));
+        assert_eq!(c.len(), 1, "the connection gets its own batch");
+        assert_eq!(sub.rx.try_recv().unwrap(), (vec![d.clone()], false));
+        hub.event(&[], true);
+        hub.flush(t0 + PER_PATH);
+        assert_eq!(sub.rx.try_recv().unwrap(), (Vec::new(), true));
+        // Narrowing the set releases what is gone.
+        assert_eq!(sub.set_paths(vec![d.clone()]), 1);
+        assert_eq!(hub.os_watches(), 1);
+        sub.set_paths(vec![d.clone(), d.join("sub")]);
+        drop(sub);
+        assert_eq!(hub.os_watches(), 1, "the connection's watch stays");
+        hub.release_conn(1);
+        assert_eq!(hub.os_watches(), 0);
+        assert!(fake.0.lock().unwrap().iter().any(|e| e.starts_with('-')));
     }
 }

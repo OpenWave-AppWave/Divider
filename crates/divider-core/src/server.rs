@@ -60,6 +60,7 @@ pub const CAPABILITIES: &[&str] = &[
     capability::USAGE,
     capability::FILES,
     capability::LSP,
+    capability::CHANGES,
 ];
 
 /// What connections and accept loops do (a handover pauses, then closes).
@@ -128,6 +129,8 @@ pub struct Daemon {
     pub(crate) files: Arc<crate::fs::FsService>,
     /// Language servers (spec 016).
     pub(crate) lsp: Arc<crate::lsp::LspService>,
+    /// Agent changes (spec 017).
+    pub(crate) changes: Arc<crate::changes::ChangesService>,
 }
 
 impl Daemon {
@@ -185,7 +188,17 @@ impl Daemon {
             rpc::STREAM_LSP.to_owned(),
             (lsp.opener(), Priority::Background),
         );
-        Arc::new_cyclic(|me| Daemon {
+        let changes = crate::changes::ChangesService::new(
+            paths.state.join("changes"),
+            crate::paths::home_dir().unwrap_or_else(|| paths.root.clone()),
+            lineage.clone(),
+            Some(files.hub.clone()),
+        );
+        kinds.insert(
+            divider_proto::changes::STREAM_CHANGES_DIFF.to_owned(),
+            (changes.opener(), Priority::Bulk),
+        );
+        let daemon = Arc::new_cyclic(|me| Daemon {
             paths,
             lost_sessions,
             lineage,
@@ -223,7 +236,10 @@ impl Daemon {
             usage,
             files,
             lsp,
-        })
+            changes,
+        });
+        daemon.changes.attach(Arc::downgrade(&daemon));
+        daemon
     }
 
     /// Lets the daemon reach other hosts (spec 011): the `divider` binary
@@ -275,6 +291,7 @@ impl Daemon {
                     daemon.vault.session_ended(id, true);
                     daemon.paste.mark_ended(id);
                     daemon.end_helpers(id);
+                    daemon.changes.session_ended(id, false);
                 }
             });
         }
@@ -282,6 +299,7 @@ impl Daemon {
         tokio::spawn(self.clone().housekeeping());
         self.usage.start();
         self.files.start();
+        self.changes.start(&self.status);
         let mut accepts = tokio::task::JoinSet::new();
         for (instance, listener) in listeners {
             #[cfg(unix)]
@@ -456,6 +474,7 @@ impl Daemon {
         self.status.unsubscribe(conn.id);
         conn.streams.cancel_all();
         self.files.release_conn(conn.id);
+        self.changes.release_conn(conn.id);
         let closing = *self.phase.borrow() == Phase::Closing;
         for (_, route) in conn.channels.drain() {
             match route {
@@ -833,7 +852,13 @@ impl Daemon {
                 Ok(()) => return None,
                 Err(e) => Err(e),
             },
-            method::STATUS_REPORT => rpc::params(params).and_then(|p| self.report(p)),
+            method::STATUS_REPORT => {
+                match rpc::params(params).and_then(|p| self.report(&conn.out, id, p)) {
+                    Ok(Some(v)) => Ok(v),
+                    Ok(None) => return None,
+                    Err(e) => Err(e),
+                }
+            }
             method::SESSION_SEND => {
                 match rpc::params::<SendParams>(params).and_then(|p| self.send_text(conn, id, p)) {
                     Ok(()) => return None,
@@ -925,6 +950,15 @@ impl Daemon {
             // Language servers (spec 016): the same rule.
             m if m.starts_with("lsp.") && conn.caps.contains(capability::LSP) => {
                 self.lsp.request(&conn.out, id, m, params);
+                return None;
+            }
+            // Agent changes (spec 017): with `changes` and `streams`, never
+            // forwarded.
+            m if m.starts_with("changes.")
+                && conn.caps.contains(capability::CHANGES)
+                && conn.caps.contains(capability::STREAMS) =>
+            {
+                self.changes.request(conn.id, &conn.out, id, m, params);
                 return None;
             }
             m if m.starts_with("fs.") && conn.caps.contains(capability::FILES) => {
@@ -1463,8 +1497,16 @@ impl Daemon {
         Ok(json!({}))
     }
 
-    /// `status.report`: a hook event, checked at the trust boundary.
-    fn report(&self, mut p: ReportParams) -> Result<Value, RpcError> {
+    /// `status.report`: a hook event, checked at the trust boundary. A
+    /// `working` report that raises the turn of a session with a working
+    /// tree is answered once the start checkpoint is recorded or 2 s
+    /// passed (spec 017 FR-007; `None`: answered later on `out`).
+    fn report(
+        &self,
+        out: &Outbox,
+        req: u64,
+        mut p: ReportParams,
+    ) -> Result<Option<Value>, RpcError> {
         if let Some(m) = &p.message {
             let m: String = m.chars().filter(|c| !c.is_control()).collect();
             if m.len() > hooks::MAX_MESSAGE {
@@ -1489,8 +1531,20 @@ impl Daemon {
         }
         let sessions = self.sessions.lock().expect("sessions");
         let id = self.find(&sessions, &p.session)?;
-        sessions[&id].send(Cmd::Hook(p));
-        Ok(json!({}))
+        if p.state != rpc::ReportState::Working {
+            sessions[&id].send(Cmd::Hook(p, None));
+            return Ok(Some(json!({})));
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        sessions[&id].send(Cmd::Hook(p, Some(tx)));
+        let (changes, out) = (self.changes.clone(), out.clone());
+        tokio::spawn(async move {
+            if let Ok(Some(turn)) = rx.await {
+                changes.wait_start(id, turn).await;
+            }
+            answer(&out, req, Ok(json!({})));
+        });
+        Ok(None)
     }
 
     fn rename(&self, p: RenameParams) -> Result<Value, RpcError> {
@@ -1635,6 +1689,7 @@ impl Daemon {
             sessions.insert(s.id, s);
         }
         self.save_live(&sessions);
+        self.changes.adopted(sessions.keys().copied());
     }
 }
 

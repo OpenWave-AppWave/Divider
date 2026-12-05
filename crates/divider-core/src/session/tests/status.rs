@@ -432,13 +432,16 @@ fn claude_gets_session_only_hooks_from_path_bash_and_argv() {
 fn hook_events_report_through_the_owner() {
     let (s, mut rx) = subscribed(40, &["sh", "-c", "sleep 30"]);
     let report = |state, kind| {
-        s.send(Cmd::Hook(divider_proto::rpc::ReportParams {
-            session: "40".into(),
-            state,
-            kind,
-            message: Some("Permission to use Bash".into()),
-            agent: Some("claude".into()),
-        }));
+        s.send(Cmd::Hook(
+            divider_proto::rpc::ReportParams {
+                session: "40".into(),
+                state,
+                kind,
+                message: Some("Permission to use Bash".into()),
+                agent: Some("claude".into()),
+            },
+            None,
+        ));
         std::thread::sleep(Duration::from_millis(80));
     };
     use divider_proto::rpc::{BlockedKind, ReportState};

@@ -394,6 +394,7 @@ impl Daemon {
         self.phase.send_replace(Phase::Paused);
         let resume = |d: &Daemon| {
             d.vault.resume();
+            d.changes.thaw();
             d.thaw_all();
             d.phase.send_replace(Phase::Running);
         };
@@ -402,6 +403,9 @@ impl Daemon {
             resume(self);
             return Err(e);
         }
+        // Checkpoints and restores: running ones get 2 s, none starts
+        // (spec 017 research R18; B captures missed edges late).
+        rt.block_on(self.changes.quiesce());
         let frozen = match self.freeze_all() {
             Ok(f) => f,
             Err(e) => {
