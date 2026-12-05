@@ -1,0 +1,5 @@
+---
+source: crates/divider-cli/src/tui/view/tests.rs
+expression: "line(&term, 0)"
+---
+ ≡ vps · divider  ◆ web  +                                                              ◆ 1  ✓ 1  sign in needed (^B R)

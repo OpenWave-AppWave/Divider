@@ -376,10 +376,7 @@ mod tests {
             assert!(marks.contains(&mark), "{mark:?}");
         }
         assert_eq!(roster.window_title(), "(2) Divider — 2 need you");
-        assert_eq!(
-            roster.status_summary(),
-            "4 hosts · 30 sessions · all hosts connected"
-        );
+        assert_eq!(roster.status_summary(), "4 hosts · 30 sessions");
     }
 
     #[test]

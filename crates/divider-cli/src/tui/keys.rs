@@ -106,6 +106,21 @@ pub enum Action {
     RenameSpace,
     Goto,
     Inbox,
+    /// The host's ports (spec 018); the TUI lists, never forwards.
+    Ports,
+    /// Find a file and open it in the host's editor (spec 015).
+    Find,
+    /// What changed in the repository since the last commit and per turn
+    /// (spec 017).
+    Changes,
+    /// Sessions of any host the daemon reaches (spec 011).
+    Attach,
+    /// Reconnect the TUI's own connection now, prompts allowed (spec 011).
+    Reconnect,
+    /// New tab with keys from the vault (spec 010).
+    KeysTab,
+    /// Grants on this host, revoke, audit, lock (spec 010).
+    KeysView,
     Sidebar,
     Copy,
     Help,
@@ -221,6 +236,41 @@ pub const BINDINGS: &[Binding] = &[
         help: "inbox: blocked and done sessions",
     },
     Binding {
+        keys: &[c('P')],
+        action: Action::Ports,
+        key_label: "P",
+        hint: "ports",
+        help: "ports of the host's sessions",
+    },
+    Binding {
+        keys: &[c('f')],
+        action: Action::Find,
+        key_label: "f",
+        hint: "file",
+        help: "find a file and open it in $EDITOR",
+    },
+    Binding {
+        keys: &[c('D')],
+        action: Action::Changes,
+        key_label: "D",
+        hint: "changes",
+        help: "changes since the last commit, per agent turn",
+    },
+    Binding {
+        keys: &[c('a')],
+        action: Action::Attach,
+        key_label: "a",
+        hint: "attach",
+        help: "attach: sessions of any host",
+    },
+    Binding {
+        keys: &[c('R')],
+        action: Action::Reconnect,
+        key_label: "R",
+        hint: "reconnect",
+        help: "reconnect now (may ask for a password)",
+    },
+    Binding {
         keys: &[c('b')],
         action: Action::Sidebar,
         key_label: "b",
@@ -296,6 +346,20 @@ pub const BINDINGS: &[Binding] = &[
         key_label: "",
         hint: "",
         help: "",
+    },
+    Binding {
+        keys: &[c('S')],
+        action: Action::KeysTab,
+        key_label: "S",
+        hint: "keys tab",
+        help: "new tab with keys from the vault",
+    },
+    Binding {
+        keys: &[c('V')],
+        action: Action::KeysView,
+        key_label: "V",
+        hint: "keys",
+        help: "keys on this host: revoke, audit, lock",
     },
     Binding {
         keys: &[c('?')],
@@ -395,6 +459,11 @@ mod tests {
             Action::Help,
             Action::Goto,
             Action::Inbox,
+            Action::Find,
+            Action::Attach,
+            Action::Reconnect,
+            Action::KeysTab,
+            Action::KeysView,
         ] {
             assert!(binding(action).is_some_and(|b| !b.hint.is_empty()));
         }

@@ -7,7 +7,7 @@ pub const MIN_WINDOW: u32 = 256 * 1024;
 /// Largest receive window (and outstanding credit) a side may announce.
 pub const MAX_WINDOW: u32 = 1024 * 1024;
 /// The window Divider's own ends announce.
-pub const DEFAULT_WINDOW: u32 = MIN_WINDOW;
+pub const DEFAULT_WINDOW: u32 = MAX_WINDOW;
 /// Largest `StreamData` payload.
 pub const MAX_DATA: usize = 64 * 1024;
 /// Largest `StreamClose` message.

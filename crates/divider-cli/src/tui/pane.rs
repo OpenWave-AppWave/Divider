@@ -44,6 +44,9 @@ pub enum PaneState {
     Ended,
     /// Detached by another client; reattached on a click or key.
     Detached,
+    /// The serving daemon lost its link to the session's host (spec 011);
+    /// reattached at `Pane::resume` on a click or Enter.
+    Unreachable,
     Failed(String),
 }
 
@@ -72,6 +75,8 @@ pub struct Pane {
     pub focused_sent: Option<bool>,
     pub selection: Option<(At, At)>,
     pub copy_cursor: Option<At>,
+    /// Output position to reattach at after `Unreachable` (exact resume).
+    pub resume: Option<u64>,
     term: Terminal,
     render: RenderState,
     rows: RowIterator,
@@ -119,6 +124,7 @@ impl Pane {
             focused_sent: None,
             selection: None,
             copy_cursor: None,
+            resume: None,
             term,
             render: RenderState::new()?,
             rows: RowIterator::new()?,
@@ -184,7 +190,7 @@ impl Pane {
             }
             AttachEvent::Resized { cols, rows } => self.resize(*cols, *rows),
             AttachEvent::Exited { exit_code } => self.state = PaneState::Exited(*exit_code),
-            AttachEvent::Detached => {}
+            AttachEvent::Detached | AttachEvent::Unreachable => {}
         }
         self.dirty = true;
     }

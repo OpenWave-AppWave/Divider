@@ -286,11 +286,76 @@ pub fn install(look: Look, window: &mut Window, cx: &mut App) {
         theme.scrollbar_thumb = text.opacity(0.18);
         theme.scrollbar_thumb_hover = text.opacity(0.28);
         theme.danger = look.error;
+        // Spec 017: added lines in diffs use the ANSI green (removed lines use danger = error);
+        // `warning` (warm) is never passed to `Diff`.
+        theme.success = hsla(crate::palette::ansi16(look.mode)[2], 1.0);
         theme.font_family = UI_FAMILY.into();
         theme.mono_font_family = MONO_FAMILY.into();
         theme.radius = px(RADIUS_SM);
         theme.radius_lg = px(RADIUS_MD);
+        theme.highlight_theme = std::sync::Arc::new(highlight_theme(&look, &theme.highlight_theme));
     });
     cx.set_global(look);
     cx.refresh_windows();
+}
+
+/// The editor's syntax colours from the terminal ANSI-16 palette (spec 016 research R11: already
+/// ≥ 4.5:1 on the content surface, apart from the status colours) and its diagnostic underlines
+/// from existing tokens: error = error, warning = text, info and hint = muted.
+fn highlight_theme(
+    look: &Look,
+    base: &gpui_kit::component::highlighter::HighlightTheme,
+) -> gpui_kit::component::highlighter::HighlightTheme {
+    let a = crate::palette::ansi16(look.mode);
+    let hex = |c: Rgb| format!("#{:02x}{:02x}{:02x}", c.0, c.1, c.2);
+    let hsla_hex = |h: Hsla| {
+        let c = Rgba::from(h);
+        let b = |v: f32| (v.clamp(0., 1.) * 255.).round() as u8;
+        format!("#{:02x}{:02x}{:02x}{:02x}", b(c.r), b(c.g), b(c.b), b(c.a))
+    };
+    let color = |c: Rgb| serde_json::json!({ "color": hex(c) });
+    let (red, green, yellow, blue, magenta, cyan) = (a[1], a[2], a[3], a[4], a[5], a[6]);
+    let comment = serde_json::json!({ "color": hsla_hex(look.muted), "font_style": "italic" });
+    let punctuation = serde_json::json!({ "color": hsla_hex(look.muted) });
+    let syntax = serde_json::json!({
+        "keyword": color(magenta),
+        "preproc": color(magenta),
+        "label": color(magenta),
+        "string": color(green),
+        "string.special": color(green),
+        "string.escape": color(cyan),
+        "string.regex": color(cyan),
+        "number": color(yellow),
+        "boolean": color(yellow),
+        "constant": color(yellow),
+        "comment": comment,
+        "comment_doc": comment,
+        "type": color(cyan),
+        "enum": color(cyan),
+        "constructor": color(cyan),
+        "attribute": color(cyan),
+        "function": color(blue),
+        "tag": color(blue),
+        "title": color(blue),
+        "link_uri": color(blue),
+        "variable.special": color(red),
+        "punctuation": punctuation,
+        "punctuation.bracket": punctuation,
+        "punctuation.delimiter": punctuation,
+        "operator": punctuation,
+    });
+    let status = serde_json::json!({
+        "error": hsla_hex(look.error),
+        "warning": hsla_hex(look.text),
+        "info": hsla_hex(look.muted),
+        "hint": hsla_hex(look.muted),
+    });
+    let mut theme = base.clone();
+    if let Ok(s) = serde_json::from_value(syntax) {
+        theme.style.syntax = s;
+    }
+    if let Ok(s) = serde_json::from_value(status) {
+        theme.style.status = s;
+    }
+    theme
 }

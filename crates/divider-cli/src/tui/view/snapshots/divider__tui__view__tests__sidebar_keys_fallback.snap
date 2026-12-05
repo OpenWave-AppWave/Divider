@@ -1,0 +1,16 @@
+---
+source: crates/divider-cli/src/tui/view/tests.rs
+expression: term.backend()
+---
+" ≡ vps · divider  ○ api  +                                                              connecting… "
+"╭ Sessions ──────────────────╮╭ ○ api · attaching… ────────────────────────────────────────────────╮"
+"│divider                    ○││                                                                    │"
+"│○ api k:2 env             1h││                                                                    │"
+"│○ web k:2                 1h││                                                                    │"
+"│~                          ○││                                                                    │"
+"│○ shell                   1h││                                                                    │"
+"│                            ││                                                                    │"
+"│                            ││                                                                    │"
+"│                            ││                                                                    │"
+"╰────────────────────────────╯╰────────────────────────────────────────────────────────────────────╯"
+" ^B prefix   ^B v split   ^B ←→ move   ^B c new tab   ^B g goto   ^B i inbox   ^B ? keys  ^B q quit "

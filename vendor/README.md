@@ -27,6 +27,23 @@ Local patches (search for `Divider patch`):
    `DWMWA_SYSTEMBACKDROP_TYPE = DWMSBT_TRANSIENTWINDOW (3)`; older builds keep the legacy path.
    `Opaque` and `Transparent` reset the system backdrop (`DWMSBT_AUTO`) so switching back to the
    opaque fallback at runtime does not leave Acrylic behind.
+3. **Drag-out to Explorer** (`src/drag_source.rs` new; hooks in `src/window.rs`,
+   `src/events.rs`, `src/gpui_windows.rs`; `Cargo.toml` adds `Win32_System_Com_Marshal`; spec 015
+   contracts/drag-out-windows.md). gpui-pre 0.3.14 can promote an internal drag to a native
+   one (`external_drag_payload`), but its Windows backend does not implement
+   `start_external_drag`. The patch returns `true` from `can_start_external_drag`, stores the
+   paths and posts `WM_DIVIDER_DRAG_OUT` (OLE's modal loop must not start inside GPUI's event
+   dispatch); the window procedure runs `SHDoDragDrop` with a data object offering `CF_HDROP`
+   and "Preferred DropEffect" = copy, keeping the shell's private `HGLOBAL` formats (drag
+   image), then sends `FileDropEvent::Ended`. The data object supports
+   `IDataObjectAsyncCapability` and forwards `IMarshal` to the free-threaded marshaler.
+   Files may still be downloading: the application writes `.pending` beside each path
+   (`.failed` with the reason on failure); `GetData(CF_HDROP)` waits up to 30 min in an async
+   operation (pumping messages when it runs on the UI thread) and at most 1 s otherwise, then
+   refuses; a drag that ended without a drop after such a refusal writes `.late` beside the
+   paths for the application to report. The window's own drop target uses the known paths
+   instead of asking the data object. Debug logging (`log::debug!`, prefix `drag-out:`) records
+   the path Explorer takes until the owner spike (spec 015 T028–T029) confirms it.
 
 `publish = false` was set and the packaging leftovers (`Cargo.toml.orig`, `Cargo.lock`,
 `.cargo-ok`) were dropped.
@@ -34,5 +51,6 @@ Local patches (search for `Divider patch`):
 ### Refreshing
 
 When gpui-kit moves to a new `gpui-pre`: copy the new `gpui-pre-windows` from the cargo
-registry over this directory, re-apply the two patches (they are small and marked), keep the
-version equal to the one gpui-kit pins, then run `scripts/xwin.sh clippy -p divider-desktop`.
+registry over this directory, re-apply the three patches (they are marked; patch 3 is mostly the
+new `drag_source.rs`), keep the version equal to the one gpui-kit pins, then run
+`scripts/xwin.sh clippy -p gpui-pre-windows -p divider-desktop`.

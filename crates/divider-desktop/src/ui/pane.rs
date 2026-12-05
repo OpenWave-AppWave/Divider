@@ -4,23 +4,48 @@
 use std::cell::Cell;
 use std::path::Path;
 use std::rc::Rc;
+use std::time::Instant;
 
 use gpui_kit::base::{h_flex, v_flex};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dock::{
     BasePanel, DockArea, DockPlacement, DragPanel, Panel, PanelEvent, PanelId,
 };
+use gpui_kit::component::{IconName, Sizable as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::glass::Surface;
+use crate::paste::{self, ClipboardContent, JobEvent, PasteItem, Progress};
 use crate::remote::{RemoteSource, RemoteStatus, SessionLink, Tone};
 use crate::replay::{Recording, ReplaySource};
-use crate::roster::{Group, Row, RowKey};
+use crate::roster::{Group, HostMark, HostState, Row, RowKey};
 use crate::terminal::{Engine, Terminal, TerminalConfig, TerminalEvent, TerminalState};
-use crate::ui::marks::status_mark;
+use crate::ui::marks::{host_mark, status_mark, sweep_at};
 use crate::ui::sidebar::now_ms;
-use crate::ui::theme::{GAP, Look, RADIUS_MD, TEXT_BODY, TEXT_SMALL};
+use crate::ui::theme::{GAP, Look, RADIUS_LG, RADIUS_MD, TEXT_BODY, TEXT_SMALL};
+use crate::ui::vault::keys_badge;
 use crate::workloads::engine_options;
+
+/// What a pane asks the workspace to do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PaneEvent {
+    /// "Sign in" in the header: an owner action on the host (`retry_now(Initial)`).
+    SignIn(String),
+    /// The header's `+n`: the Ports view filtered to this session (its name).
+    ShowPorts(String),
+}
+
+/// The header's status phrase.
+struct Phrase {
+    text: String,
+    color: Hsla,
+    mark: Option<HostMark>,
+    /// The host waits for sign-in: a "Sign in" button follows.
+    sign_in: bool,
+    /// The attachment ended with the host link: a click reattaches.
+    reattach: bool,
+}
 
 /// Where a pane's bytes come from (data-model.md `Pane.source kind`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -44,8 +69,36 @@ pub struct TerminalPane {
     dock: Option<WeakEntity<DockArea>>,
     /// Where the card was last laid out (directional focus moves).
     bounds: Rc<Cell<Bounds<Pixels>>>,
+    /// The pane's host state, pushed by the workspace from the roster.
+    host_state: HostState,
     _status_task: Option<Task<()>>,
+    /// Re-renders the countdown of a host's next attempt.
+    _tick: Option<Task<()>>,
+    /// Paste jobs of this pane (spec 012): one runs, the others wait.
+    pastes: paste::Queue<Vec<PasteItem>>,
+    /// The running paste job.
+    paste_job: Option<PasteJob>,
+    /// External files dragged over the terminal: how many (the drop target shows).
+    drop_files: Option<usize>,
+    /// The session's forwarded ports in the header (spec 018): links and how many more.
+    ports: (Vec<crate::ports::PaneLink>, usize),
     _subscriptions: Vec<Subscription>,
+}
+
+/// A running paste job: its upload task on the client runtime, the task following its events,
+/// and the progress shown in the header.
+struct PasteJob {
+    task: tokio::task::JoinHandle<()>,
+    _events: Task<()>,
+    started: Instant,
+    progress: Option<Progress>,
+}
+
+impl Drop for PasteJob {
+    /// A closed pane or a cancel stops the upload; nothing more is pasted.
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 
 fn config(cx: &App) -> TerminalConfig {
@@ -146,11 +199,18 @@ impl TerminalPane {
         let focus = terminal.read(cx).focus_handle().clone();
         let subscriptions = vec![
             cx.observe(&terminal, |_, _, cx| cx.notify()),
-            cx.subscribe(&terminal, |_, _, event: &TerminalEvent, cx| {
-                if matches!(event, TerminalEvent::TitleChanged | TerminalEvent::Focused) {
-                    cx.notify();
-                }
-            }),
+            cx.subscribe_in(
+                &terminal,
+                window,
+                |pane, _, event: &TerminalEvent, window, cx| match event {
+                    TerminalEvent::TitleChanged | TerminalEvent::Focused => cx.notify(),
+                    TerminalEvent::PasteUpload(content) => {
+                        pane.request_paste(content.clone(), window, cx);
+                    }
+                    TerminalEvent::PasteCancel => pane.cancel_paste(cx),
+                    _ => {}
+                },
+            ),
             // Viewing a done agent marks it seen (spec 003); the workspace also reports window
             // activation changes.
             cx.on_focus(&focus, window, |pane, window, cx| {
@@ -170,9 +230,188 @@ impl TerminalPane {
             row: None,
             dock: None,
             bounds: Rc::default(),
+            host_state: HostState::Idle,
             _status_task: None,
+            _tick: None,
+            pastes: paste::Queue::default(),
+            paste_job: None,
+            drop_files: None,
+            ports: (Vec::new(), 0),
             _subscriptions: subscriptions,
         }
+    }
+
+    /// The pane's host label, for messages.
+    fn host_label(&self) -> String {
+        match &self.kind {
+            SourceKind::Remote(host) => crate::remote::host_label(host),
+            _ => crate::remote::host_label("local"),
+        }
+    }
+
+    /// An image or files to paste into this pane's session (a paste gesture or a drop).
+    fn request_paste(
+        &mut self,
+        content: ClipboardContent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (items, notes) = paste::items(content);
+        for note in notes {
+            window.push_notification(note, cx);
+        }
+        if items.is_empty() {
+            return;
+        }
+        if let Err(message) = paste::check_limits(&items) {
+            window.push_notification(message, cx);
+            return;
+        }
+        if let Some(job) = self.pastes.push(items) {
+            self.start_paste(job, window, cx);
+        }
+    }
+
+    /// Runs one job: uploads and pastes through the host's connected client.
+    fn start_paste(&mut self, items: Vec<PasteItem>, window: &mut Window, cx: &mut Context<Self>) {
+        let host_label = self.host_label();
+        let target = match &self.kind {
+            SourceKind::Remote(host) => self
+                .link
+                .as_ref()
+                .and_then(SessionLink::id)
+                .zip(crate::remote::connected_client(host)),
+            _ => None,
+        };
+        let Some((session, client)) = target else {
+            window.push_notification(format!("Not connected to {host_label}"), cx);
+            self.paste_finished(window, cx);
+            return;
+        };
+        let (tx, rx) = smol::channel::unbounded();
+        let task = crate::remote::runtime().spawn(paste::run_job(
+            client,
+            host_label,
+            session.to_string(),
+            items,
+            tx,
+        ));
+        let events = cx.spawn_in(window, async move |this, cx| {
+            while let Ok(event) = rx.recv().await {
+                let done = matches!(event, JobEvent::Done(_));
+                if this
+                    .update_in(cx, |pane, window, cx| pane.paste_event(event, window, cx))
+                    .is_err()
+                    || done
+                {
+                    return;
+                }
+            }
+        });
+        // Progress shows only for a job still running after a moment.
+        let timer = cx.spawn(async move |this, cx| {
+            smol::Timer::after(paste::PROGRESS_AFTER).await;
+            let _ = this.update(cx, |pane, cx| pane.show_paste_progress(cx));
+        });
+        timer.detach();
+        self.paste_job = Some(PasteJob {
+            task,
+            _events: events,
+            started: Instant::now(),
+            progress: None,
+        });
+    }
+
+    fn paste_event(&mut self, event: JobEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            JobEvent::Progress(p) => {
+                if let Some(job) = &mut self.paste_job {
+                    job.progress = Some(p);
+                    if self.paste_shown() {
+                        cx.notify();
+                    }
+                }
+            }
+            JobEvent::Done(result) => {
+                if let Err(failure) = result {
+                    window.push_notification(paste::failure_text(&failure), cx);
+                }
+                self.paste_finished(window, cx);
+            }
+        }
+    }
+
+    /// The running job ended (or could not start): the next one starts.
+    fn paste_finished(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.paste_job = None;
+        self.set_paste_busy(false, cx);
+        if let Some(next) = self.pastes.finished() {
+            self.start_paste(next, window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Cancel (button or Esc): the upload stops, nothing more is pasted.
+    fn cancel_paste(&mut self, cx: &mut Context<Self>) {
+        self.paste_job = None;
+        self.pastes.cancel();
+        self.set_paste_busy(false, cx);
+        cx.notify();
+    }
+
+    fn paste_shown(&self) -> bool {
+        self.paste_job
+            .as_ref()
+            .is_some_and(|j| j.started.elapsed() >= paste::PROGRESS_AFTER)
+    }
+
+    fn show_paste_progress(&mut self, cx: &mut Context<Self>) {
+        if self.paste_shown() {
+            self.set_paste_busy(true, cx);
+            cx.notify();
+        }
+    }
+
+    fn set_paste_busy(&self, busy: bool, cx: &mut Context<Self>) {
+        self.terminal
+            .update(cx, |terminal, _| terminal.set_paste_busy(busy));
+    }
+
+    /// The header's paste progress and its cancel button, once shown.
+    fn paste_element(&self, look: &Look, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.paste_shown() {
+            return None;
+        }
+        let text = self
+            .paste_job
+            .as_ref()?
+            .progress
+            .as_ref()
+            .map_or_else(|| "Uploading…".to_owned(), paste::progress_text);
+        Some(
+            h_flex()
+                .flex_none()
+                .gap(px(4.))
+                .items_center()
+                .child(
+                    div()
+                        .text_size(px(TEXT_SMALL))
+                        .text_color(look.muted)
+                        .child(text),
+                )
+                .child(
+                    Button::new("pane-paste-cancel")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::Close)
+                        .tooltip("Cancel paste")
+                        .on_click(cx.listener(|pane, _, _, cx| {
+                            cx.stop_propagation();
+                            pane.cancel_paste(cx);
+                        })),
+                )
+                .into_any_element(),
+        )
     }
 
     pub fn terminal(&self) -> &Entity<TerminalState> {
@@ -203,12 +442,91 @@ impl TerminalPane {
         }
     }
 
+    /// The session's forwarded ports for the header; re-renders only when they changed.
+    pub fn set_ports(
+        &mut self,
+        ports: (Vec<crate::ports::PaneLink>, usize),
+        cx: &mut Context<Self>,
+    ) {
+        if self.ports != ports {
+            self.ports = ports;
+            cx.notify();
+        }
+    }
+
+    /// After the cwd: up to two `localhost:<port>` links, then `+n` (the Ports view filtered to
+    /// the session). They shrink and clip before the cwd does.
+    fn port_links(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (links, more) = &self.ports;
+        if links.is_empty() && *more == 0 {
+            return None;
+        }
+        let name = self.row.as_ref().map(Row::display_name).unwrap_or_default();
+        let more = (*more > 0).then(|| {
+            Button::new("pane-ports-more")
+                .ghost()
+                .xsmall()
+                .label(format!("+{more}"))
+                .tooltip("Show ports")
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    cx.stop_propagation();
+                    cx.emit(PaneEvent::ShowPorts(name.clone()));
+                }))
+        });
+        Some(
+            h_flex()
+                .min_w_0()
+                .overflow_hidden()
+                .gap(px(2.))
+                .children(links.iter().map(|link| {
+                    let url = link.url.clone();
+                    Button::new(ElementId::Name(format!("pane-port-{}", link.port).into()))
+                        .ghost()
+                        .xsmall()
+                        .label(link.label.clone())
+                        .tooltip(link.tooltip.clone())
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            cx.open_url(&url);
+                        })
+                }))
+                .children(more)
+                .into_any_element(),
+        )
+    }
+
     /// The row this pane shows; re-renders only when it changed.
     pub fn set_row(&mut self, row: Option<Row>, cx: &mut Context<Self>) {
         if self.row != row {
             self.row = row;
             cx.notify();
         }
+    }
+
+    /// The pane's host state; a scheduled next attempt re-renders its countdown every second.
+    pub fn set_host_state(&mut self, state: HostState, cx: &mut Context<Self>) {
+        if self.host_state == state {
+            return;
+        }
+        let was_counting = self.host_state.next_at_ms().is_some();
+        self.host_state = state;
+        if self.host_state.next_at_ms().is_some() && !was_counting {
+            self._tick = Some(cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_secs(1))
+                        .await;
+                    let ticking = this.update(cx, |pane, cx| {
+                        cx.notify();
+                        pane.host_state.next_at_ms().is_some()
+                    });
+                    if !matches!(ticking, Ok(true)) {
+                        break;
+                    }
+                }
+            }));
+        }
+        cx.notify();
     }
 
     pub fn set_dock(&mut self, dock: WeakEntity<DockArea>) {
@@ -245,6 +563,7 @@ impl TerminalPane {
             if !row.cwd.is_empty() {
                 rest.push(row.cwd.clone());
             }
+            rest.extend(row.from_origin());
             return (row.agent.clone().into(), rest.join(" · ").into());
         }
         let host = match &self.kind {
@@ -255,18 +574,52 @@ impl TerminalPane {
         (self.label(cx), host.into())
     }
 
-    /// Right of the header: connection trouble first, then the agent's state.
-    fn phrase(&self, look: &Look) -> Option<(String, Hsla)> {
+    /// Right of the header: the pane's own attachment trouble, then the host's state, then the
+    /// agent's state.
+    fn phrase(&self, look: &Look) -> Option<Phrase> {
+        let plain = |text: String, color: Hsla| Phrase {
+            text,
+            color,
+            mark: None,
+            sign_in: false,
+            reattach: false,
+        };
         let host = match &self.kind {
             SourceKind::Remote(host) => host.as_str(),
             _ => "",
         };
-        if let Some((text, tone)) = self.remote_status.as_ref().and_then(|s| s.label_on(host)) {
+        let own = self.remote_status.as_ref().and_then(|s| {
+            let (text, tone) = s.label_on(host)?;
             let color = match tone {
-                Tone::Muted | Tone::Amber => look.muted,
+                Tone::Muted => look.muted,
                 Tone::Red => look.error,
             };
-            return Some((text, color));
+            Some((s, text, color))
+        });
+        if let Some((status, text, color)) = &own
+            && matches!(status, RemoteStatus::Detached | RemoteStatus::Unreachable)
+        {
+            return Some(Phrase {
+                reattach: **status == RemoteStatus::Unreachable,
+                ..plain(text.clone(), *color)
+            });
+        }
+        if !host.is_empty()
+            && let Some(text) = self.host_state.label(now_ms())
+        {
+            let color = if self.host_state.label_is_text() {
+                look.text
+            } else {
+                look.muted
+            };
+            return Some(Phrase {
+                mark: self.host_state.mark(),
+                sign_in: matches!(self.host_state, HostState::SignIn { .. }),
+                ..plain(text, color)
+            });
+        }
+        if let Some((_, text, color)) = own {
+            return Some(plain(text, color));
         }
         let row = self.row.as_ref()?;
         let age = row.age(now_ms());
@@ -277,10 +630,11 @@ impl TerminalPane {
             Group::Idle if row.exited.is_some() => ("Exited", look.muted),
             Group::Idle => return None,
         };
-        Some((format!("{text} · {age}"), color))
+        Some(plain(format!("{text} · {age}"), color))
     }
 }
 
+impl EventEmitter<PaneEvent> for TerminalPane {}
 impl EventEmitter<PanelEvent> for TerminalPane {}
 
 impl Focusable for TerminalPane {
@@ -331,13 +685,76 @@ fn catch_light(look: &Look) -> impl IntoElement {
         .child(half(look.catch_light, clear))
 }
 
+impl TerminalPane {
+    /// The status phrase: host mark, text (a click reattaches after a host-link loss), and
+    /// "Sign in" when the host waits for the owner.
+    fn phrase_element(&self, phrase: Phrase, look: &Look, cx: &mut Context<Self>) -> AnyElement {
+        let host = match &self.kind {
+            SourceKind::Remote(host) => host.clone(),
+            _ => String::new(),
+        };
+        let hover = look.text;
+        let text = div()
+            .id("pane-phrase")
+            .flex_none()
+            .text_size(px(TEXT_SMALL))
+            .text_color(phrase.color)
+            .child(phrase.text)
+            .when(phrase.reattach, |s| {
+                s.cursor_pointer()
+                    .hover(move |s| s.text_color(hover))
+                    .on_click(cx.listener(|pane, _, _, cx| {
+                        cx.stop_propagation();
+                        if let Some(link) = &pane.link {
+                            link.reattach();
+                        }
+                    }))
+            });
+        h_flex()
+            .flex_none()
+            .gap(px(6.))
+            .items_center()
+            .children(
+                phrase
+                    .mark
+                    .map(|m| host_mark(m, look, sweep_at(now_ms(), look.reduced_motion))),
+            )
+            .child(text)
+            .when(phrase.sign_in, |s| {
+                s.child(
+                    Button::new("pane-sign-in")
+                        .small()
+                        .primary()
+                        .label("Sign in")
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            cx.stop_propagation();
+                            cx.emit(PaneEvent::SignIn(host.clone()));
+                        })),
+                )
+            })
+            .into_any_element()
+    }
+}
+
 impl Render for TerminalPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let look = Look::get(cx).clone();
         let focused = self.terminal.read(cx).focus_handle().is_focused(window);
         let (agent, rest) = self.heading(cx);
-        let phrase = self.phrase(&look);
+        let phrase = self
+            .phrase(&look)
+            .map(|phrase| self.phrase_element(phrase, &look, cx));
+        let pasting = self.paste_element(&look, cx);
+        let links = self.port_links(cx);
+        // The drop target shows while files are dragged over the terminal (spec 012).
+        let dropping = self.drop_files.filter(|_| cx.has_active_drag());
+        let drop_label =
+            dropping.map(|n| paste::drop_label(n, &self.label(cx), &self.host_label()));
         let mark = self.row.as_ref().map(Row::mark);
+        let badge = self
+            .row
+            .as_ref()
+            .and_then(|row| keys_badge("pane-keys", &row.keys, &look));
         let radius = px(RADIUS_MD);
         let label = self.label(cx);
         let panel = PanelId::from(cx.entity_id());
@@ -386,33 +803,85 @@ impl Render for TerminalPane {
             .child(
                 div()
                     .flex_1()
-                    .min_w_0()
+                    .min_w(px(120.))
                     .truncate()
                     .text_color(look.muted)
                     .child(rest),
             )
-            .when_some(phrase, |s, (text, color)| {
-                s.child(
-                    div()
-                        .flex_none()
-                        .text_size(px(TEXT_SMALL))
-                        .text_color(color)
-                        .child(text),
-                )
-            });
+            .children(links)
+            .children(badge)
+            .children(pasting)
+            .children(phrase);
         let card = v_flex()
             .size_full()
             .rounded(radius)
             .border_1()
-            .border_color(look.edge_outer)
+            .border_color(if dropping.is_some() {
+                look.text
+            } else {
+                look.edge_outer
+            })
             .shadow(vec![look.catch_light_edge()])
             .child(header)
             .child(
-                div().relative().flex_1().min_h_0().child(
-                    Terminal::new("terminal", &self.terminal)
-                        .size_full()
-                        .rounded_b(radius),
-                ),
+                div()
+                    .id("pane-body")
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .on_drag_move::<ExternalPaths>(cx.listener(
+                        |pane, event: &DragMoveEvent<ExternalPaths>, _, cx| {
+                            let over = event.bounds.contains(&event.event.position);
+                            let files = over.then(|| event.drag(cx).paths().len());
+                            if pane.drop_files != files {
+                                pane.drop_files = files;
+                                cx.notify();
+                            }
+                        },
+                    ))
+                    .on_drop(cx.listener(|pane, paths: &ExternalPaths, window, cx| {
+                        pane.drop_files = None;
+                        // Our own drag-out copies coming back are not pasted (spec 015).
+                        let base = crate::files::drag_out::base();
+                        let paths: Vec<_> = paths
+                            .paths()
+                            .iter()
+                            .filter(|p| !crate::files::drag_out::is_own(p, &base))
+                            .cloned()
+                            .collect();
+                        if paths.is_empty() {
+                            return;
+                        }
+                        pane.request_paste(ClipboardContent::Files(paths), window, cx);
+                    }))
+                    .child(
+                        Terminal::new("terminal", &self.terminal)
+                            .size_full()
+                            .rounded_b(radius),
+                    )
+                    .when_some(drop_label, |s, label| {
+                        s.child(
+                            div()
+                                .absolute()
+                                .size_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    div()
+                                        .px(px(16.))
+                                        .py(px(10.))
+                                        .rounded(px(RADIUS_LG))
+                                        .bg(look.fill(Surface::Overlay))
+                                        .border_1()
+                                        .border_color(look.edge_outer)
+                                        .shadow(look.overlay_shadow())
+                                        .text_size(px(TEXT_BODY))
+                                        .text_color(look.text)
+                                        .child(label),
+                                ),
+                        )
+                    }),
             );
         let bounds = self.bounds.clone();
         // Half the 8 px gap on every side, so neighbouring cards stand 8 px apart.

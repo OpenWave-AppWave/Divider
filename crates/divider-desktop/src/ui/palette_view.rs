@@ -1,5 +1,8 @@
 //! The command palette (Ctrl K, research R11): gpui-kit `Command` in a 97 % overlay, agents first
-//! (needs you → working → done → idle), then hosts, then commands.
+//! (needs you → working → done → idle), then hosts (state mark and label; Enter opens the host's
+//! attach picker, spec 011), then commands with "New terminal on <host>", then the key vault's
+//! `Session keys on <host>…` of connected hosts (spec 010). "Show usage" opens the read-only usage
+//! overlay (spec 014 contracts/ui.md "Palette").
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -12,8 +15,9 @@ use gpui_kit::*;
 
 use divider_client::HostEntry;
 
-use crate::roster::{Row, RowKey};
-use crate::ui::marks::status_mark;
+use crate::roster::{HostState, READINGS_NOTE, Row, RowKey, UsageOverview, now_ms};
+use crate::ui::marks::{MARK_SIZE, host_mark, status_mark};
+use crate::ui::sidebar::RosterState;
 use crate::ui::theme::{Look, TEXT_BODY, TEXT_SMALL, overlay_dialog};
 use crate::ui::workspace::Workspace;
 
@@ -27,9 +31,39 @@ pub enum PaletteCommand {
     SplitDown,
     ClosePane,
     Glass,
+    /// The key vault manager (spec 010).
+    Keys,
+    /// A session in a vault project, with keys.
+    NewInProject,
+    /// Image paste on Ctrl+V / Alt+V on or off (spec 012).
+    ImagePasteKeys,
+    /// The Updates panel (spec 013).
+    Updates,
+    /// Start a check and open the Updates panel.
+    CheckUpdates,
+    /// Restart into the downloaded version.
+    RestartToUpdate,
+    /// The read-only usage overlay (spec 014).
+    Usage,
+    /// Quick open (spec 015).
+    GoToFile,
+    /// The explorer's search panel (spec 015).
+    SearchFiles,
+    /// Show or hide the explorer card (spec 015).
+    ToggleFiles,
+    /// The explorer card in Changes mode (spec 017).
+    ShowChanges,
+    /// Re-read the Changes mode (spec 017).
+    RefreshChanges,
+    /// An editor command for the most recently focused editor card (spec 016).
+    Editor(crate::ui::editor::EditorCommand),
+    /// The Ports view (spec 018).
+    Ports,
+    /// Automatic port forwarding on or off (spec 018).
+    PortsAutoForward,
 }
 
-const COMMANDS: [(&str, PaletteCommand); 7] = [
+const COMMANDS: [(&str, PaletteCommand); 16] = [
     ("New terminal on this computer", PaletteCommand::NewLocal),
     ("Split right", PaletteCommand::SplitRight),
     ("Split down", PaletteCommand::SplitDown),
@@ -37,6 +71,15 @@ const COMMANDS: [(&str, PaletteCommand); 7] = [
     ("Hosts…", PaletteCommand::Hosts),
     ("Open replay…", PaletteCommand::OpenReplay),
     ("Glass opacity…", PaletteCommand::Glass),
+    ("Keys…", PaletteCommand::Keys),
+    ("New session in project…", PaletteCommand::NewInProject),
+    ("Show usage", PaletteCommand::Usage),
+    ("Go to file…", PaletteCommand::GoToFile),
+    ("Search in files…", PaletteCommand::SearchFiles),
+    ("Show or hide files", PaletteCommand::ToggleFiles),
+    ("Show changes", PaletteCommand::ShowChanges),
+    ("Refresh changes", PaletteCommand::RefreshChanges),
+    ("Ports…", PaletteCommand::Ports),
 ];
 
 /// The palette's groups, in order.
@@ -45,6 +88,34 @@ enum Section {
     Agents,
     Hosts,
     Commands,
+    Editor,
+    Updates,
+    NewOn,
+    KeyHosts,
+}
+
+fn two_lines(look: &Look, title: String, second: String) -> Div {
+    v_flex()
+        .flex_1()
+        .min_w_0()
+        .gap(px(2.))
+        .child(
+            div()
+                .truncate()
+                .text_size(px(TEXT_BODY))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(look.text)
+                .child(title),
+        )
+        .when(!second.is_empty(), |s| {
+            s.child(
+                div()
+                    .truncate()
+                    .text_size(px(TEXT_SMALL))
+                    .text_color(look.muted)
+                    .child(second),
+            )
+        })
 }
 
 fn agent_item(row: &Row, look: &Look) -> CommandItem {
@@ -65,29 +136,7 @@ fn agent_item(row: &Row, look: &Look) -> CommandItem {
                 .gap(px(12.))
                 .items_center()
                 .child(status_mark(mark, &look, 0.))
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .gap(px(2.))
-                        .child(
-                            div()
-                                .truncate()
-                                .text_size(px(TEXT_BODY))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(look.text)
-                                .child(title.clone()),
-                        )
-                        .when(!second.is_empty(), |s| {
-                            s.child(
-                                div()
-                                    .truncate()
-                                    .text_size(px(TEXT_SMALL))
-                                    .text_color(look.muted)
-                                    .child(second.clone()),
-                            )
-                        }),
-                )
+                .child(two_lines(&look, title.clone(), second.clone()))
                 .child(
                     div()
                         .flex_none()
@@ -98,17 +147,51 @@ fn agent_item(row: &Row, look: &Look) -> CommandItem {
         })
 }
 
-/// Opens the palette over `workspace` with these agents and hosts.
+/// A host: its state mark, its label, and the state label as the second line.
+fn host_item(entry: &HostEntry, state: &HostState, look: &Look) -> CommandItem {
+    let label = entry.label.clone();
+    let second = state.label(now_ms()).unwrap_or_default();
+    let mark = state.mark();
+    let look = look.clone();
+    CommandItem::new()
+        .label(label.clone())
+        .keywords([entry.address.to_string()])
+        .child(move |_, _| {
+            h_flex()
+                .w_full()
+                .py(px(4.))
+                .gap(px(12.))
+                .items_center()
+                .child(mark.map_or_else(
+                    || div().size(px(MARK_SIZE)).flex_none().into_any_element(),
+                    |m| host_mark(m, &look, 0.),
+                ))
+                .child(two_lines(&look, label.clone(), second.clone()))
+        })
+}
+
+/// Opens the palette over `workspace` with these agents and hosts (with their states);
+/// `key_hosts` (address, label) are the connected hosts offered as `Session keys on <host>…`;
+/// `updates` are the update commands available now (spec 013).
 pub fn open(
     workspace: WeakEntity<Workspace>,
     rows: Vec<Row>,
-    hosts: Vec<HostEntry>,
+    hosts: Vec<(HostEntry, HostState)>,
+    key_hosts: Vec<(String, String)>,
+    updates: Vec<(&'static str, PaletteCommand)>,
     window: &mut Window,
     cx: &mut App,
 ) {
     let state = cx.new(|cx| CommandState::new(window, cx));
     let keys: Rc<Vec<RowKey>> = Rc::new(rows.iter().map(|r| r.key.clone()).collect());
-    let addresses: Rc<Vec<String>> = Rc::new(hosts.iter().map(|h| h.address.to_string()).collect());
+    let addresses: Rc<Vec<String>> =
+        Rc::new(hosts.iter().map(|(h, _)| h.address.to_string()).collect());
+    let key_addresses: Rc<Vec<String>> = Rc::new(
+        key_hosts
+            .iter()
+            .map(|(address, _)| address.clone())
+            .collect(),
+    );
     let first = Cell::new(true);
     window.open_dialog(cx, move |dialog, window, cx| {
         if first.replace(false) {
@@ -121,14 +204,47 @@ pub fn open(
         let host_group = CommandGroup::new().label("Hosts").items(
             hosts
                 .iter()
-                .map(|h| CommandItem::new().label(format!("New terminal on {}", h.label))),
+                .map(|(entry, state)| host_item(entry, state, &look)),
         );
+        // The settings' entries follow the fixed commands, worded by their state.
+        let toggles = [
+            crate::paste::toggle_label(crate::paste::image_paste_keys()),
+            crate::ports::toggle_label(crate::ports::auto_forward()),
+        ];
         let commands = CommandGroup::new().label("Commands").items(
             COMMANDS
                 .iter()
+                .map(|(label, _)| *label)
+                .chain(toggles)
+                .map(|label| CommandItem::new().label(label)),
+        );
+        let editor_group = CommandGroup::new().label("Editor").items(
+            crate::ui::editor::COMMANDS
+                .iter()
                 .map(|(label, _)| CommandItem::new().label(*label)),
         );
-        let (workspace, keys, addresses) = (workspace.clone(), keys.clone(), addresses.clone());
+        let update_group = CommandGroup::new().label("Updates").items(
+            updates
+                .iter()
+                .map(|(label, _)| CommandItem::new().label(*label)),
+        );
+        let update_commands: Vec<PaletteCommand> = updates.iter().map(|(_, c)| *c).collect();
+        let new_on = CommandGroup::new().label("New terminal").items(
+            hosts
+                .iter()
+                .map(|(h, _)| CommandItem::new().label(format!("New terminal on {}", h.label))),
+        );
+        let key_group = CommandGroup::new().label("Keys").items(
+            key_hosts
+                .iter()
+                .map(|(_, label)| CommandItem::new().label(format!("Session keys on {label}…"))),
+        );
+        let (workspace, keys, addresses, key_addresses) = (
+            workspace.clone(),
+            keys.clone(),
+            addresses.clone(),
+            key_addresses.clone(),
+        );
         let hint = look.muted;
         // Empty groups are left out, so the confirmed section is looked up, not assumed.
         let mut sections = Vec::new();
@@ -146,6 +262,20 @@ pub fn open(
         }
         command = command.group(commands);
         sections.push(Section::Commands);
+        command = command.group(editor_group);
+        sections.push(Section::Editor);
+        if !update_commands.is_empty() {
+            command = command.group(update_group);
+            sections.push(Section::Updates);
+        }
+        if !hosts.is_empty() {
+            command = command.group(new_on);
+            sections.push(Section::NewOn);
+        }
+        if !key_hosts.is_empty() {
+            command = command.group(key_group);
+            sections.push(Section::KeyHosts);
+        }
         overlay_dialog(dialog, cx)
             .w(px(600.))
             .p_0()
@@ -163,12 +293,39 @@ pub fn open(
                             }
                             Some(Section::Hosts) => {
                                 if let Some(address) = addresses.get(path.row) {
-                                    ws.add_remote(address, window, cx);
+                                    ws.open_picker(address, None, window, cx);
                                 }
                             }
                             Some(Section::Commands) => {
-                                if let Some((_, command)) = COMMANDS.get(path.row) {
+                                let toggles = [
+                                    PaletteCommand::ImagePasteKeys,
+                                    PaletteCommand::PortsAutoForward,
+                                ];
+                                let command = COMMANDS
+                                    .get(path.row)
+                                    .map(|(_, c)| *c)
+                                    .or_else(|| toggles.get(path.row - COMMANDS.len()).copied());
+                                let Some(command) = command else { return };
+                                ws.run_command(command, window, cx);
+                            }
+                            Some(Section::Editor) => {
+                                if let Some((_, c)) = crate::ui::editor::COMMANDS.get(path.row) {
+                                    ws.run_command(PaletteCommand::Editor(*c), window, cx);
+                                }
+                            }
+                            Some(Section::Updates) => {
+                                if let Some(command) = update_commands.get(path.row) {
                                     ws.run_command(*command, window, cx);
+                                }
+                            }
+                            Some(Section::NewOn) => {
+                                if let Some(address) = addresses.get(path.row) {
+                                    ws.add_remote(address, window, cx);
+                                }
+                            }
+                            Some(Section::KeyHosts) => {
+                                if let Some(address) = key_addresses.get(path.row) {
+                                    ws.open_session_keys(address, window, cx);
                                 }
                             }
                             None => {}
@@ -184,5 +341,92 @@ pub fn open(
                             .child("↑↓ select · ↵ open · Esc close")
                     }),
             )
+    });
+}
+
+/// A muted section heading of the usage overlay.
+fn heading(look: &Look, text: &'static str) -> Div {
+    div()
+        .text_size(px(TEXT_SMALL))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(look.muted)
+        .child(text)
+}
+
+/// The overlay's content: accounts with the host of each reading, then the sessions.
+fn usage_content(look: &Look, overview: UsageOverview) -> Div {
+    let mut accounts = v_flex().gap(px(10.)).child(heading(look, "Accounts"));
+    if overview.accounts.is_empty() {
+        accounts = accounts.child(
+            div()
+                .text_size(px(TEXT_BODY))
+                .text_color(look.muted)
+                .child("No limit readings yet"),
+        );
+    }
+    for account in overview.accounts {
+        accounts = accounts.child(
+            v_flex()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .text_size(px(TEXT_BODY))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(look.text)
+                        .child(account.label),
+                )
+                .children(account.windows.into_iter().map(|line| {
+                    div()
+                        .text_size(px(TEXT_SMALL))
+                        .text_color(look.muted)
+                        .child(line)
+                })),
+        );
+    }
+    let sessions = (!overview.sessions.is_empty()).then(|| {
+        v_flex()
+            .gap(px(8.))
+            .child(heading(look, "Sessions"))
+            .children(overview.sessions.into_iter().map(|s| {
+                h_flex()
+                    .gap(px(12.))
+                    .child(two_lines(look, s.title, s.detail))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(TEXT_SMALL))
+                            .text_color(look.muted)
+                            .child(s.usage),
+                    )
+            }))
+    });
+    v_flex()
+        .gap(px(16.))
+        .child(accounts)
+        .children(sessions)
+        .child(
+            v_flex()
+                .gap(px(2.))
+                .text_size(px(TEXT_SMALL))
+                .text_color(look.muted)
+                .when(overview.legend, |s| {
+                    s.child("* ≈$ at API list price, not a bill")
+                })
+                .child(READINGS_NOTE),
+        )
+}
+
+/// The "Show usage" overlay (97 % glass, 600 px, Esc closes); it follows the roster while open.
+pub fn open_usage(roster: Entity<RosterState>, window: &mut Window, cx: &mut App) {
+    window.open_dialog(cx, move |dialog, _, cx| {
+        let look = Look::get(cx).clone();
+        let overview = roster.read(cx).roster.usage_overview();
+        overlay_dialog(dialog, cx).title("Usage").w(px(600.)).child(
+            div()
+                .id("usage-overview")
+                .max_h(px(480.))
+                .overflow_y_scroll()
+                .child(usage_content(&look, overview)),
+        )
     });
 }

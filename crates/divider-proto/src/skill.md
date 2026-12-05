@@ -103,6 +103,29 @@ reply: divider send 7 "…" · read more: divider read 7 --lines 40
 
 Read more with `divider read`, answer with `divider send`, or stop it with `divider kill`.
 
+## Keys
+
+Environment variables holding keys may be Divider placeholders: they work only for HTTPS
+requests to the key's service, sent through the session's proxy. Do not print, decode or
+"fix" them. A request refused with an `x-divider-refused` header is a key rule: report it to
+the owner. Agents cannot obtain keys themselves; helpers you start in the same project inherit
+your hidden keys.
+
+## Other machines
+
+`divider hosts` lists host names. `divider run --on HOST …` starts the program on
+HOST as your helper (same flags, same reports, address on your host). Your machine's ssh keys are
+used; nobody is asked for a password, so a host that needs one fails with exit 12 and a fix to show
+your user. Helpers on other hosts get no vault keys. Without --cwd they start in HOST's home.
+
+## Usage and limits
+
+```sh
+divider usage --json      # your accounts' 5h/weekly windows (used %, reset) and each session's tokens and ≈$ cost
+```
+
+Check it before starting several helpers. Dollars are estimates, not bills.
+
 ## A second opinion, end to end
 
 ```sh
@@ -112,10 +135,21 @@ divider read opinion --lines 120
 divider kill opinion
 ```
 
+## Review changes
+
+```sh
+divider changes                    # files changed since the last commit (incl. untracked)
+divider changes --turn last --patch   # what your current turn changed, as a diff
+divider changes --turns --session reviewer   # a helper's turns; then --turn N
+```
+
+Divider snapshots the repo at every turn; nothing touches git's index or branches.
+
 ## Exit codes
 
 0 ok · 1 error · 2 usage · 3 no such session · 4 name taken · 5 not ready for input ·
 6 user draft pending · 7 no session given · 9 blocked · 10 agent error · 11 exited ·
+12 host unreachable ·
 124 timeout (still running). Output is JSON when piped (`read` prints text; `read --json` for
 JSON); errors also come as `{"error": {"code": …, "message": …}}`.
 

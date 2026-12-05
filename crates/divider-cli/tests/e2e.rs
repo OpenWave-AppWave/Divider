@@ -7,6 +7,9 @@ mod handover;
 mod sshd;
 mod v2;
 
+// The fake language server of the spec 016 tests (runs instead of the tests).
+divider_core::fake_lsp_hook!();
+
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -1163,4 +1166,1130 @@ async fn tui_over_ssh() {
     assert_eq!(list.len(), 1);
     assert_eq!(list[0].state, SessionState::Running);
     assert!(p95 < 100.0, "p95 {p95:.1} ms");
+}
+
+/// Polls `cond` every 200 ms for up to `secs`.
+fn until(what: &str, secs: u64, mut cond: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    while !cond() {
+        assert!(Instant::now() < deadline, "timed out: {what}");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+fn named<'a>(list: &'a serde_json::Value, name: &str) -> Option<&'a serde_json::Value> {
+    list.as_array()?.iter().find(|s| s["name"] == name)
+}
+
+/// Spec 011 US4 (quickstart §1): helpers on another host through a real
+/// ssh link from the daemon on `a` to the daemon on `b`.
+#[test]
+fn hosts_cross_host_helpers() {
+    let mut sshd = Sshd::start();
+    // Background connects must never prompt: any askpass run leaves a mark.
+    let sentinel = sshd.dir.join("askpass-ran");
+    let askpass = sshd.dir.join("askpass.sh");
+    std::fs::write(
+        &askpass,
+        format!("#!/bin/sh\ntouch {}\n", sentinel.display()),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&askpass, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // `ssh` reads ~/.ssh/config from the passwd entry, not $HOME: point it at a's.
+    let path = fake_bin(
+        &sshd,
+        "abin",
+        &[("ssh", r#"exec /usr/bin/ssh -F "$HOME/.ssh/config" "$@""#)],
+    );
+    let askpass = askpass.to_str().unwrap().to_owned();
+    let a = sshd.home(
+        "a",
+        &[
+            ("PATH", &path),
+            ("SSH_ASKPASS", &askpass),
+            ("SSH_ASKPASS_REQUIRE", "force"),
+            ("DISPLAY", ":0"),
+        ],
+        "",
+        true,
+    );
+    let b = sshd.home("b", &[], "", true);
+    // `c` needs a passphrase: unreachable for a daemon.
+    sshd.home("c", &[], "secret", true);
+    std::fs::create_dir_all(a.dir.join(".ssh")).unwrap();
+    std::fs::copy(&sshd.ssh_config, a.dir.join(".ssh/config")).unwrap();
+
+    cli(&sshd, &["connect", &a.alias]);
+    let typed = sshd.dir.join("lead-typed.txt");
+    cli(
+        &sshd,
+        &[
+            "new",
+            &a.alias,
+            "--name",
+            "lead",
+            "-d",
+            "--",
+            "sh",
+            "-c",
+            r#"printf '\033]7501;state=idle:app=fake\007\033[?2004h'; stty raw -echo; exec cat > "$1""#,
+            "sh",
+            typed.to_str().unwrap(),
+        ],
+    );
+    let list_of = |alias: &str| -> serde_json::Value {
+        serde_json::from_str(&cli(&sshd, &["list", alias])).unwrap()
+    };
+    let lead = named(&list_of(&a.alias), "lead").unwrap()["id"].clone();
+    let sock = socket(&a, &installed(&a)[0]);
+    let lead_id = lead.to_string();
+    let inside = |args: &[&str]| {
+        Command::new(divider_bin())
+            .args(args)
+            .env("DIVIDER_SOCKET", &sock)
+            .env("DIVIDER_SESSION", &lead_id)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+    let ok = |args: &[&str]| {
+        let out = inside(args);
+        assert!(
+            out.status.success(),
+            "divider {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let typed_text = || std::fs::read_to_string(&typed).unwrap_or_default();
+
+    // run --on: the helper lives on b, listed under the lead on a.
+    ok(&[
+        "run",
+        "--bg",
+        "--on",
+        "b",
+        "--name",
+        "h",
+        "sleep 1; printf done",
+    ]);
+    let on_a = list_of(&a.alias);
+    let h = named(&on_a, "h").expect("h listed on a");
+    assert_eq!(h["parent"], lead, "{on_a}");
+    assert_eq!(h["remote"]["host"], "b", "{on_a}");
+    let on_b = list_of(&b.alias);
+    let hb = named(&on_b, "h").expect("h runs on b");
+    assert!(
+        hb["origin"].as_str().is_some_and(|o| !o.is_empty()),
+        "{on_b}"
+    );
+    // Its report reaches the lead on a with the host attribute.
+    until("report from b", 30, || {
+        typed_text().contains("h\" host=\"b\" state=\"exited:0\"")
+    });
+
+    // read/send/wait through a.
+    ok(&["run", "--bg", "--on", "b", "--name", "sh2", "sh"]);
+    ok(&["send", "sh2", "sleep 2; echo steered-$((6*7))"]);
+    ok(&["wait", "--output", "steered-42", "--timeout", "20", "sh2"]);
+    assert!(ok(&["read", "sh2"]).contains("steered-42"));
+    ok(&["kill", "sh2"]);
+
+    // --key with --on: refused before anything reaches b.
+    let out = inside(&[
+        "run", "--bg", "--on", "b", "--key", "k", "--name", "keyed", "true",
+    ]);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(named(&list_of(&b.alias), "keyed").is_none());
+
+    // A host that needs a passphrase: exit 12, and nobody was asked.
+    let out = inside(&["run", "--bg", "--on", "c", "--name", "nope", "true"]);
+    assert_eq!(out.status.code(), Some(12), "{out:?}");
+    assert!(!sentinel.exists(), "a background connect ran askpass");
+
+    // Link loss: the helper keeps running (same process) and reports once.
+    let pids = b.dir.join("slowpid");
+    ok(&[
+        "run",
+        "--bg",
+        "--on",
+        "b",
+        "--name",
+        "slow",
+        r#"echo $$ >> "$HOME/slowpid"; sleep 15; printf done"#,
+    ]);
+    until("slow started", 20, || pids.exists());
+    let link = format!("ssh -F {}/.ssh/config .*-- b sh -s", a.dir.display());
+    let down = Instant::now();
+    let mut kills = 0;
+    while down.elapsed() < Duration::from_secs(25) {
+        let status = Command::new("pkill").args(["-KILL", "-f", &link]).status();
+        kills += usize::from(status.is_ok_and(|s| s.success()));
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert!(kills > 0, "the link's ssh was never found");
+    let report = "slow\" host=\"b\" state=\"exited:0\"";
+    until("report after the link returns", 60, || {
+        typed_text().contains(report)
+    });
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(typed_text().matches(report).count(), 1, "{}", typed_text());
+    assert_eq!(
+        std::fs::read_to_string(&pids).unwrap().lines().count(),
+        1,
+        "the helper was restarted"
+    );
+
+    // Ending the lead ends its helpers on b, except the outliving one.
+    ok(&["run", "--bg", "--on", "b", "--name", "long", "sleep 600"]);
+    ok(&[
+        "run",
+        "--bg",
+        "--on",
+        "b",
+        "--outlive-parent",
+        "--name",
+        "keeper",
+        "sleep 600",
+    ]);
+    cli(&sshd, &["kill", &a.alias, "lead"]);
+    until("helpers on b ended", 15, || {
+        let on_b = list_of(&b.alias);
+        named(&on_b, "long").is_none_or(|s| s["state"] != "running")
+            && named(&on_b, "keeper").is_some_and(|s| s["state"] == "running")
+    });
+    cli(&sshd, &["kill", &b.alias, "keeper"]);
+    assert!(!sentinel.exists(), "a background connect ran askpass");
+}
+
+/// `divider` with the sshd's config: (exit code, stdout, stderr).
+fn cli_status(sshd: &Sshd, args: &[&str]) -> (i32, String, String) {
+    let out = Command::new(divider_bin())
+        .arg("-F")
+        .arg(&sshd.ssh_config)
+        .arg("--host-binaries")
+        .arg(sshd.dir.join("hosts"))
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// Spec 018 T025: `divider ports` (JSON when piped, `--all`) and
+/// `divider forward` (mapping line, HTTP through it, busy local port,
+/// usage errors, Ctrl+C) through ssh.
+#[test]
+fn cli_ports_and_forward() {
+    use std::io::BufRead;
+    let mut sshd = Sshd::start();
+    let home = sshd.home("cports", &[], "", true);
+    let a = &home.alias;
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+        % 20000
+        + 10000;
+    let p = port.to_string();
+    // The host is this machine: the server leaves 127.0.0.1 to the forward.
+    cli(
+        &sshd,
+        &[
+            "new",
+            a,
+            "--name",
+            "web",
+            "-d",
+            "--",
+            "python3",
+            "-m",
+            "http.server",
+            &p,
+            "--bind",
+            "127.0.0.2",
+        ],
+    );
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let listed = loop {
+        let out = cli(&sshd, &["ports", "--host", a]);
+        let v: Vec<serde_json::Value> = serde_json::from_str(&out).unwrap();
+        if let Some(e) = v.into_iter().find(|e| e["port"] == port) {
+            break e;
+        }
+        assert!(Instant::now() < deadline, "not listed: {out}");
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    assert_eq!(listed["process"], "python3", "{listed}");
+    assert_eq!(listed["attribution"], "process", "{listed}");
+    assert_eq!(listed["addresses"][0], "127.0.0.2", "{listed}");
+    let all: Vec<serde_json::Value> =
+        serde_json::from_str(&cli(&sshd, &["ports", "--all", "--host", a])).unwrap();
+    assert!(
+        all.iter()
+            .any(|e| e["port"] == sshd.port && e["session"].is_null()),
+        "the sshd's own port among other listeners: {all:?}"
+    );
+
+    let mut child = Command::new(divider_bin())
+        .arg("-F")
+        .arg(&sshd.ssh_config)
+        .arg("--host-binaries")
+        .arg(sshd.dir.join("hosts"))
+        .args(["forward", "--host", a, &p])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
+    let first = lines.next().unwrap().unwrap();
+    // 127.0.0.2:PORT is taken on this computer: the next port, with the reason.
+    let local: u16 = first
+        .strip_prefix("forwarding localhost:")
+        .and_then(|r| r.split_once(' '))
+        .map(|(l, _)| l.parse().unwrap())
+        .unwrap_or_else(|| panic!("{first}"));
+    assert_eq!(
+        first,
+        format!("forwarding localhost:{local} → {a}:{port} ({port} is in use on this computer)")
+    );
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", local)).unwrap();
+    s.write_all(b"GET / HTTP/1.0\r\n\r\n").unwrap();
+    let mut page = String::new();
+    s.read_to_string(&mut page).unwrap();
+    assert!(page.starts_with("HTTP/1.0 200"), "{page}");
+    // An explicit local port that is busy: exit 1 naming it.
+    let (code, _, err) = cli_status(&sshd, &["forward", "--host", a, &format!("{p}:{local}")]);
+    assert_eq!(code, 1);
+    assert!(
+        err.contains(&format!(
+            "local port {local} is not available: address in use"
+        )),
+        "{err}"
+    );
+    // Ctrl+C ends it with 0 and closes the local port.
+    // SAFETY: a signal to our own child.
+    unsafe { libc::kill(child.id() as i32, libc::SIGINT) };
+    assert!(child.wait().unwrap().success());
+    assert!(std::net::TcpStream::connect(("127.0.0.1", local)).is_err());
+    // Usage errors.
+    assert_eq!(cli_status(&sshd, &["forward", "--host", a]).0, 2);
+    let (code, _, err) = cli_status(&sshd, &["forward", "--host", "local", "80"]);
+    assert_eq!(code, 2);
+    assert!(
+        err.contains("ports on this computer need no forwarding"),
+        "{err}"
+    );
+}
+
+/// Spec 012 T019: `divider paste --host H FILE…` through ssh.
+#[test]
+fn paste_files_over_ssh() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut sshd = Sshd::start();
+    let h = sshd.home("paste", &[], "", true);
+    cli(&sshd, &["connect", &h.alias]);
+    let cwd = h.dir.join("proj");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let typed = sshd.dir.join("omp-typed");
+    // A fake omp (bracketed paste on) recording what it receives.
+    cli(
+        &sshd,
+        &[
+            "new",
+            &h.alias,
+            "--name",
+            "omp",
+            "--cwd",
+            cwd.to_str().unwrap(),
+            "-d",
+            "--",
+            "sh",
+            "-c",
+            r#"printf '\033]7501;state=idle:app=omp\007\033[?2004h'; stty raw -echo; exec cat > "$1""#,
+            "sh",
+            typed.to_str().unwrap(),
+        ],
+    );
+    let list = |sshd: &Sshd| -> serde_json::Value {
+        serde_json::from_str(&cli(sshd, &["list", &h.alias])).unwrap()
+    };
+    until("agent identified", 10, || {
+        named(&list(&sshd), "omp").is_some_and(|s| s["status"]["agent"] == "omp")
+    });
+    // Nobody typed anywhere yet: a target is needed.
+    let shot = sshd.dir.join("shot.png");
+    let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+    png.extend((0..50_000u32).map(|i| (i % 253) as u8));
+    std::fs::write(&shot, &png).unwrap();
+    let notes = sshd.dir.join("notes.txt");
+    std::fs::write(&notes, b"remember this\n").unwrap();
+    let shot_s = shot.to_str().unwrap();
+    let (code, out, _) = cli_status(&sshd, &["paste", "--host", &h.alias, shot_s]);
+    assert_eq!(code, 7, "{out}");
+    let (code, _, err) = cli_status(
+        &sshd,
+        &["paste", "--host", &h.alias, "--to", "nope", shot_s],
+    );
+    assert_eq!(code, 3, "{err}");
+    let (code, _, err) = cli_status(
+        &sshd,
+        &[
+            "paste",
+            "--host",
+            &h.alias,
+            "--to",
+            "omp",
+            sshd.dir.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(code, 2, "{err}");
+
+    // Two files, in order; JSON when piped.
+    let out = cli(
+        &sshd,
+        &[
+            "paste",
+            "--host",
+            &h.alias,
+            "--to",
+            "omp",
+            shot_s,
+            notes.to_str().unwrap(),
+        ],
+    );
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["name"], "omp");
+    let files = v["files"].as_array().unwrap();
+    assert_eq!(files.len(), 2);
+    assert_eq!(
+        (files[0]["label"].as_str(), files[0]["size"].as_u64()),
+        (Some("shot.png"), Some(png.len() as u64))
+    );
+    let p1 = files[0]["path"].as_str().unwrap().to_owned();
+    let p2 = files[1]["path"].as_str().unwrap().to_owned();
+    let folder = std::path::Path::new(&p1).parent().unwrap().to_owned();
+    assert_eq!(folder.parent().unwrap(), h.dir.join(".divider/paste"));
+    let id = v["session"].as_u64().unwrap();
+    assert!(
+        folder
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .ends_with(&format!("-{id}"))
+    );
+    let n1 = std::path::Path::new(&p1)
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    // `<UTC time>-<sha8>-<name>`.
+    assert!(
+        n1.len() == 34 && n1.ends_with("-shot.png") && n1.as_bytes()[8] == b'T',
+        "{n1}"
+    );
+    assert!(p2.ends_with("-notes.txt"), "{p2}");
+    assert_eq!(std::fs::read(&p1).unwrap(), png);
+    let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!((mode(p1.as_ref()), mode(p2.as_ref())), (0o600, 0o600));
+    assert_eq!(
+        (mode(&folder), mode(&h.dir.join(".divider/paste"))),
+        (0o700, 0o700)
+    );
+    assert_eq!(
+        std::fs::read_dir(&cwd).unwrap().count(),
+        0,
+        "nothing in the cwd (SC-005)"
+    );
+    // Each path once, as `@path `, bracketed, never with Enter.
+    let want = format!("\x1b[200~@{p1} \x1b[201~\x1b[200~@{p2} \x1b[201~");
+    until("pastes recorded", 10, || {
+        std::fs::read(&typed).unwrap_or_default() == want.as_bytes()
+    });
+    let row = named(&list(&sshd), "omp").unwrap().clone();
+    assert!(row["last_input_ms"].as_u64().unwrap() > 0);
+    // Now the default target is the session last typed into.
+    let out = cli(
+        &sshd,
+        &["paste", "--host", &h.alias, notes.to_str().unwrap()],
+    );
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["session"].as_u64(), Some(id));
+}
+
+/// One keystroke echo through `att` (a raw `cat`), in ms.
+async fn echo_once(att: &mut Attachment) -> f64 {
+    let t = Instant::now();
+    att.send_input(b"k");
+    loop {
+        match tokio::time::timeout(Duration::from_secs(10), att.next()).await {
+            Ok(Some(AttachEvent::Output { bytes, .. })) if bytes.contains(&b'k') => break,
+            Ok(Some(_)) => {}
+            other => panic!("no echo: {other:?}"),
+        }
+    }
+    t.elapsed().as_secs_f64() * 1000.0
+}
+
+/// Median of `n` keystroke echoes 20 ms apart, in ms.
+async fn echo_ms(att: &mut Attachment, n: usize) -> f64 {
+    let mut v = Vec::new();
+    for _ in 0..n {
+        v.push(echo_once(att).await);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    common::median_p95(v).0
+}
+
+/// Median keystroke echo (20 ms apart, at most 40) while `task` runs; at
+/// least 5 samples are taken before it ends.
+async fn echo_during<T>(att: &mut Attachment, task: &tokio::task::JoinHandle<T>) -> f64 {
+    let mut v = Vec::new();
+    while v.len() < 40 && !task.is_finished() {
+        v.push(echo_once(att).await);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        v.len() >= 5,
+        "the transfer ended before the echo measurement"
+    );
+    common::median_p95(v).0
+}
+
+/// Spec 012 T023 (SC-001, SC-003): a 100 MiB upload while another session
+/// echoes keys; a 1 MiB paste end to end, through the local sshd.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "long: run with --ignored"]
+async fn paste_upload_keeps_echo_fast_and_small_pastes_quick() {
+    let mut sshd = Sshd::start();
+    let home = sshd.home("pastelong", &[], "", true);
+    let client = connect(&sshd, &home).await;
+    create(&client, "cat", &["sh", "-c", "stty raw -echo; exec cat"]).await;
+    create(
+        &client,
+        "sink",
+        &["sh", "-c", "stty raw -echo; exec cat > /dev/null"],
+    )
+    .await;
+    let mut att = client.attach("cat", COLS, ROWS).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let quiet = echo_ms(&mut att, 20).await;
+    let big = vec![7u8; 100 << 20];
+    let (tx, flowing) = tokio::sync::oneshot::channel();
+    let up = {
+        let client = client.clone();
+        tokio::spawn(async move {
+            let upload = divider_client::PasteUpload {
+                session: "sink",
+                mime: "application/octet-stream",
+                name: Some("big.bin"),
+                bytes: &big,
+            };
+            let mut tx = Some(tx);
+            let mut done = 0;
+            let r = client
+                .paste_upload(upload, |sent, _| {
+                    done = sent;
+                    if sent > 4 << 20
+                        && let Some(tx) = tx.take()
+                    {
+                        let _ = tx.send(());
+                    }
+                })
+                .await;
+            r.map(|p| (p.path, done))
+        })
+    };
+    flowing.await.unwrap();
+    let busy = echo_ms(&mut att, 20).await;
+    let (path, _) = up.await.unwrap().unwrap();
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 100 << 20);
+    let mut img = b"\x89PNG\r\n\x1a\n".to_vec();
+    img.resize(1 << 20, 1);
+    let t = Instant::now();
+    let p = client
+        .paste_upload(
+            divider_client::PasteUpload {
+                session: "sink",
+                mime: "image/png",
+                name: None,
+                bytes: &img,
+            },
+            |_, _| {},
+        )
+        .await
+        .unwrap();
+    client.paste_text("sink", &p.text).await.unwrap();
+    let small = t.elapsed();
+    println!(
+        "SC-003: echo median {quiet:.2} ms quiet, {busy:.2} ms during a 100 MiB paste; SC-001: 1 MiB pasted in {small:?}"
+    );
+    if !cfg!(debug_assertions) {
+        assert!(
+            busy <= (quiet * 2.0).max(quiet + 5.0),
+            "{busy:.2} vs {quiet:.2} ms"
+        );
+        assert!(small < Duration::from_millis(500), "{small:?}");
+    }
+}
+
+/// Spec 015 T041 (SC-005): an upload and a download of a large file through
+/// the local sshd against `scp` of the same file, keystroke echo in another
+/// session measured during each. `DIVIDER_BIG_MIB` sets the size (default
+/// 1024; about twice that must be free). `DIVIDER_BIG_DIR` puts the files of
+/// both ends in that folder instead (a tmpfs such as `/dev/shm` measures the
+/// link rather than the disk: Divider fsyncs what it writes, scp does not).
+/// The 80 % throughput and 2× echo budgets are asserted in release builds.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "long: run with --ignored; writes 2 × DIVIDER_BIG_MIB (default 1024) MiB"]
+async fn big_transfers_keep_up_with_scp() {
+    use sha2::{Digest, Sha256};
+    let mib: u64 = std::env::var("DIVIDER_BIG_MIB")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1024);
+    let size = mib << 20;
+    let mut sshd = Sshd::start();
+    let home = sshd.home("big", &[], "", true);
+    let files = std::env::var_os("DIVIDER_BIG_DIR")
+        .filter(|d| !d.is_empty())
+        .map(|d| {
+            let d = std::path::PathBuf::from(d).join(format!("divider-big-{}", std::process::id()));
+            std::fs::create_dir_all(d.join("remote")).unwrap();
+            d
+        });
+    let (local_dir, remote_dir) = match &files {
+        Some(d) => (d.clone(), d.join("remote")),
+        None => (sshd.dir.clone(), home.dir.clone()),
+    };
+    let client = connect(&sshd, &home).await;
+    create(&client, "cat", &["sh", "-c", "stty raw -echo; exec cat"]).await;
+    let mut att = client.attach("cat", COLS, ROWS).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let quiet = echo_ms(&mut att, 20).await;
+    let sha = |p: &std::path::Path| {
+        let mut h = Sha256::new();
+        h.update(std::fs::read(p).unwrap());
+        h.finalize()
+    };
+    // `-O`: the scp protocol (the test sshd has no sftp subsystem).
+    let scp = |from: &str, to: &str| {
+        let t = Instant::now();
+        let ok = Command::new("scp")
+            .args(["-q", "-O", "-F"])
+            .arg(&sshd.ssh_config)
+            .args([from, to])
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "scp {from} {to}");
+        t.elapsed()
+    };
+    // Incompressible (ssh does not compress by default either).
+    let local = local_dir.join("big.bin");
+    {
+        let mut rng = Rng::new(15_005);
+        let mut chunk: Vec<u8> = (0..1 << 20).map(|_| rng.next_u64() as u8).collect();
+        let mut f = std::fs::File::create(&local).unwrap();
+        for i in 0..mib {
+            chunk[..8].copy_from_slice(&i.to_le_bytes());
+            f.write_all(&chunk).unwrap();
+        }
+    }
+    let remote = remote_dir.join("big.bin");
+    let at = |p: &std::path::Path| format!("{}:{}", home.alias, p.display());
+    let scp_up = scp(&local.to_string_lossy(), &at(&remote_dir.join("scp.bin")));
+    std::fs::remove_file(remote_dir.join("scp.bin")).unwrap();
+    let up = {
+        let (client, local) = (client.clone(), local.clone());
+        let dest = remote_dir.to_string_lossy().into_owned();
+        tokio::spawn(async move {
+            let t = Instant::now();
+            client
+                .upload(&local, &dest, divider_client::Conflict::Fail, |_| {})
+                .await
+                .unwrap();
+            t.elapsed()
+        })
+    };
+    let busy_up = echo_during(&mut att, &up).await;
+    let up = up.await.unwrap();
+    assert_eq!(sha(&local), sha(&remote));
+    std::fs::remove_file(&local).unwrap();
+    let back = local_dir.join("back");
+    std::fs::create_dir(&back).unwrap();
+    let scp_down = scp(&at(&remote), &back.join("scp.bin").to_string_lossy());
+    std::fs::remove_file(back.join("scp.bin")).unwrap();
+    let entry = client
+        .fs_stat(&[remote.to_string_lossy().into_owned()])
+        .await
+        .unwrap()
+        .remove(0)
+        .unwrap();
+    let down = {
+        let (client, back) = (client.clone(), back.clone());
+        tokio::spawn(async move {
+            let t = Instant::now();
+            client
+                .download(&entry, &back, divider_client::Conflict::Fail, |_| {})
+                .await
+                .unwrap();
+            t.elapsed()
+        })
+    };
+    let busy_down = echo_during(&mut att, &down).await;
+    let down = down.await.unwrap();
+    assert_eq!(sha(&back.join("big.bin")), sha(&remote));
+    let _ = std::fs::remove_file(back.join("big.bin"));
+    let _ = std::fs::remove_file(&remote);
+    if let Some(d) = &files {
+        let _ = std::fs::remove_dir_all(d);
+    }
+    let rate = |d: Duration| size as f64 / 1e6 / d.as_secs_f64();
+    let share = |ours: Duration, scp: Duration| 100.0 * scp.as_secs_f64() / ours.as_secs_f64();
+    println!(
+        "SC-005 ({mib} MiB, debug build: {}): upload {:.0} MB/s vs scp {:.0} MB/s ({:.0} %), download {:.0} MB/s vs scp {:.0} MB/s ({:.0} %); echo median {quiet:.2} ms quiet, {busy_up:.2} ms uploading, {busy_down:.2} ms downloading",
+        cfg!(debug_assertions),
+        rate(up),
+        rate(scp_up),
+        share(up, scp_up),
+        rate(down),
+        rate(scp_down),
+        share(down, scp_down),
+    );
+    if !cfg!(debug_assertions) {
+        assert!(share(up, scp_up) >= 80.0, "upload {up:?} vs scp {scp_up:?}");
+        assert!(
+            share(down, scp_down) >= 80.0,
+            "download {down:?} vs scp {scp_down:?}"
+        );
+        for busy in [busy_up, busy_down] {
+            assert!(
+                busy <= (quiet * 2.0).max(quiet + 5.0),
+                "{busy:.2} vs {quiet:.2} ms"
+            );
+        }
+    }
+}
+
+/// Spec 015 T023, T033 (sshd variant), T039: `divider files ls|get|put`
+/// through ssh — ignored marks, a 64 MiB put killed at ~30 % and resumed by
+/// re-running it, folder round trip (empty folder kept, link skipped),
+/// existing folders refused, conflicting saves, nothing secret in the log.
+#[tokio::test(flavor = "multi_thread")]
+async fn files_over_ssh() {
+    use sha2::{Digest, Sha256};
+    let mut sshd = Sshd::start();
+    let h = sshd.home("files", &[], "", true);
+    cli(&sshd, &["connect", &h.alias]);
+    // A project on the host with ignore rules.
+    let proj = h.dir.join("proj");
+    std::fs::create_dir_all(proj.join(".git")).unwrap();
+    std::fs::create_dir_all(proj.join("target")).unwrap();
+    std::fs::write(proj.join(".gitignore"), "target/\n*.log\n").unwrap();
+    std::fs::write(
+        proj.join("main.rs"),
+        "SECRET_CONTENT_xyz zebra_unicorn_42\n",
+    )
+    .unwrap();
+    std::fs::write(proj.join("run.log"), "").unwrap();
+    let out = cli(&sshd, &["files", "ls", "--host", &h.alias, "proj"]);
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let ignored: Vec<(String, bool)> = v["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            (
+                e["name"].as_str().unwrap().to_owned(),
+                e["ignored"].as_bool().unwrap(),
+            )
+        })
+        .collect();
+    assert!(ignored.contains(&("target".into(), true)), "{ignored:?}");
+    assert!(ignored.contains(&("run.log".into(), true)));
+    assert!(ignored.contains(&("main.rs".into(), false)));
+    let (code, _, _) = cli_status(&sshd, &["files", "ls", "--host", &h.alias, "nope"]);
+    assert_eq!(code, 3, "missing remote path → not_found");
+
+    // A 64 MiB put stopped at ~30 %, then re-run: it continues.
+    let local = sshd.dir.join("local");
+    std::fs::create_dir_all(&local).unwrap();
+    let big = local.join("big.bin");
+    let body: Vec<u8> = (0..64u32 << 20).map(|i| (i % 251) as u8).collect();
+    std::fs::write(&big, &body).unwrap();
+    let mut resumed = None;
+    for attempt in 0..5 {
+        let drop_dir = h.dir.join(format!("drop{attempt}"));
+        std::fs::create_dir_all(&drop_dir).unwrap();
+        let remote_dir = format!("~/drop{attempt}");
+        let mut child = Command::new(divider_bin())
+            .arg("-F")
+            .arg(&sshd.ssh_config)
+            .arg("--host-binaries")
+            .arg(sshd.dir.join("hosts"))
+            .args([
+                "files",
+                "put",
+                "--host",
+                &h.alias,
+                big.to_str().unwrap(),
+                &remote_dir,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let upload = h.dir.join(".divider/upload");
+        let part_len = || {
+            std::fs::read_dir(&upload)
+                .ok()
+                .and_then(|d| {
+                    d.flatten()
+                        .find(|e| e.file_name().to_string_lossy().ends_with(".part"))
+                })
+                .and_then(|e| e.metadata().ok())
+                .map(|m| m.len())
+        };
+        let started = Instant::now();
+        let mut stopped = false;
+        while started.elapsed() < Duration::from_secs(60) {
+            if part_len().is_some_and(|n| n > (64 << 20) * 3 / 10) {
+                // SAFETY: signalling our own child.
+                unsafe { libc::kill(child.id() as i32, libc::SIGSTOP) };
+                stopped = part_len().is_some_and(|n| n < 64 << 20);
+                break;
+            }
+            if child.try_wait().unwrap().is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        kill_tree(child.id() as i32);
+        let _ = child.wait();
+        if !stopped {
+            let _ = std::fs::remove_dir_all(&drop_dir);
+            continue;
+        }
+        assert!(part_len().is_some(), "the part stays for the re-run");
+        let out = cli(
+            &sshd,
+            &[
+                "files",
+                "put",
+                "--host",
+                &h.alias,
+                big.to_str().unwrap(),
+                &remote_dir,
+            ],
+        );
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        resumed = v["items"][0]["resumed_from"].as_u64();
+        assert_eq!(
+            Sha256::digest(std::fs::read(drop_dir.join("big.bin")).unwrap()),
+            Sha256::digest(&body)
+        );
+        break;
+    }
+    let resumed = resumed.expect("one attempt was stopped mid-upload");
+    assert!(resumed > 0, "re-running continued from the host's bytes");
+
+    // Folder round trip: empty folder kept, link skipped, never merged.
+    let tree = local.join("tree");
+    std::fs::create_dir_all(tree.join("sub/empty")).unwrap();
+    std::fs::write(tree.join("sub/f.txt"), "f").unwrap();
+    std::os::unix::fs::symlink("/etc", tree.join("link")).unwrap();
+    let out = cli(
+        &sshd,
+        &[
+            "files",
+            "put",
+            "--host",
+            &h.alias,
+            tree.to_str().unwrap(),
+            "~",
+        ],
+    );
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["items"][0]["skipped_links"], 1);
+    assert!(h.dir.join("tree/sub/empty").is_dir());
+    assert!(!h.dir.join("tree/link").exists());
+    let (code, _, err) = cli_status(
+        &sshd,
+        &[
+            "files",
+            "put",
+            "--host",
+            &h.alias,
+            tree.to_str().unwrap(),
+            "~",
+        ],
+    );
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("exists"), "{err}");
+    let back = sshd.dir.join("back");
+    std::fs::create_dir_all(&back).unwrap();
+    let out = cli(
+        &sshd,
+        &[
+            "files",
+            "get",
+            "--host",
+            &h.alias,
+            "~/tree",
+            back.to_str().unwrap(),
+        ],
+    );
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["items"][0]["local"], back.join("tree").to_str().unwrap());
+    assert!(back.join("tree/sub/empty").is_dir());
+    assert_eq!(std::fs::read(back.join("tree/sub/f.txt")).unwrap(), b"f");
+    let (code, _, _) = cli_status(
+        &sshd,
+        &[
+            "files",
+            "get",
+            "--host",
+            &h.alias,
+            "~/tree",
+            back.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(code, 1, "existing local folder refused");
+    // Files: --force replaces.
+    let f = back.join("main.rs");
+    std::fs::write(&f, "old").unwrap();
+    let (code, _, _) = cli_status(
+        &sshd,
+        &[
+            "files",
+            "get",
+            "--host",
+            &h.alias,
+            "proj/main.rs",
+            f.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(code, 1);
+    cli(
+        &sshd,
+        &[
+            "files",
+            "get",
+            "--host",
+            &h.alias,
+            "--force",
+            "proj/main.rs",
+            f.to_str().unwrap(),
+        ],
+    );
+    assert!(std::fs::read_to_string(&f).unwrap().starts_with("SECRET"));
+
+    // Conflicting saves through ssh (US7): written, read at once (a racy
+    // tag), rewritten with the same size in the same second.
+    let client = connect(&sshd, &h).await;
+    std::fs::write(
+        proj.join("main.rs"),
+        "SECRET_CONTENT_xyz zebra_unicorn_42\n",
+    )
+    .unwrap();
+    let path = proj.join("main.rs").to_string_lossy().into_owned();
+    let divider_client::ReadFile::Content(read) = client.read_file(&path, 1 << 20).await.unwrap()
+    else {
+        panic!("text");
+    };
+    let mtime = std::fs::metadata(proj.join("main.rs"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    std::fs::write(
+        proj.join("main.rs"),
+        "SECRET_CONTENT_abc zebra_unicorn_42\n",
+    )
+    .unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(proj.join("main.rs"))
+        .unwrap()
+        .set_modified(mtime)
+        .unwrap();
+    let e = client
+        .write_file(&path, b"mine", Some(&read.etag))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&e, Error::Rpc(r) if r.code == divider_client::code::FS_CONFLICT),
+        "{e}"
+    );
+    // A search, then the log holds neither contents nor the query.
+    let mut s = client
+        .search(divider_client::SearchParams {
+            root: proj.to_string_lossy().into_owned(),
+            query: "zebra_unicorn_42".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    while let Some(item) = s.next().await {
+        item.unwrap();
+    }
+    let logs: String = std::fs::read_dir(h.dir.join(".divider/log"))
+        .unwrap()
+        .flatten()
+        .map(|e| std::fs::read_to_string(e.path()).unwrap_or_default())
+        .collect();
+    assert!(logs.contains("fs: "), "file operations are logged");
+    assert!(
+        !logs.contains("SECRET_CONTENT") && !logs.contains("zebra_unicorn"),
+        "{logs}"
+    );
+}
+
+/// Spec 017 T021/T026 (sshd variant of the local test): a scripted agent
+/// session on a host reached through ssh reports two turns by OSC 7501;
+/// `changes.turns`, the turn lists and a patch over the `changes.diff`
+/// stream match; `divider changes --host --root` prints JSON and the turn's
+/// patch; the owner's index, HEAD, branch and config stay byte-identical.
+#[tokio::test(flavor = "multi_thread")]
+async fn changes_over_ssh() {
+    use divider_client::changes::{ChangeKind, Scope, TurnState};
+    let mut sshd = Sshd::start();
+    let h = sshd.home("changes", &[], "", true);
+    let repo = h.dir.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "o")
+            .env("GIT_AUTHOR_EMAIL", "o@x")
+            .env("GIT_COMMITTER_NAME", "o")
+            .env("GIT_COMMITTER_EMAIL", "o@x")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    };
+    git(&["init", "-q", "-b", "main"]);
+    std::fs::write(repo.join("a.txt"), "one\ntwo\n").unwrap();
+    git(&["add", "-A"]);
+    git(&["commit", "-q", "-m", "first"]);
+    let owner = || {
+        let g = repo.join(".git");
+        ["index", "HEAD", "refs/heads/main", "config"].map(|f| std::fs::read(g.join(f)).unwrap())
+    };
+    let before = owner();
+    let root = std::fs::canonicalize(&repo).unwrap().display().to_string();
+    let client = connect(&sshd, &h).await;
+    assert!(client.has_changes());
+    let info = client
+        .create_session(CreateParams {
+            name: Some("agent".into()),
+            command: vec!["sh".into(), "-c".into(), "stty raw -echo; exec cat".into()],
+            cwd: Some(root.clone()),
+            cols: COLS,
+            rows: ROWS,
+        })
+        .await
+        .unwrap();
+    let att = client.attach("agent", COLS, ROWS).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let ns = format!("{}-{}", client.info().lineage, info.id);
+    let until = |n: u64, state: TurnState| {
+        let (c, root, ns) = (client.clone(), root.clone(), ns.clone());
+        async move {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                let turns = c
+                    .changes_turns(&root)
+                    .await
+                    .unwrap()
+                    .namespaces
+                    .into_iter()
+                    .find(|n| n.ns == ns)
+                    .map(|n| n.turns)
+                    .unwrap_or_default();
+                if turns.iter().any(|t| t.turn == n && t.state == state) {
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "turn {n} not {state:?}: {turns:?}"
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    };
+    let osc = |state: &str| format!("\x1b]7501;state={state}:app=scripted\x07").into_bytes();
+    let edits: [&dyn Fn(); 2] = [
+        &|| std::fs::write(repo.join("a.txt"), "one\nTWO-OVER-SSH\n").unwrap(),
+        &|| std::fs::write(repo.join("b.txt"), "new over ssh\n").unwrap(),
+    ];
+    for (i, edit) in edits.iter().enumerate() {
+        let n = i as u64 + 1;
+        att.send_input(&osc("working"));
+        until(n, TurnState::Running).await;
+        edit();
+        att.send_input(&osc("done"));
+        until(n, TurnState::Ended).await;
+    }
+    let turn = |n: u64| Scope::Turn {
+        ns: ns.clone(),
+        turn: n,
+    };
+    let l1 = client.changes_list(&root, &turn(1)).await.unwrap();
+    assert_eq!(l1.entries.len(), 1, "{:?}", l1.entries);
+    assert_eq!(
+        (l1.entries[0].path.as_str(), l1.entries[0].kind),
+        ("a.txt", ChangeKind::Modified)
+    );
+    let l2 = client.changes_list(&root, &turn(2)).await.unwrap();
+    assert_eq!(l2.entries.len(), 1, "{:?}", l2.entries);
+    assert_eq!(l2.entries[0].path, "b.txt");
+    let d = client
+        .changes_diff(&root, &turn(1), "a.txt", None)
+        .await
+        .unwrap();
+    assert!(d.patch.contains("+TWO-OVER-SSH"), "{}", d.patch);
+    let head = client.changes_list(&root, &Scope::Head).await.unwrap();
+    assert_eq!(head.root, root);
+    assert_eq!(head.entries.len(), 2, "{:?}", head.entries);
+
+    // The CLI from outside the session: JSON when piped, the turn's patch.
+    let json: serde_json::Value = serde_json::from_str(&cli(
+        &sshd,
+        &["changes", "--host", &h.alias, "--root", &root],
+    ))
+    .unwrap();
+    assert_eq!(json["root"], root.as_str());
+    let id = info.id.to_string();
+    let patch = cli(
+        &sshd,
+        &[
+            "changes",
+            "--host",
+            &h.alias,
+            "--root",
+            &root,
+            "--session",
+            &id,
+            "--turn",
+            "1",
+            "--patch",
+        ],
+    );
+    assert!(patch.starts_with("diff --git a/a.txt b/a.txt\n"), "{patch}");
+    assert!(patch.contains("+TWO-OVER-SSH"), "{patch}");
+
+    assert_eq!(owner(), before, "the owner's git state is untouched");
+    client.kill_session("agent").await.unwrap();
 }

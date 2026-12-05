@@ -1,6 +1,7 @@
 //! Byte streams, client side (spec 009 contracts/streams.md): the client
 //! opens, the daemon accepts with its first credit or refuses; data waits
-//! for credit and travels at `Bulk` priority; streams end with the link.
+//! for credit and travels at `Bulk` priority unless the kind chooses another
+//! (spec 016: `lsp` uses `Background`); streams end with the link.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -124,12 +125,24 @@ fn close_frame(stream: u32, code: u8, message: &str) -> Frame {
     }
 }
 
-/// Sends `StreamOpen` for a new stream.
+/// Sends `StreamOpen` for a new stream whose data travels at `Bulk`.
 pub(crate) fn open(
     streams: &Arc<Streams>,
     link: Arc<Link>,
     kind: &str,
     params: Value,
+) -> Result<Stream, Error> {
+    open_at(streams, link, kind, params, Priority::Bulk)
+}
+
+/// Sends `StreamOpen` for a new stream whose data and END travel at
+/// `priority` (local to this sender; the frames are the same).
+pub(crate) fn open_at(
+    streams: &Arc<Streams>,
+    link: Arc<Link>,
+    kind: &str,
+    params: Value,
+    priority: Priority,
 ) -> Result<Stream, Error> {
     let id = streams.next.fetch_add(1, Ordering::Relaxed);
     if id >= stream::DAEMON_IDS {
@@ -170,6 +183,7 @@ pub(crate) fn open(
         rx,
         streams: streams.clone(),
         ended_in: false,
+        priority,
     })
 }
 
@@ -181,6 +195,7 @@ pub struct Stream {
     rx: mpsc::UnboundedReceiver<Event>,
     streams: Arc<Streams>,
     ended_in: bool,
+    priority: Priority,
 }
 
 impl Stream {
@@ -213,7 +228,7 @@ impl Stream {
                 continue;
             }
             self.link.send(
-                Priority::Bulk,
+                self.priority,
                 Frame::StreamData {
                     stream: self.id,
                     data: data[..n].to_vec(),
@@ -262,6 +277,36 @@ impl Stream {
         }
     }
 
+    /// Bytes `send` takes now without waiting for credit.
+    pub fn credit(&self) -> usize {
+        let n = self.entry.credit.lock().expect("credit").available();
+        usize::try_from(n).unwrap_or(usize::MAX)
+    }
+
+    /// Resolves once there is credit, or the stream or link ended; owned,
+    /// so it can be awaited beside `recv` (a full-duplex pump never blocks
+    /// in `send` while the daemon waits for this side's credit).
+    pub fn credit_ready(&self) -> impl Future<Output = ()> + Send + 'static {
+        let (entry, link) = (self.entry.clone(), self.link.clone());
+        async move {
+            loop {
+                let notified = entry.wake.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if entry.credit.lock().expect("credit").available() > 0
+                    || entry.aborted.load(Ordering::Acquire)
+                    || link.is_dead()
+                {
+                    return;
+                }
+                tokio::select! {
+                    () = &mut notified => {}
+                    _ = link.closed() => return,
+                }
+            }
+        }
+    }
+
     /// Ends this side's data (END); the daemon may still send.
     pub fn finish(&mut self) {
         if self.entry.ended_out.swap(true, Ordering::AcqRel)
@@ -270,7 +315,7 @@ impl Stream {
             return;
         }
         self.link
-            .send(Priority::Bulk, close_frame(self.id, close::END, ""));
+            .send(self.priority, close_frame(self.id, close::END, ""));
     }
 
     /// Aborts the whole stream (CANCEL).

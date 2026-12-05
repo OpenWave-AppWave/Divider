@@ -16,6 +16,8 @@ pub struct Options {
     pub remote: Option<String>,
     /// Benchmark mode, when set.
     pub bench: Option<BenchOptions>,
+    /// Started by the launcher after it rolled back from this version (spec 013).
+    pub rolled_back: Option<String>,
 }
 
 /// Benchmark flags.
@@ -71,6 +73,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
                 options.remote = Some(value("--remote")?);
             }
             "--bench" => bench = true,
+            "--rolled-back" => options.rolled_back = Some(value("--rolled-back")?),
             "--workloads" => {
                 flags.workloads = Some(PathBuf::from(value("--workloads")?));
                 bench_only_flag.get_or_insert("--workloads");
@@ -127,6 +130,15 @@ mod tests {
 
     fn run(args: &[&str]) -> Result<Command, String> {
         parse(args.iter().map(|s| (*s).to_owned()))
+    }
+
+    #[test]
+    fn rolled_back_names_the_failed_version() {
+        let Ok(Command::Run(options)) = run(&["--rolled-back", "0.3.0-preview.4"]) else {
+            panic!("expected a run");
+        };
+        assert_eq!(options.rolled_back.as_deref(), Some("0.3.0-preview.4"));
+        assert!(run(&["--rolled-back"]).is_err());
     }
 
     #[test]

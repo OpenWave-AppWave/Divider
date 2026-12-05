@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use divider_client::{Prompt, Prompter};
 use tokio::sync::{Mutex, mpsc};
+use zeroize::Zeroize;
 
 /// Keyboard bytes from a reader thread, shared by the attach loop and
 /// prompts (a prompt takes the lock while it reads a line).
@@ -178,39 +179,78 @@ pub fn prompter(input: Input) -> Prompter {
 }
 
 async fn ask(input: &Input, p: &Prompt) -> Option<String> {
+    let mut line = read_line(input, &p.text, p.is_secret()).await?;
+    Some(String::from_utf8_lossy(&line).into_owned()).inspect(|_| line.zeroize())
+}
+
+/// A line typed on the terminal with echo off (vault passwords, values,
+/// recovery keys); `None` on Ctrl+C/Ctrl+D or end of input. The typed bytes
+/// are wiped from the read buffer.
+pub async fn secret(input: &Input, text: &str) -> Option<divider_client::Secret> {
+    let mut line = read_line(input, text, true).await?;
+    match String::from_utf8(std::mem::take(&mut line)) {
+        Ok(s) => Some(divider_client::Secret::new(s)),
+        Err(e) => {
+            e.into_bytes().zeroize();
+            None
+        }
+    }
+}
+
+/// A line typed on the terminal with echo on.
+pub async fn line(input: &Input, text: &str) -> Option<String> {
+    let line = read_line(input, text, false).await?;
+    Some(String::from_utf8_lossy(&line).trim().to_owned())
+}
+
+async fn read_line(input: &Input, text: &str, secret: bool) -> Option<Vec<u8>> {
     let _raw = RawMode::enable();
     let mut err = std::io::stderr();
-    let _ = write!(err, "\r\n{} ", p.text.trim_end().replace('\n', "\r\n"));
+    let _ = write!(err, "\r\n{} ", text.trim_end().replace('\n', "\r\n"));
     let _ = err.flush();
-    let mut line: Vec<u8> = Vec::new();
+    // Room for any password without a reallocation leaving copies behind.
+    let mut line: Vec<u8> = Vec::with_capacity(4096);
     let mut rx = input.0.lock().await;
     'read: loop {
-        let chunk = rx.recv().await?;
-        for b in chunk {
+        let Some(mut chunk) = rx.recv().await else {
+            line.zeroize();
+            return None;
+        };
+        let mut done = false;
+        for &b in &chunk {
             match b {
-                b'\r' | b'\n' => break 'read,
+                b'\r' | b'\n' => {
+                    done = true;
+                    break;
+                }
                 0x03 | 0x04 => {
                     let _ = write!(err, "\r\n");
+                    line.zeroize();
+                    chunk.zeroize();
                     return None;
                 }
                 0x7f | 0x08 => {
-                    if line.pop().is_some() && !p.is_secret() {
+                    if line.pop().is_some() && !secret {
                         let _ = write!(err, "\x08 \x08");
                     }
                 }
                 _ => {
                     line.push(b);
-                    if !p.is_secret() {
+                    if !secret {
                         let _ = err.write_all(&[b]);
                     }
                 }
             }
         }
+        chunk.zeroize();
         let _ = err.flush();
+        if done {
+            break 'read;
+        }
     }
     let _ = write!(err, "\r\n");
     let _ = err.flush();
-    Some(String::from_utf8_lossy(&line).into_owned())
+    Some(line)
 }
 
 /// A status word in its Pryzmat band colour (DESIGN.md: CLI colours only

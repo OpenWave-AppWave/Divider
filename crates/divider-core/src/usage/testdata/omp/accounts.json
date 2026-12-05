@@ -1,0 +1,1 @@
+{"accounts":[{"provider":"anthropic","identityKey":"m@example.com"},{"provider":"openai-codex","identityKey":"j@example.com"},{"provider":"mcp_oauth:profile:default:https://example.com/mcp","identityKey":"x"}]}

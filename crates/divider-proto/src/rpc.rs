@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::frame::{Frame, FrameError};
+pub use crate::hosts::*;
 
 /// Wire protocol version, exchanged in `hello`. Bump on any change that
 /// cannot be expressed as a capability.
@@ -27,6 +28,34 @@ pub mod capability {
     pub const HANDOVER: &str = "handover";
     /// Sessions of other running daemons, `SessionInfo.instance`.
     pub const INSTANCES: &str = "instances";
+    /// Key grants in `session.create`, `SessionInfo.keys`, `vault.*`
+    /// methods (spec 010).
+    pub const VAULT: &str = "vault";
+    /// Host lists and daemon host links: `host.*`, `session.list {host}`,
+    /// `session.create {on}`, `SessionInfo.{remote,origin}` (spec 011).
+    pub const HOSTS: &str = "hosts";
+    /// Screenshot and file paste (spec 012): stream kind `paste.put`,
+    /// `session.paste`, `SessionInfo.last_input_ms`. Needs `streams`.
+    pub const PASTE: &str = "paste";
+    /// `daemon.retire`: a newer daemon stops this older, empty one (spec
+    /// 013). Announced by daemons and by their relay connections only.
+    pub const RETIRE: &str = "retire";
+    /// Usage and subscription limits (spec 014): `status.subscribe
+    /// {usage}`, `usage.get`, `usage.report`, `usage.snapshot`,
+    /// `usage.changed`.
+    pub const USAGE: &str = "usage";
+    /// Remote files (spec 015): `fs.*` methods, notification `fs.changed`,
+    /// stream kinds `fs.read`, `fs.write`, `fs.search`. Needs `streams`.
+    pub const FILES: &str = "files";
+    /// Language servers on the host (spec 016): `lsp.*` methods and stream
+    /// kind `lsp`. Used only together with `files` and `streams`.
+    pub const LSP: &str = "lsp";
+    /// Agent changes (spec 017): `changes.*` methods, notification
+    /// `changes.changed`, stream kind `changes.diff`. Needs `streams`.
+    pub const CHANGES: &str = "changes";
+    /// Port forwarding (spec 018): `ports.*` methods and notifications,
+    /// stream kind `port.connect`. Needs `streams`.
+    pub const PORTS: &str = "ports";
 }
 
 /// Method and notification names.
@@ -73,6 +102,60 @@ pub mod method {
     pub const LAYOUT_SET: &str = "layout.set";
     /// Hand every session to another installed build (spec 009, Unix).
     pub const DAEMON_HANDOVER: &str = "daemon.handover";
+    /// Key vault (spec 010 contracts/rpc.md).
+    pub const VAULT_GRANTS: &str = "vault.grants";
+    pub const VAULT_REVOKE: &str = "vault.revoke";
+    pub const VAULT_AUDIT: &str = "vault.audit";
+    pub const VAULT_RESOLVE: &str = "vault.resolve";
+    /// Hosts the daemon's machine can reach, with link states (spec 011).
+    pub const HOST_LIST: &str = "host.list";
+    pub const HOST_CONNECT: &str = "host.connect";
+    /// Paste text into a session without Enter (spec 012).
+    pub const SESSION_PASTE: &str = "session.paste";
+    /// Ask an older, empty daemon to exit (spec 013 contracts/rpc.md).
+    pub const DAEMON_RETIRE: &str = "daemon.retire";
+    /// One-shot usage of the host (spec 014).
+    pub const USAGE_GET: &str = "usage.get";
+    /// Claude Code status line and hook figures (spec 014).
+    pub const USAGE_REPORT: &str = "usage.report";
+    /// Notification: every account and session usage (spec 014).
+    pub const USAGE_SNAPSHOT: &str = "usage.snapshot";
+    /// Notification: changed accounts and session usage (spec 014).
+    pub const USAGE_CHANGED: &str = "usage.changed";
+    /// Remote files (spec 015 contracts/protocol.md).
+    pub const FS_INFO: &str = "fs.info";
+    pub const FS_LIST: &str = "fs.list";
+    pub const FS_STAT: &str = "fs.stat";
+    pub const FS_WATCH: &str = "fs.watch";
+    pub const FS_UNWATCH: &str = "fs.unwatch";
+    pub const FS_CREATE: &str = "fs.create";
+    pub const FS_RENAME: &str = "fs.rename";
+    pub const FS_MOVE: &str = "fs.move";
+    pub const FS_DELETE: &str = "fs.delete";
+    pub const FS_FIND: &str = "fs.find";
+    /// Notification: watched paths changed (spec 015).
+    pub const FS_CHANGED: &str = "fs.changed";
+    pub const LSP_RESOLVE: &str = "lsp.resolve";
+    pub const LSP_LIST: &str = "lsp.list";
+    pub const LSP_STOP: &str = "lsp.stop";
+    pub const LSP_LINES: &str = "lsp.lines";
+    pub const CHANGES_LIST: &str = "changes.list";
+    pub const CHANGES_TURNS: &str = "changes.turns";
+    pub const CHANGES_RESTORE: &str = "changes.restore";
+    pub const CHANGES_WATCH: &str = "changes.watch";
+    pub const CHANGES_UNWATCH: &str = "changes.unwatch";
+    /// Notification: a watched working tree's changes or turns changed (spec 017).
+    pub const CHANGES_CHANGED: &str = "changes.changed";
+    /// Port forwarding (spec 018 contracts/protocol.md).
+    pub const PORTS_LIST: &str = "ports.list";
+    pub const PORTS_SUBSCRIBE: &str = "ports.subscribe";
+    pub const PORTS_UNSUBSCRIBE: &str = "ports.unsubscribe";
+    /// Notification: every port, first after `ports.subscribe`.
+    pub const PORTS_SNAPSHOT: &str = "ports.snapshot";
+    /// Notification: a port appeared or changed.
+    pub const PORTS_CHANGED: &str = "ports.changed";
+    /// Notification: a port went away.
+    pub const PORTS_REMOVED: &str = "ports.removed";
 }
 
 /// Error codes: JSON-RPC's own, then Divider's (positive).
@@ -101,12 +184,85 @@ pub mod code {
     pub const HANDOVER_REFUSED: i64 = 11;
     /// Client side: the daemon did not negotiate `streams`.
     pub const STREAMS_UNSUPPORTED: i64 = 12;
+    /// A key grant failed validation (spec 010); `data: {item, reason}`.
+    pub const KEY_REJECTED: i64 = 20;
+    /// A grant's project does not match the session's project.
+    pub const KEY_PROJECT_MISMATCH: i64 = 21;
+    /// `vault.revoke` matched nothing.
+    pub const NO_SUCH_GRANT: i64 = 22;
+    /// The host link cannot be (re)established within the deadline
+    /// (spec 011); `data: {host, link: LinkInfo}`.
+    pub const HOST_UNREACHABLE: i64 = 30;
+    /// Key grants cannot travel over a host link.
+    pub const KEYS_NOT_FORWARDED: i64 = 31;
+    /// Client side: the daemon did not negotiate `hosts`.
+    pub const HOSTS_UNSUPPORTED: i64 = 32;
+    /// Client side: the daemon did not negotiate `paste` and `streams`
+    /// (spec 012).
+    pub const PASTE_UNSUPPORTED: i64 = 40;
+    /// Client side: the daemon did not negotiate `usage` (spec 014).
+    pub const USAGE_UNSUPPORTED: i64 = 60;
+    /// Client side: the daemon did not negotiate `files` and `streams`
+    /// (spec 015).
+    pub const FILES_UNSUPPORTED: i64 = 70;
+    /// The path (or its folder) does not exist.
+    pub const FS_NOT_FOUND: i64 = 71;
+    /// The destination exists; `data: {path}`.
+    pub const FS_EXISTS: i64 = 72;
+    /// Version tag mismatch, or changed while read; `data: {etag}`.
+    pub const FS_CONFLICT: i64 = 73;
+    pub const FS_PERMISSION_DENIED: i64 = 74;
+    /// A folder where a file is needed, or the reverse.
+    pub const FS_WRONG_KIND: i64 = 75;
+    /// Not enough free space; `data: {needed, free}`.
+    pub const FS_NO_SPACE: i64 = 76;
+    pub const FS_INVALID_PATH: i64 = 77;
+    /// In use by another program, or too many searches.
+    pub const FS_BUSY: i64 = 78;
+    pub const FS_IO_ERROR: i64 = 79;
+    /// Client-side: the daemon did not negotiate `ports` (or `streams`).
+    pub const PORTS_UNSUPPORTED: i64 = 80;
+    /// Client-side: an explicitly requested local port cannot be bound.
+    pub const LOCAL_PORT_UNAVAILABLE: i64 = 81;
+    /// The host's listener table cannot be read.
+    pub const PORT_SCAN_FAILED: i64 = 82;
+    // 83–89 reserved (spec 018).
+    /// Client side only: the host offers no language features (spec 016).
+    pub const LSP_UNSUPPORTED: i64 = 100;
+    /// `data: {language?, tried}`.
+    pub const LSP_NO_SERVER: i64 = 101;
+    /// `data: {server, reason, stderr}`.
+    pub const LSP_START_FAILED: i64 = 102;
+    pub const LSP_SERVER_EXITED: i64 = 103;
+    /// `data: {max}`.
+    pub const LSP_LIMIT: i64 = 104;
+    /// `data: {server?}`.
+    pub const LSP_DISABLED: i64 = 105;
+    // 106–109 reserved for later language-feature work.
+    /// Client side only: the host offers no changes view (spec 017).
+    pub const CHANGES_UNSUPPORTED: i64 = 110;
+    pub const CHANGES_NOT_A_REPOSITORY: i64 = 111;
+    /// `data: {found}` when a too-old git was found.
+    pub const CHANGES_GIT_UNAVAILABLE: i64 = 112;
+    /// `data: {stderr}`.
+    pub const CHANGES_GIT_FAILED: i64 = 113;
+    pub const CHANGES_NO_SUCH_TURN: i64 = 114;
+    /// `data: {current}`.
+    pub const CHANGES_CHANGED_SINCE: i64 = 115;
+    /// `data: {reason}`.
+    pub const CHANGES_NOT_RESTORABLE: i64 = 116;
+    pub const CHANGES_GIT_TIMEOUT: i64 = 117;
+    // 118–119 unused.
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RpcError {
     pub code: i64,
     pub message: String,
+    /// Structured details (JSON-RPC `data`), e.g. the refused key of
+    /// `KEY_REJECTED` (spec 010).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<Value>,
 }
 
 impl RpcError {
@@ -114,7 +270,13 @@ impl RpcError {
         Self {
             code,
             message: message.into(),
+            data: None,
         }
+    }
+
+    pub fn with_data(mut self, data: Value) -> Self {
+        self.data = Some(data);
+        self
     }
 }
 
@@ -317,6 +479,15 @@ impl HelloResult {
     }
 }
 
+/// Result of `daemon.retire` (spec 013 contracts/rpc.md).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetireResult {
+    pub retired: bool,
+    /// Why not, when `retired` is false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
 /// Params of `daemon.handover` (spec 009 contracts/handover.md).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HandoverParams {
@@ -324,6 +495,10 @@ pub struct HandoverParams {
     pub exe: String,
     /// The target's instance (`<version>-<sha16>`).
     pub instance: String,
+    /// Capabilities of the target build (spec 010: a daemon holding keys
+    /// hands over only to a build listing `vault`). Absent from 009 proxies.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -369,6 +544,22 @@ pub struct SessionInfo {
     /// shown through this one (spec 009); absent for own sessions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instance: Option<String>,
+    /// Keys the session holds (spec 010): names and modes, never values.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keys: Vec<KeyBadge>,
+    /// Where a session reached through a host link runs (spec 011):
+    /// cross-host helpers and `session.list {host}` items.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<RemoteRef>,
+    /// `"<host label>/<id> <name>"` of the session on another host that
+    /// started this one through a host link (spec 011), ≤ 128 characters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+    /// Unix ms of the owner's last input: typed in an attached client (not
+    /// terminal replies) or `session.paste` (spec 012); 0 = never or an
+    /// older daemon.
+    #[serde(default)]
+    pub last_input_ms: u64,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -404,6 +595,18 @@ pub struct CreateOptions {
     /// Report the helper's state changes into the parent (default true).
     #[serde(default = "yes")]
     pub report: bool,
+    /// Keys for the session (spec 010); sent only to daemons offering
+    /// `capability::VAULT`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub grants: Vec<Grant>,
+    /// Start the session on this host through the daemon's host link
+    /// (spec 011); sent only to daemons offering `capability::HOSTS`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on: Option<String>,
+    /// Who started the session, set by a daemon creating it over a host
+    /// link; ignored from other callers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
 }
 
 impl Default for CreateOptions {
@@ -413,6 +616,9 @@ impl Default for CreateOptions {
             parent: None,
             outlive: false,
             report: true,
+            grants: Vec::new(),
+            on: None,
+            origin: None,
         }
     }
 }
@@ -491,6 +697,9 @@ pub struct ExitedNotice {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DetachedNotice {
     pub channel: u32,
+    /// Sent only to connections with `hosts` (spec 011).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<DetachReason>,
 }
 
 /// An agent's state as Divider shows it (spec 003, OSC 7501 states).
@@ -649,6 +858,237 @@ pub struct ReportParams {
     pub agent: Option<String>,
 }
 
+/// Params of `status.subscribe` (spec 003, extended by spec 014).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatusSubscribeParams {
+    /// Also deliver `usage.snapshot` / `usage.changed` (only where `usage`
+    /// is negotiated).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub usage: bool,
+}
+
+/// Params of `usage.get`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageGetParams {
+    /// Run due refreshes first (answer within 5 s).
+    #[serde(default = "yes")]
+    pub refresh: bool,
+}
+
+impl Default for UsageGetParams {
+    fn default() -> Self {
+        Self { refresh: true }
+    }
+}
+
+/// How a session or account pays.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Billing {
+    Subscription,
+    Api,
+    #[default]
+    Unknown,
+}
+
+/// Whether an account key is valid across hosts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Merge {
+    /// Identity known: the same key on every host.
+    Global,
+    /// Fallback key scoped to one host and config folder.
+    #[default]
+    Host,
+}
+
+/// Where a session's dollar figure comes from.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CostSource {
+    /// The agent's own figure.
+    Agent,
+    /// Tokens × the price table.
+    Table,
+    /// No price known.
+    #[default]
+    None,
+}
+
+/// Where a limit reading came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageSource {
+    ClaudeStatusline,
+    CodexRollout,
+    CodexAppServer,
+    Omp,
+    OmpHistory,
+}
+
+/// One limit window of an account (data-model.md LimitWindow).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LimitWindow {
+    /// Window length, 1–525600.
+    pub minutes: u32,
+    /// Model-specific window (`fable`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    /// 0–100.
+    pub used_pct: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_ms: Option<u64>,
+    /// Time of the reading.
+    pub observed_ms: u64,
+    pub source: UsageSource,
+}
+
+impl LimitWindow {
+    /// Identity of the window within an account.
+    pub fn id(&self) -> (u32, Option<&str>) {
+        (self.minutes, self.scope.as_deref())
+    }
+}
+
+/// One subscription or API account (data-model.md AccountUsage).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AccountUsage {
+    /// `ak_` + 16 lowercase hex digits.
+    pub key: String,
+    pub provider: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
+    #[serde(default)]
+    pub billing: Billing,
+    #[serde(default)]
+    pub merge: Merge,
+    /// Ordered by `minutes`, then `scope`.
+    #[serde(default)]
+    pub windows: Vec<LimitWindow>,
+    pub observed_ms: u64,
+}
+
+/// Token counts by kind.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tokens {
+    #[serde(default)]
+    pub input: u64,
+    #[serde(default)]
+    pub output: u64,
+    #[serde(default)]
+    pub cache_write: u64,
+    #[serde(default)]
+    pub cache_read: u64,
+}
+
+impl Tokens {
+    pub fn total(&self) -> u64 {
+        self.input
+            .saturating_add(self.output)
+            .saturating_add(self.cache_write)
+            .saturating_add(self.cache_read)
+    }
+}
+
+impl std::ops::AddAssign for Tokens {
+    fn add_assign(&mut self, o: Self) {
+        self.input = self.input.saturating_add(o.input);
+        self.output = self.output.saturating_add(o.output);
+        self.cache_write = self.cache_write.saturating_add(o.cache_write);
+        self.cache_read = self.cache_read.saturating_add(o.cache_read);
+    }
+}
+
+/// What one agent session used (data-model.md SessionUsage).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionUsage {
+    pub session: u64,
+    pub agent: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub tokens: Tokens,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
+    #[serde(default)]
+    pub cost_source: CostSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_price_model: Option<String>,
+    #[serde(default)]
+    pub billing: Billing,
+    pub observed_ms: u64,
+}
+
+/// `usage.snapshot` params and `usage.get` result.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct UsageSnapshot {
+    /// The daemon's clock when built: ages are computed against it.
+    pub now_ms: u64,
+    #[serde(default)]
+    pub accounts: Vec<AccountUsage>,
+    #[serde(default)]
+    pub sessions: Vec<SessionUsage>,
+}
+
+/// `usage.changed` params: each record replaces the one with the same key
+/// or session.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct UsageChanged {
+    pub now_ms: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accounts: Vec<AccountUsage>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sessions: Vec<SessionUsage>,
+}
+
+/// Largest `usage.report` params, bytes.
+pub const USAGE_REPORT_MAX: usize = 16 * 1024;
+
+/// Params of `usage.report` (Claude Code status line and hooks).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UsageReportParams {
+    /// Session id or name.
+    pub session: String,
+    pub claude: ClaudeReport,
+}
+
+/// The figures of one Claude Code status line or hook input.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ClaudeReport {
+    /// Claude Code's conversation id, ≤ 64 of `[A-Za-z0-9-]`.
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limits: Option<ClaudeRateLimits>,
+}
+
+/// Claude Code's `rate_limits` (each window optional).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ClaudeRateLimits {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub five_hour: Option<ClaudeLimit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seven_day: Option<ClaudeLimit>,
+}
+
+/// One Claude Code limit window.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ClaudeLimit {
+    /// 0–100.
+    pub used_percentage: f64,
+    /// Unix seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at: Option<u64>,
+}
+
 /// Params of `session.focus`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FocusParams {
@@ -667,6 +1107,56 @@ pub struct SendParams {
     /// How long to wait for readiness and the owner's draft (default 60 s).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
+}
+
+/// Stream kind of a paste upload (spec 012 contracts/protocol.md).
+pub const STREAM_PASTE_PUT: &str = "paste.put";
+/// Language servers (spec 016 contracts/lsp-stream.md).
+pub use crate::lsp::STREAM_LSP;
+/// Largest pasted image and other file (spec 012 FR-002).
+pub const PASTE_IMAGE_MAX: u64 = 20 * 1024 * 1024;
+pub const PASTE_FILE_MAX: u64 = 100 * 1024 * 1024;
+/// Largest `session.paste` text.
+pub const PASTE_TEXT_MAX: usize = 64 * 1024;
+/// MIME types a paste may declare; the first four are images.
+pub const PASTE_IMAGE_MIMES: [&str; 4] = ["image/png", "image/jpeg", "image/webp", "image/gif"];
+pub const PASTE_FILE_MIME: &str = "application/octet-stream";
+
+/// `StreamOpen` params of `paste.put`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PasteParams {
+    pub session: String,
+    pub mime: String,
+    pub size: u64,
+    /// 64 lowercase hex digits of the whole content.
+    pub sha256: String,
+    /// The original file name; absent for clipboard images.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+/// The one `StreamData` of a successful `paste.put`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PasteResult {
+    /// Absolute path on the session's host.
+    pub path: String,
+    /// What to paste into the session for this file.
+    pub text: String,
+}
+
+/// Params of `session.paste`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionPasteParams {
+    pub session: String,
+    pub text: String,
+}
+
+/// Result of `session.paste`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionPasteResult {
+    pub session: u64,
+    /// Written as a bracketed paste (the program enabled mode 2004).
+    pub bracketed: bool,
 }
 
 /// Result of `session.send`.
@@ -796,10 +1286,311 @@ pub struct LayoutResult {
     pub layout: Value,
 }
 
+/// A key value or placeholder: plain JSON string on the wire, `***` in
+/// `Debug`/`Display`, wiped from memory when dropped (spec 010).
+#[derive(Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Secret(String);
+
+impl Secret {
+    pub fn new(value: String) -> Secret {
+        Secret(value)
+    }
+
+    /// The value itself; never log or display it.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Drop for Secret {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.0);
+    }
+}
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("***")
+    }
+}
+
+impl std::fmt::Display for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("***")
+    }
+}
+
+/// How a key reaches the session (data-model.md Item.mode).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GrantMode {
+    /// A placeholder in the environment; the real key only in HTTPS headers.
+    #[default]
+    Hidden,
+    /// The real value in the environment: the agent can read it.
+    Env,
+}
+
+impl GrantMode {
+    /// The label every surface shows (contracts/ui.md T-ENV-LABEL).
+    pub fn label(self) -> &'static str {
+        match self {
+            GrantMode::Hidden => "hidden",
+            GrantMode::Env => "env — agent can read this",
+        }
+    }
+}
+
+/// Why a session holds a key (data-model.md Grant.source).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum KeySource {
+    /// Picked by the owner for this session.
+    Owner,
+    /// Shared from the parent session (a helper in the same project).
+    Inherited,
+}
+
+/// A key for one new session, in `CreateOptions.grants` (contracts/rpc.md).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Grant {
+    /// The vault item's id.
+    pub item: String,
+    pub version: u32,
+    pub name: String,
+    pub env: String,
+    #[serde(default)]
+    pub mode: GrantMode,
+    pub value: Secret,
+    /// The vault project's folder on this host.
+    pub project: String,
+    #[serde(default)]
+    pub hosts: Vec<String>,
+    #[serde(default)]
+    pub methods: Option<Vec<String>>,
+    #[serde(default)]
+    pub header: Option<String>,
+}
+
+/// A key a session holds, as listed (`SessionInfo.keys`): never a value
+/// or placeholder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyBadge {
+    pub name: String,
+    pub env: String,
+    pub mode: GrantMode,
+    pub source: KeySource,
+}
+
+/// Params of `vault.grants`: one session (id or name), or every session.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultGrantsParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+}
+
+/// One (session, grant) row of `vault.grants`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GrantRow {
+    pub session: u64,
+    pub item: String,
+    pub version: u32,
+    pub name: String,
+    pub env: String,
+    pub mode: GrantMode,
+    pub source: KeySource,
+    pub hosts: Vec<String>,
+    pub methods: Option<Vec<String>>,
+    pub header: Option<String>,
+    pub project: String,
+    pub granted_ms: u64,
+    pub uses: u64,
+    pub last_use_ms: u64,
+    /// Other sessions sharing this grant.
+    #[serde(default)]
+    pub shared_with: Vec<u64>,
+    /// The other daemon holding the session (relayed, spec 009).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultGrantsResult {
+    pub grants: Vec<GrantRow>,
+}
+
+/// Params of `vault.revoke`: a session's grant of an item, every grant of a
+/// session, or an item in every session.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultRevokeParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevokedRow {
+    pub session: u64,
+    pub name: String,
+    pub mode: GrantMode,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultRevokeResult {
+    pub revoked: Vec<RevokedRow>,
+    /// Env-mode keys whose values stay in the session processes.
+    pub exposed: Vec<String>,
+}
+
+/// Params of `vault.audit`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultAuditParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    /// Only entries older than this (Unix ms).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultAuditResult {
+    pub entries: Vec<AuditEntry>,
+}
+
+/// What an audit entry records (data-model.md Audit entry.event).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuditEvent {
+    // Host.
+    Grant,
+    Inherit,
+    Revoke,
+    Use,
+    Refuse,
+    End,
+    Handover,
+    Veto,
+    // Client.
+    Create,
+    Unlock,
+    UnlockFailed,
+    Lock,
+    Add,
+    Edit,
+    Delete,
+    Reveal,
+    Import,
+    GrantSent,
+    Password,
+    Backup,
+    RecoveryShown,
+    Recovered,
+    RecoveryFailed,
+    RecoveryReplaced,
+}
+
+/// One line of a vault audit log (host or client). Holds names, ids,
+/// domains, methods and status codes only: no field can carry a value,
+/// placeholder, path, query or header.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditEntry {
+    pub t: u64,
+    pub event: AuditEvent,
+    #[serde(default)]
+    pub host: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<GrantMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count: Option<u32>,
+    /// `skipped` when a response body was compressed and not scrubbed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scrub: Option<String>,
+}
+
+impl AuditEntry {
+    /// An entry of `event` now, every optional field empty.
+    pub fn new(event: AuditEvent, host: &str) -> AuditEntry {
+        AuditEntry {
+            t: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0),
+            event,
+            host: host.to_owned(),
+            session: None,
+            project: None,
+            key: None,
+            mode: None,
+            domain: None,
+            method: None,
+            status: None,
+            reason: None,
+            count: None,
+            scrub: None,
+        }
+    }
+}
+
+/// Params of `vault.resolve`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultResolveParams {
+    pub path: String,
+}
+
+/// Result of `vault.resolve`: the folder's project, and for a linked
+/// worktree its main repository folder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultResolveResult {
+    pub project: String,
+    pub main: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn retire_result_round_trips_and_omits_absent_reason() {
+        let yes = RetireResult {
+            retired: true,
+            reason: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&yes).unwrap(),
+            json!({"retired": true})
+        );
+        let no: RetireResult =
+            serde_json::from_value(json!({"retired": false, "reason": "2 sessions"})).unwrap();
+        assert_eq!(no.reason.as_deref(), Some("2 sessions"));
+        assert_eq!(
+            serde_json::from_value::<RetireResult>(serde_json::to_value(&no).unwrap()).unwrap(),
+            no
+        );
+        // A protocol-1 hello result (no capabilities) still decodes.
+        let old: HelloResult = serde_json::from_value(json!({
+            "protocol": 1, "daemon_version": "0.0.1", "instance": "0.0.1-0123456789abcdef",
+            "pid": 1, "lost_sessions": 0, "other_daemons": []
+        }))
+        .unwrap();
+        assert!(!old.has(capability::RETIRE));
+    }
 
     #[test]
     fn hello_result_elevated_is_additive() {
@@ -1091,5 +1882,247 @@ mod tests {
         let v = serde_json::to_value(&r).unwrap();
         assert!(v["layout"].is_null());
         assert_eq!(serde_json::from_value::<LayoutResult>(v).unwrap(), r);
+    }
+
+    fn grant(value: &str) -> Grant {
+        Grant {
+            item: "b2a0".into(),
+            version: 3,
+            name: "OpenAI".into(),
+            env: "OPENAI_API_KEY".into(),
+            mode: GrantMode::Hidden,
+            value: Secret::new(value.into()),
+            project: "/home/kc/shop".into(),
+            hosts: vec!["api.openai.com".into()],
+            methods: None,
+            header: None,
+        }
+    }
+
+    #[test]
+    fn vault_types_round_trip_and_never_print_values() {
+        let g = grant("sk-proj-MARKERVALUE");
+        assert!(!format!("{g:?}").contains("MARKER"));
+        assert_eq!(format!("{}", g.value), "***");
+        let v = serde_json::to_value(&g).unwrap();
+        assert_eq!(v["value"], "sk-proj-MARKERVALUE");
+        assert_eq!(v["mode"], "hidden");
+        assert_eq!(serde_json::from_value::<Grant>(v).unwrap(), g);
+        let mut opts = CreateOptions::default();
+        assert!(serde_json::to_value(&opts).unwrap().get("grants").is_none());
+        opts.grants.push(g);
+        let back: CreateOptions =
+            serde_json::from_value(serde_json::to_value(&opts).unwrap()).unwrap();
+        assert_eq!(back, opts);
+        // Defaults: mode hidden, rules empty.
+        let g: Grant = params(json!({"item": "i", "version": 1, "name": "n", "env": "E",
+            "value": "v", "project": "/p"}))
+        .unwrap();
+        assert_eq!(g.mode, GrantMode::Hidden);
+        assert!(g.hosts.is_empty() && g.methods.is_none() && g.header.is_none());
+    }
+
+    #[test]
+    fn session_keys_are_additive_and_handover_capabilities_optional() {
+        let old = json!({"id": 1, "name": "a", "command": [], "cwd": "/", "cols": 80,
+            "rows": 24, "state": "running", "exit_code": null, "created_ms": 1,
+            "last_activity_ms": 1, "attached": 0, "seq": 0});
+        let mut info: SessionInfo = serde_json::from_value(old).unwrap();
+        assert!(info.keys.is_empty());
+        assert!(serde_json::to_value(&info).unwrap().get("keys").is_none());
+        info.keys.push(KeyBadge {
+            name: "Postgres".into(),
+            env: "DATABASE_URL".into(),
+            mode: GrantMode::Env,
+            source: KeySource::Inherited,
+        });
+        let v = serde_json::to_value(&info).unwrap();
+        assert_eq!(v["keys"][0]["mode"], "env");
+        assert_eq!(v["keys"][0]["source"], "inherited");
+        assert_eq!(serde_json::from_value::<SessionInfo>(v).unwrap(), info);
+        let p: HandoverParams = params(json!({"exe": "/x", "instance": "0.0.1-a"})).unwrap();
+        assert!(p.capabilities.is_empty());
+        assert_eq!(GrantMode::Env.label(), "env — agent can read this");
+    }
+
+    #[test]
+    fn vault_method_params_and_audit_entries() {
+        let p: VaultRevokeParams = params(json!({"item": "b2a0"})).unwrap();
+        assert!(p.session.is_none());
+        let p: VaultAuditParams = params(json!({})).unwrap();
+        assert!(p.limit.is_none() && p.before.is_none());
+        let mut e = AuditEntry::new(AuditEvent::RecoveryShown, "vps");
+        e.status = Some(200);
+        let v = serde_json::to_value(&e).unwrap();
+        assert_eq!(v["event"], "recovery_shown");
+        assert!(v.get("key").is_none());
+        assert_eq!(serde_json::from_value::<AuditEntry>(v).unwrap(), e);
+    }
+
+    #[test]
+    fn hosts_fields_are_additive() {
+        // A 009/010 session item decodes without the new fields.
+        let old = json!({"id": 3, "name": "a", "command": [], "cwd": "/", "cols": 80, "rows": 24,
+            "state": "running", "exit_code": null, "created_ms": 1, "last_activity_ms": 2,
+            "attached": 0, "seq": 0});
+        let info: SessionInfo = serde_json::from_value(old).unwrap();
+        assert_eq!((info.remote.as_ref(), info.origin.as_ref()), (None, None));
+        let v = serde_json::to_value(&info).unwrap();
+        assert!(v.get("remote").is_none() && v.get("origin").is_none());
+        // New fields round-trip.
+        let with = SessionInfo {
+            remote: Some(RemoteRef {
+                host: "b".into(),
+                id: 9,
+                lineage: "ab".into(),
+                reachable: false,
+            }),
+            origin: Some("vps/7 claude".into()),
+            ..info
+        };
+        let back: SessionInfo =
+            serde_json::from_value(serde_json::to_value(&with).unwrap()).unwrap();
+        assert_eq!(back, with);
+        // Options: `on`/`origin` omitted when unset; old params decode.
+        let o = serde_json::to_value(CreateOptions::default()).unwrap();
+        assert!(o.get("on").is_none() && o.get("origin").is_none());
+        let o: CreateOptions = serde_json::from_value(json!({"parent": 4})).unwrap();
+        assert_eq!((o.parent, o.on), (Some(4), None));
+        // `session.detached` without a reason is the 002 body.
+        let d = DetachedNotice {
+            channel: 2,
+            reason: None,
+        };
+        assert_eq!(serde_json::to_value(d).unwrap(), json!({"channel": 2}));
+        let d: DetachedNotice =
+            serde_json::from_value(json!({"channel": 2, "reason": "link"})).unwrap();
+        assert_eq!(d.reason, Some(DetachReason::Link));
+        assert_eq!(
+            serde_json::from_value::<ListParams>(json!({})).unwrap(),
+            ListParams::default()
+        );
+    }
+
+    #[test]
+    fn paste_types_round_trip_and_last_input_defaults() {
+        let p: PasteParams = params(json!({"session": "7", "mime": "image/png", "size": 3,
+            "sha256": "ab"}))
+        .unwrap();
+        assert_eq!(p.name, None);
+        assert!(serde_json::to_value(&p).unwrap().get("name").is_none());
+        let p = PasteParams {
+            name: Some("a b.pdf".into()),
+            ..p
+        };
+        let back: PasteParams = serde_json::from_value(serde_json::to_value(&p).unwrap()).unwrap();
+        assert_eq!(back, p);
+        let r = PasteResult {
+            path: "/h/.divider/paste/x".into(),
+            text: "/h/.divider/paste/x ".into(),
+        };
+        assert_eq!(
+            serde_json::from_value::<PasteResult>(serde_json::to_value(&r).unwrap()).unwrap(),
+            r
+        );
+        let sp: SessionPasteParams = params(json!({"session": "a", "text": "x"})).unwrap();
+        assert_eq!(sp.text, "x");
+        let sr: SessionPasteResult =
+            serde_json::from_value(json!({"session": 3, "bracketed": true})).unwrap();
+        assert!(sr.bracketed);
+        // A 009/010/011 session item decodes with `last_input_ms = 0`.
+        let old = json!({"id": 3, "name": "a", "command": [], "cwd": "/", "cols": 80, "rows": 24,
+            "state": "running", "exit_code": null, "created_ms": 1, "last_activity_ms": 2,
+            "attached": 0, "seq": 0});
+        let info: SessionInfo = serde_json::from_value(old).unwrap();
+        assert_eq!(info.last_input_ms, 0);
+        let v = serde_json::to_value(SessionInfo {
+            last_input_ms: 5,
+            ..info
+        })
+        .unwrap();
+        assert_eq!(v["last_input_ms"], 5);
+    }
+
+    #[test]
+    fn usage_types_round_trip_and_omit_absent_fields() {
+        let snap = UsageSnapshot {
+            now_ms: 10,
+            accounts: vec![AccountUsage {
+                key: "ak_0123456789abcdef".into(),
+                provider: "anthropic".into(),
+                label: "Claude Max 20x".into(),
+                plan: None,
+                billing: Billing::Subscription,
+                merge: Merge::Global,
+                windows: vec![LimitWindow {
+                    minutes: 300,
+                    scope: None,
+                    used_pct: 62.0,
+                    resets_ms: None,
+                    observed_ms: 9,
+                    source: UsageSource::ClaudeStatusline,
+                }],
+                observed_ms: 9,
+            }],
+            sessions: vec![SessionUsage {
+                session: 7,
+                agent: "claude".into(),
+                account: None,
+                model: None,
+                tokens: Tokens {
+                    input: 1,
+                    output: 2,
+                    cache_write: 3,
+                    cache_read: 4,
+                },
+                cost_usd: None,
+                cost_source: CostSource::None,
+                no_price_model: None,
+                billing: Billing::Unknown,
+                observed_ms: 9,
+            }],
+        };
+        let v = serde_json::to_value(&snap).unwrap();
+        assert_eq!(
+            v["accounts"][0]["windows"][0]["source"],
+            "claude_statusline"
+        );
+        assert!(v["accounts"][0].get("plan").is_none());
+        assert!(v["accounts"][0]["windows"][0].get("resets_ms").is_none());
+        assert!(v["sessions"][0].get("cost_usd").is_none());
+        assert_eq!(v["sessions"][0]["cost_source"], "none");
+        assert_eq!(serde_json::from_value::<UsageSnapshot>(v).unwrap(), snap);
+        assert_eq!(snap.sessions[0].tokens.total(), 10);
+        let changed = serde_json::to_value(UsageChanged {
+            now_ms: 1,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(changed, json!({"now_ms": 1}));
+    }
+
+    #[test]
+    fn status_subscribe_without_usage_still_decodes_and_encodes_as_before() {
+        let p: StatusSubscribeParams = serde_json::from_value(json!({})).unwrap();
+        assert!(!p.usage);
+        assert_eq!(serde_json::to_value(p).unwrap(), json!({}));
+        let p: StatusSubscribeParams = serde_json::from_value(json!({"usage": true})).unwrap();
+        assert!(p.usage);
+        let g: UsageGetParams = serde_json::from_value(json!({})).unwrap();
+        assert!(g.refresh);
+        let r: UsageReportParams = serde_json::from_value(json!({
+            "session": "7",
+            "claude": {"session_id": "abc", "rate_limits": {"five_hour": {"used_percentage": 3.5}}}
+        }))
+        .unwrap();
+        assert_eq!(
+            r.claude
+                .rate_limits
+                .unwrap()
+                .five_hour
+                .unwrap()
+                .used_percentage,
+            3.5
+        );
     }
 }

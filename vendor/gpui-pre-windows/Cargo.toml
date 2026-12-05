@@ -156,6 +156,8 @@ features = [
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
+    # Divider patch: drag-out (free-threaded marshaler forwarding in drag_source.rs).
+    "Win32_System_Com_Marshal",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_IO",
     "Win32_System_LibraryLoader",

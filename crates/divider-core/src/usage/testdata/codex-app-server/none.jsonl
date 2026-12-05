@@ -1,0 +1,3 @@
+{"_fixture":"codex app-server, nobody signed in, openai/codex 6943c606257ab7c04937708cbd88bfc47fc725ef"}
+{"id":1,"result":{"userAgent":"codex_cli_rs/0.99.0"}}
+{"id":2,"result":{"account":null,"userId":null,"requiresOpenaiAuth":true,"workspaceRouting":null}}
