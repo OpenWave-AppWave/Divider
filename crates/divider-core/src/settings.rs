@@ -20,6 +20,65 @@ pub struct Settings {
     pub update: UpdateSettings,
     pub usage: UsageSettings,
     pub lsp: LspSettings,
+    pub history: HistorySettings,
+}
+
+/// `[history]` (spec 019 data-model.md HistorySettings). Out-of-range
+/// numbers fall back to the default (and are logged).
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct HistorySettings {
+    /// Record sessions' text (off: nothing is recorded; history stays).
+    pub record: bool,
+    /// Index Claude Code / Codex / omp transcripts.
+    pub transcripts: bool,
+    /// Retention in days, 1-365.
+    pub days: u32,
+    /// Journals and index together, GB, 0.1-100.
+    pub max_gb: f64,
+}
+
+impl Default for HistorySettings {
+    fn default() -> Self {
+        Self {
+            record: true,
+            transcripts: true,
+            days: 30,
+            max_gb: 2.0,
+        }
+    }
+}
+
+impl HistorySettings {
+    fn normalize(&mut self) {
+        let d = HistorySettings::default();
+        if !(1..=365).contains(&self.days) {
+            crate::log!(
+                "settings: [history] days = {} is out of range (1-365); using {}",
+                self.days,
+                d.days
+            );
+            self.days = d.days;
+        }
+        if !(0.1..=100.0).contains(&self.max_gb) {
+            crate::log!(
+                "settings: [history] max_gb = {} is out of range (0.1-100); using {}",
+                self.max_gb,
+                d.max_gb
+            );
+            self.max_gb = d.max_gb;
+        }
+    }
+
+    /// The limit in bytes.
+    pub fn limit_bytes(&self) -> u64 {
+        (self.max_gb * 1e9) as u64
+    }
+
+    /// One session's share: a quarter of the limit.
+    pub fn session_cap(&self) -> u64 {
+        self.limit_bytes() / 4
+    }
 }
 
 /// `[lsp]` (spec 016 research R10). Numbers out of range are clamped (and
@@ -211,6 +270,7 @@ pub fn load_checked() -> Result<Settings, String> {
 fn parse(text: &str) -> Result<Settings, toml::de::Error> {
     let mut s: Settings = toml::from_str(text)?;
     s.lsp.normalize();
+    s.history.normalize();
     Ok(s)
 }
 
@@ -232,6 +292,24 @@ pub fn load_lsp(path: Option<&std::path::Path>) -> LspSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_bounds() {
+        let s = parse("").unwrap().history;
+        assert_eq!(s, HistorySettings::default());
+        let s = parse("[history]\nrecord = false\ndays = 7\nmax_gb = 0.5\n")
+            .unwrap()
+            .history;
+        assert!(!s.record && s.transcripts);
+        assert_eq!(
+            (s.days, s.limit_bytes(), s.session_cap()),
+            (7, 500_000_000, 125_000_000)
+        );
+        let s = parse("[history]\ndays = 0\nmax_gb = 1000\n")
+            .unwrap()
+            .history;
+        assert_eq!((s.days, s.max_gb), (30, 2.0));
+    }
 
     #[test]
     fn defaults_and_keys() {

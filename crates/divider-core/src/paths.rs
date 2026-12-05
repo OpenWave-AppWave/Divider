@@ -77,6 +77,16 @@ impl Paths {
         }
     }
 
+    /// The session history folder (spec 019): `history`, `history-admin` for
+    /// an elevated Windows daemon.
+    pub fn history(&self) -> PathBuf {
+        self.root.join(if self.elevated {
+            "history-admin"
+        } else {
+            "history"
+        })
+    }
+
     /// The Windows layout: the endpoint is the user's named pipe, and an
     /// elevated daemon gets its own run directory, lock, log and pipe, so it
     /// never shares anything with a normal one (FR-008).

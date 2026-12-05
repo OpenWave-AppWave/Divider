@@ -47,7 +47,7 @@ pub struct Reply {
 }
 
 impl Reply {
-    fn send(&self, result: Result<serde_json::Value, RpcError>) {
+    pub(crate) fn send(&self, result: Result<serde_json::Value, RpcError>) {
         let response = Message::Response {
             id: self.request_id,
             result,
@@ -57,11 +57,11 @@ impl Reply {
         }
     }
 
-    fn ok(&self, value: impl Serialize) {
+    pub(crate) fn ok(&self, value: impl Serialize) {
         self.send(Ok(serde_json::to_value(value).expect("serialize")));
     }
 
-    fn err(&self, code: i64, message: impl Into<String>) {
+    pub(crate) fn err(&self, code: i64, message: impl Into<String>) {
         self.send(Err(RpcError::new(code, message)));
     }
 }

@@ -56,6 +56,10 @@ pub mod capability {
     /// Port forwarding (spec 018): `ports.*` methods and notifications,
     /// stream kind `port.connect`. Needs `streams`.
     pub const PORTS: &str = "ports";
+    /// Session history search (spec 019): stream kind `history.search`,
+    /// `history.{state,read,locate,forget}`, `session.record`,
+    /// `CreateOptions.record`, `SessionInfo.record`. Needs `streams`.
+    pub const HISTORY: &str = "history";
 }
 
 /// Method and notification names.
@@ -156,6 +160,12 @@ pub mod method {
     pub const PORTS_CHANGED: &str = "ports.changed";
     /// Notification: a port went away.
     pub const PORTS_REMOVED: &str = "ports.removed";
+    /// Session history (spec 019 contracts/protocol.md).
+    pub const HISTORY_STATE: &str = "history.state";
+    pub const HISTORY_READ: &str = "history.read";
+    pub const HISTORY_LOCATE: &str = "history.locate";
+    pub const HISTORY_FORGET: &str = "history.forget";
+    pub const SESSION_RECORD: &str = "session.record";
 }
 
 /// Error codes: JSON-RPC's own, then Divider's (positive).
@@ -227,6 +237,18 @@ pub mod code {
     /// The host's listener table cannot be read.
     pub const PORT_SCAN_FAILED: i64 = 82;
     // 83–89 reserved (spec 018).
+    /// Client side: the daemon did not negotiate `history` and `streams`
+    /// (spec 019).
+    pub const HISTORY_UNSUPPORTED: i64 = 90;
+    /// A search query shorter than 3 characters.
+    pub const QUERY_TOO_SHORT: i64 = 91;
+    /// `session.record {record: true}` while the host turned recording off.
+    pub const HISTORY_OFF: i64 = 92;
+    /// Unknown, forgotten or expired history source, or a position outside it.
+    pub const NO_SUCH_SOURCE: i64 = 93;
+    /// `history.locate`: the line left the session's scrollback.
+    pub const LINE_GONE: i64 = 94;
+    // 95–99 reserved (spec 019).
     /// Client side only: the host offers no language features (spec 016).
     pub const LSP_UNSUPPORTED: i64 = 100;
     /// `data: {language?, tried}`.
@@ -560,6 +582,10 @@ pub struct SessionInfo {
     /// older daemon.
     #[serde(default)]
     pub last_input_ms: u64,
+    /// Whether the session is being recorded into history now (spec 019);
+    /// `true` from daemons without `history`, which clients ignore.
+    #[serde(default = "yes")]
+    pub record: bool,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -607,6 +633,10 @@ pub struct CreateOptions {
     /// link; ignored from other callers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<String>,
+    /// Record the session into history (spec 019); absent: the parent's for
+    /// helpers, else the host setting. Sent only to daemons with `history`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record: Option<bool>,
 }
 
 impl Default for CreateOptions {
@@ -619,6 +649,7 @@ impl Default for CreateOptions {
             grants: Vec::new(),
             on: None,
             origin: None,
+            record: None,
         }
     }
 }
@@ -1111,6 +1142,8 @@ pub struct SendParams {
 
 /// Stream kind of a paste upload (spec 012 contracts/protocol.md).
 pub const STREAM_PASTE_PUT: &str = "paste.put";
+/// Session history search (spec 019 contracts/protocol.md).
+pub use crate::history::STREAM_HISTORY_SEARCH;
 /// Language servers (spec 016 contracts/lsp-stream.md).
 pub use crate::lsp::STREAM_LSP;
 /// Largest pasted image and other file (spec 012 FR-002).
@@ -2037,6 +2070,7 @@ mod tests {
         assert_eq!(info.last_input_ms, 0);
         let v = serde_json::to_value(SessionInfo {
             last_input_ms: 5,
+            record: true,
             ..info
         })
         .unwrap();

@@ -73,6 +73,8 @@ struct Held {
 #[derive(Default)]
 struct State {
     next: u64,
+    /// Bumped on every grant added or dropped (spec 019 redaction set).
+    generation: u64,
     grants: BTreeMap<u64, Held>,
 }
 
@@ -145,6 +147,24 @@ impl Vault {
     /// Whether any grant is live.
     pub fn has_live(&self) -> bool {
         !self.state.lock().expect("vault").grants.is_empty()
+    }
+
+    /// The env-mode values held by any session, with the key's display name,
+    /// and the generation they belong to (spec 019 redaction, contract V1).
+    pub fn env_values(&self) -> (u64, Vec<(String, Secret)>) {
+        let state = self.state.lock().expect("vault");
+        let values = state
+            .grants
+            .values()
+            .filter(|h| h.grant.mode == GrantMode::Env)
+            .map(|h| (h.grant.name.clone(), h.grant.value.clone()))
+            .collect();
+        (state.generation, values)
+    }
+
+    /// The current grant generation (cheap check before `env_values`).
+    pub fn generation(&self) -> u64 {
+        self.state.lock().expect("vault").generation
     }
 
     /// The hidden grants of `session` (the parent's, for a helper).
@@ -260,6 +280,7 @@ impl Vault {
                 last_use_ms: AtomicU64::new(0),
             };
             harden::lock(granted.value.expose().as_bytes());
+            state.generation += 1;
             state.grants.insert(
                 id,
                 Held {
@@ -327,6 +348,7 @@ impl Vault {
         }
         for id in gone {
             state.grants.remove(&id);
+            state.generation += 1;
         }
     }
 
@@ -394,6 +416,7 @@ impl Vault {
         let mut touched = Vec::new();
         for id in chosen {
             let h = state.grants.remove(&id).expect("chosen");
+            state.generation += 1;
             for &s in h.sessions.keys() {
                 self.audit
                     .append(&self.entry(AuditEvent::Revoke, s, &h.grant));
@@ -884,6 +907,7 @@ impl Vault {
                     last_use_ms: AtomicU64::new(g.last_use_ms),
                 };
                 harden::lock(granted.value.expose().as_bytes());
+                state.generation += 1;
                 state.grants.insert(
                     g.id,
                     Held {

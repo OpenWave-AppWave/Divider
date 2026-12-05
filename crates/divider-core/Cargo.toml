@@ -44,6 +44,8 @@ grep-matcher = "0.1"
 nucleo-matcher = "0.3"
 # Language servers (spec 016 research R21): PATH + PATHEXT lookup with the login PATH.
 which = "8"
+# Session history index (spec 019 research R5, R14): SQLite FTS5 trigram, compiled in.
+rusqlite = { version = "0.43", features = ["bundled", "hooks"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

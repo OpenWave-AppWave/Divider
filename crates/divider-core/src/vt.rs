@@ -197,5 +197,50 @@ pub fn plain_text(
     Ok((rows.join("\n"), incomplete))
 }
 
+/// Whether screen row `y` (history and screen, 0 = oldest) is soft-wrapped
+/// into the next row (spec 019 journal and locate).
+pub fn row_wrapped(term: &Terminal, y: u32) -> Result<bool, ghostty_vt::Error> {
+    term.grid_ref(Point::Screen(PointCoordinate { x: 0, y }))?
+        .row()?
+        .is_wrapped()
+}
+
+/// The logical lines of screen rows `from..=to` as plain text (wrapped rows
+/// joined), one entry per logical line, blank lines included. `to` must not
+/// continue onto the next row unless it is the last row.
+pub fn logical_lines(
+    term: &Terminal,
+    from: u32,
+    to: u32,
+) -> Result<Vec<String>, ghostty_vt::Error> {
+    let start = term.grid_ref(Point::Screen(PointCoordinate { x: 0, y: from }))?;
+    let end = term.grid_ref(Point::Screen(PointCoordinate {
+        x: term.cols()?.saturating_sub(1),
+        y: to,
+    }))?;
+    let sel = Selection::new(start, end, false);
+    let opts = FormatterOptions::new()
+        .with_selection(&sel)
+        .with_format(Format::Plain)
+        .with_unwrap(true);
+    let mut out = Vec::new();
+    Formatter::new(term, opts)?.format_to(&mut out)?;
+    let text = String::from_utf8_lossy(&out);
+    let mut lines: Vec<String> = text.split('\n').map(|l| l.trim_end().to_owned()).collect();
+    // The formatter drops trailing blank rows: count logical lines by the
+    // rows' wrap flags and pad.
+    let mut expected = 0usize;
+    for y in from..=to {
+        if y == to || !row_wrapped(term, y)? {
+            expected += 1;
+        }
+    }
+    lines.truncate(expected);
+    while lines.len() < expected {
+        lines.push(String::new());
+    }
+    Ok(lines)
+}
+
 #[cfg(test)]
 mod tests;

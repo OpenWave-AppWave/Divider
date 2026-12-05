@@ -170,6 +170,24 @@ impl TrackedFile {
         }
     }
 
+    /// Continues a file read before up to `offset` (spec 019: the state is
+    /// kept in the history index; rewrites are detected there).
+    pub fn resume(path: PathBuf, offset: u64, id: Option<u64>) -> Self {
+        Self {
+            path,
+            id,
+            offset,
+            partial: Vec::new(),
+            skipping: false,
+        }
+    }
+
+    /// Bytes of complete lines read so far (a partial last line is read
+    /// again by a resumed reader).
+    pub fn offset(&self) -> u64 {
+        self.offset - self.partial.len() as u64
+    }
+
     /// Calls `line(bytes, offset)` for each complete line appended since
     /// the last call. `Ok(true)` when the file was replaced or truncated
     /// and was read again from the start (the caller resets its dedupe).

@@ -33,6 +33,7 @@ fn spawn_with(id: u64, command: &[&str], env: Vec<(String, String)>, hub: Arc<Hu
             helper: None,
             ended: None,
             keys: Vec::new(),
+            history: None,
         },
         hub,
     )

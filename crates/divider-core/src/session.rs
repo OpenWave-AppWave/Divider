@@ -21,6 +21,8 @@ use divider_proto::{CHUNK, Frame, Message, Priority};
 use ghostty_vt::{Event, Terminal};
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 
+use crate::history::files::SessionMeta;
+use crate::history::journal::{self, Journal};
 use crate::ring::{RING_BYTES, Ring};
 use crate::status::hub::Hub;
 use crate::status::scan::{self, Scanner};
@@ -80,6 +82,9 @@ pub struct Spawn {
     pub ended: Option<tokio::sync::mpsc::UnboundedSender<u64>>,
     /// Keys the session holds (spec 010), listed in `SessionInfo.keys`.
     pub keys: Vec<divider_proto::rpc::KeyBadge>,
+    /// The history store and the journal's meta (`record` resolved), when
+    /// history is usable (spec 019).
+    pub history: Option<(Arc<crate::history::Store>, SessionMeta)>,
 }
 
 pub struct Attach {
@@ -172,6 +177,28 @@ pub enum Cmd {
         from: u64,
         text: String,
     },
+    /// `history.search`: this session's unrecorded on-screen hits (spec 019).
+    HistoryScan {
+        query: String,
+        reply: tokio::sync::oneshot::Sender<(SessionMeta, Vec<divider_proto::history::Hit>)>,
+    },
+    /// `history.locate`.
+    HistoryLocate {
+        line: u64,
+        reply: Reply,
+    },
+    /// `session.record`; `allowed` = the host setting permits recording.
+    SetRecord {
+        record: bool,
+        allowed: bool,
+        reply: Reply,
+    },
+    /// `history.forget` of this live session.
+    HistoryForget {
+        reply: Reply,
+    },
+    /// The session's Claude Code transcript (spec 014 report, D14).
+    HistoryTranscript(divider_proto::history::SourceId),
     /// Spec 009 handover: stop, answer what cannot move, and hand back the
     /// session's state (the owner then waits for `Thaw` or `Release`).
     #[cfg(unix)]
@@ -224,6 +251,9 @@ pub struct Handed {
     scanner: Scanner,
     tracker: Tracker,
     agent: agent::Bookkeeping,
+    /// The journal (spec 019); absent from builds without history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history: Option<journal::Handed>,
 }
 
 #[cfg(unix)]
@@ -270,6 +300,24 @@ struct Init {
     eof: bool,
     exit: Option<Option<u32>>,
     finalized: bool,
+    journal: Option<JournalInit>,
+}
+
+/// How the owner's journal starts (spec 019).
+enum JournalInit {
+    New(Arc<crate::history::Store>, SessionMeta),
+    #[cfg(unix)]
+    Restored(Arc<crate::history::Store>, SessionMeta, journal::Handed),
+}
+
+impl JournalInit {
+    fn build(self, term: &Terminal) -> Journal {
+        match self {
+            JournalInit::New(store, meta) => Journal::new(store, term, meta),
+            #[cfg(unix)]
+            JournalInit::Restored(store, meta, h) => Journal::restore(store, term, meta, h),
+        }
+    }
 }
 
 /// The I/O threads' handles kept by the owner.
@@ -553,11 +601,15 @@ impl Session {
             remote: None,
             origin: None,
             last_input_ms: 0,
+            record: spec.history.as_ref().is_some_and(|(_, m)| m.record),
         };
         let (tx, rx) = mpsc::channel();
         let io = Io::start(spec.id, Pty::Native(pty.master), reader, writer, wait, &tx)?;
         let tracker = Tracker::new(&spec.command);
         let (cols, rows, helper) = (spec.cols, spec.rows, spec.helper);
+        let journal = spec
+            .history
+            .map(|(store, meta)| JournalInit::New(store, meta));
         let session = launch((tx, rx), meta, io, pid, hub, spec.ended, move || {
             Ok(Init {
                 term: vt::new_terminal(cols, rows)?,
@@ -569,6 +621,7 @@ impl Session {
                 eof: false,
                 exit: None,
                 finalized: false,
+                journal,
             })
         })?;
         log!(
@@ -588,6 +641,7 @@ impl Session {
         sessions: Vec<(Handed, Saved)>,
         hub: &Arc<Hub>,
         ended: &tokio::sync::mpsc::UnboundedSender<u64>,
+        history: Option<&Arc<crate::history::Store>>,
     ) -> std::io::Result<Vec<Session>> {
         let channels: Vec<(Sender<Cmd>, Receiver<Cmd>)> =
             sessions.iter().map(|_| mpsc::channel()).collect();
@@ -609,6 +663,7 @@ impl Session {
                 chan,
                 hub.clone(),
                 ended.clone(),
+                history,
             )?);
         }
         Ok(out)
@@ -622,6 +677,7 @@ impl Session {
         (tx, rx): (Sender<Cmd>, Receiver<Cmd>),
         hub: Arc<Hub>,
         ended: tokio::sync::mpsc::UnboundedSender<u64>,
+        history: Option<&Arc<crate::history::Store>>,
     ) -> std::io::Result<Session> {
         use std::os::fd::FromRawFd;
         let id = state.info.id;
@@ -651,9 +707,21 @@ impl Session {
             scanner,
             tracker,
             agent,
+            history: handed_history,
             ..
         } = state;
         info.attached = 0;
+        // The journal continues where the previous build left it.
+        let journal = match (history, handed_history) {
+            (Some(store), Some(h)) => {
+                let source = divider_proto::history::SourceId::session(&store.lineage, id);
+                crate::history::files::read_meta(&store.journal_dir(&source))
+                    .or_else(|| Some(crate::history::session_meta(store, &info, None, h.record)))
+                    .map(|meta| JournalInit::Restored(store.clone(), meta, h))
+            }
+            _ => None,
+        };
+        info.record = journal.is_some() && info.record;
         let (cols, rows) = (info.cols, info.rows);
         launch((tx, rx), info, io, pid, hub, Some(ended), move || {
             let mut term = vt::new_terminal(cols, rows)?;
@@ -670,6 +738,7 @@ impl Session {
                 eof,
                 exit,
                 finalized,
+                journal,
             })
         })
     }
@@ -728,6 +797,7 @@ fn launch(
         .name(format!("session-{id}"))
         .spawn(move || match init() {
             Ok(init) => Owner {
+                journal: init.journal.map(|j| j.build(&init.term)),
                 term: init.term,
                 ring: init.ring,
                 subs: Vec::new(),
@@ -840,6 +910,8 @@ struct Owner {
     id: u64,
     /// URLs in the output (spec 018); not handed over.
     urls: crate::ports::url::UrlScanner,
+    /// The session's history journal (spec 019).
+    journal: Option<Journal>,
 }
 
 impl Owner {
@@ -859,6 +931,7 @@ impl Owner {
                 self.infer_due,
                 fg_due,
                 self.agent_deadline(),
+                self.journal.as_ref().and_then(Journal::due),
             ]
             .into_iter()
             .flatten()
@@ -880,6 +953,7 @@ impl Owner {
             }
             self.sync_status();
             self.pump_agent();
+            self.note_journal();
             if self.finalized && self.killing.is_some() {
                 break;
             }
@@ -1029,6 +1103,66 @@ impl Owner {
                 timeout,
             } => self.wait(reply, until, output, timeout),
             Cmd::Report { from, text } => self.take_report(from, text),
+            Cmd::HistoryScan { query, reply } => {
+                if let Some(j) = &self.journal {
+                    let _ = reply.send((j.meta(), j.scan(&self.term, &query)));
+                }
+            }
+            Cmd::HistoryLocate { line, reply } => {
+                match self
+                    .journal
+                    .as_ref()
+                    .and_then(|j| j.locate(&self.term, line))
+                {
+                    Some(rows_from_end) => reply.ok(divider_proto::history::LocateResult {
+                        rows_from_end,
+                        seq: self.ring.end(),
+                    }),
+                    None => reply.err(
+                        rpc::code::LINE_GONE,
+                        format!("line {line} is no longer in the session's scrollback"),
+                    ),
+                }
+            }
+            Cmd::SetRecord {
+                record,
+                allowed,
+                reply,
+            } => {
+                let id = self.id;
+                match &mut self.journal {
+                    _ if self.finalized => reply.err(rpc::code::EXITED, "the session has exited"),
+                    _ if record && !allowed => reply.err(
+                        rpc::code::HISTORY_OFF,
+                        "recording is turned off on this host ([history] record = false in settings.toml)",
+                    ),
+                    None => reply.err(rpc::code::HISTORY_OFF, "history is unavailable on this host"),
+                    Some(j) => {
+                        j.set_record(&mut self.term, record);
+                        self.meta.lock().expect("meta").record = record;
+                        reply.ok(divider_proto::history::RecordResult {
+                            session: id,
+                            record,
+                        });
+                    }
+                }
+            }
+            Cmd::HistoryForget { reply } => match &mut self.journal {
+                Some(j) => {
+                    let bytes = j.forget(&mut self.term);
+                    reply.ok(divider_proto::history::ForgetResult {
+                        source: j.source.clone(),
+                        bytes,
+                    });
+                }
+                None => reply.err(rpc::code::NO_SUCH_SOURCE, "this session has no history"),
+            },
+            Cmd::HistoryTranscript(t) => {
+                if let Some(j) = &mut self.journal {
+                    let name = self.meta.lock().expect("meta").name.clone();
+                    j.note(&name, None, Some(t));
+                }
+            }
             #[cfg(unix)]
             Cmd::Reap => {
                 let code = self.pid.and_then(|pid| pty::reap(pid as i32)).flatten();
@@ -1094,6 +1228,8 @@ impl Owner {
                 }
             }
         }
+        // Journal lines are flushed before the state is taken (spec 019).
+        let history = self.journal.as_mut().map(|j| j.handed(&mut self.term));
         let snapshot = match vt::vt_snapshot(&self.term) {
             Ok(s) => s,
             Err(e) => {
@@ -1118,6 +1254,7 @@ impl Owner {
             scanner: self.scanner.clone(),
             tracker: self.tracker.clone(),
             agent: self.agent.bookkeeping(),
+            history,
         };
         let saved = Saved {
             ring: self.ring.bytes(),
@@ -1168,6 +1305,9 @@ impl Owner {
             self.publish_due = None;
             self.publish_now();
         }
+        if let Some(j) = &mut self.journal {
+            j.tick();
+        }
         if self
             .exited_at
             .is_some_and(|t| now >= t + EXIT_GRACE && !self.finalized)
@@ -1215,7 +1355,10 @@ impl Owner {
         }
         if !data.is_empty() {
             self.ring.push(&data);
-            self.term.vt_write(&data);
+            match &mut self.journal {
+                Some(j) => j.feed(&mut self.term, &data, |t, b| t.vt_write(b)),
+                None => self.term.vt_write(&data),
+            }
             self.agent.output(&data);
             if let Some(ports) = self.hub.ports() {
                 let id = self.id;
@@ -1519,6 +1662,14 @@ impl Owner {
             m.exit_code = code;
         }
         log!("session {} exited with {code:?}", self.id());
+        if let Some(j) = &mut self.journal {
+            let reason = if self.killing.is_some() {
+                divider_proto::history::EndReason::Killed
+            } else {
+                divider_proto::history::EndReason::Exited
+            };
+            j.end(&mut self.term, reason, code);
+        }
         // Working and blocked end with the program.
         self.tracker.drop_live();
         for s in &self.subs {
@@ -1535,6 +1686,14 @@ impl Owner {
         self.report_exit();
         if let Some(ended) = &self.ended {
             let _ = ended.send(self.id());
+        }
+    }
+
+    /// Name and agent changes reach the journal's meta (≤ 1 write/s).
+    fn note_journal(&mut self) {
+        if let Some(j) = &mut self.journal {
+            let name = self.meta.lock().expect("meta").name.clone();
+            j.note(&name, self.tracker.status().agent.as_deref(), None);
         }
     }
 

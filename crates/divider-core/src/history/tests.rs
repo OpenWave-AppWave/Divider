@@ -1,0 +1,700 @@
+//! Spec 019 core tests: SQLite, journals on a real emulator, the index,
+//! the indexer (journals, transcripts, retention, quota), read/search.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+use divider_proto::history::{EndReason, MarkKind, SourceId};
+use divider_proto::rpc::Secret;
+use rusqlite::Connection;
+
+use super::files::{self, SessionMeta};
+use super::index::{ChunkRow, Reader, SourceRow, Stop, Writer, match_query};
+use super::journal::{Erase, Journal, Piece, split};
+use super::{Store, indexer};
+use crate::settings::HistorySettings;
+use crate::vt;
+
+#[test]
+fn sqlite_has_fts5_trigram() {
+    let db = Connection::open_in_memory().unwrap();
+    let opts: Vec<String> = db
+        .prepare("PRAGMA compile_options")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert!(opts.iter().any(|o| o == "ENABLE_FTS5"), "{opts:?}");
+    db.execute_batch(
+        "CREATE VIRTUAL TABLE fts USING fts5(text, tokenize='trigram', detail=none, \
+         content='', contentless_delete=1);
+         INSERT INTO fts(rowid, text) VALUES (1, 'Hello Orders_v2 world');
+         DELETE FROM fts WHERE rowid = 1;",
+    )
+    .unwrap();
+}
+
+pub(crate) fn tmp(tag: &str) -> PathBuf {
+    let mut b = [0u8; 8];
+    getrandom::getrandom(&mut b).unwrap();
+    let d = std::env::temp_dir().join(format!("dv019-{tag}-{}", u64::from_le_bytes(b)));
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+const LINEAGE: &str = "0123456789abcdef";
+
+/// A store in a temporary folder: fixed settings, plenty of free space.
+pub(crate) fn store(tag: &str) -> (Arc<Store>, PathBuf) {
+    store_with(tag, Vec::new())
+}
+
+fn store_with(tag: &str, values: Vec<(String, String)>) -> (Arc<Store>, PathBuf) {
+    let root = tmp(tag);
+    let home = root.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let vals = Arc::new(values);
+    let v = vals.clone();
+    let s = Store::at(
+        root.join("history"),
+        LINEAGE,
+        "test-instance",
+        Box::new(move || {
+            (
+                1,
+                v.iter()
+                    .map(|(n, x)| (n.clone(), Secret::new(x.clone())))
+                    .collect(),
+            )
+        }),
+        Box::new(|| 1),
+        Some(home),
+    );
+    s.set_settings(HistorySettings::default());
+    s.disk.set_free(Some(100 << 30));
+    (s, root)
+}
+
+fn meta(id: u64, record: bool) -> SessionMeta {
+    SessionMeta {
+        version: files::META_VERSION,
+        source: SourceId::session(LINEAGE, id),
+        lineage: LINEAGE.into(),
+        session: id,
+        instance: "test-instance".into(),
+        name: format!("s{id}"),
+        command: vec!["sh".into()],
+        cwd: Some("/tmp".into()),
+        project: None,
+        agent: None,
+        parent: None,
+        started_ms: 1,
+        ended_ms: None,
+        end_reason: None,
+        exit_code: None,
+        record,
+        transcript: None,
+    }
+}
+
+struct Rig {
+    store: Arc<Store>,
+    root: PathBuf,
+    term: ghostty_vt::Terminal,
+    j: Journal,
+}
+
+impl Rig {
+    fn new(tag: &str, cols: u16, rows: u16) -> Rig {
+        let (store, root) = store(tag);
+        Rig::on(store, root, 1, cols, rows)
+    }
+
+    fn on(store: Arc<Store>, root: PathBuf, id: u64, cols: u16, rows: u16) -> Rig {
+        let term = vt::new_terminal(cols, rows).unwrap();
+        let j = Journal::new(store.clone(), &term, meta(id, true));
+        Rig {
+            store,
+            root,
+            term,
+            j,
+        }
+    }
+
+    fn feed(&mut self, data: &[u8]) {
+        self.j.feed(&mut self.term, data, |t, b| t.vt_write(b));
+    }
+
+    fn end(&mut self) {
+        self.j.end(&mut self.term, EndReason::Exited, Some(0));
+    }
+
+    fn lines(&self) -> Vec<(u64, String)> {
+        files::read_range(
+            &self.store.journal_dir(&self.j.source),
+            1,
+            usize::MAX,
+            usize::MAX,
+        )
+        .unwrap()
+    }
+
+    fn texts(&self) -> Vec<String> {
+        self.lines().into_iter().map(|(_, t)| t).collect()
+    }
+}
+
+impl Drop for Rig {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+#[test]
+fn split_bounds_pieces_and_isolates_erases() {
+    let data = b"a\nb\x1b[2Jc\x1b[3Jd\x1bce";
+    let pieces = split(data, 80);
+    assert_eq!(
+        pieces,
+        vec![
+            Piece::Bytes(b"a\nb"),
+            Piece::Erase(b"\x1b[2J", Erase::Screen),
+            Piece::Bytes(b"c"),
+            Piece::Erase(b"\x1b[3J", Erase::Scrollback),
+            Piece::Bytes(b"d"),
+            Piece::Erase(b"\x1bc", Erase::Reset),
+            Piece::Bytes(b"e"),
+        ]
+    );
+    let many = "x\n".repeat(1000);
+    let pieces = split(many.as_bytes(), 80);
+    assert_eq!(pieces.len(), 4);
+    let long = vec![b'y'; 100_000];
+    assert!(
+        split(&long, 10)
+            .iter()
+            .all(|p| matches!(p, Piece::Bytes(b) if b.len() <= 2560))
+    );
+}
+
+/// SC-002 in-process: a flood is journaled exactly once, in order.
+#[test]
+fn flood_of_a_million_lines_is_journaled_exactly() {
+    let mut r = Rig::new("flood", 80, 24);
+    let mut chunk = String::new();
+    for i in 1..=1_000_000u32 {
+        chunk.push_str(&i.to_string());
+        chunk.push_str("\r\n");
+        if chunk.len() >= 64 * 1024 {
+            r.feed(chunk.as_bytes());
+            chunk.clear();
+        }
+    }
+    r.feed(chunk.as_bytes());
+    r.end();
+    let lines = r.lines();
+    assert_eq!(lines.len(), 1_000_000);
+    for (i, (n, t)) in lines.iter().enumerate() {
+        assert_eq!(*n, i as u64 + 1);
+        assert_eq!(t, &(i + 1).to_string(), "line {n}");
+    }
+    let marks = files::read_marks(&r.store.journal_dir(&r.j.source));
+    assert!(!marks.iter().any(|m| m.kind == MarkKind::Gap), "{marks:?}");
+}
+
+#[test]
+fn empty_lines_cut_lines_and_wrapped_lines() {
+    let mut r = Rig::new("lines", 20, 5);
+    r.feed("\r\n".repeat(300).as_bytes());
+    r.feed(b"end\r\n");
+    let long = "w".repeat(45);
+    r.feed(format!("{long}\r\n").as_bytes());
+    let huge = "h".repeat(1_000_000);
+    r.feed(format!("{huge}\r\nafter\r\n").as_bytes());
+    r.end();
+    let t = r.texts();
+    assert_eq!(&t[..300], vec![String::new(); 300].as_slice());
+    assert_eq!(t[300], "end");
+    assert_eq!(t[301], long, "a wrapped line is one line");
+    assert!(t[302].ends_with(" «cut»") && t[302].len() < 70_000);
+    assert_eq!(t[303], "after");
+}
+
+#[test]
+fn erases_journal_history_and_screen_first() {
+    let mut r = Rig::new("erase", 40, 10);
+    // Unjournaled lines in history and on screen, then `clear`.
+    for i in 0..15 {
+        r.feed(format!("pre{i}\r\n").as_bytes());
+    }
+    r.feed(b"$ clear\r\n\x1b[H\x1b[2J\x1b[3J");
+    r.feed(b"post\r\n");
+    // RIS split across two reads.
+    r.feed(b"ris-before\r\n\x1b");
+    r.feed(b"c");
+    // ED 3 split across reads.
+    for i in 0..12 {
+        r.feed(format!("x{i}\r\n").as_bytes());
+    }
+    r.feed(b"\x1b[3");
+    r.feed(b"J");
+    r.end();
+    let t = r.texts();
+    let pre: Vec<String> = (0..15).map(|i| format!("pre{i}")).collect();
+    assert_eq!(&t[..15], pre.as_slice());
+    assert_eq!(t[15], "$ clear");
+    assert_eq!(
+        t.iter().filter(|l| l.as_str() == "pre3").count(),
+        1,
+        "nothing twice"
+    );
+    assert_eq!(t.iter().filter(|l| l.as_str() == "post").count(), 1);
+    assert_eq!(t.iter().filter(|l| l.as_str() == "ris-before").count(), 1);
+    for i in 0..12 {
+        let x = format!("x{i}");
+        assert_eq!(t.iter().filter(|l| **l == x).count(), 1, "{x} in {t:?}");
+    }
+}
+
+#[test]
+fn alternate_screen_leaves_nothing_and_resize_keeps_lines() {
+    let mut r = Rig::new("alt", 30, 6);
+    r.feed(b"before\r\n");
+    r.feed(b"\x1b[?1049h");
+    for i in 0..50 {
+        r.feed(format!("altline{i}\r\n").as_bytes());
+    }
+    r.feed(b"\x1b[?1049l");
+    for i in 0..20 {
+        r.feed(format!("main{i} {}\r\n", "z".repeat(25)).as_bytes());
+        if i == 10 {
+            r.term.resize(15, 6, 8, 16).unwrap();
+        }
+    }
+    r.end();
+    let t = r.texts();
+    assert!(!t.iter().any(|l| l.contains("altline")), "{t:?}");
+    assert_eq!(t[0], "before");
+    for i in 0..20 {
+        let want = format!("main{i} {}", "z".repeat(25));
+        assert_eq!(t.iter().filter(|l| **l == want).count(), 1, "{want}: {t:?}");
+    }
+}
+
+#[test]
+fn record_toggle_and_forget() {
+    let mut r = Rig::new("toggle", 40, 5);
+    for i in 0..10 {
+        r.feed(format!("a{i}\r\n").as_bytes());
+    }
+    r.j.set_record(&mut r.term, false);
+    for i in 0..10 {
+        r.feed(format!("quiet{i}\r\n").as_bytes());
+    }
+    r.j.set_record(&mut r.term, true);
+    for i in 0..10 {
+        r.feed(format!("loud{i}\r\n").as_bytes());
+    }
+    r.end();
+    let t = r.texts();
+    assert!(!t.iter().any(|l| l.contains("quiet")), "{t:?}");
+    assert!(t.iter().any(|l| l == "loud0"));
+    let marks = files::read_marks(&r.store.journal_dir(&r.j.source));
+    assert!(
+        marks
+            .iter()
+            .any(|m| m.kind == MarkKind::Gap && m.value == "not_recording")
+    );
+    // Forget: files go, numbering continues.
+    let mut r = Rig::new("forget", 40, 5);
+    for i in 0..10 {
+        r.feed(format!("secret{i}\r\n").as_bytes());
+    }
+    r.j.flush_history(&mut r.term);
+    let before = r.j.next_line;
+    assert!(r.j.forget(&mut r.term) > 0);
+    assert!(!r.store.journal_dir(&r.j.source).exists());
+    for i in 0..10 {
+        r.feed(format!("new{i}\r\n").as_bytes());
+    }
+    r.end();
+    let lines = r.lines();
+    assert!(!lines.iter().any(|(_, t)| t.contains("secret")));
+    assert!(lines.first().unwrap().0 >= before);
+}
+
+#[test]
+fn journal_redacts_env_values_and_tokens() {
+    let value = "s3cr3t-value-0123456789";
+    let (store, root) = store_with("redact", vec![("Prod key".into(), value.into())]);
+    let mut r = Rig::on(store, root, 1, 200, 5);
+    r.feed(format!("export X={value}\r\ntoken ghp_{}\r\n", "A".repeat(36)).as_bytes());
+    // A value split across two reads but one logical line.
+    r.feed(&value.as_bytes()[..5]);
+    r.feed(format!("{}\r\n", &value[5..]).as_bytes());
+    r.end();
+    let t = r.texts();
+    assert_eq!(t[0], "export X=«key:Prod key»");
+    assert_eq!(t[1], "token «secret»");
+    assert_eq!(t[2], "«key:Prod key»");
+    // SC-006: nothing under the folder holds the value.
+    for e in walk(&r.store.dir) {
+        let bytes = std::fs::read(&e).unwrap_or_default();
+        assert!(
+            memchr::memmem::find(&bytes, value.as_bytes()).is_none(),
+            "{} holds the value",
+            e.display()
+        );
+    }
+}
+
+fn walk(dir: &std::path::Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            out.extend(walk(&p));
+        } else {
+            out.push(p);
+        }
+    }
+    out
+}
+
+#[test]
+fn locate_walks_logical_lines_and_live_scan_sees_the_screen() {
+    let mut r = Rig::new("locate", 20, 5);
+    r.feed(b"first\r\n");
+    r.feed(format!("{}\r\n", "L".repeat(30)).as_bytes());
+    for i in 0..10 {
+        r.feed(format!("n{i}\r\n").as_bytes());
+    }
+    r.feed(b"on-screen-019");
+    r.j.flush_history(&mut r.term);
+    // Line 2 is the wrapped one: its first row.
+    let rows = r.j.locate(&r.term, 2).unwrap();
+    let total = r.term.total_rows().unwrap() as u32;
+    let y = total - 1 - rows;
+    let text = vt::logical_lines(&r.term, y, y + 1).unwrap();
+    assert_eq!(text[0], "L".repeat(30));
+    assert!(r.j.locate(&r.term, 999).is_none());
+    let hits = r.j.scan(&r.term, "ON-SCREEN");
+    assert_eq!(hits.len(), 1);
+    assert!(hits[0].on_screen && hits[0].pos >= r.j.next_line);
+    // Not recording: nothing.
+    r.j.set_record(&mut r.term, false);
+    assert!(r.j.scan(&r.term, "on-screen").is_empty());
+}
+
+#[test]
+fn disk_guard_pauses_with_a_gap() {
+    let mut r = Rig::new("guard", 40, 5);
+    r.feed(b"one\r\n".repeat(10).as_slice());
+    r.j.flush_history(&mut r.term);
+    r.store.disk.set_free(Some(super::disk::PAUSE_BYTES - 1));
+    r.feed(b"lost-while-full\r\n".repeat(10).as_slice());
+    r.j.flush_history(&mut r.term);
+    r.store.disk.set_free(Some(super::disk::RESUME_BYTES));
+    r.feed(b"back\r\n".repeat(10).as_slice());
+    r.end();
+    let t = r.texts();
+    // Lines still on screen at resume are recorded when they scroll.
+    assert!(t.iter().filter(|l| l.contains("lost-while-full")).count() <= 5);
+    let marks = files::read_marks(&r.store.journal_dir(&r.j.source));
+    assert!(
+        marks
+            .iter()
+            .any(|m| m.kind == MarkKind::Gap && m.value == "disk")
+    );
+}
+
+#[test]
+fn handover_state_keeps_numbering_and_segment() {
+    let mut r = Rig::new("handed", 40, 5);
+    for i in 0..20 {
+        r.feed(format!("h{i}\r\n").as_bytes());
+    }
+    let h = r.j.handed(&mut r.term);
+    let snapshot = vt::vt_snapshot(&r.term).unwrap();
+    let json = serde_json::to_string(&h).unwrap();
+    let h: super::journal::Handed = serde_json::from_str(&json).unwrap();
+    let mut term = vt::new_terminal(40, 5).unwrap();
+    term.vt_write(&snapshot);
+    let meta = files::read_meta(&r.store.journal_dir(&r.j.source)).unwrap();
+    let mut j = Journal::restore(r.store.clone(), &term, meta, h.clone());
+    assert_eq!(j.next_line, h.next_line);
+    for i in 20..40 {
+        j.feed(&mut term, format!("h{i}\r\n").as_bytes(), |t, b| {
+            t.vt_write(b)
+        });
+    }
+    j.end(&mut term, EndReason::Exited, None);
+    let t = r.texts();
+    for i in 0..40 {
+        let want = format!("h{i}");
+        assert_eq!(t.iter().filter(|l| **l == want).count(), 1, "{want}: {t:?}");
+    }
+    assert_eq!(files::segments(&r.store.journal_dir(&r.j.source)).len(), 1);
+}
+
+#[test]
+fn index_orders_by_time_and_deletes_cleanly() {
+    let d = tmp("index");
+    let path = d.join("index.db");
+    let mut w = Writer::open(&path).unwrap();
+    let src = w
+        .put_source(&SourceRow {
+            sid: "t:/x/a.jsonl".into(),
+            kind: 1,
+            path: "/x/a.jsonl".into(),
+            meta: "{}".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    for (i, ts) in [(1u64, 3000u64), (2, 1000), (3, 2000), (4, 2000)] {
+        let text = format!("needle {i} \"quoted\" żółw");
+        w.insert_chunk(
+            &ChunkRow {
+                src,
+                pos: i,
+                text: Some(text.clone()),
+                ..Default::default()
+            },
+            ts,
+            &text,
+        )
+        .unwrap();
+    }
+    let mut r = Reader::open(&d).unwrap().unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut order = Vec::new();
+    r.scan("NEEDLE", &cancel, |c| {
+        order.push(c.chunk.pos);
+        true
+    })
+    .unwrap();
+    assert_eq!(order[0], 1);
+    assert_eq!(*order.last().unwrap(), 2);
+    let mut n = 0;
+    r.scan("\"quoted\" żół", &cancel, |_| {
+        n += 1;
+        true
+    })
+    .unwrap();
+    assert_eq!(n, 4);
+    assert!(match_query("ab").is_none());
+    assert_eq!(match_query("a\"bc").unwrap(), "\"a\"\"b\" AND \"\"\"bc\"");
+    // Reader during a writer transaction.
+    w.begin().unwrap();
+    w.insert_chunk(
+        &ChunkRow {
+            src,
+            pos: 9,
+            text: Some("x".into()),
+            ..Default::default()
+        },
+        5000,
+        "needle 9",
+    )
+    .unwrap();
+    let mut seen = 0;
+    r.scan("needle", &cancel, |_| {
+        seen += 1;
+        true
+    })
+    .unwrap();
+    assert_eq!(seen, 4, "uncommitted rows are invisible");
+    w.commit().unwrap();
+    // Cancellation stops the scan.
+    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(r.scan("needle", &cancel, |_| true), Err(Stop::Cancelled));
+    w.delete_source(src).unwrap();
+    assert_eq!(w.count("chunk"), 0);
+    let fts: i64 = w
+        .conn
+        .query_row(
+            "SELECT count(*) FROM fts WHERE fts MATCH '\"nee\"'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(fts, 0);
+    drop(r);
+    drop(w);
+    // Another schema version: rebuild for the writer, a note for readers.
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch("PRAGMA user_version = 7")
+        .unwrap();
+    assert!(matches!(
+        Writer::open(&path),
+        Err(super::index::OpenError::Rebuild(_))
+    ));
+    assert!(
+        Reader::open(&d)
+            .err()
+            .unwrap()
+            .contains("another Divider version")
+    );
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+/// A recorded line is found through the indexer and search's read path;
+/// retention and the per-session cap remove material.
+#[test]
+fn indexer_ingests_journals_and_retention_removes_them() {
+    let (store, root) = store("ixj");
+    let mut r = Rig::on(store.clone(), root.clone(), 7, 80, 24);
+    for i in 0..500 {
+        r.feed(format!("marker-019 line {i}\r\n").as_bytes());
+    }
+    r.feed(b"orders_v2 missing\r\n");
+    r.end();
+    indexer::run_once(&store);
+    let mut reader = Reader::open(&store.dir).unwrap().unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut found = Vec::new();
+    reader
+        .scan("orders_v2", &cancel, |c| {
+            found.push(c);
+            true
+        })
+        .unwrap();
+    assert_eq!(found.len(), 1);
+    // Re-ingesting a grown journal does not duplicate the tail chunk.
+    let mut r2 = Rig::on(store.clone(), root.clone(), 8, 80, 24);
+    r2.feed(b"tail-a\r\n");
+    r2.j.flush_history(&mut r2.term);
+    r2.end();
+    indexer::run_once(&store);
+    indexer::run_once(&store);
+    let mut n = 0;
+    reader
+        .scan("tail-a", &cancel, |_| {
+            n += 1;
+            true
+        })
+        .unwrap();
+    assert_eq!(n, 1);
+    // history.read around a line.
+    let live = std::collections::HashMap::new();
+    let res = super::search::read(
+        &store,
+        &divider_proto::history::ReadParams {
+            source: r.j.source.clone(),
+            from: 100,
+            count: 5,
+        },
+        &live,
+    )
+    .unwrap();
+    assert_eq!(res.lines[0].text, "marker-019 line 99");
+    assert!(res.more_before && res.more_after);
+    // Retention: 31 days later the ended journals go, rows included.
+    store.set_now(Some(crate::now_ms() + 31 * 24 * 3600 * 1000));
+    indexer::run_once(&store);
+    assert!(!store.journal_dir(&r.j.source).exists());
+    let w = Writer::open(&store.dir.join("index.db")).unwrap();
+    assert_eq!(w.count("chunk"), 0);
+    drop(r);
+    std::mem::forget(r2);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn quota_evicts_ended_before_live() {
+    let (store, root) = store("quota");
+    let mut s = HistorySettings::default();
+    // Fixed settings skip the 0.1 GB floor: 500 kB.
+    s.max_gb = 0.0005;
+    store.set_settings(s.clone());
+    let mut ended = Rig::on(store.clone(), root.clone(), 1, 200, 24);
+    let line = format!("{}\r\n", "e".repeat(190));
+    for _ in 0..3000 {
+        ended.feed(line.as_bytes());
+    }
+    ended.end();
+    let mut live = Rig::on(store.clone(), root.clone(), 2, 80, 24);
+    live.feed(b"live text\r\n".repeat(100).as_slice());
+    live.j.flush_history(&mut live.term);
+    live.j.os_flush();
+    indexer::run_once(&store);
+    let used = super::files_bytes(store.sessions_dir()) + super::index::index_bytes(&store.dir);
+    assert!(used <= s.limit_bytes(), "used {used}");
+    assert!(
+        !store.journal_dir(&ended.j.source).exists(),
+        "ended journal evicted"
+    );
+    assert!(
+        store.journal_dir(&live.j.source).exists(),
+        "live journal kept"
+    );
+    std::mem::forget(ended);
+    std::mem::forget(live);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn crash_recovery_marks_dead_lineages() {
+    let (store, root) = store("recover");
+    let dead = SourceId::session("fedcba9876543210", 3);
+    let dir = store.journal_dir(&dead);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut m = meta(3, true);
+    m.source = dead.clone();
+    m.lineage = "fedcba9876543210".into();
+    files::write_meta(&dir, &m).unwrap();
+    let own = store.journal_dir(&SourceId::session(LINEAGE, 4));
+    std::fs::create_dir_all(&own).unwrap();
+    files::write_meta(&own, &meta(4, true)).unwrap();
+    store.recover();
+    assert_eq!(
+        files::read_meta(&dir).unwrap().end_reason,
+        Some(EndReason::DaemonStopped)
+    );
+    assert!(
+        files::read_meta(&own).unwrap().ended_ms.is_none(),
+        "own lineage is alive"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn one_indexer_per_folder() {
+    let (a, root) = store("elect");
+    let b = Store::at(
+        a.dir.clone(),
+        "1111111111111111",
+        "other",
+        Box::new(|| (0, Vec::new())),
+        Box::new(|| 0),
+        None,
+    );
+    a.elect();
+    b.elect();
+    assert!(a.is_indexer() && !b.is_indexer());
+    a.release();
+    b.elect();
+    assert!(b.is_indexer());
+    b.release();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_folder_is_refused() {
+    let root = tmp("symlink");
+    std::fs::create_dir_all(root.join("real")).unwrap();
+    std::os::unix::fs::symlink(root.join("real"), root.join("history")).unwrap();
+    assert!(super::check_dir(&root.join("history")).is_err());
+    super::check_dir(&root.join("fresh")).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(root.join("fresh"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o700);
+    let _ = std::fs::remove_dir_all(&root);
+}
