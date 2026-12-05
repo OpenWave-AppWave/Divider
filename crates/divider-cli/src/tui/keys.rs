@@ -106,6 +106,8 @@ pub enum Action {
     RenameSpace,
     Goto,
     Inbox,
+    /// The host's ports (spec 018); the TUI lists, never forwards.
+    Ports,
     /// Find a file and open it in the host's editor (spec 015).
     Find,
     /// What changed in the repository since the last commit and per turn
@@ -232,6 +234,13 @@ pub const BINDINGS: &[Binding] = &[
         key_label: "i",
         hint: "inbox",
         help: "inbox: blocked and done sessions",
+    },
+    Binding {
+        keys: &[c('P')],
+        action: Action::Ports,
+        key_label: "P",
+        hint: "ports",
+        help: "ports of the host's sessions",
     },
     Binding {
         keys: &[c('f')],

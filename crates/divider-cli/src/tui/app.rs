@@ -22,6 +22,7 @@ use tokio::sync::{mpsc, oneshot};
 use super::keys::{self, Action, Chord, Dir};
 use super::layout::{Axis, Divider, Layout, PaneId, Tab, neighbour};
 use super::pane::{At, Effects, Pane, PaneCmd, PaneState, osc52};
+use super::ports::{PortsBoard, PortsList};
 use super::theme::{Mark, Theme};
 use super::vault::{Checklist, GrantsView, KeyStart, Unlocked, VaultMsg};
 
@@ -110,6 +111,8 @@ pub enum Msg {
         generation: u64,
         position: Option<u64>,
     },
+    /// The host's ports feed (spec 018).
+    Ports(divider_client::ports::PortEvent),
 }
 
 /// Where a new session goes.
@@ -136,6 +139,8 @@ pub enum Mode {
     Finder(super::finder::Finder),
     /// `D`: what changed in the repository (spec 017).
     Changes(Box<super::changes::ChangesOverlay>),
+    /// `P`: the host's ports (spec 018).
+    Ports(PortsList),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -345,6 +350,8 @@ pub struct App {
     listing_hosts: bool,
     /// Usage of the host (spec 014): one host, key [`USAGE_HOST`].
     pub(super) usage: UsageBoard,
+    /// The host's ports, live while the TUI runs (spec 018).
+    pub(super) ports: PortsBoard,
 }
 
 /// The board key of the TUI's one host.
@@ -426,6 +433,7 @@ impl App {
             ready: false,
             next_generation: 0,
             usage: UsageBoard::default(),
+            ports: PortsBoard::default(),
         }
     }
 
@@ -446,6 +454,12 @@ impl App {
         }
         if let Some(t) = self.finder_deadline() {
             d = d.min(t);
+        }
+        if let Mode::Ports(PortsList {
+            copied: Some(t), ..
+        }) = &self.mode
+        {
+            d = d.min(*t + super::ports::COPIED_FOR);
         }
         d
     }
@@ -471,6 +485,13 @@ impl App {
         }
         self.idle_lock_check(now);
         self.finder_tick(now);
+        if let Mode::Ports(l) = &mut self.mode
+            && l.copied
+                .is_some_and(|t| now >= t + super::ports::COPIED_FOR)
+        {
+            l.copied = None;
+            self.needs_draw = true;
+        }
         if self.save_at.is_some_and(|t| now >= t) {
             self.save_at = None;
             self.save();
@@ -580,6 +601,7 @@ impl App {
                     o.platform = Some(p);
                 }
             }
+            Msg::Ports(event) => self.ports.apply(event),
         }
     }
 
@@ -609,6 +631,25 @@ impl App {
             loop {
                 let s = state.borrow_and_update().clone();
                 if tx.send(Msg::Conn(s)).is_err() || state.changed().await.is_err() {
+                    return;
+                }
+            }
+        });
+        // The chip keeps the port feed while the TUI runs.
+        let tx = self.tx.clone();
+        let c = client.clone();
+        tokio::spawn(async move {
+            let mut feed = match c.subscribe_ports().await {
+                Ok(feed) => feed,
+                Err(e) => {
+                    if divider_client::ports::is_unsupported(&e) {
+                        let _ = tx.send(Msg::Ports(divider_client::ports::PortEvent::Unsupported));
+                    }
+                    return;
+                }
+            };
+            while let Some(ev) = feed.next().await {
+                if tx.send(Msg::Ports(ev)).is_err() {
                     return;
                 }
             }
@@ -1267,6 +1308,7 @@ impl App {
             }
             Action::Goto => self.picker(Filter::All),
             Action::Inbox => self.picker(Filter::Inbox),
+            Action::Ports => self.mode = Mode::Ports(PortsList::default()),
             Action::Find => self.open_finder(),
             Action::Changes => self.open_changes(),
             Action::Attach => self.open_attach(),
@@ -1730,6 +1772,7 @@ impl App {
             Mode::Attach(p) => self.attach_key(p, &ev),
             Mode::Finder(f) => self.finder_key(f, &ev),
             Mode::Changes(o) => self.changes_key(*o, &ev),
+            Mode::Ports(l) => self.ports_key(l, &ev),
         }
     }
 
@@ -1848,6 +1891,40 @@ impl App {
             _ => {}
         }
         self.mode = Mode::Picker(p);
+    }
+
+    /// The ports list (contracts/tui.md): move, open the owning session,
+    /// copy the URL through OSC 52, show other listeners.
+    fn ports_key(&mut self, mut l: PortsList, ev: &KeyEvent) {
+        let rows: Vec<divider_client::ports::PortInfo> = {
+            let (own, other) = self.ports.rows(l.others);
+            own.into_iter().chain(other).cloned().collect()
+        };
+        let refs: Vec<&divider_client::ports::PortInfo> = rows.iter().collect();
+        let current = rows.get(l.cursor(&refs));
+        match ev.code {
+            KeyCode::Esc => return,
+            KeyCode::Up | KeyCode::Down => l.step(&refs, ev.code == KeyCode::Down),
+            KeyCode::Tab => l.others = !l.others,
+            KeyCode::Enter => {
+                if let Some(id) = current.and_then(|p| p.session) {
+                    self.open(id);
+                    return;
+                }
+            }
+            KeyCode::Char('y') => {
+                if let Some(p) = current {
+                    self.out.extend(osc52(super::ports::copy_url(p).as_bytes()));
+                    l.copied = Some(Instant::now());
+                }
+            }
+            _ if self.prefix.matches(ev) => {
+                self.mode = Mode::Prefix;
+                return;
+            }
+            _ => {}
+        }
+        self.mode = Mode::Ports(l);
     }
 
     fn prompt_key(&mut self, mut p: PromptLine, ev: &KeyEvent) {
@@ -2017,6 +2094,7 @@ impl App {
                         | Mode::Attach(_)
                         | Mode::Finder(_)
                         | Mode::Changes(_)
+                        | Mode::Ports(_)
                 ) {
                     self.mode = Mode::Normal;
                     return;

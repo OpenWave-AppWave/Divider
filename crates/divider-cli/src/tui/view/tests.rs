@@ -1391,3 +1391,95 @@ fn changes_overview() {
     draw(&mut app, &mut narrow);
     insta::assert_snapshot!("changes_narrow_capped", narrow.backend());
 }
+
+// ----- ports (spec 018) ----------------------------------------------------------
+
+fn port(n: u16, extra: serde_json::Value) -> divider_client::ports::PortInfo {
+    let mut v = json!({"port": n, "addresses": ["127.0.0.1"], "since_ms": NOW});
+    if let (Some(o), Some(e)) = (v.as_object_mut(), extra.as_object()) {
+        o.extend(e.clone());
+    }
+    serde_json::from_value(v).unwrap()
+}
+
+fn ports_snapshot(app: &mut App, ports: Vec<divider_client::ports::PortInfo>) {
+    app.handle(Msg::Ports(divider_client::ports::PortEvent::Snapshot {
+        ports,
+        error: None,
+    }));
+}
+
+fn host_ports() -> Vec<divider_client::ports::PortInfo> {
+    vec![
+        port(
+            3000,
+            json!({"session": 2, "attribution": "process", "pid": 41233,
+            "process": "node", "url": "http://localhost:3000/", "auto": true}),
+        ),
+        port(
+            5173,
+            json!({"session": 1, "attribution": "url", "state": "announced",
+            "addresses": [], "url": "http://localhost:5173/"}),
+        ),
+        port(
+            8000,
+            json!({"session": 3, "attribution": "process", "pid": 4120,
+            "process": "python3", "addresses": ["0.0.0.0"], "reason": "new"}),
+        ),
+        port(5432, json!({"reason": "foreign"})),
+    ]
+}
+
+#[test]
+fn ports_list_chip_and_keys() {
+    let (mut app, mut term) = workspace(120, 24, Depth::TrueColor);
+    ports_snapshot(&mut app, host_ports());
+    draw(&mut app, &mut term);
+    // Listening ports with a session: 3000 and 8000 (5173 is only announced).
+    assert!(line(&term, 0).contains("2 ports"), "{}", line(&term, 0));
+    // The prefix hint lists P after i.
+    app.on_key(key(KeyCode::Char('b'), KeyModifiers::CONTROL));
+    let mut wide = Terminal::new(TestBackend::new(220, 24)).unwrap();
+    draw(&mut app, &mut wide);
+    let hint = line(&wide, 23);
+    let (i, p) = (hint.find("i inbox").unwrap(), hint.find("P ports").unwrap());
+    assert!(i < p, "{hint}");
+    app.on_key(key(KeyCode::Char('P'), KeyModifiers::SHIFT));
+    assert!(matches!(app.mode, Mode::Ports(_)));
+    draw(&mut app, &mut term);
+    insta::assert_snapshot!("ports_list", term.backend());
+    // Tab shows the other listeners.
+    app.on_key(key(KeyCode::Tab, KeyModifiers::NONE));
+    draw(&mut app, &mut term);
+    insta::assert_snapshot!("ports_others", term.backend());
+    // Down to 5173; a live change elsewhere keeps the selection on it.
+    app.on_key(key(KeyCode::Down, KeyModifiers::NONE));
+    app.handle(Msg::Ports(divider_client::ports::PortEvent::Changed(port(
+        4000,
+        json!({"session": 4, "attribution": "process", "process": "vite", "pid": 7}),
+    ))));
+    let Mode::Ports(l) = &app.mode else { panic!() };
+    assert_eq!(l.selected, Some(5173));
+    // y copies the URL through OSC 52 and says so.
+    app.on_key(key(KeyCode::Char('y'), KeyModifiers::NONE));
+    assert_eq!(app.out, crate::tui::pane::osc52(b"http://localhost:5173/"));
+    draw(&mut app, &mut term);
+    assert!(line(&term, 23).contains("y copied"), "{}", line(&term, 23));
+    // Enter opens the owning session as goto does.
+    app.on_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(matches!(app.mode, Mode::Normal));
+    assert_eq!(app.layout.tab().unwrap().focused().session, 1);
+}
+
+#[test]
+fn ports_list_empty_and_unsupported() {
+    let (mut app, mut term) = workspace(120, 24, Depth::TrueColor);
+    ports_snapshot(&mut app, Vec::new());
+    app.act(Action::Ports);
+    draw(&mut app, &mut term);
+    insta::assert_snapshot!("ports_empty", term.backend());
+    app.handle(Msg::Ports(divider_client::ports::PortEvent::Unsupported));
+    draw(&mut app, &mut term);
+    assert!(!line(&term, 0).contains("port"), "no chip");
+    insta::assert_snapshot!("ports_unsupported", term.backend());
+}

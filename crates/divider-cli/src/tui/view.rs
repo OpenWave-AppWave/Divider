@@ -2,6 +2,7 @@
 //! overlays. Every clickable thing records its rectangle in `App::hits`.
 //! Nothing here sets a background colour.
 
+use divider_client::ports::PortInfo;
 use divider_client::{
     GrantMode, HostInfo, LinkState, MergedAccount, MergedWindow, SessionInfo, SessionState,
     SessionUsage, usage_fmt,
@@ -265,6 +266,7 @@ impl App {
             Mode::Attach(_) => cursor = self.draw_attach(buf),
             Mode::Finder(_) => cursor = self.draw_finder(buf),
             Mode::Changes(_) => self.draw_changes(buf),
+            Mode::Ports(_) => self.draw_ports(buf),
             Mode::Help => self.draw_help(buf),
             Mode::Keys(_) => self.draw_checklist(buf),
             Mode::Grants(_) => self.draw_grants(buf),
@@ -323,6 +325,16 @@ impl App {
         let mut right = Vec::new();
         let count = |m: Mark| self.sessions.values().filter(|s| Mark::of(s) == m).count();
         let (blocked, done) = (count(Mark::Blocked), count(Mark::Done));
+        let ports = self.ports.chip_count();
+        if ports > 0 {
+            let label = if ports == 1 {
+                "1 port".to_owned()
+            } else {
+                format!("{ports} ports")
+            };
+            right.push(button(label, t.muted(), Click::Action(Action::Ports)));
+            right.push(seg("  ", t.text()));
+        }
         if blocked > 0 {
             right.push(button(
                 format!("◆ {blocked}"),
@@ -807,6 +819,7 @@ impl App {
                     Action::Zoom,
                     Action::Goto,
                     Action::Inbox,
+                    Action::Ports,
                     Action::Find,
                     Action::Changes,
                     Action::Attach,
@@ -834,6 +847,17 @@ impl App {
                 item("↑↓".into(), "move", None),
                 item("enter".into(), "open", None),
                 item("tab".into(), "filter", None),
+                item("esc".into(), "close", cancel.clone()),
+            ],
+            Mode::Ports(l) => vec![
+                item("↑↓".into(), "move", None),
+                item("enter".into(), "open session", None),
+                if l.copied_shown(std::time::Instant::now()) {
+                    item("y".into(), "copied", None)
+                } else {
+                    item("y".into(), "copy URL", None)
+                },
+                item("tab".into(), "other listeners", None),
                 item("esc".into(), "close", cancel.clone()),
             ],
             Mode::Changes(_) => vec![
@@ -1130,6 +1154,112 @@ impl App {
         Some((qx, inner.y))
     }
 
+    /// The ports list (spec 018 contracts/tui.md).
+    fn draw_ports(&mut self, buf: &mut Buffer) {
+        let t = self.theme;
+        let Mode::Ports(l) = &self.mode else {
+            return;
+        };
+        let (others, selected) = (l.others, l.selected);
+        let host = super::ports::hint_host(&self.host);
+        let (own, other): (Vec<PortInfo>, Vec<PortInfo>) = {
+            let (a, b) = self.ports.rows(others);
+            (
+                a.into_iter().cloned().collect(),
+                b.into_iter().cloned().collect(),
+            )
+        };
+        let hidden = self.ports.ports.values().any(|p| p.session.is_none());
+        let rows: Vec<&PortInfo> = own.iter().chain(&other).collect();
+        let cursor = super::ports::PortsList {
+            others,
+            selected,
+            copied: None,
+        }
+        .cursor(&rows);
+        // Rows and the other-listeners line; the box adds a blank line and the hint.
+        let lines = (rows.len() + usize::from(hidden)).max(1) as u16;
+        let inner = self.picker_box(buf, &format!(" Ports on {host} "), lines);
+        if inner.height == 0 {
+            return;
+        }
+        let say = |buf: &mut Buffer, text: &str| {
+            buf.set_stringn(inner.x, inner.y, text, usize::from(inner.width), t.muted());
+        };
+        if self.ports.unsupported {
+            return say(buf, "this host's Divider cannot list ports");
+        }
+        if rows.is_empty() && !hidden {
+            return say(buf, "no ports");
+        }
+        let row = |p: &PortInfo, mark: Option<Mark>, name: String, selected: bool| {
+            let mut segs = vec![
+                seg(if selected { "›" } else { " " }, t.text()),
+                seg(
+                    pad(&p.port.to_string(), 7),
+                    if selected {
+                        t.strong().add_modifier(Modifier::UNDERLINED)
+                    } else {
+                        t.strong()
+                    },
+                ),
+                match mark {
+                    Some(m) => seg(format!("{} ", m.glyph()), t.mark(m)),
+                    None => seg("  ", t.text()),
+                },
+                seg(pad(&fit(&name, 12), 13), t.text()),
+                seg(pad(&fit(&super::ports::process(p), 12), 13), t.muted()),
+                seg(super::ports::place(p), t.text()),
+            ];
+            if let Some(note) = super::ports::note(p) {
+                segs.push(seg(format!(" · {note}"), t.muted()));
+            }
+            segs
+        };
+        let mut lines: Vec<(Vec<Seg>, Option<Click>)> = Vec::new();
+        for (i, p) in own.iter().enumerate() {
+            let id = p.session.unwrap_or_default();
+            let segs = row(
+                p,
+                Some(self.mark_of(id)),
+                self.session_name(id),
+                i == cursor,
+            );
+            lines.push((segs, Some(Click::Session(id))));
+        }
+        if hidden {
+            lines.push((vec![seg(" ── Other listeners (Tab) ──", t.muted())], None));
+        }
+        for (i, p) in other.iter().enumerate() {
+            let segs = row(p, None, String::new(), own.len() + i == cursor);
+            lines.push((segs, None));
+        }
+        let list_h = usize::from(inner.height.saturating_sub(2)).max(1);
+        let start = cursor
+            .saturating_add(usize::from(cursor >= own.len() && hidden))
+            .saturating_sub(list_h - 1);
+        for (y, (segs, click)) in (inner.y..).zip(lines.into_iter().skip(start).take(list_h)) {
+            self.segs(buf, inner.x, y, inner.right(), segs);
+            if let Some(c) = click {
+                self.hits.push((Rect::new(inner.x, y, inner.width, 1), c));
+            }
+        }
+        if let Some(p) = rows.get(cursor)
+            && inner.height >= 2
+        {
+            let hint = format!(
+                " Forward from your computer: divider forward --host {host} {}",
+                p.port
+            );
+            buf.set_stringn(
+                inner.x,
+                inner.bottom() - 1,
+                fit(&hint, usize::from(inner.width)),
+                usize::from(inner.width),
+                t.muted(),
+            );
+        }
+    }
     /// The changes overview (spec 017 contracts/tui.md).
     fn draw_changes(&mut self, buf: &mut Buffer) {
         use super::changes::{Row, file_counts, file_name, letter, rows, turn_text};

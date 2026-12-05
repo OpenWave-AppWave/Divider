@@ -14,6 +14,7 @@ mod finder;
 mod keys;
 mod layout;
 mod pane;
+mod ports;
 mod theme;
 mod vault;
 mod view;
