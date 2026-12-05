@@ -304,6 +304,12 @@ impl Daemon {
         &self.files
     }
 
+    /// The free space the history guard sees (tests; `None` = the real disk).
+    #[cfg(any(test, feature = "testkit"))]
+    pub fn set_history_free_space(&self, bytes: Option<u64>) {
+        self.history.disk.set_free(bytes);
+    }
+
     /// Replaces where port scans come from (tests: fixture listeners).
     #[cfg(any(test, feature = "testkit"))]
     pub fn set_port_source(&self, source: Box<dyn crate::ports::scan::Source>) {

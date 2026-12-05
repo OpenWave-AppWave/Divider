@@ -347,7 +347,7 @@ On this VPS the root filesystem has 1.6 GB free (98 % used), so the guard will p
 soon after the first back-fill starts; that is the designed behaviour and the owner sees it
 (quickstart).
 
-## R14 — Cross-compilation of bundled SQLite [UNVERIFIED — gate T002]
+## R14 — Cross-compilation of bundled SQLite (gate T002: passed)
 
 - **musl via `cargo zigbuild`**: `libsqlite3-sys` compiles `sqlite3.c` with the `cc` crate, which
   cargo-zigbuild points at `zig cc -target <arch>-linux-musl`. Widely used; ghostty-vt-sys already
@@ -370,6 +370,25 @@ soon after the first back-fill starts; that is the designed behaviour and the ow
   the chosen option is recorded here. The same blocker affects any `cc`-built dependency on MSVC
   (spec 010's `ring`).
 - **Size**: SQLite adds ≈ 1.5 MB to the static binary [UNVERIFIED; measured in T046].
+
+**T002 result (2026-12-05).** `divider-cli` (debug) with `rusqlite` 0.43 `bundled`, built before
+any history code existed:
+
+| Target | Result | Binary |
+|---|---|---|
+| `aarch64-unknown-linux-musl` (`cargo zigbuild`) | builds | 38.8 MB |
+| `x86_64-unknown-linux-musl` (`cargo zigbuild`) | builds | 43.4 MB |
+| `x86_64-pc-windows-msvc` (`scripts/xwin.sh`) | builds | 39.2 MB |
+| `aarch64-pc-windows-msvc` (`scripts/xwin.sh`) | builds | 34.9 MB |
+| `aarch64-apple-darwin` | builds | 77.3 MB |
+
+No option of the list was needed: `scripts/xwin.sh` already makes `zig cc` the C compiler of the
+MSVC targets (`scripts/zig-cc-msvc`, added for spec 010's `ring`). Those builds proved compiling,
+not linking (nothing called SQLite yet). **Link proof**: with the finished history code,
+`scripts/xwin.sh build -p divider-cli` (debug, x86_64) links `divider.exe` (43.2 MB; SQLite's
+`sqlite_master` strings present), and `scripts/xwin.sh clippy` of core, client, cli, desktop and
+launcher is clean. There is no `deny.toml`; licences checked by hand: `rusqlite`,
+`libsqlite3-sys` MIT, SQLite public domain.
 
 ## Decisions taken while the owner was away
 
@@ -431,6 +450,54 @@ usage. No new exit code: "not found" already exists (spec 004).
 D14 **Linking journals and transcripts** — when spec 014 reports a Claude session's
 `transcript_path`, the journal's meta keeps it, so a session hit can offer "Open transcript" /
 "Resume". No de-duplication of hits between the two (they show different text).
+
+## Implementation notes (decisions taken while building, 2026-12-05)
+
+Daemon and CLI/TUI:
+
+- **`clear` / `ESC c` record the whole screen** up to its last non-blank line, not "up to the
+  cursor row" (R2): `clear` homes the cursor before erasing, so the cursor rule would record
+  nothing.
+- **A single line longer than 2,048 rows** is recorded in part with ` «cut»`; the rest is dropped.
+- **omp's title line** is left out of the rewrite check (omp rewrites it in place; otherwise every
+  title change would re-index the whole file).
+- **Unknown Claude/Codex record types** are skipped silently; only malformed lines count as
+  skipped (the counters are meant to reveal format breaks, not new record kinds).
+- **`nearest_row`** takes the rows' soft-wrap flags as an extra argument (contracts/client-api.md
+  had only the texts), so a wrapped logical line is matched whole and its first row returned.
+- **The TUI viewer** is a full-screen overlay, not a pane in a new tab.
+- **`--since YYYY-MM-DD`** means UTC midnight, not local midnight (the host and the client may sit
+  in different zones; UTC is the one both agree on).
+- **Resume ids** must start with a letter or digit (security review): an id that started with `-`
+  would reach the agent as a flag after `--resume`.
+
+Desktop (contracts/desktop.md deviations):
+
+- **Key: Ctrl+Shift+H (⌘⇧H)**, not Ctrl+Shift+F: spec 015's "Search in files" owns Ctrl+Shift+F
+  globally and keeps it (renaming a shipped key would break muscle memory). H = history; it is
+  free in the workspace, editor and terminal tables (`keys` tests).
+- **Filters row and host strip sit above the query field**: gpui-kit `Command` draws its header
+  there and has no slot between the field and the list.
+- **Viewer windows** move with "Load earlier / later lines" buttons in the header instead of on
+  reaching the scroll edge: the gpui-kit 0.11 `Editor` exposes no scroll-edge event. The Editor
+  API itself was confirmed (T023): `set_readonly`, `soft_wrap`, `searchable` (Ctrl+F),
+  `set_cursor_position` scrolls the line into view, `set_selected_range` marks the match; the line
+  is brought into view, not exactly centred.
+- **Jump to line**: `history.locate` gives rows from the end; the terminal scrolls so that row is
+  centred, then the match is searched on the visible rows (`crate::history::match_cells`, wrap
+  flags included) and selected with the terminal selection mix. Not found, or older than this
+  window's scrollback → viewer card. The highlight goes with the next key or click, after 10 s,
+  and also when new output moves the scrolled view (the selection model drops on scroll changes).
+- **Forget dialog** names the session and host but not the size: no call returns a journal's size
+  before forgetting; the notification after it reports the bytes deleted.
+- **"Do not record" in spec 010's "New session in project…" dialog** is not added; the palette's
+  "New terminal on this computer (not recorded)" and the pane menu cover starting and stopping
+  recording.
+- **"Search this session's history…"** builds the source id from the client's lineage and the
+  session id (`s:<lineage>-<id>`); a relayed helper's journal under another lineage is not covered
+  by that filter.
+- **Resume** creates the session first (`session.create` with the transcript's argv and folder)
+  and then attaches a pane, so a refusal shows as a notification ("Could not resume on vps: …").
 
 ## Dependencies (contract points)
 

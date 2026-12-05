@@ -283,7 +283,9 @@ pub fn resume(
 ) -> Option<Resume> {
     let id = id?;
     let cwd = cwd?;
+    // Never a flag: the id follows `--resume` / `resume` in the agent's argv.
     let valid = (1..=128).contains(&id.len())
+        && id.as_bytes()[0].is_ascii_alphanumeric()
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
@@ -350,6 +352,16 @@ mod tests {
         );
         assert!(resume(Agent::Claude, false, Some("abc"), Some(d)).is_none());
         assert!(resume(Agent::Claude, true, Some("a b;rm"), Some(d)).is_none());
+        assert!(
+            resume(
+                Agent::Claude,
+                true,
+                Some("--dangerously-skip-permissions"),
+                Some(d)
+            )
+            .is_none(),
+            "an id never becomes a flag"
+        );
         assert!(resume(Agent::Claude, true, Some("abc"), Some("/no/such/dir/019")).is_none());
         assert!(resume(Agent::Codex, true, None, Some(d)).is_none());
     }

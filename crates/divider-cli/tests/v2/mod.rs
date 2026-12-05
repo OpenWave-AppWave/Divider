@@ -328,6 +328,74 @@ async fn another_daemons_sessions_are_shown_and_usable() {
     relayed_session_works(&a, &b, "0.0.1-aaaaaaaaaaaaaaaa", old.id).await;
 }
 
+/// Spec 019 T042: two daemons on one history folder. Each journals its own sessions, one of them
+/// indexes, a search through either finds both, and `history.locate` of the other daemon's live
+/// session goes through the relay.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_daemons_share_one_history_store() {
+    let r = root("hs");
+    let (da, a_socket) = daemon(&r, "0.0.1-aaaaaaaaaaaaaaaa").await;
+    da.set_history_free_space(Some(FREE));
+    let a = common::endpoint_client(&a_socket).await.unwrap();
+    let (db, b_socket) = daemon(&r, "0.0.1-bbbbbbbbbbbbbbbb").await;
+    db.set_history_free_space(Some(FREE));
+    let b = common::endpoint_client(&b_socket).await.unwrap();
+    let lines =
+        |tag: &str| format!("for i in $(seq 1 200); do echo {tag}-$i; done; exec sleep 600");
+    create(&a, "ha", &["sh", "-c", &lines("alpha019")]).await;
+    create(&b, "hb", &["sh", "-c", &lines("beta019")]).await;
+    for (client, query, owner) in [
+        (&a, "alpha019-17", "ha"),
+        (&a, "beta019-17", "hb"),
+        (&b, "beta019-17", "hb"),
+    ] {
+        let (source, _) = find_recorded(client, query, false).await;
+        assert_eq!(source.name, owner);
+    }
+    // Through b, a's session is live (relayed): locate goes to its owner.
+    let (source, hit) = find_recorded(&b, "alpha019-17", true).await;
+    assert_eq!(source.name, "ha");
+    let id = source.live_session.unwrap();
+    let located = b.history_locate(&id.to_string(), hit.pos).await.unwrap();
+    assert!(located.rows_from_end > 0, "{located:?}");
+    let _ = std::fs::remove_dir_all(&r);
+}
+
+/// The first recorded (not on-screen) hit whose text is exactly `query`, retried until the
+/// indexer has it (30 s); with `live`, only once its source is a live session here.
+async fn find_recorded(
+    c: &Client,
+    query: &str,
+    live: bool,
+) -> (
+    divider_client::history::SourceInfo,
+    divider_client::history::Hit,
+) {
+    use divider_client::history::{SearchLine, SearchParams};
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let mut s = c.history_search(SearchParams::new(query)).await.unwrap();
+        let mut sources = std::collections::HashMap::new();
+        while let Some(line) = s.next().await {
+            match line.unwrap() {
+                SearchLine::Source(src) => {
+                    sources.insert(src.id.clone(), src);
+                }
+                SearchLine::Hit(h) if h.text == query && !h.on_screen => {
+                    let src: divider_client::history::SourceInfo = sources[&h.source].clone();
+                    if !live || src.live_session.is_some() {
+                        return (src, h);
+                    }
+                }
+                SearchLine::End(_) => break,
+                SearchLine::Hit(_) => {}
+            }
+        }
+        assert!(Instant::now() < deadline, "{query} is not found");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
 /// Waits until `b` lists the other daemon's session `name`, then attaches,
 /// types, reads status through `b` and ends the session there.
 async fn relayed_session_works(a: &Client, b: &Client, instance: &str, a_id: u64) {

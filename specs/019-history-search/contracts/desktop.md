@@ -11,7 +11,7 @@ existing marks.
 | Where | What |
 |---|---|
 | Palette, Commands group, first item | "Search history…" (keywords: find, grep, transcript) |
-| Global key | Ctrl+Shift+F (⌘⇧F on macOS) — added to `keys::WORKSPACE` (test: not a terminal binding, not shadowing the palette) |
+| Global key | Ctrl+Shift+H (⌘⇧H on macOS) — added to `keys::WORKSPACE` (test: not a terminal binding, not shadowing the palette or spec 015's Ctrl+Shift+F search in files, which keeps that key; research.md "Implementation notes") |
 | Pane header menu | "Search this session's history…" (prefills `filters.source`) |
 
 ## Search overlay

@@ -158,7 +158,7 @@ crates/
     ├── ui/palette_view.rs      # "Search history…", "New terminal … (not recorded)"
     ├── ui/pane.rs              # menu items, "not recording", locate scroll + highlight
     ├── ui/workspace.rs         # open hit / viewer card / resume
-    ├── keys.rs                 # Ctrl+Shift+F (⌘⇧F)
+    ├── keys.rs                 # Ctrl+Shift+H (⌘⇧H; Ctrl+Shift+F is 015 search in files)
     └── remote.rs               # history calls through divider-client
 ```
 

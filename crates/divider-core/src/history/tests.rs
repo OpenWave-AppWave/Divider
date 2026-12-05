@@ -901,3 +901,247 @@ fn symlink_escape_is_refused_before_open() {
     assert!(!opened.iter().any(|p| p == &outside.canonicalize().unwrap()));
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// SC-007: a scan over a 100,000-chunk index stops within 200 ms of its cancel, also while
+/// every candidate costs time to verify.
+#[test]
+fn cancel_stops_a_scan_of_a_large_index_quickly() {
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+    let d = tmp("cancel");
+    let mut w = Writer::open(&d.join("index.db")).unwrap();
+    let src = w
+        .put_source(&SourceRow {
+            sid: "t:/x/big.jsonl".into(),
+            kind: 1,
+            path: "/x/big.jsonl".into(),
+            meta: "{}".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    w.begin().unwrap();
+    for i in 0..100_000u64 {
+        let text = format!("needle chunk {i}");
+        w.insert_chunk(
+            &ChunkRow {
+                src,
+                pos: i,
+                text: Some(text.clone()),
+                ..Default::default()
+            },
+            1_000 + i,
+            &text,
+        )
+        .unwrap();
+    }
+    w.commit().unwrap();
+    let mut r = Reader::open(&d).unwrap().unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let at = Arc::new(std::sync::Mutex::new(None::<Instant>));
+    let stopper = {
+        let (cancel, at) = (cancel.clone(), at.clone());
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            *at.lock().unwrap() = Some(Instant::now());
+            cancel.store(true, Ordering::Relaxed);
+        })
+    };
+    let mut seen = 0u64;
+    let result = r.scan("needle", &cancel, |_| {
+        seen += 1;
+        std::thread::sleep(Duration::from_micros(20));
+        true
+    });
+    let stopped = Instant::now();
+    stopper.join().unwrap();
+    assert_eq!(result, Err(Stop::Cancelled));
+    assert!(seen < 100_000, "the scan finished before its cancel");
+    let took = stopped - at.lock().unwrap().unwrap();
+    assert!(
+        took < Duration::from_millis(200),
+        "stopped {took:?} after the cancel"
+    );
+    drop((r, w));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Benchmark size: `DIVIDER_BENCH_MB` MiB (default 32).
+fn bench_mb() -> usize {
+    std::env::var("DIVIDER_BENCH_MB")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(32)
+}
+
+/// Terminal-like output: build lines, test results, warnings with hashes and paths, a log.
+fn bench_line(i: usize) -> String {
+    match i % 4 {
+        0 => format!(
+            "   Compiling crate-{} v0.{}.{} (/home/dev/src/project/crates/crate-{})",
+            i % 97,
+            i % 13,
+            i % 7,
+            i % 97
+        ),
+        1 => format!("test history::tests::case_{i} ... ok ({} ms)", i % 500),
+        2 => format!(
+            "{:016x} src/module_{}/file_{}.rs:{}: warning: unused variable `value_{}`",
+            (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15),
+            i % 31,
+            i % 211,
+            i % 900,
+            i % 50
+        ),
+        _ => format!(
+            "[{:02}:{:02}:{:02}] GET /api/v1/items/{i} 200 {}b",
+            (i / 3600) % 24,
+            (i / 60) % 60,
+            i % 60,
+            100 + i % 9000
+        ),
+    }
+}
+
+/// `mb` MiB of output with a rare marker every 200,000 lines.
+fn bench_output(mb: usize) -> Vec<u8> {
+    let mut data = Vec::with_capacity((mb << 20) + 256);
+    let mut i = 0;
+    while data.len() < mb << 20 {
+        if i % 200_000 == 1000 {
+            data.extend_from_slice(format!("rare-needle-019 {i}").as_bytes());
+        } else {
+            data.extend_from_slice(bench_line(i).as_bytes());
+        }
+        data.extend_from_slice(b"\r\n");
+        i += 1;
+    }
+    data
+}
+
+/// SC-003: output through the journal vs the bare emulator.
+#[test]
+#[ignore = "bench: DIVIDER_BENCH_MB (default 32); run in release"]
+fn bench_output_overhead() {
+    use std::time::Instant;
+    let mb = bench_mb();
+    let data = bench_output(mb);
+    let mut bare = vt::new_terminal(120, 40).unwrap();
+    let t = Instant::now();
+    for c in data.chunks(64 * 1024) {
+        bare.vt_write(c);
+    }
+    let plain = t.elapsed();
+    let mut r = Rig::new("bench-out", 120, 40);
+    let t = Instant::now();
+    for c in data.chunks(64 * 1024) {
+        r.feed(c);
+    }
+    r.end();
+    let recorded = t.elapsed();
+    eprintln!(
+        "SC-003 {mb} MiB: bare {plain:?}, recorded {recorded:?}, overhead {:.1} %",
+        (recorded.as_secs_f64() / plain.as_secs_f64() - 1.0) * 100.0
+    );
+}
+
+/// T046 / SC-001 / SC-004: index size factor and ingestion rate of journal text, then query
+/// latency (first verified hit, and up to 100 verified hits) on that index.
+#[test]
+#[ignore = "bench: DIVIDER_BENCH_MB (default 32); run in release"]
+fn bench_index_size_ingest_and_query() {
+    use std::time::Instant;
+    let mb = bench_mb();
+    let (store, root) = store("bench-ix");
+    let mut r = Rig::on(store.clone(), root.clone(), 1, 160, 40);
+    for c in bench_output(mb).chunks(64 * 1024) {
+        r.feed(c);
+    }
+    r.end();
+    let journal = super::files_bytes(store.sessions_dir());
+    let t = Instant::now();
+    indexer::run_once(&store);
+    let ingest = t.elapsed();
+    let index = super::index::index_bytes(&store.dir);
+    eprintln!(
+        "journal {:.1} MiB ingested in {ingest:?} ({:.1} MiB/s); index {:.1} MiB = {:.2} × the text",
+        journal as f64 / 1048576.0,
+        journal as f64 / 1048576.0 / ingest.as_secs_f64(),
+        index as f64 / 1048576.0,
+        index as f64 / journal as f64
+    );
+    let mut reader = Reader::open(&store.dir).unwrap().unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    for q in [
+        "rare-needle-019",
+        "warning: unused variable `value_7`",
+        "items/99999 200",
+    ] {
+        let fq = divider_proto::history::fold(q);
+        let t = Instant::now();
+        let (mut first, mut n) = (None, 0);
+        reader
+            .scan(q, &cancel, |c| {
+                if c.chunk
+                    .text
+                    .as_deref()
+                    .is_some_and(|x| divider_proto::history::fold(x).contains(&fq))
+                {
+                    n += 1;
+                    first.get_or_insert_with(|| t.elapsed());
+                }
+                n < 100
+            })
+            .unwrap();
+        eprintln!(
+            "query {q:?}: first hit {first:?}, {n} hits in {:?}",
+            t.elapsed()
+        );
+    }
+    drop(r);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// SC-009: back-fill of a generated Claude transcript tree (rate under the 16 MiB/s throttle).
+#[test]
+#[ignore = "bench: DIVIDER_BENCH_MB (default 32); run in release"]
+fn bench_transcript_backfill() {
+    use std::io::Write;
+    use std::time::Instant;
+    let mb = bench_mb();
+    let (store, root) = store("bench-tx");
+    let home = store.user_home.clone().unwrap();
+    let mut written = 0usize;
+    let mut file_n = 0;
+    while written < mb << 20 {
+        let id = format!("5b1c0e2a-1111-4c3d-9e8f-{file_n:012}");
+        let path = home.join(format!(".claude/projects/-tmp/{id}.jsonl"));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut f = std::io::BufWriter::new(std::fs::File::create(&path).unwrap());
+        for m in 0..2000 {
+            let text = format!("{} {}", bench_line(m), bench_line(m + 1));
+            let line = serde_json::json!({
+                "type": if m % 2 == 0 { "user" } else { "assistant" },
+                "message": {"role": if m % 2 == 0 { "user" } else { "assistant" },
+                    "content": [{"type": "text", "text": text}]},
+                "uuid": format!("u{m}"),
+                "timestamp": "2026-12-01T10:00:00.000Z",
+                "cwd": "/tmp",
+                "sessionId": id,
+            });
+            let s = format!("{line}\n");
+            written += s.len();
+            f.write_all(s.as_bytes()).unwrap();
+        }
+        file_n += 1;
+    }
+    let t = Instant::now();
+    indexer::run_once(&store);
+    let took = t.elapsed();
+    eprintln!(
+        "back-fill {:.1} MiB in {file_n} transcripts: {took:?} ({:.1} MiB/s), index {:.1} MiB",
+        written as f64 / 1048576.0,
+        written as f64 / 1048576.0 / took.as_secs_f64(),
+        super::index::index_bytes(&store.dir) as f64 / 1048576.0
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}

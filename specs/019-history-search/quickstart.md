@@ -42,7 +42,7 @@ Record the benchmark numbers and the static binary size before/after in research
 1. Desktop → new terminal on the VPS → run:
    `for i in $(seq 1 30000); do echo "probe-019 line $i"; done; echo "orders_v2 missing"`
 2. Type `exit` (the session ends).
-3. Press **Ctrl+Shift+F** (or Ctrl+Shift+K → "Search history…") and type `probe-019 line 12345`.
+3. Press **Ctrl+Shift+H** (or Ctrl+Shift+K → "Search history…") and type `probe-019 line 12345`.
    Expect within a second: the VPS group, the ended session with a dashed ring, one hit with its
    line number.
 4. Press **Enter**: a "History · …" card opens at that line with the text highlighted; scroll up
@@ -55,7 +55,7 @@ Record the benchmark numbers and the static binary size before/after in research
 ### 2. Jump into a live session (US2)
 
 1. In a VPS terminal: `echo jump-target-019; seq 1 500`.
-2. Ctrl+Shift+F → `jump-target-019` → Enter → the same pane scrolls up and highlights the line.
+2. Ctrl+Shift+H → `jump-target-019` → Enter → the same pane scrolls up and highlights the line.
 3. Run `seq 1 20000` in that pane, search again → Enter opens the viewer instead (the line left the
    terminal's 10,000-line scrollback).
 4. Type something that is only on screen now (e.g. `echo screen-only-019`), search → hit marked
