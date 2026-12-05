@@ -6,15 +6,18 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use divider_client::{
-    Client, Conflict, CreateKind, Error, ReadFile, SearchItem, SearchParams, code,
+    Client, Conflict, CreateKind, Error, Progress, ReadFile, SearchItem, SearchParams,
+    SearchStream, code,
 };
+use divider_core::testkit::Rng;
 use divider_proto::fs::{ReadHeader, WriteParams};
 use serde_json::json;
 use sha2::{Digest, Sha256};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use super::{daemon, root};
 use crate::common::endpoint_client;
@@ -318,17 +321,44 @@ async fn readers_never_see_a_mixed_file_during_saves() {
     assert!(reader.join().unwrap() > 0);
 }
 
-/// A connection the test can cut; reconnects reach the same daemon.
+/// A connection the test can cut; reconnects reach the same daemon. Counts
+/// the bytes it carried each way.
 struct Cuttable {
     target: PathBuf,
     proxies: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    /// Client → daemon.
+    up: AtomicU64,
+    /// Daemon → client.
+    down: AtomicU64,
 }
 
 impl Cuttable {
+    fn new(target: PathBuf) -> Arc<Cuttable> {
+        Arc::new(Cuttable {
+            target,
+            proxies: Default::default(),
+            up: AtomicU64::new(0),
+            down: AtomicU64::new(0),
+        })
+    }
+
     fn cut(&self) {
         for t in self.proxies.lock().unwrap().drain(..) {
             t.abort();
         }
+    }
+}
+
+/// Copies `r` to `w`, adding the bytes delivered to `n`.
+async fn pipe(mut r: impl AsyncRead + Unpin, mut w: impl AsyncWrite + Unpin, n: &AtomicU64) {
+    let mut buf = vec![0u8; 64 * 1024];
+    while let Ok(k) = r.read(&mut buf).await
+        && k > 0
+    {
+        if w.write_all(&buf[..k]).await.is_err() {
+            return;
+        }
+        n.fetch_add(k as u64, Ordering::Relaxed);
     }
 }
 
@@ -338,12 +368,13 @@ async fn cuttable_client(net: Arc<Cuttable>) -> Client {
         async move {
             let far = divider_core::ipc::connect(&net.target).await?;
             let (ours, theirs) = tokio::io::duplex(1 << 16);
+            let counts = net.clone();
             let proxy = tokio::spawn(async move {
-                let (mut fr, mut fw) = divider_core::ipc::split(far);
-                let (mut tr, mut tw) = tokio::io::split(theirs);
+                let (fr, fw) = divider_core::ipc::split(far);
+                let (tr, tw) = tokio::io::split(theirs);
                 tokio::select! {
-                    _ = tokio::io::copy(&mut fr, &mut tw) => {}
-                    _ = tokio::io::copy(&mut tr, &mut fw) => {}
+                    _ = pipe(fr, tw, &counts.down) => {}
+                    _ = pipe(tr, fw, &counts.up) => {}
                 }
             });
             net.proxies.lock().unwrap().push(proxy);
@@ -359,10 +390,7 @@ async fn cuttable_client(net: Arc<Cuttable>) -> Client {
 async fn upload_resumes_after_a_cut_connection() {
     let r = root("fsu");
     let (_d, socket) = daemon(&r, "0.0.1-0123456789abcdef").await;
-    let net = Arc::new(Cuttable {
-        target: socket,
-        proxies: Default::default(),
-    });
+    let net = Cuttable::new(socket);
     let c = cuttable_client(net.clone()).await;
     let src = r.join("local.bin");
     let body = data(8 << 20, 7);
@@ -400,10 +428,7 @@ async fn upload_resumes_after_a_cut_connection() {
 async fn download_resumes_and_restarts_on_change() {
     let r = root("fsd");
     let (_d, socket) = daemon(&r, "0.0.1-0123456789abcdef").await;
-    let net = Arc::new(Cuttable {
-        target: socket,
-        proxies: Default::default(),
-    });
+    let net = Cuttable::new(socket);
     let c = cuttable_client(net.clone()).await;
     let remote = r.join("big.bin");
     let body = data(24 << 20, 3);
@@ -652,7 +677,7 @@ async fn write_refusals_and_cleanup() {
         .unwrap_err();
     assert_eq!(e.code, code::FS_NO_SPACE);
     assert_eq!(e.data.unwrap()["free"], 10 << 20);
-    d.files().set_free_space(None);
+    d.files().set_free_space(Some(super::FREE));
     // The same upload_id twice at once → BUSY; CANCEL removes the part.
     let id = "0123456789abcdef0123456789abcdef";
     let mut big = params("e.bin", json!({"upload_id": id}));
@@ -700,10 +725,7 @@ async fn write_refusals_and_cleanup() {
 async fn watches_notify_and_come_back_after_a_reconnect() {
     let r = root("fsn");
     let (_d, socket) = daemon(&r, "0.0.1-0123456789abcdef").await;
-    let net = Arc::new(Cuttable {
-        target: socket,
-        proxies: Default::default(),
-    });
+    let net = Cuttable::new(socket);
     let c = cuttable_client(net.clone()).await;
     let w = r.join("watched");
     std::fs::create_dir(&w).unwrap();
@@ -834,4 +856,382 @@ async fn no_files_without_the_capability() {
     })
     .await
     .unwrap();
+}
+
+/// Waits until the client is connected again after a cut.
+async fn relinked(c: &Client) {
+    let end = Instant::now() + Duration::from_secs(20);
+    while c.fs_info().await.is_err() {
+        assert!(Instant::now() < end, "no reconnect");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// T041 (SC-006): 50 transfers (uploads and downloads in turn), each cut at
+/// a random point, resume by themselves, end byte-identical and re-send at
+/// most 2 MiB over the link (counted on the wire, protocol overhead
+/// included).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "long: run with --ignored"]
+async fn fifty_cut_transfers_resume_byte_identical() {
+    const SIZE: u64 = 16 << 20;
+    let r = root("fsr");
+    let (_d, socket) = daemon(&r, "0.0.1-0123456789abcdef").await;
+    let net = Cuttable::new(socket);
+    let c = cuttable_client(net.clone()).await;
+    let (local, remote) = (r.join("local"), r.join("remote"));
+    std::fs::create_dir_all(&local).unwrap();
+    std::fs::create_dir_all(&remote).unwrap();
+    let mut rng = Rng::new(15_006);
+    let mut worst = 0;
+    for run in 0..50u64 {
+        let body = data(SIZE as usize, run as u8);
+        let at = SIZE * (5 + rng.below(90)) / 100;
+        let mut cut = false;
+        let mut on_progress = |p: Progress| {
+            if !cut && p.done > at {
+                cut = true;
+                net.cut();
+            }
+        };
+        let name = format!("f{run}.bin");
+        let (got, wire) = if run % 2 == 0 {
+            let src = local.join(&name);
+            std::fs::write(&src, &body).unwrap();
+            let before = net.up.load(Ordering::Relaxed);
+            c.upload(&src, &s(&remote), Conflict::Fail, &mut on_progress)
+                .await
+                .unwrap();
+            std::fs::remove_file(&src).unwrap();
+            (remote.join(&name), net.up.load(Ordering::Relaxed) - before)
+        } else {
+            let src = remote.join(&name);
+            std::fs::write(&src, &body).unwrap();
+            let entry = c.fs_stat(&[s(&src)]).await.unwrap().remove(0).unwrap();
+            let before = net.down.load(Ordering::Relaxed);
+            let got = c
+                .download(&entry, &local, Conflict::Fail, &mut on_progress)
+                .await
+                .unwrap();
+            std::fs::remove_file(&src).unwrap();
+            (got.path, net.down.load(Ordering::Relaxed) - before)
+        };
+        assert!(cut, "run {run}: no cut at {at}");
+        assert!(
+            std::fs::read(&got).unwrap() == body,
+            "run {run}: not byte-identical"
+        );
+        std::fs::remove_file(&got).unwrap();
+        let resent = wire.saturating_sub(SIZE);
+        assert!(resent <= 2 << 20, "run {run}: {resent} bytes re-sent");
+        worst = worst.max(resent);
+    }
+    assert!(names(&r.join("upload")).is_empty(), "parts committed");
+    eprintln!(
+        "SC-006: 50 cut transfers resumed byte-identical; at most {worst} bytes re-sent (protocol overhead included)"
+    );
+}
+
+/// T041 (SC-007): 100 writes of 2 MiB over four names, faults injected in
+/// four of every five (cancel or connection cut half way, checksum error,
+/// full disk through the injected free space), every other one a resumable
+/// upload: a reader polling the final names never sees partial or mixed
+/// content, each name holds its old or its new content, no temp file stays.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "long: run with --ignored"]
+async fn hundred_faulty_writes_never_show_partial_content() {
+    const SIZE: usize = 2 << 20;
+    let r = root("fsk");
+    let (d, socket) = daemon(&r, "0.0.1-0123456789abcdef").await;
+    let net = Cuttable::new(socket);
+    let c = cuttable_client(net.clone()).await;
+    let dir = r.join("w");
+    std::fs::create_dir(&dir).unwrap();
+    let targets: Vec<PathBuf> = (0..4).map(|i| dir.join(format!("f{i}.bin"))).collect();
+    let stop = Arc::new(AtomicBool::new(false));
+    let reader = {
+        let (targets, stop) = (targets.clone(), stop.clone());
+        std::thread::spawn(move || {
+            let mut reads = 0u64;
+            while !stop.load(Ordering::Relaxed) {
+                for p in &targets {
+                    if let Ok(b) = std::fs::read(p) {
+                        assert_eq!(b.len(), SIZE, "partial content in {}", p.display());
+                        assert!(
+                            b.iter().all(|x| *x == b[0]),
+                            "mixed content in {}",
+                            p.display()
+                        );
+                        reads += 1;
+                    }
+                }
+            }
+            reads
+        })
+    };
+    let mut held: [Option<u8>; 4] = [None; 4];
+    for trial in 0..100usize {
+        let (i, fault) = (trial % 4, trial / 4 % 5);
+        let byte = b'a' + (trial % 26) as u8;
+        let body = vec![byte; SIZE];
+        let mut p = json!({"path": s(&targets[i]), "size": SIZE, "sha256": sha_hex(&body)});
+        if held[i].is_some() {
+            p["if_match"] = json!("*");
+        }
+        if trial % 2 == 1 {
+            p["upload_id"] = json!(format!("{:032x}", trial + 1));
+        }
+        match fault {
+            0 => {
+                raw(&c, "fs.write", p, &body).await.unwrap();
+                held[i] = Some(byte);
+            }
+            1 | 2 => {
+                let mut st = c.open_stream("fs.write", p).await.unwrap();
+                assert!(st.recv().await.unwrap().is_ok());
+                st.send(&body[..SIZE / 2]).await.unwrap();
+                if fault == 1 {
+                    st.cancel();
+                } else {
+                    net.cut();
+                    drop(st);
+                    relinked(&c).await;
+                }
+            }
+            3 => {
+                let mut bad = body.clone();
+                bad[SIZE - 1] ^= 1;
+                let e = raw(&c, "fs.write", p, &bad).await.unwrap_err();
+                assert_eq!(e.code, code::FS_IO_ERROR, "trial {trial}");
+            }
+            _ => {
+                d.files().set_free_space(Some(1 << 20));
+                let e = raw(&c, "fs.write", p, &body).await.unwrap_err();
+                assert_eq!(e.code, code::FS_NO_SPACE, "trial {trial}");
+                d.files().set_free_space(Some(super::FREE));
+            }
+        }
+        until("temp files removed", || {
+            names(&dir).iter().all(|n| !n.ends_with(".divider-tmp"))
+        })
+        .await;
+        match held[i] {
+            Some(b) => assert!(
+                std::fs::read(&targets[i]).unwrap() == vec![b; SIZE],
+                "trial {trial}: not the last saved content"
+            ),
+            None => assert!(!targets[i].exists(), "trial {trial}: created"),
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    let reads = reader.join().unwrap();
+    assert!(reads > 0);
+    eprintln!(
+        "SC-007: 100 writes, 80 with faults; {reads} reads of the final names, none partial or mixed"
+    );
+}
+
+/// A 100,000-file tree `r/big`: 100 folders of 1,000 files, empty but for
+/// one in 100 holding 100 `needle` lines; an ignored folder of 1,000 more
+/// files with the same names (ten of them with the needle).
+fn big_tree(r: &Path) -> PathBuf {
+    let root = r.join("big");
+    std::fs::create_dir_all(root.join(".git")).unwrap();
+    std::fs::write(root.join(".gitignore"), "ignored/\n").unwrap();
+    let needles = format!("needle {}\n", "x".repeat(400)).repeat(100);
+    let fill = |dir: PathBuf, every: usize| {
+        std::fs::create_dir(&dir).unwrap();
+        for f in 0..1000 {
+            let body = if f % every == 0 { needles.as_str() } else { "" };
+            std::fs::write(dir.join(format!("f{f:04}.txt")), body).unwrap();
+        }
+    };
+    for d in 0..100 {
+        fill(root.join(format!("d{d:03}")), 100);
+    }
+    fill(root.join("ignored"), 100);
+    root
+}
+
+/// The first search result's file.
+async fn first_file(st: &mut SearchStream) -> String {
+    match st.next().await {
+        Some(Ok(SearchItem::File(f))) => f.file,
+        other => panic!("{other:?}"),
+    }
+}
+
+fn ms(t: Instant) -> f64 {
+    t.elapsed().as_secs_f64() * 1000.0
+}
+
+/// T041 (SC-001, SC-003, SC-004) on a 100,000-file tree, daemon side (local
+/// socket): a 1,000-entry listing, quick open cold and warm, the first
+/// content-search result and the stop after a cancel. Prints the numbers;
+/// the budgets are asserted in release builds (debug ones are slower).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "long: run with --ignored"]
+async fn hundred_thousand_files_budgets() {
+    let r = root("fsh");
+    let big = big_tree(&r);
+    let (_d, socket) = daemon(&r, "0.0.1-0123456789abcdef").await;
+    let c = endpoint_client(&socket).await.unwrap();
+    let median = |v: Vec<f64>| crate::common::median_p95(v).0;
+    let mut list = Vec::new();
+    for d in 0..11 {
+        let t = Instant::now();
+        let l = c
+            .fs_list(&s(&big.join(format!("d{d:03}"))), 0, 1000)
+            .await
+            .unwrap();
+        list.push(ms(t));
+        assert_eq!(l.entries.len(), 1000);
+    }
+    let list = median(list);
+    let root_s = s(&big);
+    let t = Instant::now();
+    let mut found = c.fs_find(&root_s, "f0050", 50).await.unwrap();
+    while found.items.is_empty() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        found = c.fs_find(&root_s, "f0050", 50).await.unwrap();
+    }
+    let cold_first = ms(t);
+    while !found.complete {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        found = c.fs_find(&root_s, "f0050", 50).await.unwrap();
+    }
+    let cold_complete = ms(t);
+    assert!(
+        (100_000..101_000).contains(&found.indexed),
+        "ignored files indexed: {}",
+        found.indexed
+    );
+    let mut warm = Vec::new();
+    for q in 0..11 {
+        let t = Instant::now();
+        let f = c
+            .fs_find(&root_s, &format!("d0{q:02}f09"), 50)
+            .await
+            .unwrap();
+        warm.push(ms(t));
+        assert!(!f.items.is_empty());
+        assert!(f.items.iter().all(|i| !i.rel.starts_with("ignored")));
+    }
+    let warm = median(warm);
+    let params = || SearchParams {
+        root: root_s.clone(),
+        query: "needle".into(),
+        ..Default::default()
+    };
+    let t = Instant::now();
+    let mut a = c.search(params()).await.unwrap();
+    let file = first_file(&mut a).await;
+    let search_first = ms(t);
+    assert!(!file.starts_with("ignored"), "{file}");
+    // Two unread searches (more results than their credit) take both of
+    // this connection's slots; a third gets one once a cancelled one stops.
+    let mut b = c.search(params()).await.unwrap();
+    first_file(&mut b).await;
+    drop(a);
+    let t = Instant::now();
+    loop {
+        let mut x = c.search(params()).await.unwrap();
+        match x.next().await {
+            Some(Ok(SearchItem::File(_))) => break,
+            Some(Err(Error::Rpc(e))) if e.code == code::FS_BUSY => {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(t.elapsed() < Duration::from_secs(10), "still running");
+    }
+    let cancel = ms(t);
+    drop(b);
+    let _ = std::fs::remove_dir_all(&r);
+    eprintln!(
+        "100,000 files (debug build: {}): list of 1,000 {list:.1} ms (SC-001 ≤ 100); quick open cold first {cold_first:.0} ms (SC-003 ≤ 2000), complete {cold_complete:.0} ms, warm {warm:.1} ms (≤ 100); search first {search_first:.0} ms (SC-004 ≤ 1000), stop after cancel {cancel:.0} ms (≤ 200)",
+        cfg!(debug_assertions)
+    );
+    if !cfg!(debug_assertions) {
+        assert!(list <= 100.0, "list {list} ms");
+        assert!(cold_first <= 2000.0, "cold {cold_first} ms");
+        assert!(warm <= 100.0, "warm {warm} ms");
+        assert!(search_first <= 1000.0, "search {search_first} ms");
+        assert!(cancel <= 200.0, "cancel {cancel} ms");
+    }
+}
+
+/// T041 (SC-010): on the 100,000-file tree, the explorer (listings and a
+/// watch), quick open, an unread search and a 64 MiB upload at once grow
+/// this process (daemon and client) by less than 60 MB; once they end and
+/// the index's idle drop runs 15 minutes later (injected clock), what it
+/// still holds is back within 15 MB (measured after `malloc_trim`: glibc
+/// keeps freed pages, the musl release hosts give them back). Run it alone:
+/// it reads this process's resident memory.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "long: run with --ignored, alone"]
+async fn hundred_thousand_files_memory() {
+    let r = root("fsmem");
+    let big = big_tree(&r);
+    let src = r.join("up.bin");
+    std::fs::write(&src, data(64 << 20, 5)).unwrap();
+    let dest = r.join("dest");
+    std::fs::create_dir(&dest).unwrap();
+    let (d, socket) = daemon(&r, "0.0.1-0123456789abcdef").await;
+    let c = endpoint_client(&socket).await.unwrap();
+    let rss = || crate::sshd::rss_kib(std::process::id() as i32);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let before = rss();
+    let watched = [s(&big), s(&big.join("d000"))];
+    for w in &watched {
+        c.fs_list(w, 0, 1000).await.unwrap();
+    }
+    c.fs_watch(&watched).await.unwrap();
+    let mut found = c.fs_find(&watched[0], "f0050", 50).await.unwrap();
+    while !found.complete {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        found = c.fs_find(&watched[0], "f0050", 50).await.unwrap();
+    }
+    let mut search = c
+        .search(SearchParams {
+            root: watched[0].clone(),
+            query: "needle".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    first_file(&mut search).await;
+    let mut peak = rss();
+    c.upload(&src, &s(&dest), Conflict::Fail, |p| {
+        if p.done % (8 << 20) < 64 << 10 {
+            peak = peak.max(rss());
+        }
+    })
+    .await
+    .unwrap();
+    peak = peak.max(rss());
+    drop(search);
+    c.fs_unwatch(&watched).await.unwrap();
+    c.close().await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    d.files()
+        .drop_idle_indexes(Instant::now() + Duration::from_secs(15 * 60));
+    // Idle blocking threads (and their stacks) go after tokio's 10 s.
+    tokio::time::sleep(Duration::from_secs(11)).await;
+    let untrimmed = rss();
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: no preconditions; returns free heap pages to the system.
+    unsafe {
+        libc::malloc_trim(0);
+    }
+    let after = rss();
+    eprintln!(
+        "SC-010: RSS {before} KiB before, {peak} KiB with all open (+{} KiB), {untrimmed} KiB after closing and the idle drop (+{} KiB), {after} KiB after malloc_trim (+{} KiB)",
+        peak.saturating_sub(before),
+        untrimmed.saturating_sub(before),
+        after.saturating_sub(before)
+    );
+    assert!(peak.saturating_sub(before) < 60 << 10);
+    assert!(after.saturating_sub(before) < 15 << 10);
+    let _ = std::fs::remove_dir_all(&r);
 }

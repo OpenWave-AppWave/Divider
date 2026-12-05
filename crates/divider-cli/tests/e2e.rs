@@ -1518,6 +1518,45 @@ fn paste_files_over_ssh() {
     assert_eq!(v["session"].as_u64(), Some(id));
 }
 
+/// One keystroke echo through `att` (a raw `cat`), in ms.
+async fn echo_once(att: &mut Attachment) -> f64 {
+    let t = Instant::now();
+    att.send_input(b"k");
+    loop {
+        match tokio::time::timeout(Duration::from_secs(10), att.next()).await {
+            Ok(Some(AttachEvent::Output { bytes, .. })) if bytes.contains(&b'k') => break,
+            Ok(Some(_)) => {}
+            other => panic!("no echo: {other:?}"),
+        }
+    }
+    t.elapsed().as_secs_f64() * 1000.0
+}
+
+/// Median of `n` keystroke echoes 20 ms apart, in ms.
+async fn echo_ms(att: &mut Attachment, n: usize) -> f64 {
+    let mut v = Vec::new();
+    for _ in 0..n {
+        v.push(echo_once(att).await);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    common::median_p95(v).0
+}
+
+/// Median keystroke echo (20 ms apart, at most 40) while `task` runs; at
+/// least 5 samples are taken before it ends.
+async fn echo_during<T>(att: &mut Attachment, task: &tokio::task::JoinHandle<T>) -> f64 {
+    let mut v = Vec::new();
+    while v.len() < 40 && !task.is_finished() {
+        v.push(echo_once(att).await);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        v.len() >= 5,
+        "the transfer ended before the echo measurement"
+    );
+    common::median_p95(v).0
+}
+
 /// Spec 012 T023 (SC-001, SC-003): a 100 MiB upload while another session
 /// echoes keys; a 1 MiB paste end to end, through the local sshd.
 #[tokio::test(flavor = "multi_thread")]
@@ -1535,23 +1574,6 @@ async fn paste_upload_keeps_echo_fast_and_small_pastes_quick() {
     .await;
     let mut att = client.attach("cat", COLS, ROWS).await.unwrap();
     tokio::time::sleep(Duration::from_millis(300)).await;
-    async fn echo_ms(att: &mut Attachment, n: usize) -> f64 {
-        let mut v = Vec::new();
-        for _ in 0..n {
-            let t = Instant::now();
-            att.send_input(b"k");
-            loop {
-                match tokio::time::timeout(Duration::from_secs(10), att.next()).await {
-                    Ok(Some(AttachEvent::Output { bytes, .. })) if bytes.contains(&b'k') => break,
-                    Ok(Some(_)) => {}
-                    other => panic!("no echo: {other:?}"),
-                }
-            }
-            v.push(t.elapsed().as_secs_f64() * 1000.0);
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        common::median_p95(v).0
-    }
     let quiet = echo_ms(&mut att, 20).await;
     let big = vec![7u8; 100 << 20];
     let (tx, flowing) = tokio::sync::oneshot::channel();
@@ -1609,6 +1631,129 @@ async fn paste_upload_keeps_echo_fast_and_small_pastes_quick() {
             "{busy:.2} vs {quiet:.2} ms"
         );
         assert!(small < Duration::from_millis(500), "{small:?}");
+    }
+}
+
+/// Spec 015 T041 (SC-005): an upload and a download of a large file through
+/// the local sshd against `scp` of the same file, keystroke echo in another
+/// session measured during each. `DIVIDER_BIG_MIB` sets the size (default
+/// 1024; about twice that must be free). The 80 % throughput and 2× echo
+/// budgets are asserted in release builds.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "long: run with --ignored; writes 2 × DIVIDER_BIG_MIB (default 1024) MiB"]
+async fn big_transfers_keep_up_with_scp() {
+    use sha2::{Digest, Sha256};
+    let mib: u64 = std::env::var("DIVIDER_BIG_MIB")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1024);
+    let size = mib << 20;
+    let mut sshd = Sshd::start();
+    let home = sshd.home("big", &[], "", true);
+    let client = connect(&sshd, &home).await;
+    create(&client, "cat", &["sh", "-c", "stty raw -echo; exec cat"]).await;
+    let mut att = client.attach("cat", COLS, ROWS).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let quiet = echo_ms(&mut att, 20).await;
+    let sha = |p: &std::path::Path| {
+        let mut h = Sha256::new();
+        std::io::copy(&mut std::fs::File::open(p).unwrap(), &mut h).unwrap();
+        h.finalize()
+    };
+    // `-O`: the scp protocol (the test sshd has no sftp subsystem).
+    let scp = |from: &str, to: &str| {
+        let t = Instant::now();
+        let ok = Command::new("scp")
+            .args(["-q", "-O", "-F"])
+            .arg(&sshd.ssh_config)
+            .args([from, to])
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "scp {from} {to}");
+        t.elapsed()
+    };
+    // Incompressible (ssh does not compress by default either).
+    let local = sshd.dir.join("big.bin");
+    {
+        let mut rng = Rng::new(15_005);
+        let mut chunk: Vec<u8> = (0..1 << 20).map(|_| rng.next_u64() as u8).collect();
+        let mut f = std::fs::File::create(&local).unwrap();
+        for i in 0..mib {
+            chunk[..8].copy_from_slice(&i.to_le_bytes());
+            f.write_all(&chunk).unwrap();
+        }
+    }
+    let remote = home.dir.join("big.bin");
+    let at = |p: &std::path::Path| format!("{}:{}", home.alias, p.display());
+    let scp_up = scp(&local.to_string_lossy(), &at(&home.dir.join("scp.bin")));
+    std::fs::remove_file(home.dir.join("scp.bin")).unwrap();
+    let up = {
+        let (client, local) = (client.clone(), local.clone());
+        let dest = home.dir.to_string_lossy().into_owned();
+        tokio::spawn(async move {
+            let t = Instant::now();
+            client
+                .upload(&local, &dest, divider_client::Conflict::Fail, |_| {})
+                .await
+                .unwrap();
+            t.elapsed()
+        })
+    };
+    let busy_up = echo_during(&mut att, &up).await;
+    let up = up.await.unwrap();
+    assert_eq!(sha(&local), sha(&remote));
+    std::fs::remove_file(&local).unwrap();
+    let back = sshd.dir.join("back");
+    std::fs::create_dir(&back).unwrap();
+    let scp_down = scp(&at(&remote), &back.join("scp.bin").to_string_lossy());
+    std::fs::remove_file(back.join("scp.bin")).unwrap();
+    let entry = client
+        .fs_stat(&[remote.to_string_lossy().into_owned()])
+        .await
+        .unwrap()
+        .remove(0)
+        .unwrap();
+    let down = {
+        let (client, back) = (client.clone(), back.clone());
+        tokio::spawn(async move {
+            let t = Instant::now();
+            client
+                .download(&entry, &back, divider_client::Conflict::Fail, |_| {})
+                .await
+                .unwrap();
+            t.elapsed()
+        })
+    };
+    let busy_down = echo_during(&mut att, &down).await;
+    let down = down.await.unwrap();
+    assert_eq!(sha(&back.join("big.bin")), sha(&remote));
+    let _ = std::fs::remove_file(back.join("big.bin"));
+    let _ = std::fs::remove_file(&remote);
+    let rate = |d: Duration| size as f64 / 1e6 / d.as_secs_f64();
+    let share = |ours: Duration, scp: Duration| 100.0 * scp.as_secs_f64() / ours.as_secs_f64();
+    println!(
+        "SC-005 ({mib} MiB, debug build: {}): upload {:.0} MB/s vs scp {:.0} MB/s ({:.0} %), download {:.0} MB/s vs scp {:.0} MB/s ({:.0} %); echo median {quiet:.2} ms quiet, {busy_up:.2} ms uploading, {busy_down:.2} ms downloading",
+        cfg!(debug_assertions),
+        rate(up),
+        rate(scp_up),
+        share(up, scp_up),
+        rate(down),
+        rate(scp_down),
+        share(down, scp_down),
+    );
+    if !cfg!(debug_assertions) {
+        assert!(share(up, scp_up) >= 80.0, "upload {up:?} vs scp {scp_up:?}");
+        assert!(
+            share(down, scp_down) >= 80.0,
+            "download {down:?} vs scp {scp_down:?}"
+        );
+        for busy in [busy_up, busy_down] {
+            assert!(
+                busy <= (quiet * 2.0).max(quiet + 5.0),
+                "{busy:.2} vs {quiet:.2} ms"
+            );
+        }
     }
 }
 

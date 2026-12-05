@@ -52,7 +52,8 @@ pub struct FsService {
     /// `upload_id`s of running writes.
     pub(crate) active_uploads: Mutex<HashSet<String>>,
     pub(crate) whole_reads: Semaphore,
-    /// Tests: the free space every check sees.
+    /// Tests: the free space every check sees (`set_free_space`, or
+    /// `DIVIDER_TEST_FREE_SPACE` for daemons in other processes).
     free_override: Mutex<Option<u64>>,
     events: Mutex<Option<mpsc::UnboundedReceiver<Events>>>,
 }
@@ -82,6 +83,13 @@ impl FsService {
             searches: Arc::new(search::Limits::default()),
             active_uploads: Mutex::new(HashSet::new()),
             whole_reads: Semaphore::new(WHOLE_READS),
+            #[cfg(feature = "testkit")]
+            free_override: Mutex::new(
+                std::env::var("DIVIDER_TEST_FREE_SPACE")
+                    .ok()
+                    .and_then(|v| v.parse().ok()),
+            ),
+            #[cfg(not(feature = "testkit"))]
             free_override: Mutex::new(None),
             events: Mutex::new(Some(rx)),
         })
@@ -144,6 +152,12 @@ impl FsService {
     #[cfg(any(test, feature = "testkit"))]
     pub fn set_free_space(&self, bytes: Option<u64>) {
         *self.free_override.lock().expect("free") = bytes;
+    }
+
+    /// Tests: the housekeeping's idle index drop, as if run at `now`.
+    #[cfg(any(test, feature = "testkit"))]
+    pub fn drop_idle_indexes(&self, now: Instant) {
+        self.indexes.lock().expect("indexes").drop_idle(now);
     }
 
     /// The upload folder, created (0700, owned, no link) when missing.

@@ -20,6 +20,10 @@ mod files;
 mod lsp;
 mod paste;
 
+/// The free space in-process daemons report: tests must not depend on the
+/// disk they run on (its real free space can be 0 for non-root users).
+const FREE: u64 = 1 << 40;
+
 fn root(name: &str) -> std::path::PathBuf {
     let r = std::env::temp_dir().join(format!("v2{name}{}", std::process::id() % 100000));
     let _ = std::fs::remove_dir_all(&r);
@@ -36,6 +40,7 @@ async fn daemon(root: &std::path::Path, instance: &str) -> (Arc<Daemon>, std::pa
     let listener = divider_core::ipc::Listener::bind(&paths).unwrap();
     let socket = paths.socket.clone();
     let d = Daemon::new(paths, 0);
+    d.files().set_free_space(Some(FREE));
     tokio::spawn(d.clone().serve(vec![(instance.to_owned(), listener)]));
     (d, socket)
 }

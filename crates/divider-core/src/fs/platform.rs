@@ -443,7 +443,8 @@ mod tests {
         std::fs::hard_link(&b, &l).unwrap();
         let (id_b, links) = identity(&b, true).unwrap();
         assert_eq!((identity(&l, true).unwrap().0, links), (id_b, 2));
-        assert!(free_space(&d).unwrap() > 0);
+        // Any value: a full disk reports 0 to non-root users.
+        free_space(&d).unwrap();
         sync_dir(&d).unwrap();
     }
 
