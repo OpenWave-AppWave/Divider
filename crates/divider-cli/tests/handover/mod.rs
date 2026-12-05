@@ -610,3 +610,341 @@ async fn files_survive_a_handover() {
     assert!(restarted, "re-run after the handover");
     assert_eq!((done.files, done.truncated), (300, false));
 }
+
+// ----- spec 016: language servers through the sshd ---------------------------------------------
+
+/// Put into every diagnostic and completion by the fake server (T041).
+const MARKER: &str = "T041-SERVER-MARKER";
+/// The opened document's text (T041).
+const TEXT: &str = "fn main() { let t041_document_text = 1; }";
+
+/// A home whose host settings run the fake server for Rust, and `n`
+/// projects with its `script`.
+fn lsp_home(
+    sshd: &mut Sshd,
+    alias: &str,
+    n: usize,
+    script: &serde_json::Value,
+) -> (Home, Vec<String>) {
+    let config = sshd.dir.join(alias).join(".config");
+    let cfg = config.to_string_lossy().into_owned();
+    let home = sshd.home(alias, &[("XDG_CONFIG_HOME", &cfg)], "", true);
+    std::fs::create_dir_all(config.join("divider")).unwrap();
+    std::fs::write(
+        config.join("divider/settings.toml"),
+        format!(
+            "[lsp.servers.fake]\ncommand = [{:?}, {:?}]\nlanguages = [\"rust\"]\n",
+            std::env::current_exe().unwrap().to_string_lossy(),
+            divider_core::testkit::fake_lsp::ARG
+        ),
+    )
+    .unwrap();
+    let roots = (0..n)
+        .map(|i| {
+            let p = home.dir.join(format!("proj{i}"));
+            std::fs::create_dir_all(p.join(".git")).unwrap();
+            std::fs::write(
+                p.join(divider_core::testkit::fake_lsp::SCRIPT),
+                script.to_string(),
+            )
+            .unwrap();
+            p.to_string_lossy().into_owned()
+        })
+        .collect();
+    (home, roots)
+}
+
+fn file_uri(root: &str, name: &str) -> String {
+    divider_client::lsp::path_to_uri(
+        &format!("{root}/{name}"),
+        divider_client::HostPlatform::Unix,
+    )
+}
+
+async fn lsp_next(
+    events: &mut tokio::sync::mpsc::Receiver<divider_client::LspEvent>,
+    pred: impl Fn(&divider_client::LspEvent) -> bool,
+) -> divider_client::LspEvent {
+    loop {
+        let ev = tokio::time::timeout(Duration::from_secs(30), events.recv())
+            .await
+            .expect("an lsp event in time")
+            .expect("events open");
+        if pred(&ev) {
+            return ev;
+        }
+    }
+}
+
+fn lsp_ready(ev: &divider_client::LspEvent) -> bool {
+    matches!(ev, divider_client::LspEvent::Status(s) if s.state == divider_client::lsp::ServerState::Ready)
+}
+
+fn lsp_diagnostics(ev: &divider_client::LspEvent) -> bool {
+    matches!(ev, divider_client::LspEvent::Diagnostics(_))
+}
+
+fn lsp_closed(ev: &divider_client::LspEvent) -> bool {
+    matches!(ev, divider_client::LspEvent::Closed(_))
+}
+
+/// A stream to the fake server of `root`, once it is ready.
+async fn lsp_open(
+    c: &Client,
+    root: &str,
+) -> (
+    divider_client::LspConn,
+    tokio::sync::mpsc::Receiver<divider_client::LspEvent>,
+) {
+    let mut conn = c.open_lsp("fake", root).await.unwrap();
+    let mut events = conn.events();
+    lsp_next(&mut events, lsp_ready).await;
+    (conn, events)
+}
+
+fn did_open(conn: &divider_client::LspConn, uri: &str, text: &str) {
+    conn.notify(
+        "textDocument/didOpen",
+        serde_json::json!({"textDocument": {"uri": uri, "languageId": "rust", "version": 1, "text": text}}),
+    )
+    .unwrap();
+}
+
+/// Whether `pid` runs (a zombie does not).
+fn alive(pid: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| {
+        s.rsplit(')')
+            .next()
+            .is_some_and(|r| !r.trim_start().starts_with('Z'))
+    })
+}
+
+async fn gone(pid: u32, what: &str) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while alive(pid) {
+        assert!(Instant::now() < deadline, "{what} (pid {pid}) still runs");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// `divider <args>` with build `tag`'s host binaries; stdout (JSON: piped).
+fn cli_build(sshd: &Sshd, tag: &str, args: &[&str]) -> serde_json::Value {
+    let out = std::process::Command::new(super::sshd::divider_bin())
+        .arg("-F")
+        .arg(&sshd.ssh_config)
+        .arg("--host-binaries")
+        .arg(if tag.is_empty() {
+            sshd.dir.join("hosts")
+        } else {
+            common::second_build(&sshd.dir, tag)
+        })
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "divider {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).expect("JSON when piped")
+}
+
+/// Spec 016 through the throwaway sshd (T035 with T033 and T041): host
+/// settings with the fake server; `lsp ls` JSON; an SSH cut keeps the
+/// process and the next stream gets the cached diagnostics (SC-005); a
+/// handover stops the server and its child at the commit and the client's
+/// re-opened document starts a new one; `lsp stop --all`. The daemon logs
+/// carry method names but no document text or server output.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn language_servers_through_ssh_and_a_handover() {
+    use divider_client::LspEvent;
+    let mut sshd = Sshd::start();
+    let script = serde_json::json!({"diagnostics": true, "spawn_child": true, "marker": MARKER});
+    let (home, roots) = lsp_home(&mut sshd, "hlsp", 1, &script);
+    let root = &roots[0];
+    let main = file_uri(root, "main.rs");
+    let old = connect_build(&sshd, &home, "").await;
+    let lineage = old.lineage();
+    let (conn, mut events) = lsp_open(&old, root).await;
+    did_open(&conn, &main, TEXT);
+    let LspEvent::Diagnostics(d) = lsp_next(&mut events, lsp_diagnostics).await else {
+        unreachable!()
+    };
+    assert!(d.to_string().contains(MARKER));
+    let r = conn
+        .request(
+            "textDocument/completion",
+            serde_json::json!({"textDocument": {"uri": main}, "position": {"line": 0, "character": 0}}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r["marker"], MARKER);
+    // `lsp ls`, JSON when piped.
+    let ls = cli_build(&sshd, "", &["lsp", "ls", "--host", &home.alias]);
+    assert_eq!(ls["servers"][0]["name"], "fake", "{ls}");
+    assert_eq!(ls["servers"][0]["documents"], 1, "{ls}");
+    let pid = ls["servers"][0]["pid"].as_u64().unwrap() as u32;
+    // SSH cut: the stream ends, the server stays.
+    sshd.kill_ssh(&home);
+    lsp_next(&mut events, lsp_closed).await;
+    common::reconnected(&old).await;
+    let (conn, mut events) = lsp_open(&old, root).await;
+    let LspEvent::Diagnostics(d) = lsp_next(&mut events, lsp_diagnostics).await else {
+        unreachable!()
+    };
+    assert_eq!(d["uri"], main.as_str(), "cached diagnostics replayed");
+    assert_eq!(
+        old.lsp_list().await.unwrap()[0].pid,
+        Some(pid),
+        "same process"
+    );
+    did_open(&conn, &main, TEXT);
+    // Handover (T033): the server and its child are gone after the commit.
+    let child: u32 = std::fs::read_to_string(std::path::Path::new(root).join("child.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let new = connect_build(&sshd, &home, "b2").await;
+    assert_eq!(new.info().lineage, lineage, "handed over");
+    lsp_next(&mut events, lsp_closed).await;
+    gone(pid, "the old server").await;
+    gone(child, "the old server's child").await;
+    // The client re-opens its document on a new stream: a new server.
+    let (conn, mut events) = lsp_open(&new, root).await;
+    did_open(&conn, &main, TEXT);
+    lsp_next(&mut events, lsp_diagnostics).await;
+    let servers = new.lsp_list().await.unwrap();
+    assert_eq!(servers.len(), 1);
+    let new_pid = servers[0].pid.unwrap();
+    assert_ne!(new_pid, pid);
+    // `lsp stop --all` (build 2's binaries: no handover back).
+    let stopped = cli_build(
+        &sshd,
+        "b2",
+        &["lsp", "stop", "--all", "--host", &home.alias],
+    );
+    assert_eq!(stopped["stopped"], 1, "{stopped}");
+    gone(new_pid, "the stopped server").await;
+    // T041: the logs say what happened, never what was in it.
+    let mut logs = String::new();
+    for e in std::fs::read_dir(home.dir.join(".divider/log"))
+        .unwrap()
+        .flatten()
+    {
+        if e.file_name().to_string_lossy().starts_with("daemon-") {
+            logs += &std::fs::read_to_string(e.path()).unwrap();
+        }
+    }
+    assert!(logs.contains("lsp: stream attached to fake"), "{logs}");
+    assert!(
+        !logs.contains(MARKER) && !logs.contains("t041_document_text"),
+        "{logs}"
+    );
+}
+
+/// T042 (SC-009): the daemon's memory with 4 fake servers and 100 open
+/// documents of 10 KB grows by less than 20 MB.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "budget: run with --ignored"]
+async fn language_server_memory_budget() {
+    let mut sshd = Sshd::start();
+    let script = serde_json::json!({"diagnostics": true});
+    let (home, roots) = lsp_home(&mut sshd, "hlspmem", 4, &script);
+    let c = connect_build(&sshd, &home, "").await;
+    let daemon = super::sshd::daemon_pids(&home.dir)[0];
+    let before = super::sshd::rss_kib(daemon);
+    let text = "x".repeat(10 << 10);
+    let mut keep = Vec::new();
+    for root in &roots {
+        let (conn, mut events) = lsp_open(&c, root).await;
+        for i in 0..25 {
+            did_open(&conn, &file_uri(root, &format!("f{i}.rs")), &text);
+        }
+        for _ in 0..25 {
+            lsp_next(&mut events, lsp_diagnostics).await;
+        }
+        keep.push((conn, events));
+    }
+    let after = super::sshd::rss_kib(daemon);
+    eprintln!("daemon RSS {before} KiB → {after} KiB with 4 servers and 100 documents");
+    assert!(after.saturating_sub(before) < 20 << 10);
+}
+
+/// T042 (SC-004): a completion round trip during a 1 GiB `fs.write` on the
+/// same connection takes at most twice as long as without (5 ms of
+/// scheduling noise allowed). Needs 1 GiB of free disk.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "budget: run with --ignored; writes 1 GiB"]
+async fn completion_during_a_large_write_budget() {
+    let mut sshd = Sshd::start();
+    let (home, roots) = lsp_home(&mut sshd, "hlspio", 1, &serde_json::json!({}));
+    let c = connect_build(&sshd, &home, "").await;
+    let (conn, _events) = lsp_open(&c, &roots[0]).await;
+    let uri = file_uri(&roots[0], "main.rs");
+    did_open(&conn, &uri, TEXT);
+    let params =
+        serde_json::json!({"textDocument": {"uri": uri}, "position": {"line": 0, "character": 0}});
+    let median = async |conn: &divider_client::LspConn| {
+        let mut times = Vec::new();
+        for _ in 0..21 {
+            let t = Instant::now();
+            conn.request("textDocument/completion", params.clone())
+                .await
+                .unwrap();
+            times.push(t.elapsed());
+        }
+        times.sort();
+        times[times.len() / 2]
+    };
+    let quiet = median(&conn).await;
+    let target = home.dir.join("big.bin").to_string_lossy().into_owned();
+    let writer = {
+        let c = c.clone();
+        let target = target.clone();
+        tokio::spawn(async move {
+            let body = vec![7u8; 1 << 30];
+            c.write_file(&target, &body, None).await
+        })
+    };
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let busy = median(&conn).await;
+    assert!(
+        !writer.is_finished(),
+        "the write ended before the measurement"
+    );
+    writer.await.unwrap().unwrap();
+    let _ = std::fs::remove_file(&target);
+    eprintln!("completion round trip: {quiet:?} quiet, {busy:?} during a 1 GiB write");
+    assert!(busy <= quiet * 2 + Duration::from_millis(5));
+}
+
+/// T042: a handover commit with 4 running servers takes at most 2 s more
+/// than one without servers.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "budget: run with --ignored"]
+async fn handover_with_language_servers_budget() {
+    let mut sshd = Sshd::start();
+    let (home, roots) = lsp_home(&mut sshd, "hlspho", 4, &serde_json::json!({}));
+    let first = connect_build(&sshd, &home, "").await;
+    let lineage = first.lineage();
+    let t = Instant::now();
+    let b2 = connect_build(&sshd, &home, "b2").await;
+    let plain = t.elapsed();
+    let mut keep = Vec::new();
+    for root in &roots {
+        keep.push(lsp_open(&b2, root).await);
+    }
+    let t = Instant::now();
+    let b3 = connect_build(&sshd, &home, "b3").await;
+    let with = t.elapsed();
+    assert_eq!(b3.info().lineage, lineage, "handed over twice");
+    assert!(b3.lsp_list().await.unwrap().is_empty(), "servers stopped");
+    eprintln!("handover {plain:?} without servers, {with:?} with 4");
+    assert!(with <= plain + Duration::from_secs(2));
+}

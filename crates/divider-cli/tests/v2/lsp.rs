@@ -225,6 +225,57 @@ async fn reattach_gets_the_warm_server_and_cached_diagnostics() {
     ));
 }
 
+/// T040: a relay between two daemons carries sessions, never language
+/// servers: with the relay up, `lsp.*` through B neither lists nor stops
+/// A's server, and B starts its own process for the same root.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn language_servers_never_cross_a_relay() {
+    let (a, _da, proj) = setup("lspx", json!({})).await;
+    let r = proj.parent().unwrap().to_path_buf();
+    let mut conn = a.open_lsp("fake", &s(&proj)).await.unwrap();
+    let mut events = conn.events();
+    next(&mut events, ready).await;
+    crate::common::create(&a, "old", &["sleep", "600"]).await;
+    let (db, b_socket) = daemon(&r, "0.0.1-bbbbbbbbbbbbbbbb").await;
+    db.lsp().set_test_options(
+        Some(r.join("settings.toml")),
+        TestOptions {
+            env: Some(LoginEnv {
+                vars: std::env::vars_os().collect(),
+                fallback: false,
+            }),
+            ..Default::default()
+        },
+    );
+    let b = endpoint_client(&b_socket).await.unwrap();
+    let deadline = std::time::Instant::now() + WAIT;
+    while !b
+        .list_sessions()
+        .await
+        .unwrap()
+        .iter()
+        .any(|s| s.name == "old")
+    {
+        assert!(std::time::Instant::now() < deadline, "the relay is not up");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        b.lsp_list().await.unwrap().is_empty(),
+        "A's server not shown"
+    );
+    assert_eq!(b.lsp_stop(StopTarget::All).await.unwrap(), 0);
+    let a_pid = a.lsp_list().await.unwrap()[0].pid;
+    assert!(a_pid.is_some(), "A's server untouched");
+    let mut conn_b = b.open_lsp("fake", &s(&proj)).await.unwrap();
+    let mut events_b = conn_b.events();
+    next(&mut events_b, ready).await;
+    assert_ne!(b.lsp_list().await.unwrap()[0].pid, a_pid, "B's own process");
+    a.kill_session("old").await.unwrap();
+    b.lsp_stop(StopTarget::All).await.unwrap();
+    a.lsp_stop(StopTarget::All).await.unwrap();
+}
+
 /// Protocol-1 connections and connections without `lsp` get no `lsp.*`.
 #[tokio::test(flavor = "multi_thread")]
 async fn no_lsp_without_the_capability() {
