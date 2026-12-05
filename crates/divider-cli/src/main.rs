@@ -13,6 +13,7 @@ mod keep;
 mod links;
 mod lsp;
 mod paste;
+mod ports;
 mod skill;
 mod status;
 mod target;
@@ -146,6 +147,11 @@ enum Command {
         #[command(subcommand)]
         action: lsp::Action,
     },
+    /// List TCP ports listening on HOST and the session that opened each
+    Ports(ports::PortsArgs),
+    /// Forward ports from HOST to this computer (localhost only) until Ctrl+C
+    #[command(long_about = ports::FORWARD_ABOUT)]
+    Forward(ports::ForwardArgs),
     /// Update Divider on this machine from the owner's release folder or address
     Update(update::UpdateArgs),
     /// Install the agent manual as a skill or an AGENTS.md section
@@ -558,6 +564,11 @@ async fn run(cli: &Cli) -> Result<ExitCode, Error> {
         Command::Paste(a) => return paste::run(&hosts, a).await,
         Command::Files { action } => return files::run(&hosts, action).await,
         Command::Lsp { action } => return lsp::run(&hosts, action).await,
+        Command::Ports(a) => {
+            let client = hosts.connect(a.host.host.clone()).await?;
+            return ports::ports(&client, a).await;
+        }
+        Command::Forward(a) => return ports::forward(&hosts, a).await,
         Command::Changes(a) => return changes::run(&hosts, a).await,
         Command::Keys(a) => {
             let client = hosts.connect(a.host.host.clone()).await?;

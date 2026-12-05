@@ -968,6 +968,16 @@ impl Relay {
         }
     }
 
+    /// The other daemon's listed sessions: its id → ours (spec 018 port
+    /// attribution through the environment marker).
+    pub(crate) fn local_ids(&self) -> HashMap<u64, u64> {
+        let st = self.state.lock().expect("relay");
+        st.sessions
+            .keys()
+            .filter_map(|l| Some((*st.foreign_of.get(l)?, *l)))
+            .collect()
+    }
+
     fn local_id(&self, st: &mut State, foreign: u64) -> u64 {
         if let Some(link) = self.link() {
             return link.local_id(foreign);

@@ -277,6 +277,36 @@ impl Stream {
         }
     }
 
+    /// Bytes `send` takes now without waiting for credit.
+    pub fn credit(&self) -> usize {
+        let n = self.entry.credit.lock().expect("credit").available();
+        usize::try_from(n).unwrap_or(usize::MAX)
+    }
+
+    /// Resolves once there is credit, or the stream or link ended; owned,
+    /// so it can be awaited beside `recv` (a full-duplex pump never blocks
+    /// in `send` while the daemon waits for this side's credit).
+    pub fn credit_ready(&self) -> impl Future<Output = ()> + Send + 'static {
+        let (entry, link) = (self.entry.clone(), self.link.clone());
+        async move {
+            loop {
+                let notified = entry.wake.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if entry.credit.lock().expect("credit").available() > 0
+                    || entry.aborted.load(Ordering::Acquire)
+                    || link.is_dead()
+                {
+                    return;
+                }
+                tokio::select! {
+                    () = &mut notified => {}
+                    _ = link.closed() => return,
+                }
+            }
+        }
+    }
+
     /// Ends this side's data (END); the daemon may still send.
     pub fn finish(&mut self) {
         if self.entry.ended_out.swap(true, Ordering::AcqRel)

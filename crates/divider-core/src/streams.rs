@@ -281,6 +281,23 @@ impl StreamIo {
         }
     }
 
+    /// Like [`StreamIo::closed`], without borrowing the handle (a handler
+    /// that awaits `recv`/`send` and the abort at once).
+    pub fn aborted(&self) -> impl Future<Output = ()> + Send + 'static {
+        let shared = self.shared.clone();
+        async move {
+            loop {
+                let notified = shared.wake.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if shared.aborted.load(Ordering::Acquire) {
+                    return;
+                }
+                notified.await;
+            }
+        }
+    }
+
     /// Refuses a stream not yet accepted (`REFUSED` with `message`).
     pub fn refuse(mut self, message: &str) {
         if self.accepted {
@@ -348,6 +365,31 @@ impl StreamIo {
                 Some(data)
             }
             Event::End => None,
+        }
+    }
+
+    /// Bytes `send` takes now without waiting for credit.
+    pub fn credit(&self) -> usize {
+        let n = self.shared.credit.lock().expect("credit").available();
+        usize::try_from(n).unwrap_or(usize::MAX)
+    }
+
+    /// Resolves once there is credit or the stream is aborted; owned, so it
+    /// can be awaited beside `recv` (a full-duplex handler).
+    pub fn credit_ready(&self) -> impl Future<Output = ()> + Send + 'static {
+        let shared = self.shared.clone();
+        async move {
+            loop {
+                let notified = shared.wake.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if shared.credit.lock().expect("credit").available() > 0
+                    || shared.aborted.load(Ordering::Acquire)
+                {
+                    return;
+                }
+                notified.await;
+            }
         }
     }
 

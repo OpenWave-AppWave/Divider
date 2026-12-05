@@ -15,6 +15,7 @@ mod link;
 mod local;
 pub mod lsp;
 mod paste;
+pub mod ports;
 mod problem;
 mod ssh;
 pub mod sshconfig;
@@ -329,6 +330,8 @@ impl Client {
             fs_changes: tokio::sync::broadcast::channel(256).0,
             changes_watches: Mutex::new(Default::default()),
             changes_events: tokio::sync::broadcast::channel(256).0,
+            ports_events: tokio::sync::broadcast::channel(1024).0,
+            ports_feeds: std::sync::atomic::AtomicUsize::new(0),
         });
         let link = shared.establish(None).await?;
         tokio::spawn(supervise(shared.clone(), link));
@@ -1370,6 +1373,10 @@ struct Shared {
     changes_watches: Mutex<std::collections::BTreeSet<String>>,
     /// `changes.changed` notifications.
     changes_events: tokio::sync::broadcast::Sender<divider_proto::changes::ChangesChanged>,
+    /// `ports.*` notifications (spec 018).
+    ports_events: tokio::sync::broadcast::Sender<ports::PortEvent>,
+    /// Open port feeds: re-subscribed after reconnects.
+    ports_feeds: std::sync::atomic::AtomicUsize,
 }
 
 impl Shared {
@@ -1445,6 +1452,7 @@ impl Shared {
             capability::FILES,
             capability::LSP,
             capability::CHANGES,
+            capability::PORTS,
         ];
         let first = hello(PROTOCOL_VERSION, caps.map(String::from).to_vec());
         match link.call(method::HELLO, first).await {
@@ -1680,6 +1688,12 @@ impl Sink for Shared {
         if self.status_notification(name, &params) {
             return;
         }
+        if name.starts_with("ports.") {
+            if let Some(e) = ports::event(name, params) {
+                let _ = self.ports_events.send(e);
+            }
+            return;
+        }
         if name == method::CHANGES_CHANGED {
             if let Ok(c) = serde_json::from_value(params) {
                 let _ = self.changes_events.send(c);
@@ -1800,6 +1814,7 @@ async fn supervise(shared: Arc<Shared>, mut link: Arc<Link>) {
         };
         shared.reattach_all(&link).await;
         shared.resubscribe(&link);
+        ports::resubscribe(&shared, &link);
         tokio::spawn(rewatch(shared.clone(), link.clone()));
         tokio::spawn(changes::rewatch(shared.clone(), link.clone()));
     }

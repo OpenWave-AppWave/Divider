@@ -1381,6 +1381,113 @@ fn cli_status(sshd: &Sshd, args: &[&str]) -> (i32, String, String) {
     )
 }
 
+/// Spec 018 T025: `divider ports` (JSON when piped, `--all`) and
+/// `divider forward` (mapping line, HTTP through it, busy local port,
+/// usage errors, Ctrl+C) through ssh.
+#[test]
+fn cli_ports_and_forward() {
+    use std::io::BufRead;
+    let mut sshd = Sshd::start();
+    let home = sshd.home("cports", &[], "", true);
+    let a = &home.alias;
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+        % 20000
+        + 10000;
+    let p = port.to_string();
+    // The host is this machine: the server leaves 127.0.0.1 to the forward.
+    cli(
+        &sshd,
+        &[
+            "new",
+            a,
+            "--name",
+            "web",
+            "-d",
+            "--",
+            "python3",
+            "-m",
+            "http.server",
+            &p,
+            "--bind",
+            "127.0.0.2",
+        ],
+    );
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let listed = loop {
+        let out = cli(&sshd, &["ports", "--host", a]);
+        let v: Vec<serde_json::Value> = serde_json::from_str(&out).unwrap();
+        if let Some(e) = v.into_iter().find(|e| e["port"] == port) {
+            break e;
+        }
+        assert!(Instant::now() < deadline, "not listed: {out}");
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    assert_eq!(listed["process"], "python3", "{listed}");
+    assert_eq!(listed["attribution"], "process", "{listed}");
+    assert_eq!(listed["addresses"][0], "127.0.0.2", "{listed}");
+    let all: Vec<serde_json::Value> =
+        serde_json::from_str(&cli(&sshd, &["ports", "--all", "--host", a])).unwrap();
+    assert!(
+        all.iter()
+            .any(|e| e["port"] == sshd.port && e["session"].is_null()),
+        "the sshd's own port among other listeners: {all:?}"
+    );
+
+    let mut child = Command::new(divider_bin())
+        .arg("-F")
+        .arg(&sshd.ssh_config)
+        .arg("--host-binaries")
+        .arg(sshd.dir.join("hosts"))
+        .args(["forward", "--host", a, &p])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
+    let first = lines.next().unwrap().unwrap();
+    // 127.0.0.2:PORT is taken on this computer: the next port, with the reason.
+    let local: u16 = first
+        .strip_prefix("forwarding localhost:")
+        .and_then(|r| r.split_once(' '))
+        .map(|(l, _)| l.parse().unwrap())
+        .unwrap_or_else(|| panic!("{first}"));
+    assert_eq!(
+        first,
+        format!("forwarding localhost:{local} → {a}:{port} ({port} is in use on this computer)")
+    );
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", local)).unwrap();
+    s.write_all(b"GET / HTTP/1.0\r\n\r\n").unwrap();
+    let mut page = String::new();
+    s.read_to_string(&mut page).unwrap();
+    assert!(page.starts_with("HTTP/1.0 200"), "{page}");
+    // An explicit local port that is busy: exit 1 naming it.
+    let (code, _, err) = cli_status(&sshd, &["forward", "--host", a, &format!("{p}:{local}")]);
+    assert_eq!(code, 1);
+    assert!(
+        err.contains(&format!(
+            "local port {local} is not available: address in use"
+        )),
+        "{err}"
+    );
+    // Ctrl+C ends it with 0 and closes the local port.
+    // SAFETY: a signal to our own child.
+    unsafe { libc::kill(child.id() as i32, libc::SIGINT) };
+    assert!(child.wait().unwrap().success());
+    assert!(std::net::TcpStream::connect(("127.0.0.1", local)).is_err());
+    // Usage errors.
+    assert_eq!(cli_status(&sshd, &["forward", "--host", a]).0, 2);
+    let (code, _, err) = cli_status(&sshd, &["forward", "--host", "local", "80"]);
+    assert_eq!(code, 2);
+    assert!(
+        err.contains("ports on this computer need no forwarding"),
+        "{err}"
+    );
+}
+
 /// Spec 012 T019: `divider paste --host H FILE…` through ssh.
 #[test]
 fn paste_files_over_ssh() {

@@ -323,7 +323,7 @@ async fn readers_never_see_a_mixed_file_during_saves() {
 
 /// A connection the test can cut; reconnects reach the same daemon. Counts
 /// the bytes it carried each way.
-struct Cuttable {
+pub(super) struct Cuttable {
     target: PathBuf,
     proxies: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
     /// Client → daemon.
@@ -333,7 +333,7 @@ struct Cuttable {
 }
 
 impl Cuttable {
-    fn new(target: PathBuf) -> Arc<Cuttable> {
+    pub(super) fn new(target: PathBuf) -> Arc<Cuttable> {
         Arc::new(Cuttable {
             target,
             proxies: Default::default(),
@@ -342,7 +342,7 @@ impl Cuttable {
         })
     }
 
-    fn cut(&self) {
+    pub(super) fn cut(&self) {
         for t in self.proxies.lock().unwrap().drain(..) {
             t.abort();
         }
@@ -362,7 +362,7 @@ async fn pipe(mut r: impl AsyncRead + Unpin, mut w: impl AsyncWrite + Unpin, n: 
     }
 }
 
-async fn cuttable_client(net: Arc<Cuttable>) -> Client {
+pub(super) async fn cuttable_client(net: Arc<Cuttable>) -> Client {
     Client::connect_with(move || {
         let net = net.clone();
         async move {

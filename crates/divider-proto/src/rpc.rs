@@ -53,6 +53,9 @@ pub mod capability {
     /// Agent changes (spec 017): `changes.*` methods, notification
     /// `changes.changed`, stream kind `changes.diff`. Needs `streams`.
     pub const CHANGES: &str = "changes";
+    /// Port forwarding (spec 018): `ports.*` methods and notifications,
+    /// stream kind `port.connect`. Needs `streams`.
+    pub const PORTS: &str = "ports";
 }
 
 /// Method and notification names.
@@ -143,6 +146,16 @@ pub mod method {
     pub const CHANGES_UNWATCH: &str = "changes.unwatch";
     /// Notification: a watched working tree's changes or turns changed (spec 017).
     pub const CHANGES_CHANGED: &str = "changes.changed";
+    /// Port forwarding (spec 018 contracts/protocol.md).
+    pub const PORTS_LIST: &str = "ports.list";
+    pub const PORTS_SUBSCRIBE: &str = "ports.subscribe";
+    pub const PORTS_UNSUBSCRIBE: &str = "ports.unsubscribe";
+    /// Notification: every port, first after `ports.subscribe`.
+    pub const PORTS_SNAPSHOT: &str = "ports.snapshot";
+    /// Notification: a port appeared or changed.
+    pub const PORTS_CHANGED: &str = "ports.changed";
+    /// Notification: a port went away.
+    pub const PORTS_REMOVED: &str = "ports.removed";
 }
 
 /// Error codes: JSON-RPC's own, then Divider's (positive).
@@ -207,6 +220,13 @@ pub mod code {
     /// In use by another program, or too many searches.
     pub const FS_BUSY: i64 = 78;
     pub const FS_IO_ERROR: i64 = 79;
+    /// Client-side: the daemon did not negotiate `ports` (or `streams`).
+    pub const PORTS_UNSUPPORTED: i64 = 80;
+    /// Client-side: an explicitly requested local port cannot be bound.
+    pub const LOCAL_PORT_UNAVAILABLE: i64 = 81;
+    /// The host's listener table cannot be read.
+    pub const PORT_SCAN_FAILED: i64 = 82;
+    // 83–89 reserved (spec 018).
     /// Client side only: the host offers no language features (spec 016).
     pub const LSP_UNSUPPORTED: i64 = 100;
     /// `data: {language?, tried}`.

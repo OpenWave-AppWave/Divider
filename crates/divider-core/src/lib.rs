@@ -18,6 +18,7 @@ pub mod layout;
 pub mod lsp;
 pub mod paste;
 pub mod paths;
+pub mod ports;
 pub mod proxy;
 pub mod prune;
 pub mod relay;

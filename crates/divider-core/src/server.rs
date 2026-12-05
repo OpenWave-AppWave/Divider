@@ -61,6 +61,7 @@ pub const CAPABILITIES: &[&str] = &[
     capability::FILES,
     capability::LSP,
     capability::CHANGES,
+    capability::PORTS,
 ];
 
 /// What connections and accept loops do (a handover pauses, then closes).
@@ -131,6 +132,8 @@ pub struct Daemon {
     pub(crate) lsp: Arc<crate::lsp::LspService>,
     /// Agent changes (spec 017).
     pub(crate) changes: Arc<crate::changes::ChangesService>,
+    /// Ports on this host (spec 018).
+    pub(crate) ports: Arc<crate::ports::Ports>,
 }
 
 impl Daemon {
@@ -198,45 +201,60 @@ impl Daemon {
             divider_proto::changes::STREAM_CHANGES_DIFF.to_owned(),
             (changes.opener(), Priority::Bulk),
         );
-        let daemon = Arc::new_cyclic(|me| Daemon {
-            paths,
-            lost_sessions,
-            lineage,
-            sessions: Mutex::new(BTreeMap::new()),
-            dying: Mutex::new(Vec::new()),
-            next_session: Arc::new(AtomicU64::new(next_session)),
-            next_sub: AtomicU64::new(1),
-            next_conn: AtomicU64::new(1),
-            status,
-            hooks,
-            bin,
-            ended,
-            ended_rx: Mutex::new(Some(ended_rx)),
-            stream_kinds: Mutex::new({
-                kinds.insert(
-                    rpc::STREAM_PASTE_PUT.to_owned(),
-                    (crate::paste::opener(me.clone()), Priority::Bulk),
-                );
-                kinds
-            }),
-            relays: Mutex::new(BTreeMap::new()),
-            locks: Mutex::new(Vec::new()),
-            #[cfg(unix)]
-            endpoints: Mutex::new(Vec::new()),
-            phase: watch::channel(Phase::Running).0,
-            live_conns: AtomicUsize::new(0),
-            conn_ended: Notify::new(),
-            handing_over: AtomicBool::new(false),
-            vault,
-            links: HostLinks::new(me.clone()),
-            paste,
-            retiring: AtomicBool::new(false),
-            retire_conns: AtomicUsize::new(0),
-            retired: Notify::new(),
-            usage,
-            files,
-            lsp,
-            changes,
+        let daemon = Arc::new_cyclic(|me: &std::sync::Weak<Daemon>| {
+            // Ports (spec 018): attribution asks the daemon for its sessions.
+            let weak = me.clone();
+            let ports = crate::ports::Ports::new(
+                crate::ports::scan::platform(),
+                Box::new(move || weak.upgrade().map(|d| d.port_ctx()).unwrap_or_default()),
+                &crate::vault::hostname(),
+            );
+            kinds.insert(
+                divider_proto::ports::STREAM_PORT_CONNECT.to_owned(),
+                (ports.opener(), Priority::Bulk),
+            );
+            status.set_ports(ports.clone());
+            Daemon {
+                paths,
+                lost_sessions,
+                lineage,
+                sessions: Mutex::new(BTreeMap::new()),
+                dying: Mutex::new(Vec::new()),
+                next_session: Arc::new(AtomicU64::new(next_session)),
+                next_sub: AtomicU64::new(1),
+                next_conn: AtomicU64::new(1),
+                status,
+                hooks,
+                bin,
+                ended,
+                ended_rx: Mutex::new(Some(ended_rx)),
+                stream_kinds: Mutex::new({
+                    kinds.insert(
+                        rpc::STREAM_PASTE_PUT.to_owned(),
+                        (crate::paste::opener(me.clone()), Priority::Bulk),
+                    );
+                    kinds
+                }),
+                relays: Mutex::new(BTreeMap::new()),
+                locks: Mutex::new(Vec::new()),
+                #[cfg(unix)]
+                endpoints: Mutex::new(Vec::new()),
+                phase: watch::channel(Phase::Running).0,
+                live_conns: AtomicUsize::new(0),
+                conn_ended: Notify::new(),
+                handing_over: AtomicBool::new(false),
+                vault,
+                links: HostLinks::new(me.clone()),
+                paste,
+                retiring: AtomicBool::new(false),
+                retire_conns: AtomicUsize::new(0),
+                retired: Notify::new(),
+                usage,
+                files,
+                lsp,
+                changes,
+                ports,
+            }
         });
         daemon.changes.attach(Arc::downgrade(&daemon));
         daemon
@@ -267,6 +285,12 @@ impl Daemon {
     #[cfg(any(test, feature = "testkit"))]
     pub fn files(&self) -> &Arc<crate::fs::FsService> {
         &self.files
+    }
+
+    /// Replaces where port scans come from (tests: fixture listeners).
+    #[cfg(any(test, feature = "testkit"))]
+    pub fn set_port_source(&self, source: Box<dyn crate::ports::scan::Source>) {
+        self.ports.set_source(source);
     }
 
     /// Offers stream kind `kind` (tests; production kinds are added in `build`).
@@ -475,6 +499,7 @@ impl Daemon {
         conn.streams.cancel_all();
         self.files.release_conn(conn.id);
         self.changes.release_conn(conn.id);
+        self.ports.unsubscribe(conn.id);
         let closing = *self.phase.borrow() == Phase::Closing;
         for (_, route) in conn.channels.drain() {
             match route {
@@ -961,6 +986,14 @@ impl Daemon {
                 self.changes.request(conn.id, &conn.out, id, m, params);
                 return None;
             }
+            // Ports (spec 018): with `ports` and `streams`, never forwarded.
+            m if m.starts_with("ports.")
+                && conn.caps.contains(capability::PORTS)
+                && conn.caps.contains(capability::STREAMS) =>
+            {
+                self.ports_request(conn, id, m, params);
+                return None;
+            }
             m if m.starts_with("fs.") && conn.caps.contains(capability::FILES) => {
                 self.files.request(conn.id, &conn.out, id, m, params);
                 return None;
@@ -970,6 +1003,69 @@ impl Daemon {
                 format!("unknown method {name}"),
             )),
         })
+    }
+
+    /// `ports.*` (spec 018 contracts/protocol.md).
+    fn ports_request(&self, conn: &Conn, id: u64, name: &str, params: Value) {
+        let (ports, out, conn_id) = (self.ports.clone(), conn.out.clone(), conn.id);
+        match name {
+            method::PORTS_LIST => {
+                match rpc::params::<divider_proto::ports::PortsListParams>(params) {
+                    Ok(p) => {
+                        tokio::spawn(async move {
+                            let r = ports.list(p.all).await.map(|ports| {
+                                json!(divider_proto::ports::PortsListResult { ports })
+                            });
+                            answer(&out, id, r);
+                        });
+                    }
+                    Err(e) => answer(&out, id, Err(e)),
+                }
+            }
+            method::PORTS_SUBSCRIBE => {
+                tokio::spawn(async move {
+                    ports.subscribe(conn_id, &out).await;
+                    answer(&out, id, Ok(json!({})));
+                });
+            }
+            method::PORTS_UNSUBSCRIBE => {
+                ports.unsubscribe(conn_id);
+                answer(&out, id, Ok(json!({})));
+            }
+            _ => answer(
+                &out,
+                id,
+                Err(RpcError::new(
+                    code::METHOD_NOT_FOUND,
+                    format!("unknown method {name}"),
+                )),
+            ),
+        }
+    }
+
+    /// What port attribution needs: live sessions (own and relayed) with
+    /// their programs, endpoints, relayed daemons' ids (spec 018).
+    fn port_ctx(&self) -> crate::ports::attribution::Ctx {
+        let mut ctx = crate::ports::attribution::Ctx::default();
+        for (id, s) in self.sessions.lock().expect("sessions").iter() {
+            ctx.sessions.insert(*id, s.pid);
+            #[cfg(windows)]
+            if let Some(job) = &s.job {
+                ctx.jobs.push((*id, job.clone()));
+            }
+        }
+        for r in self.relays.lock().expect("relays").values() {
+            let ids = r.local_ids();
+            for local in ids.values() {
+                ctx.sessions.entry(*local).or_insert(None);
+            }
+            ctx.relays.push((self.paths.endpoint_of(&r.instance), ids));
+        }
+        ctx.endpoints.push(self.paths.socket.clone());
+        for (instance, _) in self.locks.lock().expect("locks").iter() {
+            ctx.endpoints.push(self.paths.endpoint_of(instance));
+        }
+        ctx
     }
 
     fn send_text(&self, conn: &Conn, id: u64, p: SendParams) -> Result<(), RpcError> {

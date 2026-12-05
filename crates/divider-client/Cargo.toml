@@ -21,6 +21,8 @@ tar = { version = "0.4", default-features = false }
 minisign-verify = "0.3"
 thiserror = "2"
 tokio = { version = "1", features = ["rt", "process", "io-util", "net", "sync", "time", "macros"] }
+# Forward listeners' socket options and the wildcard probe (spec 018 research R8).
+socket2 = { version = "0.6", features = ["all"] }
 
 # Elevation of this process (the local host's label, spec 007).
 [target.'cfg(windows)'.dependencies]
@@ -30,6 +32,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_Storage_FileSystem",
     "Win32_System_Threading",
     "Win32_System_Time",
+    "Win32_Networking_WinSock",
 ] }
 
 # The local time zone of reset times (spec 014); already in the build through tokio.

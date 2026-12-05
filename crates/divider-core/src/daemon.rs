@@ -176,6 +176,9 @@ pub fn resume(fd: i32, hosts: Option<crate::hostlink::HostAccess>) -> io::Result
         if let Some(h) = header.hosts.take() {
             daemon.links.restore(h);
         }
+        if let Some(p) = header.ports.take() {
+            daemon.ports.restore(p);
+        }
         // Helpers of a program that ended during the handover end too.
         for id in finished {
             let _ = daemon.ended.send(id);

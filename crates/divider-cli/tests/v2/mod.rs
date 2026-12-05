@@ -19,6 +19,7 @@ use super::common::{self, COLS, ROWS, create, next_status};
 mod files;
 mod lsp;
 mod paste;
+mod ports;
 
 /// The free space in-process daemons report: tests must not depend on the
 /// disk they run on (its real free space can be 0 for non-root users).

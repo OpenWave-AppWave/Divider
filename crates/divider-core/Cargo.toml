@@ -48,10 +48,17 @@ which = "8"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
-# The Windows host (spec 007): named-pipe security, tokens, job objects, the process table.
+# Listening sockets on a macOS host (spec 018 research R3).
+[target.'cfg(target_os = "macos")'.dependencies]
+listeners = "0.6"
+
+# The Windows host (spec 007): named-pipe security, tokens, job objects, the process table;
+# the TCP listener table (spec 018).
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_Networking_WinSock",
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",

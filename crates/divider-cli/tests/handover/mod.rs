@@ -611,6 +611,114 @@ async fn files_survive_a_handover() {
     assert_eq!((done.files, done.truncated), (300, false));
 }
 
+// ----- spec 018: forwards across a handover ----------------------------------------------------
+
+/// A plain HTTP GET through `127.0.0.1:port`.
+async fn http_get(port: u16) -> std::io::Result<String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
+    s.write_all(b"GET / HTTP/1.0\r\n\r\n").await?;
+    let mut out = Vec::new();
+    s.read_to_end(&mut out).await?;
+    Ok(String::from_utf8_lossy(&out).into_owned())
+}
+
+/// T017 / SC-004: a forward keeps its local port across a real handover;
+/// the connection open at that moment closes; a request succeeds within
+/// 5 s; the port is not notified again.
+#[tokio::test(flavor = "multi_thread")]
+async fn forwards_survive_a_handover() {
+    use divider_client::ports::forward::{ForwardEvent, Forwarder, HostKind};
+    let mut sshd = Sshd::start();
+    let home = sshd.home("hports", &[], "", true);
+    let old = connect_build(&sshd, &home, "").await;
+    let lineage = old.lineage();
+    let port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port() % 20000 + 10000
+    };
+    // The "host" is this machine: the server leaves 127.0.0.1 to the forward.
+    create(
+        &old,
+        "web",
+        &[
+            "python3",
+            "-m",
+            "http.server",
+            &port.to_string(),
+            "--bind",
+            "127.0.0.2",
+        ],
+    )
+    .await;
+    let fwd = Forwarder::new(old.clone(), HostKind::Remote, true);
+    let mut events = fwd.subscribe();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let local = loop {
+        if let Some(f) = fwd.forwards().into_iter().find(|f| f.remote == port) {
+            break f.local_port();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "not forwarded: {:?}",
+            fwd.ports()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert!(http_get(local).await.unwrap().starts_with("HTTP/1.0 200"));
+    let mut idle = tokio::net::TcpStream::connect(("127.0.0.1", local))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    while events.try_recv().is_ok() {}
+
+    let new = connect_build(&sshd, &home, "b2").await;
+    assert_eq!(new.lineage(), lineage, "handed over");
+    let mut rest = Vec::new();
+    let closed = tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio::io::AsyncReadExt::read_to_end(&mut idle, &mut rest),
+    )
+    .await;
+    assert!(closed.is_ok(), "the open connection was closed");
+    // The old client may already be back: wait for Connected, not a transition.
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        old.state()
+            .wait_for(|s| *s == divider_client::ConnectionState::Connected),
+    )
+    .await
+    .expect("reconnected")
+    .unwrap();
+    let back = Instant::now();
+    let page = loop {
+        match http_get(local).await {
+            Ok(p) if p.starts_with("HTTP/1.0 200") => break p,
+            other => {
+                assert!(back.elapsed() < Duration::from_secs(5), "{other:?}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    };
+    assert!(page.contains("Directory listing"), "{page}");
+    assert_eq!(
+        fwd.forwards()
+            .iter()
+            .find(|f| f.remote == port)
+            .map(|f| f.local_port()),
+        Some(local),
+        "same local port"
+    );
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    while let Ok(e) = events.try_recv() {
+        assert!(
+            !matches!(e, ForwardEvent::Started { notify: true, .. }),
+            "notified again: {e:?}"
+        );
+    }
+    fwd.close().await;
+}
+
 // ----- spec 016: language servers through the sshd ---------------------------------------------
 
 /// Put into every diagnostic and completion by the fake server (T041).

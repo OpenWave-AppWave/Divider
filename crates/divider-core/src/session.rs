@@ -241,6 +241,9 @@ pub struct Session {
     pub pid: Option<u32>,
     tx: Sender<Cmd>,
     meta: Arc<Mutex<SessionInfo>>,
+    /// The program's job object (Windows): port attribution asks it (spec 018).
+    #[cfg(windows)]
+    pub(crate) job: Option<Arc<terminator::job::Job>>,
 }
 
 /// How the program's exit is learned.
@@ -719,6 +722,8 @@ fn launch(
     let meta = Arc::new(Mutex::new(info));
     let owner_meta = meta.clone();
     let terminator = Terminator::new(pid);
+    #[cfg(windows)]
+    let job = terminator.job();
     std::thread::Builder::new()
         .name(format!("session-{id}"))
         .spawn(move || match init() {
@@ -757,11 +762,20 @@ fn launch(
                 fg_seen: None,
                 agent: init.agent,
                 ended,
+                id,
+                urls: crate::ports::url::UrlScanner::default(),
             }
             .run(rx),
             Err(e) => log!("session {id}: emulator: {e}"),
         })?;
-    Ok(Session { id, pid, tx, meta })
+    Ok(Session {
+        id,
+        pid,
+        tx,
+        meta,
+        #[cfg(windows)]
+        job,
+    })
 }
 
 struct Sub {
@@ -823,6 +837,9 @@ struct Owner {
     /// Spec 004: sends, draft, waits, reports.
     agent: agent::AgentIo,
     ended: Option<tokio::sync::mpsc::UnboundedSender<u64>>,
+    id: u64,
+    /// URLs in the output (spec 018); not handed over.
+    urls: crate::ports::url::UrlScanner,
 }
 
 impl Owner {
@@ -1200,6 +1217,11 @@ impl Owner {
             self.ring.push(&data);
             self.term.vt_write(&data);
             self.agent.output(&data);
+            if let Some(ports) = self.hub.ports() {
+                let id = self.id;
+                self.urls
+                    .feed(&data, ports.names(), |port, url| ports.hint(id, port, url));
+            }
             let answer = self.subs.is_empty();
             for ev in self.term.events() {
                 // Without a client terminal, the daemon answers the program's

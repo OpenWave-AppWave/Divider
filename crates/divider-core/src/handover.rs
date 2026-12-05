@@ -52,6 +52,9 @@ pub struct Header {
     /// Host link ids and cross-host helpers (spec 011 data-model.md).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hosts: Option<crate::hostlink::Handed>,
+    /// Listener table, URL hints, announcements (spec 018 data-model.md).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ports: Option<crate::ports::Handed>,
 }
 
 /// An endpoint and lock the new daemon keeps serving and holding.
@@ -425,6 +428,7 @@ impl Daemon {
             sessions: handed,
             vault: self.vault.handed(),
             hosts: self.links.handed(),
+            ports: Some(self.ports.handed()),
         };
         let fds = header.fds();
         let count = header.sessions.len();
@@ -714,12 +718,34 @@ mod tests {
             sessions: Vec::new(),
             vault: None,
             hosts: None,
+            ports: None,
         };
         let good = encode(&header, &[]);
         let (back, saved) = decode(&good).unwrap();
         assert_eq!(back.next_session, 5);
         assert_eq!(back.fds(), vec![7, 8]);
         assert!(saved.is_empty());
+        assert!(back.ports.is_none(), "an older build's header has no ports");
+        // Spec 018: the ports table travels and comes back equal.
+        let ports = crate::ports::Handed {
+            listeners: Vec::new(),
+            hints: vec![crate::ports::HandedHint {
+                session: 3,
+                hint: crate::ports::UrlHint {
+                    port: 5173,
+                    url: "http://localhost:5173/".into(),
+                    at_ms: 9,
+                },
+            }],
+            announced: Vec::new(),
+        };
+        let with = Header {
+            ports: Some(ports.clone()),
+            endpoints: Vec::new(),
+            ..header
+        };
+        let (back, _) = decode(&encode(&with, &[])).unwrap();
+        assert_eq!(back.ports, Some(ports));
         assert!(decode(&good[..good.len() - 1]).is_err(), "truncated");
         assert!(
             decode(&[good.as_slice(), b"x"].concat()).is_err(),

@@ -19,6 +19,8 @@ pub struct Hub {
     inner: Mutex<Inner>,
     /// The usage worker hears every status change (spec 014).
     usage: OnceLock<mpsc::Sender<Event>>,
+    /// The ports table hears sessions' URL hints and removals (spec 018).
+    ports: OnceLock<std::sync::Arc<crate::ports::Ports>>,
 }
 
 impl std::fmt::Debug for Hub {
@@ -72,6 +74,16 @@ impl Hub {
         }
     }
 
+    /// Hands URL hints and session removals to the ports table from now on.
+    pub(crate) fn set_ports(&self, ports: std::sync::Arc<crate::ports::Ports>) {
+        let _ = self.ports.set(ports);
+    }
+
+    /// The ports table, when the daemon has one.
+    pub(crate) fn ports(&self) -> Option<&std::sync::Arc<crate::ports::Ports>> {
+        self.ports.get()
+    }
+
     /// A new session (before its program starts).
     pub fn add(&self, session: u64) {
         self.lock()
@@ -102,6 +114,9 @@ impl Hub {
     }
 
     pub fn remove(&self, session: u64) {
+        if let Some(p) = self.ports.get() {
+            p.session_removed(session);
+        }
         let mut g = self.lock();
         if g.statuses.remove(&session).is_some() {
             self.usage_event(Event::Removed(session));
