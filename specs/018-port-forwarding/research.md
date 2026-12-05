@@ -246,7 +246,7 @@ the daemon (principle I); one implementation serves desktop and CLI (principle I
   ports, then `+n`.
 - **Status line**: `· 3 ports` after the session summary when > 0 forwards exist.
 - **Persistence**: `desktop.json` `ports_auto_forward` (default true); manual forwards per host
-  in the host's layout store (005 `layout.get/set`, key `desktop.ports`), so they come back from
+  in the host's layout store (005 `layout.get/set`, key `desktop-ports`), so they come back from
   any computer.
 
 **Rationale**: matches the existing overlay pattern (palette, Hosts view) without a new dock card
@@ -312,3 +312,32 @@ Taken while the owner is reachable only through the integrator (round 9 #4 and r
 11. Error codes: 80 `PORTS_UNSUPPORTED` (client-side), 81 `LOCAL_PORT_UNAVAILABLE` (client-side),
     82 `PORT_SCAN_FAILED`; 83–89 reserved. No new exit code (exit 1 / 2).
 12. Capability `ports` (requires `streams`); protocol version unchanged; ADR-027.
+
+## Decisions taken during implementation
+
+Re-checked against the merged code of specs 009–017 before writing code (the owner is reachable
+only through the integrator; conservative choices, each recorded here):
+
+1. **Wire types live in `divider-proto/src/ports.rs`** (the 015–017 module convention); the
+   capability, method names and error codes stay in `rpc.rs` with the others.
+2. **Window**: 009's `stream::DEFAULT_WINDOW` is already 1 MiB (015 transfer work), and the
+   daemon's stream table always accepts with it; `PORT_WINDOW` is that constant, nothing new.
+3. **Layout key `desktop-ports`**: spec 005 keys are `[a-z0-9_-]{1,32}`; `desktop.ports` is not a
+   valid key, so the dot became a hyphen in every artifact.
+4. **Key proxies (010)** are `std::net::TcpListener`s inside the daemon process on
+   `127.0.0.1:0`; after a 009 handover (exec in place) the pid is the same, so "sockets whose
+   only owner is the daemon's pid" covers them on every platform. On Linux the daemon's own
+   socket inodes come from `/proc/self/fd`.
+5. **Endpoint marker**: sessions get `DIVIDER_SOCKET = paths.socket`; endpoints inherited at a
+   handover and relayed instances are matched through `Paths::endpoint_of(instance)`.
+6. **URL hints reach the ports table through the status `Hub`** (as usage events do since 014):
+   the session owner thread hands each hint to `Hub::port_hint`, and `Hub::remove` drops a
+   session's hints, so no new plumbing through `Spawn` is needed.
+7. **Windows attribution**: the session job object moves from `Terminator` into an `Arc` shared
+   with the session handle, so `IsProcessInJob` can be asked from the ports scanner; the
+   Toolhelp parent chain (with creation-time check) stays as the fallback.
+8. **Client feed**: `ports.*` notifications go to a broadcast channel in the client; a lagging
+   receiver re-subscribes (a fresh snapshot replaces the missed changes) instead of growing an
+   unbounded queue.
+9. **Connection states (011)** are used as `Client::state()`; "waiting for vps" is
+   `state != Connected`.

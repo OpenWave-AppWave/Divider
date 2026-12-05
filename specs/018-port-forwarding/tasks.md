@@ -25,7 +25,7 @@ unfinished task.
   `PortsListParams/Result`, `PortsSnapshot`, `PortsChanged`, `PortsRemoved`, `PortConnectParams`,
   codes `PORTS_UNSUPPORTED = 80`, `LOCAL_PORT_UNAVAILABLE = 81`, `PORT_SCAN_FAILED = 82`; tests:
   round trips, optional fields omitted, unknown fields ignored, `all` default false —
-  `crates/divider-proto/src/rpc.rs`.
+  `crates/divider-proto/src/ports.rs`, `crates/divider-proto/src/rpc.rs`.
 - [ ] T003 [P] URL scanner: escape skipper state machine, 2 KiB line buffer, URL parser, host
   acceptance (incl. host name injection for tests), normaliser, per-session hint list (newest per
   port, ≤ 16); tests: every example in contracts/detection.md "URL hints", escape sequence split
@@ -128,7 +128,7 @@ unfinished task.
 - [ ] T019 [US3] Entry points: palette "Ports…" and the switch command, status line `· n port(s)`,
   notification "Show ports", pane header links (≤ 2, `+n`, tooltip) — 
   `crates/divider-desktop/src/ui/workspace.rs`, `crates/divider-desktop/src/ui/pane.rs` (depends on T018).
-- [ ] T020 [US3] Manual forward persistence: read `desktop.ports` after a host connects and
+- [ ] T020 [US3] Manual forward persistence: read `desktop-ports` after a host connects and
   restore (`Exact`/`Same`), rewrite on every manual change; failure notification; tests: layout
   value round trip, restore order — `crates/divider-desktop/src/remote.rs` (depends on T013).
 

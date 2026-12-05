@@ -30,7 +30,7 @@ on `byteorder` there) and `socket2` in `divider-client` (already in Cargo.lock v
 for `SO_EXCLUSIVEADDRUSE` / `SO_REUSEADDR` control and the wildcard probe).
 
 **Storage**: none new on the host except the desktop's manual forwards in the existing layout
-store (`~/.divider/state/`, key `desktop.ports`); the setting `ports_auto_forward` in
+store (`~/.divider/state/`, key `desktop-ports`); the setting `ports_auto_forward` in
 `desktop.json`. Handover state gains an optional `ports` header field (memory file, 009).
 
 **Testing**: cargo test — proto (serde round trips, defaults), core (procfs parser fixtures,
@@ -88,7 +88,8 @@ specs/018-port-forwarding/
 
 ```text
 crates/divider-proto/src/
-└── rpc.rs                  # capability PORTS, methods/notifications, PortInfo & params, stream kind, codes 80–82
+├── rpc.rs                  # capability PORTS, method/notification names, codes 80–82
+└── ports.rs                # NEW: PortInfo & params, stream kind, limits (015–017 module convention)
 crates/divider-core/src/
 ├── ports/mod.rs            # NEW: table, eligibility, hints, subscribers, poller, publication, handover state
 ├── ports/scan/linux.rs     # NEW: /proc/net/tcp{,6} parser, inode → pid walk, ephemeral range

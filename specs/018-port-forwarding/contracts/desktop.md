@@ -10,7 +10,7 @@ components are gpui-kit 0.11 (`.claude/skills/gpui-kit`); the overlay matches sp
   successful connect), with `HostKind` from the address (`local` → Local, `wsl:` → Wsl, else
   Remote) and `auto = settings.ports_auto_forward`; closed when the host is removed or the app
   exits. The forwarder outlives reconnects (the `Client` reconnects inside).
-- After creation: `get_layout("desktop.ports")` → `forward(port, Exact(local) | Same)` for each
+- After creation: `get_layout("desktop-ports")` → `forward(port, Exact(local) | Same)` for each
   stored manual forward (failures → one notification `Could not restore port 3000 on vps: <reason>`).
 - `ForwardEvent`s are forwarded to the workspace entity (`cx.spawn` loop) and trigger re-render.
 
@@ -71,7 +71,7 @@ Row (46 px, two lines, sidebar row metrics):
   `local port 9000 is not available: address in use`, `enter a port from 1 to 65535`.
 
 Manual changes ("Forward" on a listed port, the footer, "Stop" on a manual forward) rewrite the
-host's `desktop.ports` layout key.
+host's `desktop-ports` layout key.
 
 ## Pane header
 

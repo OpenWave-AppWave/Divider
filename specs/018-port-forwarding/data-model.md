@@ -1,6 +1,6 @@
 # Data Model: Port Forwarding
 
-Wire types: `crates/divider-proto/src/rpc.rs` (+ `ports` constants). Daemon types:
+Wire types: `crates/divider-proto/src/ports.rs` (capability, method names and codes in `rpc.rs`). Daemon types:
 `crates/divider-core/src/ports/` (`mod.rs`, `scan/{linux,macos,windows}.rs`, `attribution.rs`,
 `url.rs`, `connect.rs`). Client types: `crates/divider-client/src/ports/` (`mod.rs`,
 `forward.rs`, `local.rs`).
@@ -15,7 +15,7 @@ Wire types: `crates/divider-proto/src/rpc.rs` (+ `ports` constants). Daemon type
 | methods | `ports.list`, `ports.subscribe`, `ports.unsubscribe` |
 | notifications | `ports.snapshot`, `ports.changed`, `ports.removed` |
 | stream kind | `port.connect` |
-| `PORT_WINDOW` | 1,048,576 (009 `MAX_WINDOW`) |
+| `PORT_WINDOW` | 1,048,576 (= 009 `stream::DEFAULT_WINDOW`, raised to 1 MiB by the 015 transfer work) |
 | `MAX_PORT_STREAMS` | 256 per connection |
 | error codes | `PORTS_UNSUPPORTED = 80` (client-side), `LOCAL_PORT_UNAVAILABLE = 81` (client-side), `PORT_SCAN_FAILED = 82`; 83–89 reserved |
 
@@ -169,5 +169,5 @@ Error(String)}` · `Paused {count}` · `Resumed` · `Unsupported` · `ScanError(
 | Item | Where | Rule |
 |---|---|---|
 | `ports_auto_forward` | `desktop.json` (`Settings`) | bool, serde default true. |
-| Manual forwards | host layout store, key `desktop.ports` | `{"forwards": [{"port": 3000, "local": 9000?}]}`; written on every manual change; read when the host connects. |
+| Manual forwards | host layout store, key `desktop-ports` | `{"forwards": [{"port": 3000, "local": 9000?}]}`; written on every manual change; read when the host connects. |
 | Ports view state | `ui/ports_view.rs` | filter text, "Other listeners" expanded per host (not persisted). |
