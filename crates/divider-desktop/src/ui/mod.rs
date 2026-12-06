@@ -1,6 +1,7 @@
 //! The GPUI application: window, glass title bar, sidebar, dock, the Obserwatorium look.
 
 pub mod changes;
+pub mod dock_chrome;
 pub mod editor;
 pub mod editor_large;
 pub mod editor_lsp;
@@ -75,7 +76,8 @@ pub fn run(options: Options) {
                 eprintln!("divider: bundled fonts not loaded: {error}");
             }
             cx.bind_keys(crate::terminal::default_key_bindings());
-            cx.bind_keys(workspace::key_bindings(options.demo));
+            let workspace_keys = workspace::key_bindings(options.demo, cx);
+            cx.bind_keys(workspace_keys);
             let mut window_options = TitleBar::window_options();
             window_options.window_bounds = Some(WindowBounds::Windowed(Bounds::centered(
                 None,

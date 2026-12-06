@@ -15,6 +15,7 @@ use gpui_kit::*;
 
 use divider_client::HostEntry;
 
+use crate::panes::Dir;
 use crate::roster::{HostState, READINGS_NOTE, Row, RowKey, UsageOverview, now_ms};
 use crate::ui::marks::{MARK_SIZE, host_mark, status_mark};
 use crate::ui::sidebar::RosterState;
@@ -30,6 +31,14 @@ pub enum PaletteCommand {
     SplitRight,
     SplitDown,
     ClosePane,
+    /// The focused card fills the dock area, or back.
+    ZoomPane,
+    /// The focused card's border moves (Alt+Shift+arrows).
+    ResizePane(Dir),
+    /// The focused card trades places with its neighbour (Ctrl+Alt+arrows).
+    SwapPane(Dir),
+    /// Show or hide the sidebar card.
+    ToggleSidebar,
     Glass,
     /// The key vault manager (spec 010).
     Keys,
@@ -71,7 +80,7 @@ pub enum PaletteCommand {
     TrackerAccounts,
 }
 
-const COMMANDS: [(&str, PaletteCommand); 20] = [
+const COMMANDS: [(&str, PaletteCommand); 30] = [
     ("Search history…", PaletteCommand::SearchHistory),
     ("New terminal on this computer", PaletteCommand::NewLocal),
     (
@@ -82,6 +91,16 @@ const COMMANDS: [(&str, PaletteCommand); 20] = [
     ("Split right", PaletteCommand::SplitRight),
     ("Split down", PaletteCommand::SplitDown),
     ("Close pane", PaletteCommand::ClosePane),
+    ("Zoom pane", PaletteCommand::ZoomPane),
+    ("Resize pane left", PaletteCommand::ResizePane(Dir::Left)),
+    ("Resize pane right", PaletteCommand::ResizePane(Dir::Right)),
+    ("Resize pane up", PaletteCommand::ResizePane(Dir::Up)),
+    ("Resize pane down", PaletteCommand::ResizePane(Dir::Down)),
+    ("Swap pane left", PaletteCommand::SwapPane(Dir::Left)),
+    ("Swap pane right", PaletteCommand::SwapPane(Dir::Right)),
+    ("Swap pane up", PaletteCommand::SwapPane(Dir::Up)),
+    ("Swap pane down", PaletteCommand::SwapPane(Dir::Down)),
+    ("Show or hide sidebar", PaletteCommand::ToggleSidebar),
     ("Hosts…", PaletteCommand::Hosts),
     ("Open replay…", PaletteCommand::OpenReplay),
     ("Glass opacity…", PaletteCommand::Glass),

@@ -406,6 +406,13 @@ Daemon zbiera tylko to, co agenci sami udostępniają: wejście linii statusu Cl
 - **Cykl życia**: lista zadań ze stanem gita (zmiany, niewypchnięte commity, scalona, brak folderu); usuwanie odmawia przy działającej sesji, zmianach lub niescalonych i niewypchniętych commitach bez `force`; gałąź kasowana tylko scalona; „Sprzątanie” usuwa po jednym potwierdzeniu scalone, czyste i zakończone. Nic nie jest usuwane samoczynnie.
 - **Powierzchnie**: desktop „New task from issue…” (przypisane do mnie, wyszukiwanie, podgląd z edycją), „Tasks on <host>…”, ustawienia kont trackerów (`trackers.toml` na maszynie, bez sekretów); TUI `^B t` i `^B T`; CLI `divider task new|issues|list|show|finish|retry|deliver|write-back|remove|cleanup|accounts`. Kody błędów 120–129 (124 nieużywany). Przekazanie, restart i daemony obok siebie: `specs/020-issue-tasks/contracts/handover.md`; decyzje pod nieobecność właściciela: `specs/020-issue-tasks/research.md`.
 
+## ADR-032 — Zarządzanie panelami w oknie (runda 13)
+- **Bez łatki gpui-kit**: dock 0.11 daje natywnie podziały z przeciąganiem, strefy upuszczania przy przeciąganiu nagłówka (lewo/prawo/góra/dół/środek jako karta), powiększenie grupy i zamykanie kart w pasku. Brakujące rzeczy są po stronie aplikacji (`ui/dock_chrome.rs`): renderer opakowuje `DockSkin` (linia granicy w kolorze tekstu przy najechaniu i przeciąganiu — w systemie nie ma barwy akcentu; dwuklik na granicy wyrównuje podział; zapis położenia podziałów i grup dla klawiatury), nagłówki kart (przeciąganie, dwuklik i ikona powiększenia, ×). Arytmetyka (który brzeg, krok 40 px, minimum 100 px, sąsiad, wyrównanie) w `panes.rs` z testami.
+- **Klawisze** (`keys.rs`): Alt+Shift+strzałki rozmiar (macOS Cmd+Ctrl+strzałki), Ctrl+Alt+strzałki zamiana z sąsiadem (macOS Cmd+Alt+Shift+strzałki; w edytorze Ctrl+Alt+↑/↓ zostaje „kursor wyżej/niżej”), Ctrl+Shift+Enter powiększenie, Ctrl+Shift+B pasek boczny (macOS Cmd+B). Skróty okna ładowane przez `KeyBinding::load` z mapowaniem klawiatury platformy: Windows zgłasza Alt+Shift+= jako Alt++, więc `KeyBinding::new("alt-shift-=")` nigdy nie pasował (podziały z klawiatury nie działały).
+- **Zamykanie**: karta zamknięta × w pasku docku zgłasza się przez `Panel::on_removed` (terminal puszcza sesję jak dotąd, diff i historia jak własnym ×); edytor z niezapisanymi zmianami nie oferuje × w pasku docku, jego własne × pyta.
+- **Zamiana z sąsiadem** przebudowuje środek docku (`set_center`) z tymi samymi panelami i rozmiarami — dock nie ma operacji zamiany.
+- **Pamiętane**: szerokość i widoczność paska bocznego (`sidebar` w `desktop.json`, 240–480 px) i eksploratora. Rozmiary podziałów **nie** przeżywają restartu do aktualizacji: zapis restartu (spec 013) to tylko lista paneli, układu w nim nie ma.
+
 ---
 
 ## Plan

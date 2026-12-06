@@ -15,7 +15,7 @@ use gpui_kit::base::actions::Confirm;
 use gpui_kit::base::{h_flex, v_flex};
 use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants as _};
 use gpui_kit::component::command::{Command, CommandGroup, CommandItem, CommandState};
-use gpui_kit::component::dock::{Panel, PanelEvent};
+use gpui_kit::component::dock::{Panel, PanelEvent, PanelId, TabGroup};
 use gpui_kit::component::input::{Editor, EditorState, Position};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::notification::Notification;
@@ -30,6 +30,7 @@ use crate::history::{
     ViewerDoc,
 };
 use crate::roster::{Mark, Row, RowKey};
+use crate::ui::dock_chrome::{self, Slot};
 use crate::ui::files::run;
 use crate::ui::marks::status_mark;
 use crate::ui::sidebar::RosterState;
@@ -659,6 +660,8 @@ pub struct ViewerCard {
     error: Option<String>,
     editor: Entity<EditorState>,
     focus: FocusHandle,
+    /// The dock tab group holding this card (header drag, zoom).
+    slot: Slot,
     loading: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -679,6 +682,21 @@ impl Focusable for ViewerCard {
 impl gpui_kit::component::dock::BasePanel for ViewerCard {
     fn panel_name(&self) -> &'static str {
         "HistoryViewer"
+    }
+
+    fn on_added_to(&mut self, group: WeakEntity<TabGroup>, _: &mut Window, cx: &mut Context<Self>) {
+        self.slot.added_to(group);
+        cx.notify();
+    }
+
+    fn set_zoomed(&mut self, zoomed: bool, _: &mut Window, cx: &mut Context<Self>) {
+        self.slot.set_zoomed(zoomed);
+        cx.notify();
+    }
+
+    /// A tab's close in the dock removes the card without the workspace: tell it.
+    fn on_removed(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(ViewerEvent::Closed);
     }
 }
 
@@ -722,6 +740,7 @@ impl ViewerCard {
             error: None,
             editor,
             focus: cx.focus_handle(),
+            slot: Slot::default(),
             loading: None,
             _subscriptions: subscriptions,
         };
@@ -836,7 +855,13 @@ impl ViewerCard {
             doc.is_some_and(|d| d.later().is_some()),
         );
         let host = self.host.clone();
-        h_flex()
+        let card = cx.entity().downgrade();
+        let controls = dock_chrome::controls(&self.slot, "Close", move |_, cx| {
+            let _ = card.update(cx, |_, cx| cx.emit(ViewerEvent::Closed));
+        });
+        let panel = PanelId::from(cx.entity_id());
+        let label = SharedString::from(self.name());
+        dock_chrome::header(h_flex().id("viewer-header"), panel, &self.slot, label, cx)
             .h(px(42.))
             .px(px(12.))
             .gap(px(8.))
@@ -940,6 +965,7 @@ impl ViewerCard {
                 )
             })
             .child(div().flex_none().text_color(look.muted).child(position))
+            .child(controls)
     }
 
     fn body(&self, look: &Look) -> AnyElement {
