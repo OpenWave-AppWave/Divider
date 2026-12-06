@@ -441,3 +441,6 @@ Specs 009–019 are merged into this branch; the design above holds with these c
 | I2 | Repository hooks during `git worktree add` | Not run (017's runner points `core.hooksPath` at an empty folder) | Divider never runs repository code on its own; conservative |
 | I3 | Agent sessions of a task and history (019) | Recorded per the host setting, like any session | No owner request to treat them differently |
 | I4 | Status watch for settle | One in-daemon `Hub::observe` subscriber (017's observer API) feeds the settle machine; exits come from the daemon's `ended` channel | No polling; no timers while nothing settles |
+| I5 | Temporary write-back failures | The entry keeps `in_flight` (a cut answer or timeout may have posted), so the next attempt checks the marker first | R10; tested with a cut answer |
+| I6 | Delivered turn | Taken when the prompt is sent (the agent is idle then), not when the reply is read: the agent may start working first | Found by the e2e test |
+| I7 | CLI stdin reader | Starts on first use, so `$EDITOR` from `task new` gets the keyboard | contracts/cli.md step 5 |
