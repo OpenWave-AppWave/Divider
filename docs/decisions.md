@@ -191,6 +191,21 @@ Stan przed: jedno okno z własnym paskiem tytułu (gpui-kit), zawsze 1440×900 n
 | 6 | Dodatki | F11 pełny ekran; tryb skupienia (ukrywa pasek boczny i linię statusu); bez „zawsze na wierzchu” |
 | 7 | Kolejność | Najpierw 020 i wydanie; spec 021 pisany równolegle, implementacja zaraz po wydaniu |
 
+## Odpowiedzi właściciela (runda 13 — panele i podgląd plików)
+
+Po pierwszym uruchomieniu 225 na Windows 10: nie da się zamknąć panelu ani karty (panel ma tylko Ctrl+Shift+W, który w terminalu trafia do programu), brak zmiany rozmiaru, brak podglądu zdjęć i filmów.
+
+| # | Temat | Decyzja |
+|---|---|---|
+| 1 | Kiedy | **Panele teraz, przed wydaniem po 020** (poprawka bez pełnego Spec Kit, jeden moduł desktopu); podgląd plików jako spec **022** zaraz po wydaniu; okna (runda 12) w 021 |
+| 2 | Zamykanie | × w nagłówku panelu i na karcie, środkowy klik na karcie, Ctrl+Shift+W działa też z fokusem w terminalu |
+| 3 | Rozmiar | Myszą: granica podświetla się po najechaniu (akcent, kursor ↔, obszar ok. 6 px), dwuklik wyrównuje; klawiatura: Alt+Shift+strzałki (jak Windows Terminal) |
+| 4 | Powiększenie | Ctrl+Shift+Enter, dwuklik na nagłówku panelu, ikona w nagłówku |
+| 5 | Przenoszenie | Przeciąganie nagłówka z podglądem strefy (lewo/prawo/góra/dół/środek jako karta); Ctrl+Alt+strzałki zamienia z sąsiadem |
+| 6 | Pasek boczny i eksplorator | Zmiana szerokości i zwijanie |
+| 7 | Podgląd plików (022) | Zdjęcia (png, jpg, gif z animacją, webp, svg, ico; przybliżanie, rozmiar w px), filmy, dźwięk, PDF, Markdown obok edytora, HTML **z przełącznikiem strona / kod**, CSV jako tabela |
+| 8 | Filmy | Karta z klatką podglądu i informacjami (czas, rozdzielczość, kodek) + „Odtwórz”: pobranie w tle i systemowy odtwarzacz; bez odtwarzacza w GPUI |
+
 ---
 
 ## ADR-001 — Serwer jest właścicielem workspace'u
