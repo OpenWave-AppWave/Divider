@@ -191,6 +191,8 @@ Stan przed: jedno okno z własnym paskiem tytułu (gpui-kit), zawsze 1440×900 n
 | 6 | Dodatki | F11 pełny ekran; tryb skupienia (ukrywa pasek boczny i linię statusu); bez „zawsze na wierzchu” |
 | 7 | Kolejność | Najpierw 020 i wydanie; spec 021 pisany równolegle, implementacja zaraz po wydaniu |
 
+Doprecyzowanie po dokumentacji 021 (decyzje właściciela): × zamyka tylko swoje okno, ostatnie kończy aplikację; wyciągnąć można pojedynczą kartę albo całą kartę z podziałami; okno quake nie chowa się samo po utracie fokusu; Ctrl+` oddawany tylko VS Code; pliki edytora otwierają się ponownie po restarcie (świeża treść z hosta, bez niezapisanych zmian; zmienia ADR-029); Alt+Spacja otwiera systemowe menu okna (nie trafia do terminala).
+
 ## Odpowiedzi właściciela (runda 13 — panele i podgląd plików)
 
 Po pierwszym uruchomieniu 225 na Windows 10: nie da się zamknąć panelu ani karty (panel ma tylko Ctrl+Shift+W, który w terminalu trafia do programu), brak zmiany rozmiaru, brak podglądu zdjęć i filmów.
@@ -205,6 +207,8 @@ Po pierwszym uruchomieniu 225 na Windows 10: nie da się zamknąć panelu ani ka
 | 6 | Pasek boczny i eksplorator | Zmiana szerokości i zwijanie |
 | 7 | Podgląd plików (022) | Zdjęcia (png, jpg, gif z animacją, webp, svg, ico; przybliżanie, rozmiar w px), filmy, dźwięk, PDF, Markdown obok edytora, HTML **z przełącznikiem strona / kod**, CSV jako tabela |
 | 8 | Filmy | Karta z klatką podglądu i informacjami (czas, rozdzielczość, kodek) + „Odtwórz”: pobranie w tle i systemowy odtwarzacz; bez odtwarzacza w GPUI |
+
+Doprecyzowanie po dokumentacji 022 (decyzje właściciela): HTML „Strona” = uproszczony widok w Dividerze, a „Otwórz w przeglądarce” uruchamia mały serwer statyczny na hoście (tylko 127.0.0.1, katalog pliku) i przekierowany port ze spec'u 018 — działają CSS, JS i względne ścieżki; obrazki z internetu w podglądzie Markdown wczytują się zawsze; „Odtwórz” do 4 GiB, z pytaniem powyżej 500 MB.
 
 ---
 
