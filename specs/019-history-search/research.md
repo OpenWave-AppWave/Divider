@@ -579,8 +579,9 @@ Error codes 90–99 are allocated to 019 (90–94 used).
 4. **Undocumented transcript formats** — tolerant extractors, fixtures from real files, skip
    counters visible.
 5. **Journal overhead on floods** — SC-003 is missed: recording caps a flooding session at
-   ≈ 43 MB/s (+814 % over the bare emulator, Implementation notes). Owner decision: accept the
-   cap (ordinary output is far slower), or a different capture design.
+   ≈ 43 MB/s (+814 % over the bare emulator, Implementation notes). Owner decision
+   (2026-12, after the benchmark): accept the cap; SC-003 is waived for floods, `--no-record`
+   remains the escape hatch.
 6. **Locate drift** when output arrives between locate and scroll — text search around the
    estimate (R11); fallback to the viewer.
 7. **Indexing lags behind floods** — journal ingestion runs at ≈ 8 MB/s, so after a long flood
