@@ -283,7 +283,9 @@ pub fn second_build(base: &std::path::Path, tag: &str) -> std::path::PathBuf {
     dir
 }
 
-/// Pids whose parent is `pid`, sorted.
+/// Pids whose parent is `pid`, sorted. A daemon's own `git` children
+/// (spec 017 resolves each session's working tree at its first status, and
+/// again after a handover) come and go at any time: they are not programs.
 pub fn children_of(pid: u32) -> Vec<u32> {
     let mut out: Vec<u32> = std::fs::read_dir("/proc")
         .unwrap()
@@ -292,7 +294,8 @@ pub fn children_of(pid: u32) -> Vec<u32> {
             let stat = std::fs::read_to_string(p.path().join("stat")).ok()?;
             let after = &stat[stat.rfind(')')? + 2..];
             let ppid: u32 = after.split(' ').nth(1)?.parse().ok()?;
-            (ppid == pid).then(|| p.file_name().to_str()?.parse().ok())?
+            let child: u32 = p.file_name().to_str()?.parse().ok()?;
+            (ppid == pid && !exe_of(child).ends_with("/git")).then_some(child)
         })
         .collect();
     out.sort();
