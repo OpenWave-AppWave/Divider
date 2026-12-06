@@ -12,6 +12,7 @@ pub mod demo;
 pub mod editor;
 pub mod files;
 pub mod glass;
+pub mod history;
 pub mod hostprefs;
 pub mod hosts_flow;
 pub mod keys;

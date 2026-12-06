@@ -3,7 +3,7 @@
 //! Hosts view and attach picker (spec 011), the glass dialog, the empty state and the demo
 //! toggles.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use gpui_kit::base::Placement;
@@ -38,6 +38,7 @@ use crate::ui::editor::{
     OpenRequest, RegistryEvent,
 };
 use crate::ui::files::{self as files_ui, ExplorerEvent, ExplorerView};
+use crate::ui::history::{self as history_ui, ViewerCard, ViewerEvent};
 use crate::ui::hosts_view;
 use crate::ui::marks::status_mark;
 use crate::ui::palette_view::{self, PaletteCommand};
@@ -106,6 +107,7 @@ pub fn key_bindings(demo: bool) -> Vec<KeyBinding> {
     bindings.extend(files_ui::key_bindings());
     bindings.extend(editor_ui::key_bindings());
     bindings.extend(changes_ui::key_bindings());
+    bindings.extend(history_ui::key_bindings());
     if demo {
         bindings.push(KeyBinding::new("f2", ToggleMode, None));
         bindings.push(KeyBinding::new("f3", ToggleSolid, None));
@@ -174,6 +176,10 @@ pub struct Workspace {
     /// Diff cards (spec 017) and the order they were focused in (newest last).
     diff_cards: Vec<Entity<DiffCard>>,
     diff_focus: Vec<EntityId>,
+    /// History viewer cards (spec 019).
+    viewer_cards: Vec<Entity<ViewerCard>>,
+    /// Hosts that refused `session.record` with `HISTORY_OFF` this run.
+    history_off: HashSet<String>,
     /// The window's documents, language hubs and opens from servers (spec 016).
     registry: Entity<EditorRegistry>,
     /// The owner chose "Don't save" (or saved everything) for this close.
@@ -429,6 +435,8 @@ impl Workspace {
             card_focus: Vec::new(),
             diff_cards: Vec::new(),
             diff_focus: Vec::new(),
+            viewer_cards: Vec::new(),
+            history_off: HashSet::new(),
             registry,
             closing: false,
             _tasks: vec![prompts, hosts, saver],
@@ -1257,6 +1265,387 @@ impl Workspace {
         cx.notify();
     }
 
+    // ----- history (spec 019) -----------------------------------------------------------------
+
+    /// The "Search history" overlay over every host in the sidebar; `only` limits it to one
+    /// session's history.
+    pub fn search_history(
+        &mut self,
+        only: Option<crate::history::OnlySource>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let roster = &self.roster.read(cx).roster;
+        let hosts: Vec<(String, String, bool)> = roster
+            .hosts()
+            .into_iter()
+            .map(|(address, label, _)| {
+                let connected = crate::remote::is_connected(&address);
+                (address, label, connected)
+            })
+            .collect();
+        // "This project": the focused pane's folder.
+        let project = self
+            .selected
+            .and_then(|id| self.panes.iter().find(|p| p.entity_id() == id))
+            .and_then(|p| p.read(cx).session_key())
+            .and_then(|key| roster.get(&key))
+            .map(|row| row.cwd.clone())
+            .filter(|cwd| divider_client::history::is_absolute(cwd));
+        let filters = crate::history::Filters {
+            project,
+            only,
+            ..crate::history::Filters::default()
+        };
+        history_ui::open(
+            cx.entity().downgrade(),
+            self.roster.clone(),
+            hosts,
+            filters,
+            window,
+            cx,
+        );
+    }
+
+    /// Does what confirming a history row asks for (contracts/desktop.md "Opening a hit").
+    pub fn open_history(
+        &mut self,
+        open: crate::history::Open,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::history::Open;
+        match open {
+            Open::Pane {
+                host,
+                session,
+                locate,
+            } => {
+                let key = RowKey::Session {
+                    host: host.clone(),
+                    id: session,
+                };
+                self.open_row(&key, window, cx);
+                if let Some(locate) = locate {
+                    self.locate_line(host, session, locate, window, cx);
+                }
+            }
+            Open::Viewer {
+                host,
+                source,
+                target,
+            } => self.open_viewer(host, source, target, window, cx),
+            Open::Resume { host, resume } => self.resume_history(host, resume, window, cx),
+            Open::ResumeLinked { host, transcript } => {
+                let Some(client) = crate::remote::connected_client(&host) else {
+                    return;
+                };
+                let rx = files_ui::run(async move { client.history_read(&transcript, 0, 1).await });
+                cx.spawn_in(window, async move |this, cx| {
+                    let Ok(result) = rx.await else { return };
+                    let _ = this.update_in(cx, |ws, window, cx| match result {
+                        Ok(r) => match (
+                            r.source.resume.clone(),
+                            crate::history::resume_refusal(&r.source),
+                        ) {
+                            (Some(resume), _) => ws.resume_history(host, resume, window, cx),
+                            (None, why) => window.push_notification(
+                                Notification::info(why.unwrap_or("cannot resume this source")),
+                                cx,
+                            ),
+                        },
+                        Err(e) => window.push_notification(
+                            Notification::error(format!(
+                                "Could not resume on {}: {}",
+                                host_label(&host),
+                                history_ui::error_text(&e)
+                            )),
+                            cx,
+                        ),
+                    });
+                })
+                .detach();
+            }
+            Open::Refused(why) => window.push_notification(Notification::info(why), cx),
+        }
+    }
+
+    /// After opening a live session's pane: locate the recorded line, scroll it to the centre
+    /// and highlight it; `LINE_GONE`, or a line not found where expected, opens the viewer.
+    fn locate_line(
+        &mut self,
+        host: String,
+        session: u64,
+        locate: crate::history::Locate,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(client) = crate::remote::connected_client(&host) else {
+            return;
+        };
+        let pos = locate.pos;
+        let rx =
+            files_ui::run(async move { client.history_locate(&session.to_string(), pos).await });
+        let key = RowKey::Session {
+            host: host.clone(),
+            id: session,
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(result) = rx.await else { return };
+            let located = match result {
+                Ok(l) => l,
+                Err(divider_client::Error::Rpc(e)) if e.code == divider_client::code::LINE_GONE => {
+                    let _ = this.update_in(cx, |ws, window, cx| {
+                        ws.open_viewer(host, locate.source, Some(pos), window, cx);
+                    });
+                    return;
+                }
+                Err(e) => {
+                    let _ = this.update_in(cx, |_, window, cx| {
+                        window.push_notification(
+                            Notification::error(format!(
+                                "Cannot find the line: {}",
+                                history_ui::error_text(&e)
+                            )),
+                            cx,
+                        );
+                    });
+                    return;
+                }
+            };
+            // A pane opened just now attaches first: wait (up to 3 s) for its first screen.
+            let mut terminal = None;
+            for _ in 0..30 {
+                let found = this.update(cx, |ws, cx| {
+                    ws.panes
+                        .iter()
+                        .find(|p| p.read(cx).session_key().as_ref() == Some(&key))
+                        .map(|p| p.read(cx).terminal().clone())
+                        .filter(|t| t.read(cx).frame().scroll.total_rows > 0)
+                });
+                match found {
+                    Ok(Some(t)) => {
+                        terminal = Some(t);
+                        break;
+                    }
+                    Ok(None) => {}
+                    Err(_) => return,
+                }
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(100))
+                    .await;
+            }
+            let shown = match terminal {
+                Some(t) => {
+                    let answer = cx.update(|_, cx| {
+                        t.update(cx, |t, cx| {
+                            t.reveal(
+                                located.rows_from_end,
+                                locate.needle.clone(),
+                                locate.query.clone(),
+                                cx,
+                            )
+                        })
+                    });
+                    match answer {
+                        Ok(rx) => rx.await.unwrap_or(false),
+                        Err(_) => return,
+                    }
+                }
+                None => false,
+            };
+            if !shown {
+                let _ = this.update_in(cx, |ws, window, cx| {
+                    ws.open_viewer(host, locate.source, Some(pos), window, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// A viewer card on `source` (a new card beside the focused one).
+    fn open_viewer(
+        &mut self,
+        host: String,
+        source: divider_client::history::SourceId,
+        target: Option<u64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let query = crate::ui::history::last_query();
+        let card = cx.new(|cx| ViewerCard::new(host, source, target, query, window, cx));
+        let id = card.entity_id();
+        self._pane_subscriptions.push(cx.subscribe_in(
+            &card,
+            window,
+            move |this, card, event: &ViewerEvent, window, cx| match event {
+                ViewerEvent::Focused => {}
+                ViewerEvent::Closed => {
+                    this.viewer_cards.retain(|c| c.entity_id() != id);
+                    let card = card.clone();
+                    this.dock
+                        .update(cx, |dock, cx| dock.remove_panel(card, window, cx));
+                    cx.notify();
+                }
+                ViewerEvent::Resume { host, resume } => {
+                    this.resume_history(host.clone(), resume.clone(), window, cx);
+                }
+                ViewerEvent::OpenSession { host, session } => {
+                    let key = RowKey::Session {
+                        host: host.clone(),
+                        id: *session,
+                    };
+                    this.open_row(&key, window, cx);
+                }
+                ViewerEvent::Forget { host, source, name } => {
+                    let target = divider_client::history::ForgetTarget::Source(source.clone());
+                    this.forget_history(host.clone(), target, name.clone(), window, cx);
+                }
+            },
+        ));
+        let first = self.panes.is_empty()
+            && self.editor_cards.is_empty()
+            && self.diff_cards.is_empty()
+            && self.viewer_cards.is_empty();
+        self.place_card(&card, first, window, cx);
+        self.viewer_cards.push(card);
+        cx.notify();
+    }
+
+    /// Resume: a new session on `host` with the transcript's command and folder, opened in a
+    /// pane; a refusal shows as a notification.
+    fn resume_history(
+        &mut self,
+        host: String,
+        resume: divider_client::history::Resume,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(client) = crate::remote::connected_client(&host) else {
+            window.push_notification(
+                Notification::error(format!(
+                    "Could not resume on {}: not connected",
+                    host_label(&host)
+                )),
+                cx,
+            );
+            return;
+        };
+        let params = divider_client::CreateParams {
+            name: None,
+            command: resume.argv,
+            cwd: Some(resume.cwd),
+            cols: 120,
+            rows: 32,
+        };
+        let rx = files_ui::run(async move { client.create_session(params).await });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(result) = rx.await else { return };
+            let _ = this.update_in(cx, |ws, window, cx| match result {
+                Ok(info) => ws.add_attached(&host, &info.id.to_string(), window, cx),
+                Err(e) => window.push_notification(
+                    Notification::error(format!(
+                        "Could not resume on {}: {}",
+                        host_label(&host),
+                        history_ui::error_text(&e)
+                    )),
+                    cx,
+                ),
+            });
+        })
+        .detach();
+    }
+
+    /// "Record history" in a pane menu: `session.record`, then the row follows.
+    fn set_record(
+        &mut self,
+        host: String,
+        session: u64,
+        record: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(client) = crate::remote::connected_client(&host) else {
+            return;
+        };
+        let rx =
+            files_ui::run(async move { client.session_record(&session.to_string(), record).await });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(result) = rx.await else { return };
+            let _ = this.update_in(cx, |ws, window, cx| match result {
+                Ok(now) => {
+                    let key = RowKey::Session {
+                        host: host.clone(),
+                        id: session,
+                    };
+                    ws.roster.update(cx, |state, cx| {
+                        state.roster.set_record(&key, now);
+                        cx.notify();
+                    });
+                    ws.sync(cx);
+                }
+                Err(divider_client::Error::Rpc(e))
+                    if e.code == divider_client::code::HISTORY_OFF =>
+                {
+                    ws.history_off.insert(host.clone());
+                    for pane in &ws.panes {
+                        if pane.read(cx).kind() == &SourceKind::Remote(host.clone()) {
+                            pane.update(cx, |p, cx| p.set_history_off(true, cx));
+                        }
+                    }
+                    window.push_notification(
+                        Notification::info(crate::history::history_off_text(&host_label(&host))),
+                        cx,
+                    );
+                }
+                Err(e) => {
+                    window.push_notification(Notification::error(history_ui::error_text(&e)), cx)
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Asks, then `history.forget`s `target` on `host`.
+    fn forget_history(
+        &mut self,
+        host: String,
+        target: divider_client::history::ForgetTarget,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let label = name.clone();
+        let host_for = host.clone();
+        let forget = Rc::new(move |window: &mut Window, cx: &mut App| {
+            let Some(client) = crate::remote::connected_client(&host_for) else {
+                return;
+            };
+            let target = target.clone();
+            let rx = files_ui::run(async move { client.history_forget(target).await });
+            let handle = window.window_handle();
+            let name = label.clone();
+            cx.spawn(async move |cx| {
+                let Ok(result) = rx.await else { return };
+                let _ = handle.update(cx, |_, window, cx| {
+                    let note = match result {
+                        Ok(r) => Notification::info(format!(
+                            "Forgot {name} ({})",
+                            crate::files::human_size(r.bytes)
+                        )),
+                        Err(e) => Notification::error(format!(
+                            "Cannot forget {name}: {}",
+                            history_ui::error_text(&e)
+                        )),
+                    };
+                    window.push_notification(note, cx);
+                });
+            })
+            .detach();
+        });
+        history_ui::confirm_forget(&name, &host, forget, window, cx);
+    }
+
     /// Rows for panes that are not daemon sessions (replays).
     fn refresh_pane_rows(&mut self, cx: &mut Context<Self>) {
         let rows: Vec<Row> = self
@@ -1519,13 +1908,54 @@ impl Workspace {
                 }
             },
         ));
+        if let SourceKind::Remote(host) = pane.read(cx).kind()
+            && self.history_off.contains(host)
+        {
+            pane.update(cx, |p, cx| p.set_history_off(true, cx));
+        }
         self._pane_subscriptions.push(cx.subscribe_in(
             pane,
             window,
-            |this, _, event: &PaneEvent, window, cx| match event {
+            |this, pane, event: &PaneEvent, window, cx| match event {
                 PaneEvent::SignIn(host) => this.host_command(host, HostCommand::SignIn, cx),
                 PaneEvent::ShowPorts(name) => {
                     this.open_ports_view(Some(name.clone()), window, cx);
+                }
+                PaneEvent::SearchHistory | PaneEvent::Record(_) | PaneEvent::ForgetHistory => {
+                    let Some(RowKey::Session { host, id }) = pane.read(cx).session_key() else {
+                        return;
+                    };
+                    let name = this
+                        .roster
+                        .read(cx)
+                        .roster
+                        .get(&RowKey::Session {
+                            host: host.clone(),
+                            id,
+                        })
+                        .map_or_else(|| pane.read(cx).label(cx).to_string(), Row::display_name);
+                    match event {
+                        PaneEvent::SearchHistory => {
+                            let Some(client) = crate::remote::connected_client(&host) else {
+                                return;
+                            };
+                            let only = crate::history::OnlySource {
+                                source: divider_client::history::SourceId::session(
+                                    &client.lineage(),
+                                    id,
+                                ),
+                                host,
+                                name,
+                            };
+                            this.search_history(Some(only), window, cx);
+                        }
+                        PaneEvent::Record(on) => this.set_record(host, id, *on, window, cx),
+                        _ => {
+                            let target =
+                                divider_client::history::ForgetTarget::Session(id.to_string());
+                            this.forget_history(host, target, name, window, cx);
+                        }
+                    }
                 }
             },
         ));
@@ -1770,6 +2200,14 @@ impl Workspace {
             PaletteCommand::Ports => self.open_ports_view(None, window, cx),
             PaletteCommand::PortsAutoForward => {
                 self.set_ports_auto(!crate::ports::auto_forward(), window, cx);
+            }
+            PaletteCommand::SearchHistory => self.search_history(None, window, cx),
+            PaletteCommand::NewLocalUnrecorded => {
+                let (status, statuses) = smol::channel::unbounded();
+                let source = RemoteSource::new("local", self.prompter(), status).unrecorded();
+                let pane = cx.new(|cx| TerminalPane::remote("local", source, statuses, window, cx));
+                self.add_pane(pane, window, cx);
+                self.watch("local", PromptPolicy::Never, cx);
             }
         }
     }
@@ -2490,6 +2928,7 @@ impl Workspace {
             || (self.panes.is_empty()
                 && self.editor_cards.is_empty()
                 && self.diff_cards.is_empty()
+                && self.viewer_cards.is_empty()
                 && self.roster.read(cx).roster.is_empty())
     }
 
@@ -2903,6 +3342,16 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &files_ui::QuickOpen, window, cx| {
                 files_ui::open_quick(this.explorer.clone(), window, cx);
             }))
+            .on_action(
+                cx.listener(|this, _: &history_ui::SearchHistory, window, cx| {
+                    // A second press closes the overlay (or whatever dialog is open).
+                    if window.has_active_dialog(cx) {
+                        window.close_dialog(cx);
+                    } else {
+                        this.search_history(None, window, cx);
+                    }
+                }),
+            )
             .on_action(cx.listener(|this, _: &files_ui::SearchFiles, window, cx| {
                 this.show_search(window, cx);
             }))

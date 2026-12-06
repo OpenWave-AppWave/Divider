@@ -55,6 +55,9 @@ pub struct RunArgs {
     /// Start it on this host, as seen by the serving daemon (spec 011)
     #[arg(long, value_name = "HOST")]
     pub on: Option<String>,
+    /// Do not record this session's text into history (spec 019)
+    #[arg(long)]
+    pub no_record: bool,
     #[command(flatten)]
     pub host: HostArg,
     /// Program and arguments, or one shell string (default: your login shell)
@@ -302,6 +305,9 @@ pub async fn run(
     options.outlive = a.outlive_parent;
     options.report = !a.no_report;
     options.on = a.on.clone();
+    if a.no_record {
+        options.record = Some(false);
+    }
     let mut cwd = a.cwd.clone();
     if let Some((dir, grants)) = keys {
         cwd = Some(dir);

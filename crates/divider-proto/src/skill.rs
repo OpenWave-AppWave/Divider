@@ -42,6 +42,8 @@ mod tests {
             "divider send",
             "divider keys",
             "divider interrupt",
+            "divider search",
+            "divider history show",
             "One `divider wait` per tool call",
             "Never `sleep`",
             "<divider from=",

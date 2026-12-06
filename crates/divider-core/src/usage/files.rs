@@ -170,6 +170,24 @@ impl TrackedFile {
         }
     }
 
+    /// Continues a file read before up to `offset` (spec 019: the state is
+    /// kept in the history index; rewrites are detected there).
+    pub fn resume(path: PathBuf, offset: u64, id: Option<u64>) -> Self {
+        Self {
+            path,
+            id,
+            offset,
+            partial: Vec::new(),
+            skipping: false,
+        }
+    }
+
+    /// Bytes of complete lines read so far (a partial last line is read
+    /// again by a resumed reader).
+    pub fn offset(&self) -> u64 {
+        self.offset - self.partial.len() as u64
+    }
+
     /// Calls `line(bytes, offset)` for each complete line appended since
     /// the last call. `Ok(true)` when the file was replaced or truncated
     /// and was read again from the start (the caller resets its dedupe).
@@ -177,8 +195,21 @@ impl TrackedFile {
         &mut self,
         agent: Agent,
         home: &Path,
-        mut line: impl FnMut(&[u8], u64),
+        line: impl FnMut(&[u8], u64),
     ) -> std::io::Result<bool> {
+        self.read_some(agent, home, u64::MAX, line)
+            .map(|(reset, _)| reset)
+    }
+
+    /// [`TrackedFile::read`] that stops once about `max` bytes were read
+    /// (whole chunks); the second value is set when it stopped early.
+    pub fn read_some(
+        &mut self,
+        agent: Agent,
+        home: &Path,
+        max: u64,
+        mut line: impl FnMut(&[u8], u64),
+    ) -> std::io::Result<(bool, bool)> {
         let mut f = open(&self.path, agent, home)?;
         let meta = f.metadata()?;
         let id = file_id(&meta);
@@ -191,11 +222,15 @@ impl TrackedFile {
         }
         self.id = Some(id);
         if meta.len() == self.offset {
-            return Ok(reset);
+            return Ok((reset, false));
         }
         f.seek(SeekFrom::Start(self.offset))?;
+        let start_offset = self.offset;
         let mut buf = vec![0u8; CHUNK];
         loop {
+            if self.offset - start_offset >= max {
+                return Ok((reset, true));
+            }
             let n = f.read(&mut buf)?;
             if n == 0 {
                 break;
@@ -226,7 +261,7 @@ impl TrackedFile {
             }
             self.offset += rest.len() as u64;
         }
-        Ok(reset)
+        Ok((reset, false))
     }
 }
 
@@ -410,5 +445,29 @@ mod tests {
         assert!(reset);
         assert_eq!(v, [("e".to_owned(), 0)]);
         assert_eq!(take(&mut f).0, []);
+    }
+
+    #[test]
+    fn capped_reads_lose_and_repeat_no_line() {
+        let (_t, h) = home();
+        let p = h.join("projects/-p/big.jsonl");
+        // ~2.6 MiB: lines straddle the 1 MiB read chunks.
+        let want: Vec<String> = (0..300_000).map(|i| format!("line-{i}")).collect();
+        std::fs::write(&p, want.join("\n") + "\n").unwrap();
+        let mut f = TrackedFile::new(p);
+        let (mut got, mut rounds) = (Vec::new(), 0);
+        loop {
+            rounds += 1;
+            let (_, more) = f
+                .read_some(Agent::Claude, &h, 1, |l, _| {
+                    got.push(String::from_utf8_lossy(l).into_owned())
+                })
+                .unwrap();
+            if !more {
+                break;
+            }
+        }
+        assert!(rounds > 2, "one chunk per round");
+        assert_eq!(got, want);
     }
 }

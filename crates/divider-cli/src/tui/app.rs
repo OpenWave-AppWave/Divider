@@ -113,6 +113,8 @@ pub enum Msg {
     },
     /// The host's ports feed (spec 018).
     Ports(divider_client::ports::PortEvent),
+    /// History search, viewer and recording answers (spec 019).
+    History(super::history::HistoryMsg),
 }
 
 /// Where a new session goes.
@@ -141,6 +143,12 @@ pub enum Mode {
     Changes(Box<super::changes::ChangesOverlay>),
     /// `P`: the host's ports (spec 018).
     Ports(PortsList),
+    /// `/`: history search (spec 019).
+    History(Box<super::history::HistoryView>),
+    /// A read-only window of a history source.
+    Viewer(Box<super::history::Viewer>),
+    /// `W`: the focused session's recording.
+    Record(super::history::RecordPrompt),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -455,6 +463,9 @@ impl App {
         if let Some(t) = self.finder_deadline() {
             d = d.min(t);
         }
+        if let Some(t) = self.history_deadline() {
+            d = d.min(t);
+        }
         if let Mode::Ports(PortsList {
             copied: Some(t), ..
         }) = &self.mode
@@ -485,6 +496,7 @@ impl App {
         }
         self.idle_lock_check(now);
         self.finder_tick(now);
+        self.history_tick(now);
         if let Mode::Ports(l) = &mut self.mode
             && l.copied
                 .is_some_and(|t| now >= t + super::ports::COPIED_FOR)
@@ -602,6 +614,7 @@ impl App {
                 }
             }
             Msg::Ports(event) => self.ports.apply(event),
+            Msg::History(m) => self.on_history(m),
         }
     }
 
@@ -1242,7 +1255,10 @@ impl App {
         self.needs_draw = true;
         match action {
             Action::NewTab => self.create(Target::NewTab, Vec::new()),
-            Action::NewCommand => self.prompt(PromptKind::Command, "Run command".into()),
+            Action::NewCommand => self.prompt(
+                PromptKind::Command,
+                "Run command (! = do not record)".into(),
+            ),
             Action::SplitRight | Action::SplitDown => {
                 let axis = if action == Action::SplitRight {
                     Axis::Right
@@ -1309,6 +1325,8 @@ impl App {
             Action::Goto => self.picker(Filter::All),
             Action::Inbox => self.picker(Filter::Inbox),
             Action::Ports => self.mode = Mode::Ports(PortsList::default()),
+            Action::History => self.open_history(),
+            Action::Record => self.open_record_prompt(),
             Action::Find => self.open_finder(),
             Action::Changes => self.open_changes(),
             Action::Attach => self.open_attach(),
@@ -1685,7 +1703,7 @@ impl App {
         self.mode = Mode::Normal;
     }
 
-    fn copy_text(&mut self, text: String) {
+    pub(super) fn copy_text(&mut self, text: String) {
         if text.is_empty() {
             return;
         }
@@ -1773,6 +1791,9 @@ impl App {
             Mode::Finder(f) => self.finder_key(f, &ev),
             Mode::Changes(o) => self.changes_key(*o, &ev),
             Mode::Ports(l) => self.ports_key(l, &ev),
+            Mode::History(v) => self.history_key(v, &ev),
+            Mode::Viewer(v) => self.viewer_key(v, &ev),
+            Mode::Record(p) => self.record_key(p, &ev),
         }
     }
 
@@ -1856,6 +1877,8 @@ impl App {
         let rows = self.picker_rows(p.filter, &p.query).len();
         match ev.code {
             KeyCode::Esc => return,
+            // `/` switches the picker to history search (spec 019).
+            KeyCode::Char('/') if p.query.is_empty() => return self.open_history(),
             KeyCode::Enter => {
                 let id = self
                     .picker_rows(p.filter, &p.query)
@@ -1971,7 +1994,9 @@ impl App {
                 self.layout_changed();
             }
             PromptKind::Command => {
-                if !text.is_empty() {
+                if let Some(rest) = text.strip_prefix('!').filter(|r| !r.trim().is_empty()) {
+                    self.create_unrecorded(vec!["sh".into(), "-c".into(), rest.trim().to_owned()]);
+                } else if !text.is_empty() {
                     self.create(Target::NewTab, vec!["sh".into(), "-c".into(), text]);
                 }
             }

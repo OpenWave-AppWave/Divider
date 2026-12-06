@@ -61,10 +61,19 @@ pub enum PaletteCommand {
     Ports,
     /// Automatic port forwarding on or off (spec 018).
     PortsAutoForward,
+    /// The "Search history" overlay (spec 019).
+    SearchHistory,
+    /// A terminal on this computer that is not recorded into history (spec 019).
+    NewLocalUnrecorded,
 }
 
-const COMMANDS: [(&str, PaletteCommand); 16] = [
+const COMMANDS: [(&str, PaletteCommand); 18] = [
+    ("Search history…", PaletteCommand::SearchHistory),
     ("New terminal on this computer", PaletteCommand::NewLocal),
+    (
+        "New terminal on this computer (not recorded)",
+        PaletteCommand::NewLocalUnrecorded,
+    ),
     ("Split right", PaletteCommand::SplitRight),
     ("Split down", PaletteCommand::SplitDown),
     ("Close pane", PaletteCommand::ClosePane),
@@ -214,9 +223,15 @@ pub fn open(
         let commands = CommandGroup::new().label("Commands").items(
             COMMANDS
                 .iter()
-                .map(|(label, _)| *label)
-                .chain(toggles)
-                .map(|label| CommandItem::new().label(label)),
+                .map(|(label, command)| {
+                    let item = CommandItem::new().label(*label);
+                    if *command == PaletteCommand::SearchHistory {
+                        item.keywords(["find", "grep", "transcript"])
+                    } else {
+                        item
+                    }
+                })
+                .chain(toggles.map(|label| CommandItem::new().label(label))),
         );
         let editor_group = CommandGroup::new().label("Editor").items(
             crate::ui::editor::COMMANDS

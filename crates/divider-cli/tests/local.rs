@@ -131,6 +131,7 @@ mod suite {
                 Box::pin(agent_helpers_and_reports()),
             ),
             ("agent_skill", false, Box::pin(agent_skill())),
+            ("history_search_cli", false, Box::pin(history_search_cli())),
             (
                 "vault_cli_and_sessions",
                 false,
@@ -309,6 +310,8 @@ printf '%s\n' "$1"
             std::env::remove_var("DIVIDER_SESSION");
             std::env::remove_var("XDG_CONFIG_HOME");
             std::env::remove_var("CLAUDE_CONFIG_DIR");
+            // History (spec 019) never depends on this machine's free space.
+            std::env::set_var("DIVIDER_TEST_FREE_SPACE", (100u64 << 30).to_string());
         }
         let _ = ENV.set(Env {
             base,
@@ -1481,6 +1484,124 @@ printf '%s\n' "$1"
                 u::after_restart(ctx(connect("local").await)).await;
             }
         }
+        reset_home();
+    }
+
+    /// Spec 019 US1/US2/US4 on the CLI: search (JSON, refs, exit codes),
+    /// show, --no-record, record off, forget, and an ended session found
+    /// after the daemon restarts.
+    async fn history_search_cli() {
+        use super::agent_suite::{cli, code, json, until};
+        let ctx = agent_ctx();
+        let h = ["--host", "local"];
+        let run = |name: &str, script: &str, extra: &[&str]| {
+            let mut args = vec!["run", h[0], h[1], "--bg", "--name", name];
+            args.extend_from_slice(extra);
+            args.push(script);
+            let out = cli(&ctx, &args, &[]);
+            assert_eq!(code(&out), 0, "{out:?}");
+        };
+        run(
+            "h1",
+            "for i in $(seq 1 300); do echo \"probe-019 line $i\"; done; echo orders_v2 missing",
+            &[],
+        );
+        let out = cli(&ctx, &["wait", h[0], h[1], "h1"], &[]);
+        assert_eq!(code(&out), 11, "{out:?}");
+        let search = |q: &str| cli(&ctx, &["search", h[0], h[1], q], &[]);
+        until("orders_v2 indexed", 20, || code(&search("orders_v2")) == 0).await;
+        let r = json(&search("probe-019 line 123"));
+        let hit = &r["hits"][0];
+        assert_eq!(hit["hit"]["pos"], 123, "{r}");
+        let reference = hit["ref"].as_str().unwrap().to_owned();
+        assert!(
+            reference.starts_with("s:") && reference.ends_with("#123"),
+            "{reference}"
+        );
+        assert_eq!(r["hosts"][0]["state"], "done", "{r}");
+        // Exit codes: none → 3; under 3 characters → 2.
+        assert_eq!(code(&search("zzz-no-such-019")), 3);
+        assert_eq!(code(&search("ab")), 2);
+        // show around the hit.
+        let out = cli(
+            &ctx,
+            &["history", "show", h[0], h[1], "--around", "2", &reference],
+            &[],
+        );
+        assert_eq!(code(&out), 0, "{out:?}");
+        let r = json(&out);
+        let texts: Vec<&str> = r["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| l["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                "probe-019 line 121",
+                "probe-019 line 122",
+                "probe-019 line 123",
+                "probe-019 line 124",
+                "probe-019 line 125"
+            ]
+        );
+        let bad = cli(
+            &ctx,
+            &["history", "show", h[0], h[1], "s:0000000000000000-9#1"],
+            &[],
+        );
+        assert_eq!(code(&bad), 3, "{bad:?}");
+        // --no-record: never found, not even on screen.
+        run(
+            "h2",
+            "echo nothing-019; seq 1 100; sleep 30",
+            &["--no-record"],
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert_eq!(code(&search("nothing-019")), 3);
+        // A live session's screen is found ("on screen").
+        run("h3", "echo screen-only-019; sleep 30", &[]);
+        until("on-screen hit", 10, || {
+            code(&search("screen-only-019")) == 0
+        })
+        .await;
+        let r = json(&search("screen-only-019"));
+        assert_eq!(r["hits"][0]["hit"]["on_screen"], true, "{r}");
+        let out = cli(&ctx, &["history", "record", "off", h[0], h[1], "h3"], &[]);
+        assert_eq!(code(&out), 0, "{out:?}");
+        assert_eq!(
+            code(&search("screen-only-019")),
+            3,
+            "recording off hides the screen"
+        );
+        // State.
+        let st = json(&cli(&ctx, &["history", h[0], h[1]], &[]));
+        assert_eq!(st["host"], "local");
+        assert!(st["sessions"].as_u64().unwrap() >= 1, "{st}");
+        // The ended session survives a daemon restart.
+        for pid in super::sshd::daemon_pids(&ctx.home) {
+            kill_tree(pid);
+        }
+        until("found after restart", 30, || {
+            code(&search("orders_v2")) == 0
+        })
+        .await;
+        // Forget: gone from search.
+        let id = reference
+            .trim_start_matches("s:")
+            .split('#')
+            .next()
+            .unwrap()
+            .to_owned();
+        let out = cli(
+            &ctx,
+            &["history", "forget", h[0], h[1], &format!("s:{id}")],
+            &[],
+        );
+        assert_eq!(code(&out), 0, "{out:?}");
+        assert!(json(&out)["bytes"].as_u64().unwrap() > 0);
+        assert_eq!(code(&search("orders_v2")), 3);
         reset_home();
     }
 

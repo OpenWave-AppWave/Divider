@@ -11,6 +11,7 @@ mod app;
 mod changes;
 mod config;
 mod finder;
+mod history;
 mod keys;
 mod layout;
 mod pane;

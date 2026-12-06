@@ -168,7 +168,12 @@ pub fn resume(fd: i32, hosts: Option<crate::hostlink::HostAccess>) -> io::Result
             .map(|(s, _)| s.info.id)
             .collect();
         let count = pairs.len();
-        let restored = crate::session::Session::restore_all(pairs, &daemon.status, &daemon.ended)?;
+        let restored = crate::session::Session::restore_all(
+            pairs,
+            &daemon.status,
+            &daemon.ended,
+            Some(&daemon.history),
+        )?;
         daemon.adopt(restored);
         if let Some(v) = vault {
             daemon.vault.restore(v)?;

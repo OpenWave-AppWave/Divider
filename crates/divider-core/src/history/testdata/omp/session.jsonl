@@ -1,0 +1,9 @@
+{"type":"title","v":1,"title":"Lorem title about handover","source":"auto","updatedAt":"2026-12-01T10:00:09.000Z","pad":"                    "}
+{"type":"session","version":3,"id":"01a22b2a-e6c9-7201-8a95-b5fe17ce767d","timestamp":"2026-12-01T10:00:00.000Z","cwd":"/tmp","title":"Lorem title","titleSource":"auto"}
+{"type":"model_change","id":"m1","parentId":null,"timestamp":"2026-12-01T10:00:00.100Z","model":"x/y"}
+{"type":"message","id":"e1","parentId":"m1","timestamp":"2026-12-01T10:00:01.000Z","message":{"role":"user","content":[{"type":"text","text":"Please fix the handover flood"}],"attribution":"user","timestamp":1796020760344}}
+{"type":"message","id":"e2","parentId":"e1","timestamp":"2026-12-01T10:00:02.000Z","message":{"role":"assistant","content":[{"type":"thinking","thinking":"secret-thinking-019","thinkingSignature":"S"},{"type":"toolCall","id":"toolu_1","name":"read","arguments":{"path":"crates/x.rs","i":"Reading lorem"}}]}}
+{"type":"message","id":"e3","parentId":"e2","timestamp":"2026-12-01T10:00:03.000Z","message":{"role":"toolResult","toolCallId":"toolu_1","toolName":"read","content":[{"type":"text","text":"fn lorem_ipsum() {}"}],"isError":false,"timestamp":1796020766033}}
+{"type":"model_usage","usage":{"input":1}}
+{"type":"custom_message","customType":"async-result","content":"S","display":true}
+{"type":"message","id":"e4","parentId":"e3","timestamp":"2026-12-01T10:00:04.000Z","message":{"role":"assistant","content":[{"type":"text","text":"Done: the flood is fixed"}]}}

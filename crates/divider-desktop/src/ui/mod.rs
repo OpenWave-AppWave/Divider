@@ -5,6 +5,7 @@ pub mod editor;
 pub mod editor_large;
 pub mod editor_lsp;
 pub mod files;
+pub mod history;
 pub mod hosts_view;
 pub mod marks;
 pub mod palette_view;

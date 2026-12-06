@@ -62,6 +62,7 @@ pub const CAPABILITIES: &[&str] = &[
     capability::LSP,
     capability::CHANGES,
     capability::PORTS,
+    capability::HISTORY,
 ];
 
 /// What connections and accept loops do (a handover pauses, then closes).
@@ -134,6 +135,8 @@ pub struct Daemon {
     pub(crate) changes: Arc<crate::changes::ChangesService>,
     /// Ports on this host (spec 018).
     pub(crate) ports: Arc<crate::ports::Ports>,
+    /// Session history (spec 019).
+    pub(crate) history: Arc<crate::history::Store>,
 }
 
 impl Daemon {
@@ -163,6 +166,15 @@ impl Daemon {
             .ok();
         let (ended, ended_rx) = mpsc::unbounded_channel();
         let vault = Vault::new(&paths, &lineage);
+        let history = {
+            let (a, b) = (vault.clone(), vault.clone());
+            crate::history::Store::open(
+                &paths,
+                &lineage,
+                Box::new(move || a.env_values()),
+                Box::new(move || b.generation()),
+            )
+        };
         let paste = crate::paste::store::Store::new(paths.root.join("paste"), &lineage);
         let status = Arc::new(Hub::default());
         let usage = crate::usage::Usage::new(
@@ -214,6 +226,10 @@ impl Daemon {
                 (ports.opener(), Priority::Bulk),
             );
             status.set_ports(ports.clone());
+            kinds.insert(
+                divider_proto::history::STREAM_HISTORY_SEARCH.to_owned(),
+                (history_opener(me.clone()), Priority::Bulk),
+            );
             Daemon {
                 paths,
                 lost_sessions,
@@ -254,6 +270,7 @@ impl Daemon {
                 lsp,
                 changes,
                 ports,
+                history,
             }
         });
         daemon.changes.attach(Arc::downgrade(&daemon));
@@ -285,6 +302,12 @@ impl Daemon {
     #[cfg(any(test, feature = "testkit"))]
     pub fn files(&self) -> &Arc<crate::fs::FsService> {
         &self.files
+    }
+
+    /// The free space the history guard sees (tests; `None` = the real disk).
+    #[cfg(any(test, feature = "testkit"))]
+    pub fn set_history_free_space(&self, bytes: Option<u64>) {
+        self.history.disk.set_free(bytes);
     }
 
     /// Replaces where port scans come from (tests: fixture listeners).
@@ -320,6 +343,7 @@ impl Daemon {
             });
         }
         tokio::spawn(self.clone().discover());
+        tokio::spawn(self.clone().history_election());
         tokio::spawn(self.clone().housekeeping());
         self.usage.start();
         self.files.start();
@@ -405,6 +429,135 @@ impl Daemon {
                 .expect("relays")
                 .retain(|_, r| !r.is_dead());
             tokio::time::sleep(DISCOVER_EVERY).await;
+        }
+    }
+
+    /// Tries to become the history indexer at start and every 30 s.
+    async fn history_election(self: Arc<Self>) {
+        loop {
+            if *self.phase.borrow() == Phase::Running {
+                let store = self.history.clone();
+                let _ = tokio::task::spawn_blocking(move || store.elect()).await;
+            }
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        }
+    }
+
+    /// `<lineage>-<id>` → local id of live sessions, own and relayed.
+    pub(crate) fn live_journals(&self) -> HashMap<String, u64> {
+        let mut map: HashMap<String, u64> = self
+            .sessions
+            .lock()
+            .expect("sessions")
+            .keys()
+            .map(|id| (format!("{}-{id}", self.lineage), *id))
+            .collect();
+        for r in self.relays.lock().expect("relays").values() {
+            map.extend(r.namespaces());
+        }
+        map
+    }
+
+    /// `history.*` and `session.record` (spec 019 contracts/protocol.md).
+    fn history_request(self: &Arc<Self>, conn: &Conn, id: u64, name: &str, params: Value) {
+        use divider_proto::history as h;
+        let out = conn.out.clone();
+        let store = self.history.clone();
+        match name {
+            method::HISTORY_STATE => {
+                tokio::spawn(async move {
+                    let st = tokio::task::spawn_blocking(move || store.state()).await;
+                    answer(
+                        &out,
+                        id,
+                        st.map(|s| json!(s)).map_err(|e| internal(e.to_string())),
+                    );
+                });
+            }
+            method::HISTORY_READ => match rpc::params::<h::ReadParams>(params) {
+                Ok(p) => {
+                    let live = self.live_journals();
+                    tokio::spawn(async move {
+                        let r = tokio::task::spawn_blocking(move || {
+                            crate::history::search::read(&store, &p, &live)
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(internal(e.to_string())));
+                        answer(&out, id, r.map(|v| json!(v)));
+                    });
+                }
+                Err(e) => answer(&out, id, Err(e)),
+            },
+            method::HISTORY_LOCATE => {
+                let r = rpc::params::<h::LocateParams>(params).and_then(|p| {
+                    self.to_owner(conn, id, &p.session, |reply| Cmd::HistoryLocate {
+                        line: p.line,
+                        reply,
+                    })
+                });
+                if let Err(e) = r {
+                    answer(&out, id, Err(e));
+                }
+            }
+            method::SESSION_RECORD => {
+                let allowed = store.settings().record && store.usable();
+                let r = rpc::params::<h::RecordParams>(params).and_then(|p| {
+                    self.to_owner(conn, id, &p.session, |reply| Cmd::SetRecord {
+                        record: p.record,
+                        allowed,
+                        reply,
+                    })
+                });
+                if let Err(e) = r {
+                    answer(&out, id, Err(e));
+                }
+            }
+            method::HISTORY_FORGET => {
+                let p = match rpc::params::<h::ForgetParams>(params) {
+                    Ok(p) => p,
+                    Err(e) => return answer(&out, id, Err(e)),
+                };
+                // A live journal goes through its session (own or relayed).
+                let session = match (&p.session, &p.source) {
+                    (Some(s), None) => Some(s.clone()),
+                    (None, Some(src)) => src
+                        .journal_dir()
+                        .and_then(|d| self.live_journals().get(d).copied())
+                        .map(|local| local.to_string()),
+                    _ => {
+                        return answer(&out, id, Err(invalid("give either source or session")));
+                    }
+                };
+                if let Some(session) = session {
+                    if let Some((relay, foreign)) = self.foreign(&session) {
+                        relay.forward(&out, id, name, json!({ "session": session }), foreign);
+                        return;
+                    }
+                    if let Err(e) =
+                        self.to_owner(conn, id, &session, |reply| Cmd::HistoryForget { reply })
+                    {
+                        answer(&out, id, Err(e));
+                    }
+                    return;
+                }
+                let src = p.source.expect("checked");
+                tokio::spawn(async move {
+                    let r = tokio::task::spawn_blocking(move || {
+                        crate::history::search::forget_ended(&store, &src)
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(internal(e.to_string())));
+                    answer(&out, id, r.map(|v| json!(v)));
+                });
+            }
+            _ => answer(
+                &out,
+                id,
+                Err(RpcError::new(
+                    code::METHOD_NOT_FOUND,
+                    format!("unknown method {name}"),
+                )),
+            ),
         }
     }
 
@@ -994,6 +1147,14 @@ impl Daemon {
                 self.ports_request(conn, id, m, params);
                 return None;
             }
+            // Session history (spec 019): with `history` and `streams`.
+            m if (m.starts_with("history.") || m == method::SESSION_RECORD)
+                && conn.caps.contains(capability::HISTORY)
+                && conn.caps.contains(capability::STREAMS) =>
+            {
+                self.history_request(conn, id, m, params);
+                return None;
+            }
             m if m.starts_with("fs.") && conn.caps.contains(capability::FILES) => {
                 self.files.request(conn.id, &conn.out, id, m, params);
                 return None;
@@ -1392,6 +1553,7 @@ impl Daemon {
         let project = crate::session::start_dir(p.cwd.as_deref())
             .map(|d| crate::session::project_of(&d))
             .unwrap_or_default();
+        let history = self.session_history(&sessions, id, &p, &opts, &env);
         let attached = self.vault.attach(id, &project, opts.grants, opts.parent)?;
         let keys = match attached {
             Some(a) => {
@@ -1419,6 +1581,7 @@ impl Daemon {
                 helper,
                 ended: Some(self.ended.clone()),
                 keys,
+                history,
             },
             self.status.clone(),
         )
@@ -1448,6 +1611,80 @@ impl Daemon {
         sessions.insert(id, session);
         self.save_live(&sessions);
         Ok(json!(info))
+    }
+
+    /// The journal of a new session (spec 019): `record` from the option,
+    /// else the parent's, else on; the host setting wins.
+    fn session_history(
+        &self,
+        sessions: &BTreeMap<u64, Session>,
+        id: u64,
+        p: &CreateParams,
+        opts: &CreateOptions,
+        env: &[(String, String)],
+    ) -> Option<(
+        Arc<crate::history::Store>,
+        crate::history::files::SessionMeta,
+    )> {
+        let store = &self.history;
+        if !store.usable() {
+            return None;
+        }
+        let parent = opts
+            .parent
+            .and_then(|pid| sessions.get(&pid).map(|s| (pid, s.info().record)));
+        let wanted = opts.record.or(parent.map(|(_, r)| r)).unwrap_or(true);
+        let record = wanted && store.settings().record;
+        // Agent homes the session names (transcript discovery).
+        for agent in [
+            crate::usage::files::Agent::Claude,
+            crate::usage::files::Agent::Codex,
+        ] {
+            let var = agent.home_var().expect("has a home variable");
+            let value = env
+                .iter()
+                .find(|(k, _)| k == var)
+                .map(|(_, v)| v.clone())
+                .or_else(|| std::env::var(var).ok());
+            if let Some(v) = value.filter(|v| std::path::Path::new(v).is_absolute()) {
+                store.seen_home(agent, std::path::Path::new(&v));
+            }
+        }
+        let start = crate::session::start_dir(p.cwd.as_deref());
+        let info = SessionInfo {
+            id,
+            name: p.name.clone().unwrap_or_else(|| id.to_string()),
+            command: p.command.clone(),
+            cwd: start
+                .as_deref()
+                .map(|d| d.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            project: start
+                .as_deref()
+                .map(crate::session::project_of)
+                .unwrap_or_default(),
+            cols: p.cols,
+            rows: p.rows,
+            state: divider_proto::rpc::SessionState::Running,
+            exit_code: None,
+            created_ms: crate::now_ms(),
+            last_activity_ms: 0,
+            attached: 0,
+            seq: 0,
+            status: Default::default(),
+            parent: None,
+            outlive: false,
+            instance: None,
+            keys: Vec::new(),
+            remote: None,
+            origin: None,
+            last_input_ms: 0,
+            record,
+        };
+        Some((
+            store.clone(),
+            crate::history::session_meta(store, &info, parent.map(|(pid, _)| pid), record),
+        ))
     }
 
     /// `vault.grants`: this daemon's rows, and those of relayed daemons
@@ -1589,6 +1826,14 @@ impl Daemon {
         let p: rpc::UsageReportParams = rpc::params(params)?;
         crate::usage::validate(&p.claude, crate::now_ms()).map_err(invalid)?;
         let id = self.find(&self.sessions.lock().expect("sessions"), &p.session)?;
+        // The session's transcript (spec 019 D14), when it is allow-listed.
+        if let Some(path) = &p.claude.transcript_path
+            && let Some(s) = self.sessions.lock().expect("sessions").get(&id)
+            && let Some(canon) = std::path::Path::new(path).canonicalize().ok()
+            && let Ok(src) = divider_proto::history::SourceId::transcript(&canon.to_string_lossy())
+        {
+            s.send(Cmd::HistoryTranscript(src));
+        }
         self.usage.report(id, p.claude);
         Ok(json!({}))
     }
@@ -1802,6 +2047,8 @@ const FORWARDED: &[&str] = &[
     method::SESSION_KEYS,
     method::SESSION_READ,
     method::SESSION_WAIT,
+    method::HISTORY_LOCATE,
+    method::SESSION_RECORD,
 ];
 
 /// A new lineage: 16 hex digits from the time, pid and instance.
@@ -1977,6 +2224,71 @@ fn check_name(sessions: &BTreeMap<u64, Session>, name: &str) -> Result<(), RpcEr
     Ok(())
 }
 
+fn internal(message: String) -> RpcError {
+    RpcError::new(code::INTERNAL, message)
+}
+
+/// The `history.search` stream kind (spec 019): refusals before any credit,
+/// then the search with this daemon's live sessions.
+fn history_opener(me: std::sync::Weak<Daemon>) -> streams::Opener {
+    Arc::new(move |params: Value, io: streams::StreamIo| {
+        let me = me.clone();
+        Box::pin(async move {
+            use divider_proto::history as h;
+            let Some(daemon) = me.upgrade() else {
+                return io.refuse("the daemon is stopping");
+            };
+            let p: h::SearchParams = match serde_json::from_value(params) {
+                Ok(p) => p,
+                Err(e) => return io.refuse(&format!("bad search: {e}")),
+            };
+            if let Err(e) = p.validate() {
+                return io.refuse(&e.to_string());
+            }
+            let store = daemon.history.clone();
+            if let Some(src) = p.filters.source.clone() {
+                let s = store.clone();
+                let exists = tokio::task::spawn_blocking(move || {
+                    crate::history::search::source_exists(&s, &src)
+                })
+                .await
+                .unwrap_or(false);
+                if !exists {
+                    let id = p
+                        .filters
+                        .source
+                        .as_ref()
+                        .map(|s| s.to_string())
+                        .unwrap_or_default();
+                    return io.refuse(&format!("no such history: {id}"));
+                }
+            }
+            let query = p.query.trim().to_owned();
+            let scans = daemon
+                .sessions
+                .lock()
+                .expect("sessions")
+                .values()
+                .filter(|s| s.info().record)
+                .filter_map(|s| {
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    s.try_send(Cmd::HistoryScan {
+                        query: query.clone(),
+                        reply: tx,
+                    })
+                    .then_some(rx)
+                })
+                .collect();
+            let ctx = crate::history::search::Ctx {
+                store,
+                live: daemon.live_journals(),
+                scans,
+            };
+            drop(daemon);
+            crate::history::search::run(io, p, ctx).await;
+        })
+    })
+}
 #[cfg(test)]
 mod tests {
     use super::*;

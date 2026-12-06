@@ -11,6 +11,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dock::{
     BasePanel, DockArea, DockPlacement, DragPanel, Panel, PanelEvent, PanelId,
 };
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{IconName, Sizable as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -34,6 +35,12 @@ pub enum PaneEvent {
     SignIn(String),
     /// The header's `+n`: the Ports view filtered to this session (its name).
     ShowPorts(String),
+    /// "Search this session's history…" (spec 019).
+    SearchHistory,
+    /// "Record history" toggled to this state.
+    Record(bool),
+    /// "Forget recorded history…".
+    ForgetHistory,
 }
 
 /// The header's status phrase.
@@ -82,6 +89,8 @@ pub struct TerminalPane {
     drop_files: Option<usize>,
     /// The session's forwarded ports in the header (spec 018): links and how many more.
     ports: (Vec<crate::ports::PaneLink>, usize),
+    /// The host refused `session.record` with `HISTORY_OFF`: the menu item is disabled.
+    history_off: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -237,6 +246,7 @@ impl TerminalPane {
             paste_job: None,
             drop_files: None,
             ports: (Vec::new(), 0),
+            history_off: false,
             _subscriptions: subscriptions,
         }
     }
@@ -533,6 +543,64 @@ impl TerminalPane {
         self.dock = Some(dock);
     }
 
+    /// The host turned recording off (`HISTORY_OFF`, spec 019).
+    pub fn set_history_off(&mut self, off: bool, cx: &mut Context<Self>) {
+        if self.history_off != off {
+            self.history_off = off;
+            cx.notify();
+        }
+    }
+
+    /// The header's history menu (spec 019 "Recording controls"): only for sessions on a host
+    /// with history.
+    fn history_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let SourceKind::Remote(host) = &self.kind else {
+            return None;
+        };
+        self.link.as_ref()?.id()?;
+        if !crate::remote::connected_client(host).is_some_and(|c| c.has_history()) {
+            return None;
+        }
+        let record = self.row.as_ref().is_none_or(|r| r.record);
+        let off = self.history_off;
+        let label = crate::remote::host_label(host);
+        let pane = cx.entity().downgrade();
+        Some(
+            Button::new("pane-history")
+                .ghost()
+                .xsmall()
+                .icon(IconName::Ellipsis)
+                .tooltip("History")
+                .dropdown_menu(move |menu, _, _| {
+                    let emit = |event: PaneEvent| {
+                        let pane = pane.clone();
+                        move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                            let _ = pane.update(cx, |_, cx| cx.emit(event.clone()));
+                        }
+                    };
+                    let record_item = PopupMenuItem::new(if off {
+                        crate::history::history_off_text(&label)
+                    } else {
+                        "Record history".to_owned()
+                    })
+                    .checked(record && !off)
+                    .disabled(off)
+                    .on_click(emit(PaneEvent::Record(!record)));
+                    menu.item(
+                        PopupMenuItem::new("Search this session's history…")
+                            .on_click(emit(PaneEvent::SearchHistory)),
+                    )
+                    .separator()
+                    .item(record_item)
+                    .item(
+                        PopupMenuItem::new("Forget recorded history…")
+                            .on_click(emit(PaneEvent::ForgetHistory)),
+                    )
+                })
+                .into_any_element(),
+        )
+    }
+
     /// The card's last laid-out bounds.
     pub fn bounds(&self) -> Bounds<Pixels> {
         self.bounds.get()
@@ -746,6 +814,7 @@ impl Render for TerminalPane {
             .map(|phrase| self.phrase_element(phrase, &look, cx));
         let pasting = self.paste_element(&look, cx);
         let links = self.port_links(cx);
+        let history = self.history_menu(cx);
         // The drop target shows while files are dragged over the terminal (spec 012).
         let dropping = self.drop_files.filter(|_| cx.has_active_drag());
         let drop_label =
@@ -809,9 +878,19 @@ impl Render for TerminalPane {
                     .child(rest),
             )
             .children(links)
+            .when(self.row.as_ref().is_some_and(|r| !r.record), |s| {
+                s.child(
+                    div()
+                        .flex_none()
+                        .text_size(px(TEXT_SMALL))
+                        .text_color(look.muted)
+                        .child("not recording"),
+                )
+            })
             .children(badge)
             .children(pasting)
-            .children(phrase);
+            .children(phrase)
+            .children(history);
         let card = v_flex()
             .size_full()
             .rounded(radius)

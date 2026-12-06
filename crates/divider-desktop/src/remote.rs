@@ -738,6 +738,8 @@ pub struct RemoteSource {
     cwd: Option<String>,
     /// Keys for a new session (spec 010); their values are wiped once sent.
     grants: Vec<Grant>,
+    /// `CreateOptions.record` of a new session (spec 019): `Some(false)` = not recorded.
+    record: Option<bool>,
     /// Attach to this session instead of creating one.
     session: Option<String>,
     prompter: Prompter,
@@ -798,6 +800,7 @@ impl RemoteSource {
             command: Vec::new(),
             cwd: None,
             grants: Vec::new(),
+            record: None,
             session: None,
             prompter,
             status,
@@ -845,6 +848,13 @@ impl RemoteSource {
     #[must_use]
     pub fn with_grants(mut self, grants: Vec<Grant>) -> Self {
         self.grants = grants;
+        self
+    }
+
+    /// Starts the new session without recording it into history (spec 019).
+    #[must_use]
+    pub fn unrecorded(mut self) -> Self {
+        self.record = Some(false);
         self
     }
 
@@ -944,18 +954,22 @@ async fn pump(
                     cols,
                     rows,
                 };
-                let info = if grants.is_empty() {
+                let info = if grants.is_empty() && source.record.is_none() {
                     client.create_session(params).await?
                 } else {
                     let mut options = CreateOptions::default();
                     options.grants = std::mem::take(&mut grants);
+                    options.record = source.record;
+                    let sent_grants = !options.grants.is_empty();
                     let info = client.create_session_with(params, options).await?;
-                    crate::vault_flow::record_grants_sent(
-                        &source.host,
-                        info.id,
-                        source.cwd.as_deref().unwrap_or_default(),
-                        &info.keys,
-                    );
+                    if sent_grants {
+                        crate::vault_flow::record_grants_sent(
+                            &source.host,
+                            info.id,
+                            source.cwd.as_deref().unwrap_or_default(),
+                            &info.keys,
+                        );
+                    }
                     info
                 };
                 info.id.to_string()

@@ -1,0 +1,9 @@
+{"type":"permission-mode","permissionMode":"auto","sessionId":"5b1c0e2a-1111-4c3d-9e8f-000000000001"}
+{"parentUuid":null,"isSidechain":false,"type":"user","message":{"role":"user","content":"Lorem ipsum orders_v2 dolor sit amet"},"uuid":"u1","timestamp":"2026-12-01T10:00:00.000Z","cwd":"/tmp","sessionId":"5b1c0e2a-1111-4c3d-9e8f-000000000001","version":"2.1.336","gitBranch":"dev"}
+{"parentUuid":"u1","isSidechain":false,"message":{"model":"claude-x","id":"msg_1","type":"message","role":"assistant","content":[{"type":"thinking","thinking":"hidden-thought-019","signature":"S"}]},"type":"assistant","uuid":"a1","timestamp":"2026-12-01T10:00:01.000Z","cwd":"/tmp","sessionId":"5b1c0e2a-1111-4c3d-9e8f-000000000001"}
+{"parentUuid":"a1","isSidechain":false,"message":{"model":"claude-x","id":"msg_2","type":"message","role":"assistant","content":[{"type":"text","text":"Consectetur adipiscing elit"},{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"psql -c 'select 1'","description":"lorem"}}]},"type":"assistant","uuid":"a2","timestamp":"2026-12-01T10:00:02.000Z","cwd":"/tmp","sessionId":"5b1c0e2a-1111-4c3d-9e8f-000000000001"}
+{"parentUuid":"a2","isSidechain":false,"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":[{"type":"text","text":"relation \"orders_v2\" does not exist"}]}]},"uuid":"u2","timestamp":"2026-12-01T10:00:03.000Z","toolUseResult":{"stdout":"S"},"cwd":"/tmp","sessionId":"5b1c0e2a-1111-4c3d-9e8f-000000000001"}
+{"type":"attachment","attachment":{"type":"file","path":"S"},"sessionId":"5b1c0e2a-1111-4c3d-9e8f-000000000001"}
+not json at all
+{"type":"user","message":{"role":"user"},"uuid":"u3","timestamp":"2026-12-01T10:00:04.000Z"}
+{"type":"last-prompt","lastPrompt":"S"}

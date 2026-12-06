@@ -332,6 +332,7 @@ impl Relay {
                         capability::PASTE,
                         capability::RETIRE,
                         capability::USAGE,
+                        capability::HISTORY,
                     ]
                     .map(String::from)
                     .to_vec(),
@@ -341,6 +342,7 @@ impl Relay {
                         capability::STREAMS,
                         capability::PASTE,
                         capability::USAGE,
+                        capability::HISTORY,
                     ]
                     .map(String::from)
                     .to_vec(),

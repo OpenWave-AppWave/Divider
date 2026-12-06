@@ -565,6 +565,8 @@ async fn send(
     for (n, v) in headers {
         b = b.header(*n, *v);
     }
+    // The connection task may not have taken the previous response off yet.
+    c.ready().await.unwrap();
     let resp = c
         .send_request(b.body(Full::new(Bytes::new())).unwrap())
         .await

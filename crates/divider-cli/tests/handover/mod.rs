@@ -384,6 +384,62 @@ async fn chained_handovers_keep_everything() {
     }
 }
 
+/// Spec 019 T043 (SC-002): a session prints 1..200,000 while a handover runs; afterwards its
+/// journal holds every number exactly once, in order.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "long: run with --ignored"]
+async fn history_journal_survives_a_handover_flood() {
+    use divider_client::history::SourceId;
+    let mut sshd = Sshd::start();
+    let home = sshd.home("hflood", &[], "", true);
+    let old = connect_build(&sshd, &home, "").await;
+    let lineage = old.lineage();
+    let s = create(
+        &old,
+        "flood",
+        &["sh", "-c", "sleep 1; seq 1 200000; exec sleep 600"],
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let new = connect_build(&sshd, &home, "b2").await;
+    assert_eq!(new.info().lineage, lineage, "handed over");
+    // The last number on screen, then the end writes the screen into the journal.
+    let source = SourceId::session(&lineage, s.id);
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while !new
+        .read_session(&s.id.to_string(), None)
+        .await
+        .is_ok_and(|r| r.text.lines().any(|l| l.trim() == "200000"))
+    {
+        assert!(Instant::now() < deadline, "the flood never ended");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    new.kill_session(&s.id.to_string()).await.unwrap();
+    let mut texts: Vec<String> = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        texts.clear();
+        let mut from = 1;
+        loop {
+            let r = new.history_read(&source, from, 2000).await.unwrap();
+            let Some(last) = r.lines.last() else { break };
+            from = last.pos + 1;
+            texts.extend(r.lines.into_iter().map(|l| l.text));
+            if !r.more_after {
+                break;
+            }
+        }
+        if texts.last().is_some_and(|t| t == "200000") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the journal never ended");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let expected: Vec<String> = (1..=200_000).map(|n: u32| n.to_string()).collect();
+    assert_eq!(texts.len(), expected.len(), "every number exactly once");
+    assert!(texts == expected, "in order, none twice");
+}
+
 /// Spec 012 T022 (SC-007): pasted files keep their paths and deadlines
 /// across a handover; an upload cut by it ends with one file, one paste.
 #[tokio::test(flavor = "multi_thread")]

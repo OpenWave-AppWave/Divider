@@ -352,6 +352,7 @@ mod tests {
             remote: None,
             origin: None,
             last_input_ms: 0,
+            record: true,
         }
     }
 

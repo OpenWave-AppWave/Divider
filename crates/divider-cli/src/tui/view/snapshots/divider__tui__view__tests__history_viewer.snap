@@ -1,0 +1,28 @@
+---
+source: crates/divider-cli/src/tui/view/tests.rs
+expression: term.backend()
+---
+" ≡ vps · divider  ◆ web  +                                                                        ◆ 1  ✓ 1  connecting… "
+"╭ history: migrate ────────────────────────────────────────────────────────────────────────────────────────────────────╮"
+"│  1233  before                                                                                                        │"
+"│  ──── not recorded ────                                                                                              │"
+"│  1234  ERROR: relation "orders_v2" does not exist                                                                    │"
+"│  1235  after                                                                                                         │"
+"│                                                                                                                      │"
+"│                                                                                                                      │"
+"│                                                                                                                      │"
+"│                                                                                                                      │"
+"│                                                                                                                      │"
+"│                                                                                                                      │"
+"│                                                                                                                      │"
+"│                                                                                                                      │"
+"│                                                                                                                      │"
+"│                                                                                                                      │"
+"│                                                                                                                      │"
+"│                                                                                                                      │"
+"│                                                                                                                      │"
+"│                                                                                                                      │"
+"│                                                                                                                      │"
+"│                                                                                                                      │"
+"╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯"
+" ↑↓ move   y copy line   r resume   F forget                                                                    q close "

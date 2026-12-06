@@ -4,6 +4,7 @@
 pub mod changes;
 pub mod frame;
 pub mod fs;
+pub mod history;
 pub mod hosts;
 pub mod lsp;
 pub mod ports;

@@ -1,0 +1,2 @@
+{"type":"session","version":3,"id":"01a22b2a-e6c9-7201-8a95-sub000000001","timestamp":"2026-12-01T10:02:00.000Z","cwd":"/tmp"}
+{"type":"message","id":"f1","parentId":null,"timestamp":"2026-12-01T10:02:01.000Z","message":{"role":"user","content":"sub task dolor"}}
