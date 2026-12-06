@@ -514,6 +514,13 @@ Measurements (T043, T044, T046; 2026-12-06, dev VPS, Linux aarch64, 16 cores):
 - **Journal ingestion in batches**: one indexer round ingests ≤ 4 MiB of a journal; a journal with
   more left is queued again as live (2026-12-06). Before, the rest waited for the next 2 s scan
   (2 MiB/s), and the T044 bench indexed only the first 4 MiB of its journal.
+- **One journal batch per indexer round, ≤ 4 MiB or ≤ 1 s** (2026-12-06; R7 named both limits,
+  only the size was implemented). A round used to ingest one batch of every live journal; with
+  10 busy recording sessions a handover's `Stop` waited behind ten batches, the old daemon spent
+  ≥ 9 s in `history.release` and the new build's client gave up after 10 s (the spec 009 test
+  `handover_of_ten_busy_sessions_is_quick_and_complete` failed in two full runs). Now the journal
+  scan only queues journals, each round ingests one batch, and the handover of 10 busy sessions
+  takes ≈ 3 s in a debug build (was 5–10 s).
 
 Desktop (contracts/desktop.md deviations):
 

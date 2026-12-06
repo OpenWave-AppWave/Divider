@@ -28,8 +28,9 @@ const OPTIMIZE_EVERY: Duration = Duration::from_secs(24 * 3600);
 /// Journal chunks: whole lines, ≤ 32 lines / 4 KiB.
 pub const CHUNK_LINES: u32 = 32;
 pub const CHUNK_BYTES: usize = 4096;
-/// Text per transaction.
+/// Text and time per transaction (research R7: ≤ 4 MiB / ≤ 1 s).
 const BATCH_BYTES: usize = 4 * 1024 * 1024;
+const BATCH_TIME: Duration = Duration::from_secs(1);
 /// Back-fill read rate.
 const READ_RATE: u64 = 16 * 1024 * 1024;
 const HEAD: usize = 4096;
@@ -287,8 +288,6 @@ impl Indexer {
             self.set_state(IndexState::Paused);
             return;
         }
-        // Live journal text first.
-        self.ingest_live(store);
         if now >= self.journal_at {
             self.journal_at = now + JOURNAL_SCAN;
             self.scan_journals(store);
@@ -298,6 +297,14 @@ impl Indexer {
             if settings.transcripts {
                 self.discover(store, settings.days);
             }
+        }
+        // Live journal text first, one batch per round: messages (a
+        // handover's Stop) wait for at most one batch.
+        if let Some(sid) = self.live.pop_front() {
+            if let Some(dir) = sid.journal_dir() {
+                self.ingest_journal(store, dir);
+            }
+            return;
         }
         // Back-fill: ≤ 4 MiB of one transcript per round, so live text comes
         // first even behind huge files; the rest stays at the queue's front.
@@ -346,16 +353,7 @@ impl Indexer {
         );
     }
 
-    /// One batch of each queued journal; one with more left queues again.
-    fn ingest_live(&mut self, store: &Arc<Store>) {
-        for sid in std::mem::take(&mut self.live) {
-            if let Some(dir) = sid.journal_dir() {
-                self.ingest_journal(store, dir);
-            }
-        }
-    }
-
-    /// Every journal folder whose files changed since the last pass, and
+    /// Queues every journal folder (an unchanged one is a quick no-op), and drops
     /// rows of journals whose folder is gone.
     fn scan_journals(&mut self, store: &Arc<Store>) {
         let mut present = HashSet::new();
@@ -365,7 +363,11 @@ impl Indexer {
                     continue;
                 };
                 present.insert(format!("s:{name}"));
-                self.ingest_journal(store, &name);
+                if let Ok(sid) = SourceId::parse(&format!("s:{name}"))
+                    && !self.live.contains(&sid)
+                {
+                    self.live.push_back(sid);
+                }
             }
         }
         let gone: Vec<i64> = self
@@ -455,6 +457,7 @@ impl Indexer {
                 row.offset = last.off.unwrap_or(0);
                 row.next_pos = last.pos;
             }
+            let (t0, mut timed_out) = (Instant::now(), false);
             let mut text_bytes = 0usize;
             loop {
                 let cur = row.seg.unwrap_or(first_seg);
@@ -466,6 +469,10 @@ impl Indexer {
                     .unwrap_or_default();
                 let mut k = 0;
                 while k < lines.len() {
+                    if text_bytes > 0 && t0.elapsed() >= BATCH_TIME {
+                        timed_out = true;
+                        break;
+                    }
                     let (off, _) = lines[k];
                     let mut text = String::new();
                     let mut n = 0u32;
@@ -503,6 +510,9 @@ impl Indexer {
                     row.offset = lines
                         .get(k)
                         .map_or_else(|| off + text.len() as u64 + 1, |l| l.0);
+                }
+                if timed_out {
+                    break;
                 }
                 if let Some(last) = lines.last() {
                     row.offset = last.0 + last.1.len() as u64 + 1;
@@ -990,8 +1000,10 @@ pub(crate) fn run_once(store: &Arc<Store>) {
     let status = Arc::new(Mutex::new(Status::default()));
     let mut ix = Indexer::open(Arc::downgrade(store), status, rx).expect("index opens");
     ix.scan_journals(store);
-    while !ix.live.is_empty() {
-        ix.ingest_live(store);
+    while let Some(sid) = ix.live.pop_front() {
+        if let Some(dir) = sid.journal_dir() {
+            ix.ingest_journal(store, dir);
+        }
     }
     if store.settings().transcripts {
         ix.discover(store, store.settings().days);
