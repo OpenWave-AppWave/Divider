@@ -22,10 +22,10 @@ file lists what 020 adds and how every long-lived task thing behaves. Research R
 | # | 009 provides | 020 adds |
 |---|---|---|
 | P1 | `capabilities` in `hello` | `capability::TASKS = "tasks"` |
-| P2 | prepare 6.1 pause, 6.2 freeze, 6.3 write state, failure → thaw | `task::prepare()` after 6.1 and after 010's vault prepare: stop worker, abort in-flight requests, wait for creates (10 s); `task::flush()` after 6.2 and before 6.3 (a prompt paste may complete during the freeze); failure path → `task::resume()` |
+| P2 | prepare: `vault.drain()`, `changes.quiesce()`, `freeze_all()`, header, memory file; failure → resume | `task::prepare()` after `changes.quiesce()` and before `freeze_all()`: stop worker, abort in-flight requests, wait for creates (10 s); `task::flush()` after `freeze_all()` and before the header is built (a prompt paste may complete during the freeze); failure path → `task::resume()` |
 | P3 | header JSON in the memory file, optional fields with `#[serde(default)]` | field `tasks` (data-model.md), absent when no token is held |
 | P4 | `--check-handover` decodes the header | decodes `tasks` (format 1, every `auth` valid per data-model rules) |
-| P5 | B restores sessions, then serves | after sessions (and 010 grants): load records, restore held tokens, rebuild waiters and settle timers, start the worker |
+| P5 | B: `restore_all` → `adopt` → `vault.restore` → `links.restore` → `ports.restore`, then serves | after `ports.restore`: load records, restore held tokens, rebuild waiters and settle timers, start the worker |
 | P6 | "queued sends answered `HANDOVER`, not moved"; "paste with pending Enter completed before the freeze" | delivery is an internal queued send; exactly-once comes from the flushed `prompt_state` |
 | P7 | instances relay forwarding table | `task.*` mutations forwarded (contracts/rpc.md "Relay") |
 | P8 | handover only to `version ≥ current` | no `tasks` veto needed: a build with `tasks` never hands over to one without |

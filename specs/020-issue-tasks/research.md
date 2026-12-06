@@ -416,3 +416,28 @@ sit in its `[task]` table.
    "needs you").
 6. **Squash merges** are not detected as merged; clean-up skips them by design.
 7. **010 not merged yet**: vault token paths depend on it; `gh` paths do not.
+
+## Dependencies as merged (T001 re-check, 2026-12-06)
+
+Specs 009–019 are merged into this branch; the design above holds with these concrete points:
+
+| Spec | As merged | Effect on 020 |
+|---|---|---|
+| 009 | `HelloResult.capabilities`; handover = `vault.drain()` → `changes.quiesce()` → `freeze_all()` → header → memory file → `--check-handover` → commit; B: `restore_all` → `adopt` → `vault.restore` → `links.restore` → `ports.restore`; relay `Relay::call(name, params)` for daemon-to-daemon requests | `task::prepare()` runs after `changes.quiesce()` and before `freeze_all()`; `task::flush()` after `freeze_all()` and before the header; header field `tasks` next to `vault`/`hosts`/`ports`; B restores tasks after `ports.restore`. Relay forwarding of task mutations uses `Relay::call` (task ids are global; no session-id rewrite) |
+| 010 | `Secret` is `divider_proto::rpc::Secret`; `CreateOptions.grants`; host audit `Vault::audit_log().append(AuditEntry)`; client vault `divider_client::vault::Vault` (`projects()[].items[]`: `id`, `name`, `value`, `inject.hosts`), client audit `vault::audit::record(vault_path, entry)`; domain patterns matched by `divider_proto::vault::host_matches` (`*.example.com` = subdomains); hidden items always have domains, env items may have none | `TrackerAuth.token: Secret`; `AuditEvent` gains `tracker_use`, `task_hold`, `task_drop` (host) and `tracker_sent` (client); `TrackerAuth.hosts` are vault patterns checked with `host_matches(.., 443)`; an item without domains can never be sent (every request refused with 125). The desktop has no "unlock event": unlocking goes through `UnlockedVault::put`, where `arm_pending` is called |
+| 011 | `session.create {on}`; host links | `task.create` and `tracker.*` are always local to the connected daemon (no `on`) |
+| 014 | usage | none |
+| 015 | `RpcError.data` exists (`with_data`) | reused; no proto change for `data` |
+| 017 | git runner `changes::git::Git` (sanitised env, `GIT_TERMINAL_PROMPT=0`, `LC_ALL=C`, `GIT_OPTIONAL_LOCKS=0`, empty `core.hooksPath`, timeouts, output caps); codes 110–117 | `task::git` reuses this runner (the daemon's `ChangesService` instance). Consequence: `git worktree add` runs no repository hooks (decision I2) |
+| 018 | ports; TUI `^B P` | none |
+| 019 | `CreateOptions.record`, `SessionInfo.record`, `history.search`/`SourceInfo`; TUI `^B /`, `^B W` | task sessions are created with `record: None` (the host setting decides), so they are recorded and searchable like any session; no history change |
+| codes | 1–12, 20–22, 30–32, 40, 60, 70–79, 80–82, 90–94, 100–105, 110–117 taken | 020 uses 120–123, 125–129 as planned |
+
+## Decisions taken during implementation
+
+| # | Question | Decision | Basis |
+|---|---|---|---|
+| I1 | Internal prompt delivery (T010) | The daemon sends the prompt through the existing `Cmd::Send` with an in-process reply channel (an `Outbox` read by the task service) instead of refactoring the session's waiter: spec 004's readiness, draft and blocked rules apply unchanged; `BLOCKED` answers make the task wait for the state to change and try again (no limit), the 120 s budget counts only unblocked time; a `HANDOVER` answer leaves `prompt_state: waiting` for B | Smallest change; spec 004 code untouched |
+| I2 | Repository hooks during `git worktree add` | Not run (017's runner points `core.hooksPath` at an empty folder) | Divider never runs repository code on its own; conservative |
+| I3 | Agent sessions of a task and history (019) | Recorded per the host setting, like any session | No owner request to treat them differently |
+| I4 | Status watch for settle | One in-daemon `Hub::observe` subscriber (017's observer API) feeds the settle machine; exits come from the daemon's `ended` channel | No polling; no timers while nothing settles |

@@ -12,7 +12,7 @@ unfinished task.
 
 ## Phase 1: Setup
 
-- [ ] T001 Re-read spec 010 as merged (Secret type path, client vault API for item lookup and the
+- [x] T001 Re-read spec 010 as merged (Secret type path, client vault API for item lookup and the
   unlock event, audit writer API, handover prepare hook order) and spec 017 if merged (git runner);
   adjust contracts/handover.md P2/P5 and research "Dependencies" if anything moved — `specs/020-issue-tasks/`.
 - [ ] T002 Workspace: create crate `divider-tracker` (`Cargo.toml` with `divider-proto`, `serde`,
