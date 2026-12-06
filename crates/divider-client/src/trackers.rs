@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use divider_proto::rpc::AuditEvent;
 use divider_proto::task::{
-    Credential, GITHUB_ACCOUNT, JiraApi, Tracker, TrackerAuth, VaultKey, WriteBackState,
+    Credential, GITHUB_ACCOUNT, JiraApi, TaskInfo, Tracker, TrackerAuth, VaultKey, WriteBackState,
     check_jira_site, jira_account,
 };
 use divider_tracker::refs::{RefInput, check_account_name};
@@ -556,6 +556,39 @@ pub fn domains_allow(account: Account<'_>, hosts: &[String]) -> bool {
         .any(|p| divider_proto::vault::host_matches(p, &host, 443))
 }
 
+/// The accounts whose tasks (of this daemon) wait for a credential with
+/// write-back on, sorted and unique.
+pub fn needs_arming(tasks: &[TaskInfo]) -> Vec<String> {
+    let mut accounts: Vec<String> = tasks
+        .iter()
+        .filter(|t| {
+            t.instance.is_none()
+                && (t.write_back.state == WriteBackState::NeedsCredential
+                    || t.write_back.credential == Credential::Needs)
+                && t.write_back.settings.enabled
+        })
+        .map(|t| t.issue.account.clone())
+        .collect();
+    accounts.sort();
+    accounts.dedup();
+    accounts
+}
+
+/// One `task.arm` credential per account id of this machine with a vault
+/// token (accounts without one, or whose item is gone, are left out).
+pub fn arm_auths(
+    trackers: &Trackers,
+    vault: &Vault,
+    host: &str,
+    accounts: &[String],
+) -> Vec<TrackerAuth> {
+    accounts
+        .iter()
+        .filter_map(|id| trackers.by_id(id).filter(|a| a.vault_item().is_some()))
+        .filter_map(|a| auth_for(a, Some(vault), host, Purpose::Arm).ok())
+        .collect()
+}
+
 /// `task.list`, then `task.arm` once per account of this machine with a
 /// vault token whose tasks wait for sign-in (desktop: after connecting and
 /// after every unlock; CLI: `divider task retry`). Returns the armed ids.
@@ -569,26 +602,9 @@ pub async fn arm_pending(
         return Ok(Vec::new());
     }
     let tasks = client.task_list(false).await?;
-    let mut accounts: Vec<String> = tasks
-        .iter()
-        .filter(|t| {
-            t.instance.is_none()
-                && (t.write_back.state == WriteBackState::NeedsCredential
-                    || t.write_back.credential == Credential::Needs)
-                && t.write_back.settings.enabled
-        })
-        .map(|t| t.issue.account.clone())
-        .collect();
-    accounts.sort();
-    accounts.dedup();
+    let auths = arm_auths(trackers, vault, host, &needs_arming(&tasks));
     let mut armed = Vec::new();
-    for id in accounts {
-        let Some(account) = trackers.by_id(&id).filter(|a| a.vault_item().is_some()) else {
-            continue;
-        };
-        let Ok(auth) = auth_for(account, Some(vault), host, Purpose::Arm) else {
-            continue;
-        };
+    for auth in auths {
         armed.extend(client.task_arm(auth, None).await?);
     }
     Ok(armed)

@@ -23,6 +23,7 @@ pub mod remote;
 pub mod replay;
 pub mod roster;
 pub mod settings;
+pub mod tasks_flow;
 pub mod terminal;
 pub mod updater;
 pub mod vault_flow;

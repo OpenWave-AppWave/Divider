@@ -824,6 +824,26 @@ impl Render for TerminalPane {
             .row
             .as_ref()
             .and_then(|row| keys_badge("pane-keys", &row.keys, &look));
+        // Spec 020: the task's issue key after the agent; a click opens the issue.
+        let task_chip = self.row.as_ref().and_then(|row| row.task.clone()).map(|t| {
+            let (url, title) = (t.url.clone(), SharedString::from(t.title.clone()));
+            div()
+                .id("pane-task")
+                .flex_none()
+                .px(px(6.))
+                .rounded(px(crate::ui::theme::RADIUS_SM))
+                .border_1()
+                .border_color(look.divider)
+                .font_family(crate::ui::theme::MONO_FAMILY)
+                .text_size(px(TEXT_SMALL))
+                .text_color(look.muted)
+                .cursor_pointer()
+                .child(t.key)
+                .tooltip(move |window, cx| {
+                    gpui_kit::component::tooltip::Tooltip::new(title.clone()).build(window, cx)
+                })
+                .on_click(move |_, _, cx| cx.open_url(&url))
+        });
         let radius = px(RADIUS_MD);
         let label = self.label(cx);
         let panel = PanelId::from(cx.entity_id());
@@ -869,6 +889,7 @@ impl Render for TerminalPane {
                     .text_color(look.text)
                     .child(agent),
             )
+            .children(task_chip)
             .child(
                 div()
                     .flex_1()

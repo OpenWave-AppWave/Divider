@@ -141,7 +141,7 @@ unfinished task.
   repository resolution, preview, `[y]es/[e]dit/[N]o`, `$VISUAL`/`$EDITOR` temp file 0600, `--yes`
   rule, waiting for delivery, JSON, exit codes, help text); e2e through the throwaway sshd: confirm,
   edit, refusal without terminal, JSON shape — `crates/divider-cli/src/task.rs`, `crates/divider-cli/src/main.rs`.
-- [ ] T030 [P] [US4] TUI task picker per contracts/tui.md (account step, issues with Tab and
+- [x] T030 [P] [US4] TUI task picker per contracts/tui.md (account step, issues with Tab and
   debounce, form fields, `$EDITOR` round trip leaving/re-entering the alternate screen, keys
   checklist reuse from 010, start → space + tab), key map/hint bar additions, and "Panes and
   sidebar" (`KEY title` on line 2, ` · KEY` in pane titles); insta snapshots —
@@ -156,7 +156,7 @@ unfinished task.
 - [ ] T032 [P] [US5] Desktop Tasks overlay per contracts/desktop.md (table, refresh while open,
   actions, Clean up AlertDialog, Remove flow with force and pending checkbox); headless tests —
   `crates/divider-desktop/src/ui/task/tasks_view.rs`.
-- [ ] T033 [P] [US5] TUI tasks view (`^B T`) per contracts/tui.md with every action; insta
+- [x] T033 [P] [US5] TUI tasks view (`^B T`) per contracts/tui.md with every action; insta
   snapshots — `crates/divider-cli/src/tui/tasks_view.rs`.
 
 ## Phase 8: User Story 6 — Handover, restarts, side-by-side daemons (P2)
@@ -212,5 +212,15 @@ Done: daemon/core, tracker crate, protocol, client, CLI (ticked above). In-proce
 the exec path runs the same hooks). T029's sshd e2e is replaced by an in-process CLI test
 (`divider-cli/src/task.rs`): a daemon in another process cannot reach the fake tracker's names;
 confirm/edit need a terminal and are manual (quickstart).
-Open: T017, T018, T024, T028, T030, T032, T033 (desktop and TUI surfaces), T038, T040, T041
-(xwin clippy, full test run, release — integrator).
+Open: T038, T040, T041 (integrator).
+
+Finish agent (2026-12-06): T030/T033 done with insta snapshots (logic tested in-process; the
+`$EDITOR` round trip needs a real terminal — manual, quickstart). T017, T018, T024, T028, T032
+are written (`ui/task/{mod,accounts,tasks_view}.rs`, palette, pane chip, sidebar line 2 via
+`roster::Row.task`, arming and notifications in `ui/workspace.rs`) with their logic in
+`tasks_flow.rs` (unit-tested on Linux) and a contrast test in `glass.rs`; the GPUI code passes
+`scripts/xwin.sh clippy … -- -D warnings`. They stay unticked: the headless GPUI tests of
+contracts/desktop.md were not written (GPUI cannot run on the VPS) and nothing was tried on
+Windows — owner-side. Deviations: research I11–I14.
+T038 (SC-005 byte search) and T040 (SC-008 against the owner's Jira, SC-002/004 long loops)
+were not done: SC-008 needs the owner's Jira; the long loops are integrator work.

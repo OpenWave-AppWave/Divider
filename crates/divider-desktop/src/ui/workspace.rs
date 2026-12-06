@@ -45,6 +45,7 @@ use crate::ui::palette_view::{self, PaletteCommand};
 use crate::ui::pane::{PaneEvent, SourceKind, TerminalPane};
 use crate::ui::ports_view;
 use crate::ui::sidebar::{RosterState, Sidebar, SidebarEvent, now_ms};
+use crate::ui::task as task_ui;
 use crate::ui::theme::{
     self, GAP, Look, RADIUS_SM, TEXT_BODY, TEXT_SMALL, UI_FAMILY, overlay_dialog,
 };
@@ -163,6 +164,10 @@ pub struct Workspace {
     prompter: Prompter,
     /// The window's key vault (locked or unlocked) and its idle lock (spec 010).
     vault: Entity<VaultState>,
+    /// Write-back states already notified (spec 020).
+    write_back: crate::tasks_flow::WriteBackWatch,
+    /// The vault was open at the last look: unlocking arms waiting tasks (spec 020).
+    vault_open: bool,
     /// `hosts.json`: pins, last use, cached session lists (spec 011).
     prefs: PrefsFile,
     /// Automatic updates (spec 013).
@@ -345,6 +350,16 @@ impl Workspace {
             DEFAULT_IDLE_LOCK_MINUTES
         };
         let vault = cx.new(|cx| VaultState::new(idle, cx));
+        // Spec 020: every unlock re-arms tasks that wait for a tracker credential.
+        subscriptions.push(cx.observe(&vault, |this, vault, cx| {
+            let open = vault.read(cx).is_unlocked();
+            if open && !this.vault_open {
+                for host in crate::remote::connected_hosts() {
+                    this.arm_host(&host, cx);
+                }
+            }
+            this.vault_open = open;
+        }));
         let prompts = cx.spawn_in(window, async move |_, cx| {
             while let Ok(request) = requests.recv().await {
                 if cx
@@ -439,6 +454,8 @@ impl Workspace {
             history_off: HashSet::new(),
             registry,
             closing: false,
+            write_back: crate::tasks_flow::WriteBackWatch::default(),
+            vault_open: false,
             _tasks: vec![prompts, hosts, saver],
             _subscriptions: subscriptions,
         };
@@ -446,6 +463,23 @@ impl Workspace {
         workspace
             .explorer
             .update(cx, |e, cx| e.set_shown(shown, cx));
+        if kind == Kind::Live {
+            // Spec 020: write-back problems become notifications (once per state).
+            let watch = cx.spawn_in(window, async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(crate::tasks_flow::WATCH_EVERY)
+                        .await;
+                    if this
+                        .update_in(cx, |ws, window, cx| ws.poll_tasks(window, cx))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+            workspace._tasks.push(watch);
+        }
         if kind == Kind::Live {
             cx.on_next_frame(window, |ws, window, cx| ws.first_frame(window, cx));
         }
@@ -611,6 +645,10 @@ impl Workspace {
             other => other,
         };
         self.note_daemon(&event);
+        // Spec 020: a (re)connected host gets this machine's credentials for waiting tasks.
+        if let HostEvent::Lineage { host, .. } = &event {
+            self.arm_host(host, cx);
+        }
         if let HostEvent::Sessions { host, sessions } = &event
             && self.prefs.prefs.record_sessions(host, sessions, now_ms())
         {
@@ -2209,6 +2247,12 @@ impl Workspace {
                 self.add_pane(pane, window, cx);
                 self.watch("local", PromptPolicy::Never, cx);
             }
+            PaletteCommand::NewTask => self.open_new_task(None, window, cx),
+            PaletteCommand::TrackerAccounts => {
+                if self.vault_available(window, cx) {
+                    task_ui::accounts::open(self.vault.clone(), self.prompter(), window, cx);
+                }
+            }
         }
     }
 
@@ -2227,14 +2271,24 @@ impl Workspace {
             .into_iter()
             .cloned()
             .collect();
-        let (hosts, key_hosts) = if self.kind == Kind::Demo {
-            (Vec::new(), Vec::new())
+        let (hosts, key_hosts, task_hosts) = if self.kind == Kind::Demo {
+            (Vec::new(), Vec::new(), Vec::new())
         } else {
             let key_hosts = crate::remote::connected_hosts()
                 .into_iter()
                 .map(|h| {
                     let label = host_label(&h);
                     (h, label)
+                })
+                .collect();
+            let (ready, old) = task_ui::task_hosts();
+            let task_hosts = ready
+                .into_iter()
+                .map(|h| (h, true))
+                .chain(old.into_iter().map(|h| (h, false)))
+                .map(|(h, ok)| {
+                    let label = host_label(&h);
+                    (h, label, ok)
                 })
                 .collect();
             let roster = &self.roster.read(cx).roster;
@@ -2245,7 +2299,7 @@ impl Workspace {
                     (entry, state)
                 })
                 .collect();
-            (hosts, key_hosts)
+            (hosts, key_hosts, task_hosts)
         };
         let mut updates = vec![("Updates…", PaletteCommand::Updates)];
         if self.kind == Kind::Live {
@@ -2261,10 +2315,145 @@ impl Workspace {
             rows,
             hosts,
             key_hosts,
+            task_hosts,
             updates,
             window,
             cx,
         );
+    }
+
+    // ----- tasks from issues (spec 020) -------------------------------------------------------
+
+    /// `New task from issue…`; `host` preselects a host.
+    pub fn open_new_task(
+        &mut self,
+        host: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.vault_available(window, cx) {
+            return;
+        }
+        let repos: Vec<(String, String)> = self
+            .roster
+            .read(cx)
+            .roster
+            .palette_order()
+            .into_iter()
+            .filter_map(|row| match &row.key {
+                RowKey::Session { host, .. } if !row.cwd.is_empty() => {
+                    Some((host.clone(), row.cwd.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        task_ui::open_new_task(
+            cx.entity().downgrade(),
+            self.vault.clone(),
+            self.prompter(),
+            host,
+            repos,
+            window,
+            cx,
+        );
+    }
+
+    /// `Tasks on <host>…`.
+    pub fn open_tasks(&mut self, host: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.vault_available(window, cx) {
+            return;
+        }
+        task_ui::tasks_view::open(
+            cx.entity().downgrade(),
+            self.vault.clone(),
+            self.prompter(),
+            host.to_owned(),
+            window,
+            cx,
+        );
+    }
+
+    /// The write-back problems of `host`'s tasks not notified yet (once per task and state).
+    pub fn watch_write_back(
+        &mut self,
+        host: &str,
+        tasks: &[divider_client::task::TaskInfo],
+    ) -> Vec<crate::tasks_flow::WriteBackNote> {
+        self.write_back.changes(host, tasks)
+    }
+
+    /// `task.list` of every connected host with tasks, for the write-back notifications.
+    fn poll_tasks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for host in task_ui::task_hosts().0 {
+            let (h, prompter) = (host.clone(), self.prompter());
+            let rx = vault_ui::on_runtime(async move {
+                crate::remote::client_for(&h, PromptPolicy::Never, prompter)
+                    .await?
+                    .task_list(false)
+                    .await
+            });
+            cx.spawn_in(window, async move |this, cx| {
+                let Ok(Ok(tasks)) = rx.recv().await else {
+                    return;
+                };
+                let _ = this.update_in(cx, |ws, window, cx| {
+                    let notes = ws.watch_write_back(&host, &tasks);
+                    task_ui::notify_write_back(cx.entity().downgrade(), notes, window, cx);
+                });
+            })
+            .detach();
+        }
+    }
+
+    /// `task.arm` with this machine's vault tokens for the accounts whose tasks on `host` wait
+    /// for a credential (after connecting and after every unlock; contracts/desktop.md).
+    fn arm_host(&mut self, host: &str, cx: &mut Context<Self>) {
+        if self.kind != Kind::Live || !self.vault.read(cx).is_unlocked() {
+            return;
+        }
+        if !crate::remote::connected_client(host).is_some_and(|c| c.has_tasks()) {
+            return;
+        }
+        let (h, prompter) = (host.to_owned(), self.prompter());
+        let rx = vault_ui::on_runtime(async move {
+            crate::remote::client_for(&h, PromptPolicy::Never, prompter)
+                .await?
+                .task_list(false)
+                .await
+        });
+        let host = host.to_owned();
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(tasks)) = rx.recv().await else {
+                return;
+            };
+            let ids = divider_client::trackers::needs_arming(&tasks);
+            if ids.is_empty() {
+                return;
+            }
+            let Ok(trackers) = divider_client::trackers::Trackers::load() else {
+                return;
+            };
+            let _ = this.update(cx, |ws, cx| {
+                let auths = vault_ui::use_vault(&ws.vault, cx, |v| {
+                    divider_client::trackers::arm_auths(&trackers, v, &host, &ids)
+                })
+                .unwrap_or_default();
+                if auths.is_empty() {
+                    return;
+                }
+                let (h, prompter) = (host.clone(), ws.prompter());
+                crate::remote::runtime().spawn(async move {
+                    if let Ok(c) =
+                        crate::remote::client_for(&h, PromptPolicy::Never, prompter).await
+                    {
+                        for auth in auths {
+                            let _ = c.task_arm(auth, None).await;
+                        }
+                    }
+                });
+            });
+        })
+        .detach();
     }
 
     // ----- key vault (spec 010) ---------------------------------------------------------------
