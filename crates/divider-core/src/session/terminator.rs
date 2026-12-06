@@ -12,7 +12,7 @@ pub struct Terminator {
     #[cfg(unix)]
     pid: Option<i32>,
     #[cfg(windows)]
-    job: Option<job::Job>,
+    job: Option<std::sync::Arc<job::Job>>,
 }
 
 impl Terminator {
@@ -33,9 +33,16 @@ impl Terminator {
                         crate::log!("process {pid}: no job, its tree may outlive it: {e}")
                     })
                     .ok()
+                    .map(std::sync::Arc::new)
             });
             Terminator { job }
         }
+    }
+
+    /// The program's job, shared with port attribution (spec 018).
+    #[cfg(windows)]
+    pub fn job(&self) -> Option<std::sync::Arc<job::Job>> {
+        self.job.clone()
     }
 
     /// Asks the program to end: SIGHUP to its group, or on Windows closing
@@ -73,7 +80,7 @@ impl Terminator {
 }
 
 #[cfg(windows)]
-mod job {
+pub(crate) mod job {
     use std::io;
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 
@@ -119,7 +126,7 @@ mod job {
             Ok(job)
         }
 
-        fn raw(&self) -> windows_sys::Win32::Foundation::HANDLE {
+        pub(crate) fn raw(&self) -> windows_sys::Win32::Foundation::HANDLE {
             self.0.as_raw_handle().cast()
         }
 

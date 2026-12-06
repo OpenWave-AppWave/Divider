@@ -1,13 +1,18 @@
 //! Claude Code session-only hooks (contracts/claude-hooks.md): the files the
 //! daemon writes, what a session's environment gets, and the
-//! `divider hook claude` command that reports hook events back.
+//! `divider hook claude` command that reports hook events back. Spec 014
+//! adds Divider's status line to the settings (a second file without it is
+//! used when `[usage] claude_statusline` is off).
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use divider_proto::PROTOCOL_VERSION;
-use divider_proto::rpc::{BlockedKind, HelloParams, ReportParams, ReportState, method};
+use divider_proto::rpc::{
+    BlockedKind, ClaudeReport, HelloParams, HelloResult, ReportParams, ReportState,
+    UsageReportParams, capability, method,
+};
 use serde_json::{Value, json};
 
 use crate::ipc::call;
@@ -24,7 +29,10 @@ pub struct HookFiles {
     /// Directory with the `claude` wrapper, put first on sessions' PATH.
     pub bin_dir: PathBuf,
     pub wrapper: PathBuf,
+    /// Hooks and Divider's status line (spec 014).
     pub settings: PathBuf,
+    /// Hooks only (`[usage] claude_statusline = false`).
+    pub settings_hooks: PathBuf,
     /// Session-only Claude Code plugin with the Divider skill (spec 004).
     pub plugin: PathBuf,
 }
@@ -37,13 +45,14 @@ pub fn install(paths: &Paths, divider: &Path) -> std::io::Result<HookFiles> {
     let files = HookFiles {
         wrapper: bin_dir.join("claude"),
         settings: paths.run.join("claude-settings.json"),
+        settings_hooks: paths.run.join("claude-settings-hooks.json"),
         plugin: paths.run.join("claude-plugin"),
         bin_dir,
     };
     let bin = divider.to_string_lossy();
     let command = hook_command(&bin, cfg!(windows));
     let hook = json!([{"hooks": [{"type": "command", "command": command, "timeout": 5}]}]);
-    let settings = json!({
+    let mut settings = json!({
         "hooks": {
             "UserPromptSubmit": hook,
             "PostToolUse": hook,
@@ -52,6 +61,15 @@ pub fn install(paths: &Paths, divider: &Path) -> std::io::Result<HookFiles> {
             "Notification": hook,
             "Stop": hook,
         }
+    });
+    write_atomic(
+        &files.settings_hooks,
+        &serde_json::to_vec_pretty(&settings).expect("json"),
+        0o600,
+    )?;
+    settings["statusLine"] = json!({
+        "type": "command",
+        "command": statusline_command(&bin, cfg!(windows)),
     });
     write_atomic(
         &files.settings,
@@ -98,11 +116,21 @@ fn hook_command(divider: &str, windows: bool) -> String {
     }
 }
 
+/// Divider's status line command (contracts/claude-statusline.md).
+fn statusline_command(divider: &str, windows: bool) -> String {
+    if windows {
+        "divider hook claude-statusline".to_owned()
+    } else {
+        format!("{} hook claude-statusline", sh_quote(divider))
+    }
+}
+
 const WRAPPER: &str = r#"#!/bin/sh
 # Written by Divider (dividerd) for its sessions: runs the real Claude Code with
 # session-only status hooks (--settings) and the Divider skill (--plugin-dir).
 # Your own settings files are never changed.
 dir=@DIR@
+settings=@SETTINGS@
 real=
 oldifs=$IFS
 set -f
@@ -116,7 +144,7 @@ IFS=$oldifs
 set +f
 if [ -z "$real" ]; then echo "claude: command not found" >&2; exit 127; fi
 if [ -t 0 ] && [ -t 1 ] && [ -n "${DIVIDER_SESSION:-}" ]; then
-  if [ -x @BIN@ ]; then exec "$real" --settings @SETTINGS@ --plugin-dir @PLUGIN@ "$@"; fi
+  if [ -x @BIN@ ]; then exec "$real" --settings "${DIVIDER_CLAUDE_SETTINGS:-$settings}" --plugin-dir @PLUGIN@ "$@"; fi
   echo "$(date +%s)000 [wrapper] "@BIN@" is missing; Claude Code runs without Divider status hooks" >> @LOG@
 fi
 exec "$real" "$@"
@@ -157,25 +185,39 @@ pub fn prepend_path(dir: &Path, path: &str) -> String {
 
 /// Environment and argv changes that give Claude Code the hooks in a
 /// session: (extra variables, replacement argv). Nothing when disabled.
+/// `statusline` picks the settings file with Divider's status line.
 pub fn session_setup(
     files: Option<&HookFiles>,
     enabled: bool,
+    statusline: bool,
     command: &[String],
 ) -> (Vec<(String, String)>, Option<Vec<String>>) {
-    setup_for(files, enabled, command, cfg!(windows))
+    setup_for(files, enabled, statusline, command, cfg!(windows))
 }
 
 fn setup_for(
     files: Option<&HookFiles>,
     enabled: bool,
+    statusline: bool,
     command: &[String],
     windows: bool,
 ) -> (Vec<(String, String)>, Option<Vec<String>>) {
     let Some(f) = files.filter(|_| enabled) else {
         return (Vec::new(), None);
     };
+    let settings = if statusline {
+        &f.settings
+    } else {
+        &f.settings_hooks
+    };
+    let chosen = (
+        "DIVIDER_CLAUDE_SETTINGS".to_owned(),
+        settings.to_string_lossy().into_owned(),
+    );
     if windows {
-        return windows_setup(f, command);
+        let (mut env, exec) = windows_setup(f, settings, command);
+        env.push(chosen);
+        return (env, exec);
     }
     let env = vec![
         ("PATH".to_owned(), prepend_path(&f.bin_dir, &daemon_path())),
@@ -188,21 +230,22 @@ fn setup_for(
                 sh_quote(&f.wrapper.to_string_lossy())
             ),
         ),
+        chosen,
     ];
     // `…/claude ARGS` as the program bypasses PATH: add the settings here.
     let exec = command.split_first().and_then(|(prog, args)| {
         (prog.contains('/') && prog.rsplit('/').next() == Some("claude"))
-            .then(|| with_settings(f, prog, args))
+            .then(|| with_settings(f, settings, prog, args))
     });
     (env, exec)
 }
 
 /// `prog --settings <file> --plugin-dir <dir> args…`.
-fn with_settings(f: &HookFiles, prog: &str, args: &[String]) -> Vec<String> {
+fn with_settings(f: &HookFiles, settings: &Path, prog: &str, args: &[String]) -> Vec<String> {
     let mut argv = vec![
         prog.to_owned(),
         "--settings".to_owned(),
-        f.settings.to_string_lossy().into_owned(),
+        settings.to_string_lossy().into_owned(),
         "--plugin-dir".to_owned(),
         f.plugin.to_string_lossy().into_owned(),
     ];
@@ -216,6 +259,7 @@ fn with_settings(f: &HookFiles, prog: &str, args: &[String]) -> Vec<String> {
 /// imports an exported function. No wrapper on PATH.
 fn windows_setup(
     f: &HookFiles,
+    settings: &Path,
     command: &[String],
 ) -> (Vec<(String, String)>, Option<Vec<String>>) {
     let file_name = |p: &str| {
@@ -224,7 +268,7 @@ fn windows_setup(
             .unwrap_or(p)
             .to_ascii_lowercase()
     };
-    let settings = f.settings.to_string_lossy();
+    let settings = settings.to_string_lossy();
     let plugin = f.plugin.to_string_lossy();
     let slashed = |p: &str| sh_quote(&p.replace('\\', "/"));
     let env = vec![(
@@ -259,7 +303,7 @@ fn windows_setup(
                 .into_owned(),
         )),
         Some((prog, args)) => match file_name(prog).as_str() {
-            "claude" | "claude.exe" => Some(with_settings(f, prog, args)),
+            "claude" | "claude.exe" => Some(with_settings(f, Path::new(&*settings), prog, args)),
             "pwsh" | "pwsh.exe" | "powershell" | "powershell.exe" if args.is_empty() => {
                 Some(powershell(prog.clone()))
             }
@@ -355,21 +399,60 @@ fn hook(agent: &str) -> Result<(), String> {
     let socket = std::env::var("DIVIDER_SOCKET").map_err(|_| "DIVIDER_SOCKET is not set")?;
     let mut s = crate::ipc::connect_blocking(Path::new(&socket), Some(Duration::from_secs(3)))
         .map_err(|e| format!("connect {socket}: {e}"))?;
-    let hello = HelloParams {
-        protocol: PROTOCOL_VERSION,
-        client_version: env!("CARGO_PKG_VERSION").into(),
-        capabilities: Vec::new(),
-    };
-    call(&mut s, 1, method::HELLO, hello)?;
+    let usage = hello_usage(&mut s)?;
     let report = ReportParams {
-        session,
+        session: session.clone(),
         state,
         kind,
         message,
         agent: Some(agent.to_owned()),
     };
     call(&mut s, 2, method::STATUS_REPORT, report)?;
+    // Where the transcript is, so tokens count with the status line off
+    // (spec 014 contracts/claude-statusline.md).
+    if usage
+        && matches!(
+            event["hook_event_name"].as_str(),
+            Some("UserPromptSubmit" | "Stop")
+        )
+        && let Some(claude) = transcript_report(&event)
+    {
+        call(
+            &mut s,
+            3,
+            method::USAGE_REPORT,
+            UsageReportParams { session, claude },
+        )?;
+    }
     Ok(())
+}
+
+/// `hello` offering `usage`; whether the daemon negotiated it.
+pub(crate) fn hello_usage(s: &mut (impl Read + Write)) -> Result<bool, String> {
+    let hello = HelloParams {
+        protocol: PROTOCOL_VERSION,
+        client_version: divider_proto::VERSION.into(),
+        capabilities: vec![capability::USAGE.to_owned()],
+    };
+    let r = call(s, 1, method::HELLO, hello)?;
+    Ok(serde_json::from_value::<HelloResult>(r).is_ok_and(|h| h.has(capability::USAGE)))
+}
+
+/// `{session_id, transcript_path}` of a hook or status line input.
+fn transcript_report(v: &Value) -> Option<ClaudeReport> {
+    Some(ClaudeReport {
+        session_id: v["session_id"]
+            .as_str()
+            .filter(|s| s.len() <= 64)?
+            .to_owned(),
+        transcript_path: Some(
+            v["transcript_path"]
+                .as_str()
+                .filter(|p| p.len() <= 4096)?
+                .to_owned(),
+        ),
+        ..ClaudeReport::default()
+    })
 }
 
 #[cfg(test)]
@@ -456,22 +539,33 @@ mod tests {
             bin_dir: "/h/.divider/run/i/agent-bin".into(),
             wrapper: "/h/.divider/run/i/agent-bin/claude".into(),
             settings: "/h/.divider/run/i/claude-settings.json".into(),
+            settings_hooks: "/h/.divider/run/i/claude-settings-hooks.json".into(),
             plugin: "/h/.divider/run/i/claude-plugin".into(),
         };
         let cmd = |c: &[&str]| c.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         assert_eq!(
-            session_setup(Some(&f), false, &cmd(&["claude"])),
+            session_setup(Some(&f), false, true, &cmd(&["claude"])),
             (vec![], None)
         );
-        assert_eq!(session_setup(None, true, &cmd(&["claude"])), (vec![], None));
-        let (env, exec) = session_setup(Some(&f), true, &cmd(&["claude", "-c"]));
+        assert_eq!(
+            session_setup(None, true, true, &cmd(&["claude"])),
+            (vec![], None)
+        );
+        let (env, exec) = session_setup(Some(&f), true, true, &cmd(&["claude", "-c"]));
         assert!(env[0].1.starts_with("/h/.divider/run/i/agent-bin:"));
         assert_eq!(env[1].0, "BASH_FUNC_claude%%");
+        assert_eq!(
+            env[2],
+            (
+                "DIVIDER_CLAUDE_SETTINGS".to_owned(),
+                "/h/.divider/run/i/claude-settings.json".to_owned()
+            )
+        );
         assert_eq!(
             exec, None,
             "a bare claude resolves to the wrapper through PATH"
         );
-        let (_, exec) = session_setup(Some(&f), true, &cmd(&["/opt/claude", "-c"]));
+        let (_, exec) = session_setup(Some(&f), true, true, &cmd(&["/opt/claude", "-c"]));
         assert_eq!(
             exec.unwrap(),
             cmd(&[
@@ -483,8 +577,59 @@ mod tests {
                 "-c"
             ])
         );
-        let (_, exec) = session_setup(Some(&f), true, &cmd(&["/opt/claude-x"]));
+        let (_, exec) = session_setup(Some(&f), true, true, &cmd(&["/opt/claude-x"]));
         assert_eq!(exec, None);
+        // The switch off: the hooks-only file everywhere.
+        let (env, exec) = session_setup(Some(&f), true, false, &cmd(&["/opt/claude"]));
+        let hooks_only = "/h/.divider/run/i/claude-settings-hooks.json";
+        assert_eq!(exec.unwrap()[2], hooks_only);
+        assert!(
+            env.iter()
+                .any(|(k, v)| k == "DIVIDER_CLAUDE_SETTINGS" && v == hooks_only)
+        );
+    }
+
+    #[test]
+    fn installed_settings_add_the_status_line_and_a_hooks_only_variant() {
+        let root = std::env::temp_dir().join(format!("divider-hooks-sl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = Paths::new(&root, "0.0.0-test");
+        std::fs::create_dir_all(&paths.run).unwrap();
+        let f = install(&paths, Path::new("/opt/it's/divider")).unwrap();
+        let read =
+            |p: &Path| -> Value { serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap() };
+        let with = read(&f.settings);
+        let without = read(&f.settings_hooks);
+        assert_eq!(with["statusLine"]["type"], "command");
+        assert_eq!(
+            with["statusLine"]["command"],
+            r"'/opt/it'\''s/divider' hook claude-statusline"
+        );
+        assert!(with["statusLine"].get("padding").is_none());
+        assert!(without.get("statusLine").is_none());
+        assert_eq!(with["hooks"], without["hooks"]);
+        #[cfg(unix)]
+        {
+            let wrapper = std::fs::read_to_string(&f.wrapper).unwrap();
+            assert!(wrapper.contains(r#"--settings "${DIVIDER_CLAUDE_SETTINGS:-$settings}""#));
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(
+            statusline_command("C:\\x\\divider.exe", true),
+            "divider hook claude-statusline"
+        );
+    }
+
+    #[test]
+    fn hook_input_gives_the_transcript_report() {
+        let r = transcript_report(&json!({"session_id": "abc-1", "transcript_path": "/t.jsonl"}))
+            .unwrap();
+        assert_eq!(
+            (r.session_id.as_str(), r.transcript_path.as_deref()),
+            ("abc-1", Some("/t.jsonl"))
+        );
+        assert!(r.rate_limits.is_none() && r.cost_usd.is_none());
+        assert!(transcript_report(&json!({"session_id": "abc"})).is_none());
     }
 
     fn windows_files() -> HookFiles {
@@ -492,6 +637,7 @@ mod tests {
             bin_dir: r"C:\Users\Jan O'Żółw\.divider\run\i\agent-bin".into(),
             wrapper: r"C:\Users\Jan O'Żółw\.divider\run\i\agent-bin\claude".into(),
             settings: r"C:\Users\Jan O'Żółw\.divider\run\i\claude-settings.json".into(),
+            settings_hooks: r"C:\Users\Jan O'Żółw\.divider\run\i\claude-settings-hooks.json".into(),
             plugin: r"C:\Users\Jan O'Żółw\.divider\run\i\claude-plugin".into(),
         }
     }
@@ -515,12 +661,12 @@ mod tests {
         let settings = r"C:\Users\Jan O'Żółw\.divider\run\i\claude-settings.json";
         let plugin = r"C:\Users\Jan O'Żółw\.divider\run\i\claude-plugin";
         assert_eq!(
-            setup_for(Some(&f), false, &cmd(&["claude"]), true),
+            setup_for(Some(&f), false, true, &cmd(&["claude"]), true),
             (vec![], None)
         );
         // claude itself, by name or path, with or without .exe.
         for prog in ["claude", "claude.exe", r"C:\tools\Claude.EXE"] {
-            let (env, exec) = setup_for(Some(&f), true, &cmd(&[prog, "-c"]), true);
+            let (env, exec) = setup_for(Some(&f), true, true, &cmd(&[prog, "-c"]), true);
             assert_eq!(
                 exec.unwrap(),
                 cmd(&[prog, "--settings", settings, "--plugin-dir", plugin, "-c"])
@@ -529,7 +675,7 @@ mod tests {
             assert!(env.iter().all(|(k, _)| k != "PATH"), "{env:?}");
         }
         // Git Bash: forward slashes, single quotes escaped for sh.
-        let (env, _) = setup_for(Some(&f), true, &cmd(&["bash.exe", "-l"]), true);
+        let (env, _) = setup_for(Some(&f), true, true, &cmd(&["bash.exe", "-l"]), true);
         assert_eq!(env[0].0, "BASH_FUNC_claude%%");
         assert!(
             env[0].1.contains(
@@ -541,7 +687,7 @@ mod tests {
         assert!(env[0].1.contains("command claude"));
         // PowerShell without arguments, or the default shell: a function.
         for argv in [cmd(&["pwsh"]), cmd(&["powershell.exe"]), vec![]] {
-            let (_, exec) = setup_for(Some(&f), true, &argv, true);
+            let (_, exec) = setup_for(Some(&f), true, true, &argv, true);
             let exec = exec.unwrap();
             if argv.is_empty() {
                 assert_eq!(exec[0], "powershell.exe", "no pwsh on this PATH");
@@ -568,7 +714,11 @@ mod tests {
             cmd(&["cmd"]),
             cmd(&["claude-x"]),
         ] {
-            assert_eq!(setup_for(Some(&f), true, &argv, true).1, None, "{argv:?}");
+            assert_eq!(
+                setup_for(Some(&f), true, true, &argv, true).1,
+                None,
+                "{argv:?}"
+            );
         }
     }
 

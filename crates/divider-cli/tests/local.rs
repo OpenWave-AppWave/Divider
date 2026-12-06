@@ -13,6 +13,12 @@ mod sshd;
 #[cfg(unix)]
 #[path = "local/tui.rs"]
 mod tui_suite;
+#[cfg(unix)]
+#[path = "local/usage.rs"]
+mod usage_suite;
+#[cfg(unix)]
+#[path = "local/vault.rs"]
+mod vault_suite;
 
 #[cfg(not(unix))]
 fn main() {}
@@ -38,7 +44,9 @@ mod suite {
     };
     use divider_core::vt::new_terminal;
 
-    use super::common::{COLS, ROWS, Screen, create, next_status, reconnected};
+    use super::common::{
+        COLS, ROWS, Screen, children_of, create, next_status, reconnected, second_build, serving,
+    };
     use super::sshd::{daemon_pids, divider_bin, kill_tree, no_prompts};
 
     struct Env {
@@ -83,9 +91,24 @@ mod suite {
                 Box::pin(local_lost_sessions()),
             ),
             (
+                "local_handover_keeps_sessions",
+                false,
+                Box::pin(local_handover_keeps_sessions()),
+            ),
+            (
                 "local_status_and_hooks",
                 false,
                 Box::pin(local_status_and_hooks()),
+            ),
+            (
+                "changes_turns_hooks_cli_and_handover",
+                false,
+                Box::pin(changes_end_to_end()),
+            ),
+            (
+                "divider_update_installs_hands_over_and_prunes",
+                false,
+                Box::pin(divider_update()),
             ),
             (
                 "default_host_inside_a_session",
@@ -108,6 +131,33 @@ mod suite {
                 Box::pin(agent_helpers_and_reports()),
             ),
             ("agent_skill", false, Box::pin(agent_skill())),
+            ("history_search_cli", false, Box::pin(history_search_cli())),
+            (
+                "vault_cli_and_sessions",
+                false,
+                Box::pin(vault(VaultTest::CliAndSessions)),
+            ),
+            (
+                "vault_handover",
+                false,
+                Box::pin(vault(VaultTest::Handover)),
+            ),
+            (
+                "usage_statusline_and_cli",
+                false,
+                Box::pin(usage(UsageTest::StatuslineAndCli)),
+            ),
+            (
+                "usage_statusline_switch",
+                false,
+                Box::pin(usage(UsageTest::Switch)),
+            ),
+            ("usage_relay", false, Box::pin(usage(UsageTest::Relay))),
+            (
+                "usage_handover_and_restart",
+                false,
+                Box::pin(usage(UsageTest::Handover)),
+            ),
             (
                 "tui_workspace_survives_quit",
                 false,
@@ -237,6 +287,15 @@ printf '%s\n' "$1"
         };
         let fake = script(base.join("wsl.exe"), FAKE_WSL);
         script(wsl.join("bin/wslpath"), FAKE_WSLPATH);
+        // Probes (spec 014) find these before the owner's real tools.
+        let fakes = base.join("fakes");
+        std::fs::create_dir_all(&fakes).unwrap();
+        script(fakes.join("claude"), super::usage_suite::FAKE_CLAUDE);
+        script(fakes.join("codex"), super::usage_suite::FAKE_OTHER);
+        script(fakes.join("omp"), super::usage_suite::FAKE_OTHER);
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let path = std::env::join_paths(std::iter::once(fakes).chain(std::env::split_paths(&path)))
+            .unwrap();
         let list = format!("{DISTRO}\r\n{DISTRO2}\r\ndocker-desktop\r\ndocker-desktop-data\r\n");
         let mut utf16 = vec![0xFF, 0xFE];
         utf16.extend(list.encode_utf16().flat_map(u16::to_le_bytes));
@@ -244,10 +303,15 @@ printf '%s\n' "$1"
         // SAFETY: no other thread exists yet.
         unsafe {
             std::env::set_var("HOME", &home);
+            std::env::set_var("PATH", path);
             std::env::set_var("DIVIDER_WSL", &fake);
             std::env::set_var("FAKE_WSL_ROOT", &wsl);
             std::env::remove_var("DIVIDER_SOCKET");
             std::env::remove_var("DIVIDER_SESSION");
+            std::env::remove_var("XDG_CONFIG_HOME");
+            std::env::remove_var("CLAUDE_CONFIG_DIR");
+            // History (spec 019) never depends on this machine's free space.
+            std::env::set_var("DIVIDER_TEST_FREE_SPACE", (100u64 << 30).to_string());
         }
         let _ = ENV.set(Env {
             base,
@@ -255,6 +319,7 @@ printf '%s\n' "$1"
             hosts,
             wsl,
         });
+        super::vault_suite::setup(&env().base);
     }
 
     fn homes() -> Vec<PathBuf> {
@@ -519,6 +584,599 @@ printf '%s\n' "$1"
         }
     }
 
+    /// Spec 009 on the local host: a daemon with sessions hands them to the
+    /// next build (the same binary with bytes appended) when that build's
+    /// client connects; ids, pids and screens stay, the attached client of
+    /// the old build resumes by replay.
+    /// Spec 013 T038: build B (this binary plus bytes) in a signed folder
+    /// feed; `divider update` installs it beside A, the session moves to it
+    /// with the same id and program, `~/.local/bin` follows, old builds go.
+    async fn divider_update() {
+        reset_home();
+        let home = &env().home;
+        let old = connect("local").await;
+        let daemon = old.info().pid;
+        let a_id = old.info().instance.clone();
+        let s = create(
+            &old,
+            "count",
+            &[
+                "sh",
+                "-c",
+                "i=0; while :; do i=$((i+1)); echo $i; sleep 0.2; done",
+            ],
+        )
+        .await;
+        let programs = children_of(daemon);
+        // An old build outside the keep rules, and a link into A.
+        let stale = home.join(".divider/bin/0.0.0-0123456789abcdef");
+        std::fs::create_dir_all(&stale).unwrap();
+        std::fs::write(stale.join("divider"), "old").unwrap();
+        let hour_ago = std::time::SystemTime::now() - Duration::from_secs(3600);
+        std::fs::File::open(&stale)
+            .unwrap()
+            .set_modified(hour_ago)
+            .unwrap();
+        let local_bin = home.join(".local/bin");
+        std::fs::create_dir_all(&local_bin).unwrap();
+        let _ = std::fs::remove_file(local_bin.join("divider"));
+        std::os::unix::fs::symlink(
+            home.join(".divider/bin").join(&a_id).join("divider"),
+            local_bin.join("divider"),
+        )
+        .unwrap();
+
+        // The feed: B = this binary + bytes, signed with a throwaway key.
+        let feed = env().base.join("update-feed");
+        let _ = std::fs::remove_dir_all(&feed);
+        let platform = divider_client::bootstrap::local_platform().unwrap();
+        let files = feed.join("files/0.0.1").join(format!("host-{platform}"));
+        std::fs::create_dir_all(&files).unwrap();
+        let mut b = std::fs::read(divider_bin()).unwrap();
+        b.extend_from_slice(b"\ndivider-update-test build B\n");
+        std::fs::write(files.join("divider"), &b).unwrap();
+        let sha: String = {
+            use sha2::Digest;
+            sha2::Sha256::digest(&b)
+                .iter()
+                .map(|x| format!("{x:02x}"))
+                .collect()
+        };
+        let b_id = format!("0.0.1-{}", &sha[..16]);
+        std::fs::create_dir_all(feed.join("stable")).unwrap();
+        let manifest = serde_json::json!({
+            "format": 1, "product": "divider", "channel": "stable", "version": "0.0.1",
+            "commit": "0".repeat(40), "published": "2026-12-01T12:00:00Z",
+            "protocol": divider_proto::PROTOCOL_VERSION, "min_protocol": divider_proto::MIN_PROTOCOL,
+            "notes": "test: build B",
+            "packages": [{"kind": "host", "platform": platform, "files": [{
+                "path": "divider", "url": format!("../files/0.0.1/host-{platform}/divider"),
+                "size": b.len(), "sha256": sha,
+            }]}],
+        });
+        std::fs::write(
+            feed.join("stable/manifest.json"),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        let keys = env().base.join("update-keys");
+        std::fs::create_dir_all(&keys).unwrap();
+        let rsign = |args: &[&std::ffi::OsStr]| {
+            let ok = Command::new("rsign")
+                .args(args)
+                .stdout(Stdio::null())
+                .status();
+            assert!(
+                ok.is_ok_and(|s| s.success()),
+                "rsign (cargo install --root .dev/cargo-home rsign2) failed: {args:?}"
+            );
+        };
+        let (pubf, key) = (keys.join("k.pub"), keys.join("k.key"));
+        rsign(&[
+            "generate".as_ref(),
+            "-W".as_ref(),
+            "-f".as_ref(),
+            "-p".as_ref(),
+            pubf.as_os_str(),
+            "-s".as_ref(),
+            key.as_os_str(),
+        ]);
+        rsign(&[
+            "sign".as_ref(),
+            "-W".as_ref(),
+            "-s".as_ref(),
+            key.as_os_str(),
+            "-t".as_ref(),
+            "divider stable 0.0.1 2026-12-01T12:00:00Z".as_ref(),
+            "-x".as_ref(),
+            feed.join("stable/manifest.json.minisig").as_os_str(),
+            feed.join("stable/manifest.json").as_os_str(),
+        ]);
+        let pubkey = std::fs::read_to_string(&pubf)
+            .unwrap()
+            .lines()
+            .nth(1)
+            .unwrap()
+            .to_owned();
+        let update = |from: &Path, extra: &[&str]| {
+            let mut args = vec!["update", "--json", "--from", from.to_str().unwrap()];
+            args.extend_from_slice(extra);
+            Command::new(divider_bin())
+                .args(&args)
+                .env("DIVIDER_UPDATE_TEST_KEY", &pubkey)
+                .env("DIVIDER_UPDATE_TEST_RUNNING", "0.0.0")
+                .stdin(Stdio::null())
+                .output()
+                .unwrap()
+        };
+        let json = |o: &Output| -> serde_json::Value {
+            serde_json::from_slice(&o.stdout).unwrap_or_else(|e| {
+                panic!(
+                    "{e}: {} / {}",
+                    String::from_utf8_lossy(&o.stdout),
+                    String::from_utf8_lossy(&o.stderr)
+                )
+            })
+        };
+
+        let out = update(&feed, &["--check"]);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let v = json(&out);
+        assert_eq!(
+            (v["available"].as_bool(), v["latest"].as_str()),
+            (Some(true), Some("0.0.1"))
+        );
+        assert!(v.get("installed").is_none());
+        assert!(
+            !home.join(".divider/bin").join(&b_id).exists(),
+            "--check installs nothing"
+        );
+        let cache: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(home.join(".divider/update/check.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(cache["latest"], "0.0.1");
+
+        // A tampered copy: rejected with 50, nothing installed.
+        let bad = env().base.join("update-feed-bad");
+        let _ = std::fs::remove_dir_all(&bad);
+        std::fs::create_dir_all(bad.join("files/0.0.1")).unwrap();
+        Command::new("cp")
+            .args(["-r"])
+            .arg(feed.join("stable"))
+            .arg(&bad)
+            .status()
+            .unwrap();
+        let mut tampered = b.clone();
+        let last = tampered.len() - 2;
+        tampered[last] ^= 1;
+        let bad_files = bad.join("files/0.0.1").join(format!("host-{platform}"));
+        std::fs::create_dir_all(&bad_files).unwrap();
+        std::fs::write(bad_files.join("divider"), &tampered).unwrap();
+        let before = installed(home);
+        let out = update(&bad, &[]);
+        assert_eq!(
+            out.status.code(),
+            Some(50),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(String::from_utf8_lossy(&out.stderr).contains("update rejected"));
+        assert_eq!(
+            installed(home),
+            before,
+            "nothing installed from a tampered feed"
+        );
+
+        let out = update(&feed, &[]);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let v = json(&out);
+        assert_eq!(v["installed"], true);
+        assert_eq!(v["install_id"], b_id.as_str());
+        assert_eq!(v["older"], 0);
+        assert!(v["moved"].as_u64().unwrap() >= 1);
+        assert!(
+            home.join(".divider/bin")
+                .join(&b_id)
+                .join("divider")
+                .is_file()
+        );
+        // B's daemon (the same process) holds the session: same id, same program.
+        let b_client =
+            super::common::endpoint_client(home.join(".divider/run").join(&b_id).join("d.sock"))
+                .await
+                .unwrap();
+        assert_eq!(b_client.info().instance, b_id);
+        assert_eq!(b_client.info().pid, daemon);
+        let list = b_client.list_sessions().await.unwrap();
+        assert!(
+            list.iter()
+                .any(|x| x.id == s.id && x.name == "count" && x.instance.is_none())
+        );
+        assert_eq!(children_of(daemon), programs, "program pids unchanged");
+        assert_eq!(
+            std::fs::read_link(local_bin.join("divider")).unwrap(),
+            home.join(".divider/bin").join(&b_id).join("divider")
+        );
+        assert!(!stale.exists(), "the stale build was pruned");
+        assert_eq!(v["removed"], serde_json::json!(["0.0.0-0123456789abcdef"]));
+        assert!(
+            home.join(".divider/bin").join(&a_id).exists(),
+            "A is kept (its endpoint is served)"
+        );
+        // Up to date afterwards (running = 0.0.1 now).
+        let out = Command::new(divider_bin())
+            .args(["update", "--from", feed.to_str().unwrap()])
+            .env("DIVIDER_UPDATE_TEST_KEY", &pubkey)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        assert!(String::from_utf8_lossy(&out.stdout).contains("\"available\":false"));
+        let _ = std::fs::remove_file(local_bin.join("divider"));
+        drop((old, b_client));
+    }
+
+    async fn local_handover_keeps_sessions() {
+        reset_home();
+        let home = &env().home;
+        let old = connect("local").await;
+        let daemon = old.info().pid;
+        let lineage = old.info().lineage.clone();
+        let data = with_probes(&workload(Workload::ALL[2], 21, 300, COLS, ROWS), 21);
+        let shown = visible(&data);
+        let mut reference = new_terminal(COLS, ROWS).unwrap();
+        reference.vt_write(&shown);
+        let fifo = home.join("h.fifo");
+        let _ = std::fs::remove_file(&fifo);
+        assert!(
+            Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let cmd = format!("stty raw -echo; cat {}; exec sleep 600", fifo.display());
+        create(&old, "w", &["sh", "-c", &cmd]).await;
+        create(
+            &old,
+            "shell",
+            &["sh", "-c", "echo ready-$((6*7)); exec sleep 600"],
+        )
+        .await;
+        let mut att = old.attach("w", COLS, ROWS).await.unwrap();
+        let mut screen = Screen::new();
+        let writer_data = data.clone();
+        let writer = std::thread::spawn(move || {
+            let mut f = std::fs::OpenOptions::new().write(true).open(&fifo).unwrap();
+            for c in writer_data.chunks(writer_data.len().div_ceil(30)) {
+                f.write_all(c).unwrap();
+                std::thread::sleep(Duration::from_millis(40));
+            }
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !old
+            .read_session("shell", None)
+            .await
+            .is_ok_and(|r| r.text.contains("ready-42"))
+        {
+            assert!(Instant::now() < deadline, "shell output");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let until = tokio::time::Instant::now() + Duration::from_millis(400);
+        while let Ok(Some(ev)) = tokio::time::timeout_at(until, att.next()).await {
+            screen.apply(&ev);
+        }
+        let ids = |l: &[divider_client::SessionInfo]| {
+            let mut v: Vec<_> = l
+                .iter()
+                .map(|s| (s.id, s.name.clone(), s.created_ms))
+                .collect();
+            v.sort();
+            v
+        };
+        let before = old.list_sessions().await.unwrap();
+        let programs = children_of(daemon);
+        assert_eq!(programs.len(), before.len(), "one program per session");
+        let shell_before = old.read_session("shell", None).await.unwrap().text;
+
+        let mut opts = ConnectOptions::new("local");
+        opts.host_binaries = Some(second_build(&env().base, "b2"));
+        let new = Client::connect(opts, no_prompts()).await.expect("build 2");
+        let new_install = new.connect_report().unwrap().install_id;
+        assert_eq!(new.info().instance, new_install, "build 2's daemon answers");
+        assert_eq!(new.info().pid, daemon, "the same process, now build 2");
+        assert_eq!(new.info().lineage, lineage, "the same sessions");
+        assert!(new.info().other_daemons.is_empty());
+        assert_eq!(daemon_pids(home), vec![daemon as i32]);
+        let after = new.list_sessions().await.unwrap();
+        assert_eq!(ids(&after), ids(&before));
+        assert_eq!(children_of(daemon), programs, "program pids unchanged");
+        assert_eq!(
+            new.read_session("shell", None).await.unwrap().text,
+            shell_before
+        );
+
+        serving(&old, &new_install).await;
+        writer.join().unwrap();
+        screen.follow_to(&mut att, shown.len() as u64).await;
+        assert_same(
+            &state(&screen.term),
+            &state(&reference),
+            "client attached across the handover vs reference",
+        );
+        assert_eq!(screen.snapshots, 1, "resumed by replay, no new snapshot");
+        let next = create(&new, "fresh", &["sleep", "600"]).await;
+        assert!(next.id > before.iter().map(|s| s.id).max().unwrap());
+        for name in ["w", "shell", "fresh"] {
+            new.kill_session(name).await.unwrap();
+        }
+    }
+
+    /// Spec 017 T021/T026/T029/T033 on the local daemon: a scripted agent
+    /// session reporting turns by OSC 7501, a hook-reported turn whose first
+    /// write follows the hook at once, `divider changes` (table, JSON,
+    /// patches, exit codes), a handover in the middle of a turn, the owner's
+    /// git state untouched, and no file contents in the daemon log.
+    async fn changes_end_to_end() {
+        use divider_client::changes::{Scope, TurnState};
+        reset_home();
+        let home = &env().home;
+        let repo = home.join("chg-repo");
+        let _ = std::fs::remove_dir_all(&repo);
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "o")
+                .env("GIT_AUTHOR_EMAIL", "o@x")
+                .env("GIT_COMMITTER_NAME", "o")
+                .env("GIT_COMMITTER_EMAIL", "o@x")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        git(&["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("a.txt"), "one\ntwo\n").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "first"]);
+        let owner = || {
+            let g = repo.join(".git");
+            [
+                std::fs::read(g.join("index")).unwrap(),
+                std::fs::read(g.join("HEAD")).unwrap(),
+                std::fs::read(g.join("refs/heads/main")).unwrap(),
+                std::fs::read(g.join("config")).unwrap(),
+            ]
+        };
+        let before = owner();
+        let root = std::fs::canonicalize(&repo).unwrap().display().to_string();
+        let client = connect("local").await;
+        assert!(client.has_changes());
+        let info = client
+            .create_session(divider_client::CreateParams {
+                name: Some("agent".into()),
+                command: vec!["sh".into(), "-c".into(), "stty raw -echo; exec cat".into()],
+                cwd: Some(root.clone()),
+                cols: COLS,
+                rows: ROWS,
+            })
+            .await
+            .unwrap();
+        let att = client.attach("agent", COLS, ROWS).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let ns = format!("{}-{}", client.info().lineage, info.id);
+        let turns_of = |c: Client, root: String, ns: String| async move {
+            c.changes_turns(&root)
+                .await
+                .unwrap()
+                .namespaces
+                .into_iter()
+                .find(|n| n.ns == ns)
+                .map(|n| n.turns)
+                .unwrap_or_default()
+        };
+        // Waits until turn `n` is in `state`.
+        let until = |n: u64, state: TurnState| {
+            let (c, root, ns) = (client.clone(), root.clone(), ns.clone());
+            async move {
+                let deadline = Instant::now() + Duration::from_secs(15);
+                loop {
+                    let t = turns_of(c.clone(), root.clone(), ns.clone()).await;
+                    if t.iter().any(|t| t.turn == n && t.state == state) {
+                        return t;
+                    }
+                    assert!(Instant::now() < deadline, "turn {n} not {state:?}: {t:?}");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+        };
+        let osc = |state: &str| format!("\x1b]7501;state={state}:app=scripted\x07").into_bytes();
+        // Three OSC 7501 turns: edit, create, delete.
+        let edits: [&dyn Fn(); 3] = [
+            &|| std::fs::write(repo.join("a.txt"), "one\nTWO-SECRET-CONTENT\n").unwrap(),
+            &|| std::fs::write(repo.join("b.txt"), "new file\n").unwrap(),
+            &|| std::fs::remove_file(repo.join("a.txt")).unwrap(),
+        ];
+        for (i, edit) in edits.iter().enumerate() {
+            let n = i as u64 + 1;
+            att.send_input(&osc("working"));
+            until(n, TurnState::Running).await;
+            edit();
+            att.send_input(&osc("done"));
+            until(n, TurnState::Ended).await;
+        }
+        let turn = |n: u64| Scope::Turn {
+            ns: ns.clone(),
+            turn: n,
+        };
+        let l1 = client.changes_list(&root, &turn(1)).await.unwrap();
+        assert_eq!(l1.entries.len(), 1);
+        assert_eq!(l1.entries[0].path, "a.txt");
+        let l2 = client.changes_list(&root, &turn(2)).await.unwrap();
+        assert_eq!(l2.entries[0].path, "b.txt");
+        let l3 = client.changes_list(&root, &turn(3)).await.unwrap();
+        assert_eq!(
+            l3.entries[0].kind,
+            divider_client::changes::ChangeKind::Deleted
+        );
+        let d = client
+            .changes_diff(&root, &turn(2), "b.txt", None)
+            .await
+            .unwrap();
+        assert!(d.patch.contains("+new file"), "{}", d.patch);
+        let t = turns_of(client.clone(), root.clone(), ns.clone()).await;
+        assert_eq!(t.iter().find(|t| t.turn == 1).unwrap().files, Some(1));
+
+        // The hook path: the agent writes the moment the hook returns.
+        let install = client.connect_report().unwrap().install_id;
+        let socket = home.join(format!(".divider/run/{install}/d.sock"));
+        let hook = |event: &str| {
+            let mut h = Command::new(home.join(format!(".divider/bin/{install}/divider")))
+                .args(["hook", "claude"])
+                .env("DIVIDER_SESSION", info.id.to_string())
+                .env("DIVIDER_SOCKET", &socket)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap();
+            h.stdin
+                .take()
+                .unwrap()
+                .write_all(format!(r#"{{"hook_event_name":"{event}"}}"#).as_bytes())
+                .unwrap();
+            assert!(h.wait().unwrap().success());
+        };
+        hook("UserPromptSubmit");
+        std::fs::write(repo.join("c.txt"), "written right after the hook\n").unwrap();
+        hook("Stop");
+        until(4, TurnState::Ended).await;
+        let l4 = client.changes_list(&root, &turn(4)).await.unwrap();
+        assert_eq!(l4.entries.len(), 1, "{:?}", l4.entries);
+        assert_eq!(
+            l4.entries[0].path, "c.txt",
+            "the start was taken before the write"
+        );
+
+        // The CLI: table, JSON, patch, turns, exit codes.
+        let host = ["--host", "local", "--root", root.as_str()];
+        let json: serde_json::Value =
+            serde_json::from_str(&cli_ok(&[&["changes"][..], &host].concat())).unwrap();
+        assert_eq!(json["root"], root.as_str());
+        assert!(json["entries"].as_array().unwrap().len() >= 2, "{json}");
+        let id = info.id.to_string();
+        let turns: serde_json::Value = serde_json::from_str(&cli_ok(
+            &[&["changes", "--turns", "--session", id.as_str()][..], &host].concat(),
+        ))
+        .unwrap();
+        assert_eq!(turns["namespaces"][0]["turns"].as_array().unwrap().len(), 4);
+        let patch = cli_ok(
+            &[
+                &[
+                    "changes",
+                    "--turn",
+                    "1",
+                    "--session",
+                    id.as_str(),
+                    "--patch",
+                ][..],
+                &host,
+            ]
+            .concat(),
+        );
+        assert!(patch.starts_with("diff --git a/a.txt b/a.txt\n"), "{patch}");
+        assert!(patch.contains("+TWO-SECRET-CONTENT"));
+        let last = cli_ok(
+            &[
+                &["changes", "--turn", "last", "--session", "agent", "--patch"][..],
+                &host,
+            ]
+            .concat(),
+        );
+        assert!(last.contains("+written right after the hook"), "{last}");
+        let gone = cli(&[
+            &["changes", "--turn", "99", "--session", id.as_str()][..],
+            &host,
+        ]
+        .concat());
+        assert_eq!(gone.status.code(), Some(3), "{gone:?}");
+        let outside = cli(&["changes", "--host", "local", "--root", "/"]);
+        assert_eq!(outside.status.code(), Some(1), "{outside:?}");
+        let usage = cli(&["changes", "--host", "elsewhere"]);
+        assert_eq!(usage.status.code(), Some(2), "{usage:?}");
+
+        // A handover in the middle of turn 5: its start is kept, its end
+        // recorded by the new build, no duplicate refs.
+        att.send_input(&osc("working"));
+        until(5, TurnState::Running).await;
+        let mut opts = ConnectOptions::new("local");
+        opts.host_binaries = Some(second_build(&env().base, "b2"));
+        let new = Client::connect(opts, no_prompts()).await.expect("build 2");
+        assert_eq!(new.info().lineage, client.info().lineage);
+        std::fs::write(repo.join("d.txt"), "during the handover turn\n").unwrap();
+        let att2 = new.attach("agent", COLS, ROWS).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        att2.send_input(&osc("done"));
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let t = turns_of(new.clone(), root.clone(), ns.clone()).await;
+            if t.iter().any(|t| t.turn == 5 && t.state == TurnState::Ended) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "turn 5 not ended: {t:?}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let refs = git(&[
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/divider/checkpoints/",
+        ]);
+        let five: Vec<&str> = refs
+            .lines()
+            .filter(|r| r.contains(&format!("{ns}/5/")))
+            .collect();
+        assert_eq!(five.len(), 2, "{refs}");
+        let l5 = new.changes_list(&root, &turn(5)).await.unwrap();
+        assert!(
+            l5.entries.iter().any(|e| e.path == "d.txt"),
+            "{:?}",
+            l5.entries
+        );
+
+        // The owner's index, HEAD, branch and config are byte-identical.
+        assert_eq!(owner(), before);
+        assert!(git(&["status", "--porcelain"]).contains("?? b.txt"));
+        // No file contents or patch text in the daemon logs.
+        for e in std::fs::read_dir(home.join(".divider/log"))
+            .unwrap()
+            .flatten()
+        {
+            let log = std::fs::read_to_string(e.path()).unwrap_or_default();
+            assert!(
+                !log.contains("TWO-SECRET-CONTENT"),
+                "{}",
+                e.path().display()
+            );
+            assert!(
+                !log.contains("written right after"),
+                "{}",
+                e.path().display()
+            );
+        }
+        new.kill_session("agent").await.unwrap();
+    }
+
     /// A killed local daemon (as at logout or reboot) is reported on the
     /// next connect.
     async fn local_lost_sessions() {
@@ -772,6 +1430,178 @@ printf '%s\n' "$1"
             TuiTest::Latency => t::typing_latency(ctx()).await,
             TuiTest::Cpu => t::cpu_20_sessions_6_panes(ctx()).await,
         }
+        reset_home();
+    }
+
+    enum VaultTest {
+        CliAndSessions,
+        Handover,
+    }
+
+    /// Spec 010: the key vault against a fresh local daemon.
+    async fn vault(test: VaultTest) {
+        use super::vault_suite as v;
+        reset_home();
+        let ctx = || v::Ctx {
+            base: env().base.clone(),
+            home: env().home.clone(),
+            hosts: env().hosts.clone(),
+        };
+        match test {
+            VaultTest::CliAndSessions => v::cli_and_sessions(ctx()).await,
+            VaultTest::Handover => v::handover(ctx()).await,
+        }
+        reset_home();
+    }
+
+    enum UsageTest {
+        StatuslineAndCli,
+        Switch,
+        Relay,
+        Handover,
+    }
+
+    /// Spec 014 against a fresh local daemon.
+    async fn usage(test: UsageTest) {
+        use super::usage_suite as u;
+        reset_home();
+        let ctx = |client: Client| u::Ctx {
+            base: env().base.clone(),
+            home: env().home.clone(),
+            fakes: env().base.join("fakes"),
+            hosts: env().hosts.clone(),
+            socket: super::agent_suite::socket(&env().home),
+            client,
+        };
+        let client = connect("local").await;
+        match test {
+            UsageTest::StatuslineAndCli => u::statusline_and_cli(ctx(client)).await,
+            UsageTest::Switch => u::statusline_switch(ctx(client)).await,
+            UsageTest::Relay => u::relay(ctx(client)).await,
+            UsageTest::Handover => {
+                let pid = u::handover(ctx(client), second_build(&env().base, "u2")).await;
+                kill_tree(pid as i32);
+                u::after_restart(ctx(connect("local").await)).await;
+            }
+        }
+        reset_home();
+    }
+
+    /// Spec 019 US1/US2/US4 on the CLI: search (JSON, refs, exit codes),
+    /// show, --no-record, record off, forget, and an ended session found
+    /// after the daemon restarts.
+    async fn history_search_cli() {
+        use super::agent_suite::{cli, code, json, until};
+        let ctx = agent_ctx();
+        let h = ["--host", "local"];
+        let run = |name: &str, script: &str, extra: &[&str]| {
+            let mut args = vec!["run", h[0], h[1], "--bg", "--name", name];
+            args.extend_from_slice(extra);
+            args.push(script);
+            let out = cli(&ctx, &args, &[]);
+            assert_eq!(code(&out), 0, "{out:?}");
+        };
+        run(
+            "h1",
+            "for i in $(seq 1 300); do echo \"probe-019 line $i\"; done; echo orders_v2 missing",
+            &[],
+        );
+        let out = cli(&ctx, &["wait", h[0], h[1], "h1"], &[]);
+        assert_eq!(code(&out), 11, "{out:?}");
+        let search = |q: &str| cli(&ctx, &["search", h[0], h[1], q], &[]);
+        until("orders_v2 indexed", 20, || code(&search("orders_v2")) == 0).await;
+        let r = json(&search("probe-019 line 123"));
+        let hit = &r["hits"][0];
+        assert_eq!(hit["hit"]["pos"], 123, "{r}");
+        let reference = hit["ref"].as_str().unwrap().to_owned();
+        assert!(
+            reference.starts_with("s:") && reference.ends_with("#123"),
+            "{reference}"
+        );
+        assert_eq!(r["hosts"][0]["state"], "done", "{r}");
+        // Exit codes: none → 3; under 3 characters → 2.
+        assert_eq!(code(&search("zzz-no-such-019")), 3);
+        assert_eq!(code(&search("ab")), 2);
+        // show around the hit.
+        let out = cli(
+            &ctx,
+            &["history", "show", h[0], h[1], "--around", "2", &reference],
+            &[],
+        );
+        assert_eq!(code(&out), 0, "{out:?}");
+        let r = json(&out);
+        let texts: Vec<&str> = r["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| l["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                "probe-019 line 121",
+                "probe-019 line 122",
+                "probe-019 line 123",
+                "probe-019 line 124",
+                "probe-019 line 125"
+            ]
+        );
+        let bad = cli(
+            &ctx,
+            &["history", "show", h[0], h[1], "s:0000000000000000-9#1"],
+            &[],
+        );
+        assert_eq!(code(&bad), 3, "{bad:?}");
+        // --no-record: never found, not even on screen.
+        run(
+            "h2",
+            "echo nothing-019; seq 1 100; sleep 30",
+            &["--no-record"],
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert_eq!(code(&search("nothing-019")), 3);
+        // A live session's screen is found ("on screen").
+        run("h3", "echo screen-only-019; sleep 30", &[]);
+        until("on-screen hit", 10, || {
+            code(&search("screen-only-019")) == 0
+        })
+        .await;
+        let r = json(&search("screen-only-019"));
+        assert_eq!(r["hits"][0]["hit"]["on_screen"], true, "{r}");
+        let out = cli(&ctx, &["history", "record", "off", h[0], h[1], "h3"], &[]);
+        assert_eq!(code(&out), 0, "{out:?}");
+        assert_eq!(
+            code(&search("screen-only-019")),
+            3,
+            "recording off hides the screen"
+        );
+        // State.
+        let st = json(&cli(&ctx, &["history", h[0], h[1]], &[]));
+        assert_eq!(st["host"], "local");
+        assert!(st["sessions"].as_u64().unwrap() >= 1, "{st}");
+        // The ended session survives a daemon restart.
+        for pid in super::sshd::daemon_pids(&ctx.home) {
+            kill_tree(pid);
+        }
+        until("found after restart", 30, || {
+            code(&search("orders_v2")) == 0
+        })
+        .await;
+        // Forget: gone from search.
+        let id = reference
+            .trim_start_matches("s:")
+            .split('#')
+            .next()
+            .unwrap()
+            .to_owned();
+        let out = cli(
+            &ctx,
+            &["history", "forget", h[0], h[1], &format!("s:{id}")],
+            &[],
+        );
+        assert_eq!(code(&out), 0, "{out:?}");
+        assert!(json(&out)["bytes"].as_u64().unwrap() > 0);
+        assert_eq!(code(&search("orders_v2")), 3);
         reset_home();
     }
 

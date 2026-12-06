@@ -13,12 +13,12 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use divider_proto::Priority;
-use divider_proto::rpc::{self, HandoverParams, Message, RpcError, code};
+use divider_proto::rpc::{HandoverParams, RpcError, capability, code};
 use serde::{Deserialize, Serialize};
 
+use crate::paths::{valid_instance, version_of};
 use crate::ring::RING_BYTES;
-use crate::server::{Daemon, Phase};
+use crate::server::{Daemon, Phase, answer};
 use crate::session::{Cmd, Frozen, Handed, Saved, pty};
 use crate::{Outbox, log, vt};
 
@@ -46,6 +46,15 @@ pub struct Header {
     pub umask: Option<u32>,
     pub endpoints: Vec<Endpoint>,
     pub sessions: Vec<Handed>,
+    /// Keys, CA, proxies and tunnels (spec 010 contracts/handover.md).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault: Option<crate::vault::Handed>,
+    /// Host link ids and cross-host helpers (spec 011 data-model.md).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hosts: Option<crate::hostlink::Handed>,
+    /// Listener table, URL hints, announcements (spec 018 data-model.md).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ports: Option<crate::ports::Handed>,
 }
 
 /// An endpoint and lock the new daemon keeps serving and holding.
@@ -65,7 +74,12 @@ impl Header {
             .iter()
             .flat_map(|e| [e.listener, e.lock])
             .flatten();
-        masters.chain(endpoints).collect()
+        let vault = self
+            .vault
+            .iter()
+            .flat_map(|v| v.fds())
+            .map(|fd| fd as RawFd);
+        masters.chain(endpoints).chain(vault).collect()
     }
 }
 
@@ -228,7 +242,13 @@ pub fn read_memory(fd: RawFd) -> io::Result<Vec<u8>> {
 /// `divider daemon --check-handover <fd>`: everything the new build will
 /// do with the state, except taking the descriptors.
 pub fn check(fd: RawFd) -> io::Result<()> {
-    let (header, saved) = decode(&read_memory(fd)?)?;
+    let mut bytes = read_memory(fd)?;
+    let decoded = decode(&bytes);
+    zeroize::Zeroize::zeroize(&mut bytes);
+    let (header, saved) = decoded?;
+    if let Some(v) = &header.vault {
+        v.check(&header.lineage).map_err(io::Error::other)?;
+    }
     for (s, bytes) in header.sessions.iter().zip(&saved) {
         let mut term = vt::new_terminal(s.info.cols, s.info.rows)
             .map_err(|e| io::Error::other(format!("session {}: {e}", s.info.id)))?;
@@ -243,20 +263,6 @@ pub fn check(fd: RawFd) -> io::Result<()> {
     Ok(())
 }
 
-/// Whether `name` is an installed build's instance: `<version>-<16 hex>`.
-pub fn valid_instance(name: &str) -> bool {
-    let Some((version, sha)) = name.rsplit_once('-') else {
-        return false;
-    };
-    sha.len() == 16 && sha.bytes().all(|b| b.is_ascii_hexdigit()) && version_of(version).is_some()
-}
-
-/// `1.2.3` → `[1, 2, 3]`; a pre-release suffix (`-rc1`) is ignored.
-fn version_of(v: &str) -> Option<Vec<u64>> {
-    let core = v.split('-').next()?;
-    core.split('.').map(|p| p.parse().ok()).collect()
-}
-
 /// A daemon of build `from` may hand over to build `to`: `to`'s version is
 /// not older (equal versions may: development and test builds).
 pub fn may_hand_over(from: &str, to: &str) -> bool {
@@ -267,6 +273,53 @@ pub fn may_hand_over(from: &str, to: &str) -> bool {
     }
 }
 
+/// Whether `pid` is this process or one of its descendants (a session's
+/// program or something it started).
+fn descends_from_self(pid: u32) -> bool {
+    let me = std::process::id();
+    let mut cur = pid;
+    for _ in 0..256 {
+        if cur == me {
+            return true;
+        }
+        match parent_of(cur) {
+            Some(p) if p > 1 && p != cur => cur = p,
+            _ => return false,
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn parent_of(pid: u32) -> Option<u32> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let after = &stat[stat.rfind(')')? + 2..];
+    after.split(' ').nth(1)?.parse().ok()
+}
+
+#[cfg(target_os = "macos")]
+fn parent_of(pid: u32) -> Option<u32> {
+    // SAFETY: an all-zero `proc_bsdinfo` is a valid value.
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: `info` is a properly sized, writable `proc_bsdinfo`.
+    let n = unsafe {
+        libc::proc_pidinfo(
+            pid as libc::c_int,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&mut info as *mut libc::proc_bsdinfo).cast(),
+            size,
+        )
+    };
+    (n == size).then_some(info.pbi_ppid)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn parent_of(_pid: u32) -> Option<u32> {
+    None
+}
+
 impl Daemon {
     /// `daemon.handover`: validates, then hands over on a thread of its
     /// own; the answer comes from there.
@@ -275,6 +328,7 @@ impl Daemon {
         out: &Outbox,
         id: u64,
         p: HandoverParams,
+        peer: Option<u32>,
     ) -> Result<(), RpcError> {
         let refuse = |m: String| Err(RpcError::new(code::HANDOVER_REFUSED, m));
         if p.instance == self.paths.instance || !valid_instance(&p.instance) {
@@ -290,6 +344,24 @@ impl Daemon {
             Ok(exe) => exe,
             Err(e) => return refuse(e),
         };
+        if self.vault.has_live() && !p.capabilities.iter().any(|c| c == capability::VAULT) {
+            self.vault
+                .audit_veto(format!("build {} cannot take keys", p.instance));
+            return refuse(format!(
+                "keys are in use and build {} cannot take them",
+                p.instance
+            ));
+        }
+        // A program in a session could plant a build and ask for the keys
+        // to be handed to it: while keys are live, only a caller outside
+        // this daemon's process tree may trigger a handover.
+        if self.vault.has_live() && peer.is_none_or(descends_from_self) {
+            self.vault
+                .audit_veto("asked for from inside a session".into());
+            return refuse(
+                "keys are in use; a handover cannot be asked for from inside a session".into(),
+            );
+        }
         if self.handing_over.swap(true, Ordering::AcqRel) {
             return refuse("a handover is in progress".into());
         }
@@ -324,9 +396,19 @@ impl Daemon {
         log!("handing over to {target} (start {})", crate::now_ms());
         self.phase.send_replace(Phase::Paused);
         let resume = |d: &Daemon| {
+            d.vault.resume();
+            d.changes.thaw();
             d.thaw_all();
             d.phase.send_replace(Phase::Running);
         };
+        // Key proxies pause first: tunnels park, inspected requests get 2 s.
+        if let Err(e) = rt.block_on(self.vault.drain()) {
+            resume(self);
+            return Err(e);
+        }
+        // Checkpoints and restores: running ones get 2 s, none starts
+        // (spec 017 research R18; B captures missed edges late).
+        rt.block_on(self.changes.quiesce());
         let frozen = match self.freeze_all() {
             Ok(f) => f,
             Err(e) => {
@@ -344,10 +426,17 @@ impl Daemon {
             umask: crate::session::SESSION_UMASK.get().map(|m| *m as u32),
             endpoints: self.endpoint_list(),
             sessions: handed,
+            vault: self.vault.handed(),
+            hosts: self.links.handed(),
+            ports: Some(self.ports.handed()),
         };
         let fds = header.fds();
         let count = header.sessions.len();
-        let memory = match write_memory(&encode(&header, &saved)) {
+        let mut bytes = encode(&header, &saved);
+        drop(header);
+        let memory = write_memory(&bytes);
+        zeroize::Zeroize::zeroize(&mut bytes);
+        let memory = match memory {
             Ok(m) => m,
             Err(e) => {
                 resume(self);
@@ -359,6 +448,8 @@ impl Daemon {
             resume(self);
             return Err(e);
         }
+        // Usage pointers for the new build (spec 014 research R11).
+        self.usage.flush(std::time::Duration::from_secs(1));
         // Commit: the new build has read the state.
         answer(out, id, Ok(serde_json::json!({})));
         for s in self.sessions.lock().expect("sessions").values() {
@@ -368,6 +459,14 @@ impl Daemon {
         for (_, relay) in std::mem::take(&mut *self.relays.lock().expect("relays")) {
             relay.stop();
         }
+        // Host links: their transports (`ssh`) end before the exec.
+        self.links.stop_all();
+        // Language servers stop at the point of no return (spec 016): B
+        // inherits no server pipe and no unreaped child.
+        rt.block_on(self.lsp.stop_all("handover"));
+        // History (spec 019): the indexer commits, closes and releases
+        // `index.lock`; B takes it again at resume (or another daemon does).
+        self.history.release();
         self.phase.send_replace(Phase::Closing);
         rt.block_on(async {
             let deadline = tokio::time::Instant::now() + DRAIN_TIMEOUT;
@@ -397,6 +496,8 @@ impl Daemon {
         }
         let _ = std::fs::write(&self.paths.pid, std::process::id().to_string());
         self.save_live(&self.sessions.lock().expect("sessions"));
+        self.lsp.thaw();
+        self.history.elect();
         resume(self);
         Ok(())
     }
@@ -472,12 +573,6 @@ impl Daemon {
             }
         }
         out
-    }
-}
-
-fn answer(out: &Outbox, id: u64, result: Result<serde_json::Value, RpcError>) {
-    if let Ok(frame) = rpc::control_frame(&Message::Response { id, result }) {
-        let _ = out.send((Priority::Control, frame));
     }
 }
 
@@ -563,6 +658,21 @@ pub fn inherited(fd: RawFd) -> File {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn session_processes_descend_from_the_daemon() {
+        assert!(descends_from_self(std::process::id()));
+        let mut child = std::process::Command::new("sleep")
+            .arg("5")
+            .spawn()
+            .unwrap();
+        assert!(descends_from_self(child.id()));
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(!descends_from_self(std::os::unix::process::parent_id()));
+        assert!(!descends_from_self(1));
+    }
+
     #[test]
     fn instances_and_the_version_rule() {
         assert!(valid_instance("0.0.1-0123456789abcdef"));
@@ -610,12 +720,36 @@ mod tests {
                 lock: Some(8),
             }],
             sessions: Vec::new(),
+            vault: None,
+            hosts: None,
+            ports: None,
         };
         let good = encode(&header, &[]);
         let (back, saved) = decode(&good).unwrap();
         assert_eq!(back.next_session, 5);
         assert_eq!(back.fds(), vec![7, 8]);
         assert!(saved.is_empty());
+        assert!(back.ports.is_none(), "an older build's header has no ports");
+        // Spec 018: the ports table travels and comes back equal.
+        let ports = crate::ports::Handed {
+            listeners: Vec::new(),
+            hints: vec![crate::ports::HandedHint {
+                session: 3,
+                hint: crate::ports::UrlHint {
+                    port: 5173,
+                    url: "http://localhost:5173/".into(),
+                    at_ms: 9,
+                },
+            }],
+            announced: Vec::new(),
+        };
+        let with = Header {
+            ports: Some(ports.clone()),
+            endpoints: Vec::new(),
+            ..header
+        };
+        let (back, _) = decode(&encode(&with, &[])).unwrap();
+        assert_eq!(back.ports, Some(ports));
         assert!(decode(&good[..good.len() - 1]).is_err(), "truncated");
         assert!(
             decode(&[good.as_slice(), b"x"].concat()).is_err(),

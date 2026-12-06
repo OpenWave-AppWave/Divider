@@ -1,0 +1,5 @@
+---
+source: crates/divider-cli/src/tui/view/tests.rs
+expression: with.trim_end()
+---
+ ^B prefix   ^B v split   ^B ←→ move   ^B c new tab   ^B g goto   ^B i inbox   ^B f file   ^B [ scroll   ^B ? keys · update 0.3.0: divider update     ^B q quit

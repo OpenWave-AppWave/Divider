@@ -1,0 +1,28 @@
+---
+source: crates/divider-cli/src/tui/view/tests.rs
+expression: term.backend()
+---
+" ≡ vps · divider  ◆ web  +                                                                        ◆ 1  ✓ 1  connecting… "
+"╭ Sessions ──────────────────╮╭ ◆ api · claude · Waiting for you · 2m ────╮╭ ◔ web · codex · Working · 4m ─────────────╮"
+"│divider                    ◆││claude                                     ││$ npm run dev                              │"
+"│◆ api claude              2m││Allow Bash(ls)? [y/n]                      ││ready on :3000                             │"
+"│◔ web codex               4m││                                           ││$                                          │"
+"│└ ✓ tests claude          1m││                                           ││                                           │"
+"│~                      ╭ History · vps ───────────────────────────────────────────────────────╮                       │"
+"│○ shell                │/ orders_v2                                                   Tab: all│                       │"
+"│◌ old                  │›◌ migrate · /srv/shop                                       ended 2h │                       │"
+"│                       │     1234   ERROR: relation "orders_v2" does not exist                │                       │"
+"│                       │ ▤ omp transcript · /srv/shop                                      3d │                       │"
+"│                       │     #57 agent … ran psql against orders_v2 and …                     │                       │"
+"│                       │                                                                      │                       │"
+"│                       │                                                                      │                       │"
+"│                       │                                                                      │                       │"
+"│                       │2 hits · indexing 42 %                                                │                       │"
+"│                       ╰──────────────────────────────────────────────────────────────────────╯                       │"
+"│                            ││                                           ││                                           │"
+"│                            ││                                           ││                                           │"
+"│                            ││                                           ││                                           │"
+"│                            ││                                           ││                                           │"
+"│                            ││                                           ││                                           │"
+"╰────────────────────────────╯╰───────────────────────────────────────────╯╰───────────────────────────────────────────╯"
+" ↑↓ move   enter open   ^R resume   tab filter                                                                esc close "

@@ -126,7 +126,12 @@ impl Sshd {
         let key = self.dir.join(format!("key_{alias}"));
         keygen(&key, passphrase);
         let public = fs::read_to_string(key.with_extension("pub")).unwrap();
-        let mut options = format!("environment=\"HOME={}\"", home.display());
+        // Free-space checks must not depend on this disk (testkit daemons).
+        let mut options = format!(
+            "environment=\"HOME={}\",environment=\"DIVIDER_TEST_FREE_SPACE={}\"",
+            home.display(),
+            1u64 << 40
+        );
         for (k, v) in env {
             write!(options, ",environment=\"{k}={v}\"").unwrap();
         }

@@ -21,6 +21,8 @@ use divider_proto::{CHUNK, Frame, Message, Priority};
 use ghostty_vt::{Event, Terminal};
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 
+use crate::history::files::SessionMeta;
+use crate::history::journal::Journal;
 use crate::ring::{RING_BYTES, Ring};
 use crate::status::hub::Hub;
 use crate::status::scan::{self, Scanner};
@@ -29,7 +31,8 @@ use crate::{Outbox, log, now_ms, vt};
 
 mod agent;
 pub(crate) mod pty;
-mod terminator;
+pub(crate) mod terminator;
+pub(crate) use agent::report_text;
 pub use agent::{Helper, Reply};
 use pty::Pty;
 use terminator::{Master, Terminator};
@@ -77,6 +80,11 @@ pub struct Spawn {
     /// Told this session's id when its program ends (the daemon ends its
     /// helpers).
     pub ended: Option<tokio::sync::mpsc::UnboundedSender<u64>>,
+    /// Keys the session holds (spec 010), listed in `SessionInfo.keys`.
+    pub keys: Vec<divider_proto::rpc::KeyBadge>,
+    /// The history store and the journal's meta (`record` resolved), when
+    /// history is usable (spec 019).
+    pub history: Option<(Arc<crate::history::Store>, SessionMeta)>,
 }
 
 pub struct Attach {
@@ -128,14 +136,24 @@ pub enum Cmd {
         request_id: u64,
         out: Outbox,
     },
-    /// `status.report` (a hook event), validated by the server.
-    Hook(ReportParams),
+    /// `status.report` (a hook event), validated by the server. With an
+    /// acknowledgement: a raised turn is published at once and its number
+    /// sent back (spec 017 hook wait); `None` when the turn did not rise.
+    Hook(
+        ReportParams,
+        Option<tokio::sync::oneshot::Sender<Option<u64>>>,
+    ),
     /// `session.send` (spec 004), validated by the server.
     Send {
         reply: Reply,
         text: String,
         force: bool,
         timeout: Duration,
+    },
+    /// `session.paste` (spec 012): a paste without Enter.
+    Paste {
+        reply: Reply,
+        text: String,
     },
     /// `session.keys`.
     Keys {
@@ -159,6 +177,28 @@ pub enum Cmd {
         from: u64,
         text: String,
     },
+    /// `history.search`: this session's unrecorded on-screen hits (spec 019).
+    HistoryScan {
+        query: String,
+        reply: tokio::sync::oneshot::Sender<(SessionMeta, Vec<divider_proto::history::Hit>)>,
+    },
+    /// `history.locate`.
+    HistoryLocate {
+        line: u64,
+        reply: Reply,
+    },
+    /// `session.record`; `allowed` = the host setting permits recording.
+    SetRecord {
+        record: bool,
+        allowed: bool,
+        reply: Reply,
+    },
+    /// `history.forget` of this live session.
+    HistoryForget {
+        reply: Reply,
+    },
+    /// The session's Claude Code transcript (spec 014 report, D14).
+    HistoryTranscript(divider_proto::history::SourceId),
     /// Spec 009 handover: stop, answer what cannot move, and hand back the
     /// session's state (the owner then waits for `Thaw` or `Release`).
     #[cfg(unix)]
@@ -211,6 +251,9 @@ pub struct Handed {
     scanner: Scanner,
     tracker: Tracker,
     agent: agent::Bookkeeping,
+    /// The journal (spec 019); absent from builds without history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history: Option<crate::history::journal::Handed>,
 }
 
 #[cfg(unix)]
@@ -224,8 +267,13 @@ impl Handed {
 /// The daemon's handle to a session.
 pub struct Session {
     pub id: u64,
+    /// The program's process (usage discovery looks at its tree).
+    pub pid: Option<u32>,
     tx: Sender<Cmd>,
     meta: Arc<Mutex<SessionInfo>>,
+    /// The program's job object (Windows): port attribution asks it (spec 018).
+    #[cfg(windows)]
+    pub(crate) job: Option<Arc<terminator::job::Job>>,
 }
 
 /// How the program's exit is learned.
@@ -252,6 +300,28 @@ struct Init {
     eof: bool,
     exit: Option<Option<u32>>,
     finalized: bool,
+    journal: Option<JournalInit>,
+}
+
+/// How the owner's journal starts (spec 019).
+enum JournalInit {
+    New(Arc<crate::history::Store>, SessionMeta),
+    #[cfg(unix)]
+    Restored(
+        Arc<crate::history::Store>,
+        SessionMeta,
+        crate::history::journal::Handed,
+    ),
+}
+
+impl JournalInit {
+    fn build(self, term: &Terminal) -> Journal {
+        match self {
+            JournalInit::New(store, meta) => Journal::new(store, term, meta),
+            #[cfg(unix)]
+            JournalInit::Restored(store, meta, h) => Journal::restore(store, term, meta, h),
+        }
+    }
 }
 
 /// The I/O threads' handles kept by the owner.
@@ -435,8 +505,22 @@ fn read_loop(
     let _ = tx.send(Cmd::Eof);
 }
 
+/// Environment strings zeroized on drop.
+struct WipeOnDrop(Vec<(String, String)>);
+
+impl Drop for WipeOnDrop {
+    fn drop(&mut self) {
+        for (_, v) in &mut self.0 {
+            zeroize::Zeroize::zeroize(v);
+        }
+    }
+}
+
 impl Session {
-    pub fn spawn(spec: Spawn, hub: Arc<Hub>) -> std::io::Result<Session> {
+    pub fn spawn(mut spec: Spawn, hub: Arc<Hub>) -> std::io::Result<Session> {
+        // Env-mode key values and placeholders (spec 010) are wiped however
+        // this returns; after the spawn they live only in the program.
+        let env = WipeOnDrop(std::mem::take(&mut spec.env));
         let size = PtySize {
             rows: spec.rows,
             cols: spec.cols,
@@ -461,11 +545,7 @@ impl Session {
                 c
             }
         };
-        let start = spec
-            .cwd
-            .as_ref()
-            .map(PathBuf::from)
-            .or_else(crate::paths::home_dir);
+        let start = start_dir(spec.cwd.as_deref());
         if let Some(dir) = &start {
             cmd.cwd(dir);
         }
@@ -478,16 +558,15 @@ impl Session {
             ghostty_vt::build_info::pinned_version(),
         );
         cmd.env("DIVIDER_SESSION", spec.id.to_string());
-        for (k, v) in &spec.env {
+        for (k, v) in &env.0 {
             cmd.env(k, v);
         }
         // The daemon runs with umask 077; programs get the login's umask.
         #[cfg(unix)]
         cmd.umask(SESSION_UMASK.get().copied());
-        let child = pty
-            .slave
-            .spawn_command(cmd)
-            .map_err(std::io::Error::other)?;
+        let child = pty.slave.spawn_command(cmd);
+        drop(env);
+        let child = child.map_err(std::io::Error::other)?;
         drop(pty.slave);
         let pid = child.process_id();
         let reader = pty
@@ -522,11 +601,19 @@ impl Session {
             outlive: spec.helper.as_ref().is_some_and(|h| h.outlive),
             project: start.as_deref().map(project_of).unwrap_or_default(),
             instance: None,
+            keys: spec.keys,
+            remote: None,
+            origin: None,
+            last_input_ms: 0,
+            record: spec.history.as_ref().is_some_and(|(_, m)| m.record),
         };
         let (tx, rx) = mpsc::channel();
         let io = Io::start(spec.id, Pty::Native(pty.master), reader, writer, wait, &tx)?;
         let tracker = Tracker::new(&spec.command);
         let (cols, rows, helper) = (spec.cols, spec.rows, spec.helper);
+        let journal = spec
+            .history
+            .map(|(store, meta)| JournalInit::New(store, meta));
         let session = launch((tx, rx), meta, io, pid, hub, spec.ended, move || {
             Ok(Init {
                 term: vt::new_terminal(cols, rows)?,
@@ -538,6 +625,7 @@ impl Session {
                 eof: false,
                 exit: None,
                 finalized: false,
+                journal,
             })
         })?;
         log!(
@@ -557,6 +645,7 @@ impl Session {
         sessions: Vec<(Handed, Saved)>,
         hub: &Arc<Hub>,
         ended: &tokio::sync::mpsc::UnboundedSender<u64>,
+        history: Option<&Arc<crate::history::Store>>,
     ) -> std::io::Result<Vec<Session>> {
         let channels: Vec<(Sender<Cmd>, Receiver<Cmd>)> =
             sessions.iter().map(|_| mpsc::channel()).collect();
@@ -578,6 +667,7 @@ impl Session {
                 chan,
                 hub.clone(),
                 ended.clone(),
+                history,
             )?);
         }
         Ok(out)
@@ -591,6 +681,7 @@ impl Session {
         (tx, rx): (Sender<Cmd>, Receiver<Cmd>),
         hub: Arc<Hub>,
         ended: tokio::sync::mpsc::UnboundedSender<u64>,
+        history: Option<&Arc<crate::history::Store>>,
     ) -> std::io::Result<Session> {
         use std::os::fd::FromRawFd;
         let id = state.info.id;
@@ -620,9 +711,21 @@ impl Session {
             scanner,
             tracker,
             agent,
+            history: handed_history,
             ..
         } = state;
         info.attached = 0;
+        // The journal continues where the previous build left it.
+        let journal = match (history, handed_history) {
+            (Some(store), Some(h)) => {
+                let source = divider_proto::history::SourceId::session(&store.lineage, id);
+                crate::history::files::read_meta(&store.journal_dir(&source))
+                    .or_else(|| Some(crate::history::session_meta(store, &info, None, h.record)))
+                    .map(|meta| JournalInit::Restored(store.clone(), meta, h))
+            }
+            _ => None,
+        };
+        info.record = journal.is_some() && info.record;
         let (cols, rows) = (info.cols, info.rows);
         launch((tx, rx), info, io, pid, hub, Some(ended), move || {
             let mut term = vt::new_terminal(cols, rows)?;
@@ -639,6 +742,7 @@ impl Session {
                 eof,
                 exit,
                 finalized,
+                journal,
             })
         })
     }
@@ -649,6 +753,16 @@ impl Session {
 
     pub fn rename(&self, name: String) {
         self.meta.lock().expect("meta").name = name;
+    }
+
+    /// Who started the session from another host (spec 011), sanitised.
+    pub fn set_origin(&self, origin: &str) {
+        self.meta.lock().expect("meta").origin = Some(divider_proto::rpc::clean_origin(origin));
+    }
+
+    /// The keys the session now holds (after a revoke, spec 010).
+    pub fn set_keys(&self, keys: Vec<divider_proto::rpc::KeyBadge>) {
+        self.meta.lock().expect("meta").keys = keys;
     }
 
     /// Sends a command to the owner; a finished owner ignores it.
@@ -681,10 +795,13 @@ fn launch(
     let meta = Arc::new(Mutex::new(info));
     let owner_meta = meta.clone();
     let terminator = Terminator::new(pid);
+    #[cfg(windows)]
+    let job = terminator.job();
     std::thread::Builder::new()
         .name(format!("session-{id}"))
         .spawn(move || match init() {
             Ok(init) => Owner {
+                journal: init.journal.map(|j| j.build(&init.term)),
                 term: init.term,
                 ring: init.ring,
                 subs: Vec::new(),
@@ -716,14 +833,23 @@ fn launch(
                 last_publish: None,
                 infer_due: None,
                 fg_polled: None,
-                fg_pgid: None,
+                fg_seen: None,
                 agent: init.agent,
                 ended,
+                id,
+                urls: crate::ports::url::UrlScanner::default(),
             }
             .run(rx),
             Err(e) => log!("session {id}: emulator: {e}"),
         })?;
-    Ok(Session { id, tx, meta })
+    Ok(Session {
+        id,
+        pid,
+        tx,
+        meta,
+        #[cfg(windows)]
+        job,
+    })
 }
 
 struct Sub {
@@ -780,11 +906,16 @@ struct Owner {
     /// When the screen rules run next.
     infer_due: Option<Instant>,
     fg_polled: Option<Instant>,
-    /// Foreground process group last looked at.
-    fg_pgid: Option<i32>,
+    /// Foreground process group last looked at, and its names.
+    fg_seen: Option<(i32, Vec<String>)>,
     /// Spec 004: sends, draft, waits, reports.
     agent: agent::AgentIo,
     ended: Option<tokio::sync::mpsc::UnboundedSender<u64>>,
+    id: u64,
+    /// URLs in the output (spec 018); not handed over.
+    urls: crate::ports::url::UrlScanner,
+    /// The session's history journal (spec 019).
+    journal: Option<Journal>,
 }
 
 impl Owner {
@@ -804,6 +935,7 @@ impl Owner {
                 self.infer_due,
                 fg_due,
                 self.agent_deadline(),
+                self.journal.as_ref().and_then(Journal::due),
             ]
             .into_iter()
             .flatten()
@@ -825,6 +957,7 @@ impl Owner {
             }
             self.sync_status();
             self.pump_agent();
+            self.note_journal();
             if self.finalized && self.killing.is_some() {
                 break;
             }
@@ -836,7 +969,10 @@ impl Owner {
                 notify(
                     &s,
                     method::SESSION_DETACHED,
-                    DetachedNotice { channel: s.channel },
+                    DetachedNotice {
+                        channel: s.channel,
+                        reason: None,
+                    },
                 );
             }
         }
@@ -873,7 +1009,10 @@ impl Owner {
                     notify(
                         &s,
                         method::SESSION_DETACHED,
-                        DetachedNotice { channel: s.channel },
+                        DetachedNotice {
+                            channel: s.channel,
+                            reason: None,
+                        },
                     );
                 }
                 self.update_attached();
@@ -889,7 +1028,11 @@ impl Owner {
                     }
                 } else {
                     self.activate(sub, None);
-                    self.meta.lock().expect("meta").last_activity_ms = now_ms();
+                    let mut meta = self.meta.lock().expect("meta");
+                    let now = now_ms();
+                    meta.last_activity_ms = now;
+                    meta.last_input_ms = now;
+                    drop(meta);
                     self.agent.draft.input(&data);
                 }
                 if self.exit.is_none() && !data.is_empty() {
@@ -934,15 +1077,27 @@ impl Owner {
                     let _ = out.send((Priority::Control, frame));
                 }
             }
-            Cmd::Hook(p) => self
-                .tracker
-                .hook(p.state, p.kind, p.message, p.agent, now_ms()),
+            Cmd::Hook(p, ack) => {
+                let before = self.tracker.status().turn;
+                self.tracker
+                    .hook(p.state, p.kind, p.message, p.agent, now_ms());
+                if let Some(ack) = ack {
+                    self.sync_status();
+                    let turn = self.tracker.status().turn;
+                    let rose = turn > before;
+                    if rose && self.publish_due.is_some() {
+                        self.publish_now();
+                    }
+                    let _ = ack.send(rose.then_some(turn));
+                }
+            }
             Cmd::Send {
                 reply,
                 text,
                 force,
                 timeout,
             } => self.send_text(reply, text, force, timeout),
+            Cmd::Paste { reply, text } => self.paste(reply, text),
             Cmd::Keys { reply, keys } => self.press_keys(reply, keys),
             Cmd::Read { reply, lines } => self.read(reply, lines),
             Cmd::Wait {
@@ -952,6 +1107,66 @@ impl Owner {
                 timeout,
             } => self.wait(reply, until, output, timeout),
             Cmd::Report { from, text } => self.take_report(from, text),
+            Cmd::HistoryScan { query, reply } => {
+                if let Some(j) = &self.journal {
+                    let _ = reply.send((j.meta(), j.scan(&self.term, &query)));
+                }
+            }
+            Cmd::HistoryLocate { line, reply } => {
+                match self
+                    .journal
+                    .as_ref()
+                    .and_then(|j| j.locate(&self.term, line))
+                {
+                    Some(rows_from_end) => reply.ok(divider_proto::history::LocateResult {
+                        rows_from_end,
+                        seq: self.ring.end(),
+                    }),
+                    None => reply.err(
+                        rpc::code::LINE_GONE,
+                        format!("line {line} is no longer in the session's scrollback"),
+                    ),
+                }
+            }
+            Cmd::SetRecord {
+                record,
+                allowed,
+                reply,
+            } => {
+                let id = self.id;
+                match &mut self.journal {
+                    _ if self.finalized => reply.err(rpc::code::EXITED, "the session has exited"),
+                    _ if record && !allowed => reply.err(
+                        rpc::code::HISTORY_OFF,
+                        "recording is turned off on this host ([history] record = false in settings.toml)",
+                    ),
+                    None => reply.err(rpc::code::HISTORY_OFF, "history is unavailable on this host"),
+                    Some(j) => {
+                        j.set_record(&mut self.term, record);
+                        self.meta.lock().expect("meta").record = record;
+                        reply.ok(divider_proto::history::RecordResult {
+                            session: id,
+                            record,
+                        });
+                    }
+                }
+            }
+            Cmd::HistoryForget { reply } => match &mut self.journal {
+                Some(j) => {
+                    let bytes = j.forget(&mut self.term);
+                    reply.ok(divider_proto::history::ForgetResult {
+                        source: j.source.clone(),
+                        bytes,
+                    });
+                }
+                None => reply.err(rpc::code::NO_SUCH_SOURCE, "this session has no history"),
+            },
+            Cmd::HistoryTranscript(t) => {
+                if let Some(j) = &mut self.journal {
+                    let name = self.meta.lock().expect("meta").name.clone();
+                    j.note(&name, None, Some(t));
+                }
+            }
             #[cfg(unix)]
             Cmd::Reap => {
                 let code = self.pid.and_then(|pid| pty::reap(pid as i32)).flatten();
@@ -1017,6 +1232,8 @@ impl Owner {
                 }
             }
         }
+        // Journal lines are flushed before the state is taken (spec 019).
+        let history = self.journal.as_mut().map(|j| j.handed(&mut self.term));
         let snapshot = match vt::vt_snapshot(&self.term) {
             Ok(s) => s,
             Err(e) => {
@@ -1041,6 +1258,7 @@ impl Owner {
             scanner: self.scanner.clone(),
             tracker: self.tracker.clone(),
             agent: self.agent.bookkeeping(),
+            history,
         };
         let saved = Saved {
             ring: self.ring.bytes(),
@@ -1091,6 +1309,9 @@ impl Owner {
             self.publish_due = None;
             self.publish_now();
         }
+        if let Some(j) = &mut self.journal {
+            j.tick();
+        }
         if self
             .exited_at
             .is_some_and(|t| now >= t + EXIT_GRACE && !self.finalized)
@@ -1138,8 +1359,16 @@ impl Owner {
         }
         if !data.is_empty() {
             self.ring.push(&data);
-            self.term.vt_write(&data);
+            match &mut self.journal {
+                Some(j) => j.feed(&mut self.term, &data, |t, b| t.vt_write(b)),
+                None => self.term.vt_write(&data),
+            }
             self.agent.output(&data);
+            if let Some(ports) = self.hub.ports() {
+                let id = self.id;
+                self.urls
+                    .feed(&data, ports.names(), |port, url| ports.hint(id, port, url));
+            }
             let answer = self.subs.is_empty();
             for ev in self.term.events() {
                 // Without a client terminal, the daemon answers the program's
@@ -1179,18 +1408,30 @@ impl Owner {
         self.events = events;
     }
 
-    /// Which agent runs in the foreground (cached per process group).
+    /// Which agent runs in the foreground (cached per process group and,
+    /// on Unix, per name: a process keeps its pid across exec, so a job
+    /// polled between its fork and its exec, or `exec claude`, is seen
+    /// again once it runs the new program).
     fn poll_foreground(&mut self) {
         self.fg_polled = Some(Instant::now());
         let Some(pgid) = agent_status::fg::leader(self.master.as_ref(), self.pid) else {
             return;
         };
-        if self.fg_pgid == Some(pgid) {
+        #[cfg(not(windows))]
+        let names = agent_status::fg::names(pgid);
+        #[cfg(not(windows))]
+        let same = |(p, n): &(i32, Vec<String>)| *p == pgid && *n == names;
+        // Windows: every program is a new process; reading names takes a
+        // process snapshot.
+        #[cfg(windows)]
+        let same = |(p, _): &(i32, Vec<String>)| *p == pgid;
+        if self.fg_seen.as_ref().is_some_and(same) {
             return;
         }
-        self.fg_pgid = Some(pgid);
+        #[cfg(windows)]
         let names = agent_status::fg::names(pgid);
         let agent = agent_status::agent_of(names.iter().map(String::as_str));
+        self.fg_seen = Some((pgid, names));
         self.tracker.set_process_agent(agent);
     }
 
@@ -1425,6 +1666,14 @@ impl Owner {
             m.exit_code = code;
         }
         log!("session {} exited with {code:?}", self.id());
+        if let Some(j) = &mut self.journal {
+            let reason = if self.killing.is_some() {
+                divider_proto::history::EndReason::Killed
+            } else {
+                divider_proto::history::EndReason::Exited
+            };
+            j.end(&mut self.term, reason, code);
+        }
         // Working and blocked end with the program.
         self.tracker.drop_live();
         for s in &self.subs {
@@ -1441,6 +1690,14 @@ impl Owner {
         self.report_exit();
         if let Some(ended) = &self.ended {
             let _ = ended.send(self.id());
+        }
+    }
+
+    /// Name and agent changes reach the journal's meta (≤ 1 write/s).
+    fn note_journal(&mut self) {
+        if let Some(j) = &mut self.journal {
+            let name = self.meta.lock().expect("meta").name.clone();
+            j.note(&name, self.tracker.status().agent.as_deref(), None);
         }
     }
 
@@ -1535,6 +1792,11 @@ pub(crate) fn project_of(dir: &Path) -> String {
         .unwrap_or(dir)
         .to_string_lossy()
         .into_owned()
+}
+
+/// The folder a session starts in: `cwd`, else the home folder.
+pub(crate) fn start_dir(cwd: Option<&str>) -> Option<PathBuf> {
+    cwd.map(PathBuf::from).or_else(crate::paths::home_dir)
 }
 
 /// A session without a command on Windows: the first `pwsh.exe` (a real

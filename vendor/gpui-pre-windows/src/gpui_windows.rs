@@ -10,6 +10,8 @@ mod directx_devices;
 mod directx_renderer;
 mod dispatcher;
 mod display;
+// Divider patch: drag-out.
+mod drag_source;
 mod events;
 mod keyboard;
 mod platform;

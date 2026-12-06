@@ -13,6 +13,7 @@ use gpui_kit::{
     Task, Window,
 };
 
+use crate::paste::{self, ClipEntry, ClipboardContent, ImgFormat, KeyMods};
 use crate::terminal::appearance::TerminalAppearance;
 use crate::terminal::clipboard::{MouseRoute, PointerButton, route_press};
 use crate::terminal::cursor::Blink;
@@ -53,6 +54,10 @@ pub enum TerminalEvent {
     /// The font size changed through the zoom actions or
     /// [`TerminalState::set_font_size`]; read it with `font_size`.
     FontSizeChanged,
+    /// A paste gesture found an image or files: the host uploads them (spec 012).
+    PasteUpload(ClipboardContent),
+    /// Esc while the host shows a paste's progress.
+    PasteCancel,
 }
 
 /// Colors and appearance a terminal starts with.
@@ -128,11 +133,28 @@ pub struct TerminalState {
     pub(crate) row_cache: crate::terminal::element::RowCache,
     pub(crate) image_cache: crate::terminal::images::ImageCache,
     pressed_keys: HashSet<String>,
+    /// The host shows a paste's progress: Esc cancels it instead of reaching the program.
+    paste_busy: bool,
     hovered_link: Option<(u16, Link)>,
     scroll: ScrollAccumulator,
     pub(crate) cursor: Blink,
     frames: Option<Task<()>>,
+    /// A located history line waiting for its scroll to land (spec 019).
+    reveal: Option<Reveal>,
+    /// Clears a history highlight after a while.
+    highlight_timer: Option<Task<()>>,
     _subscriptions: [Subscription; 3],
+}
+
+/// A pending [`TerminalState::reveal`].
+struct Reveal {
+    /// The scroll position when it was asked for; a frame with another offset has landed.
+    before: crate::terminal::frame::ScrollMetrics,
+    target: usize,
+    needle: String,
+    query: String,
+    answer: tokio::sync::oneshot::Sender<bool>,
+    _timeout: Task<()>,
 }
 
 impl TerminalState {
@@ -176,10 +198,13 @@ impl TerminalState {
             row_cache: crate::terminal::element::RowCache::default(),
             image_cache: crate::terminal::images::ImageCache::default(),
             pressed_keys: HashSet::new(),
+            paste_busy: false,
             hovered_link: None,
             scroll: ScrollAccumulator::default(),
             cursor: Blink::new(),
             frames: None,
+            reveal: None,
+            highlight_timer: None,
             _subscriptions: [
                 cx.on_focus_in(&focus, window, |state: &mut Self, _, cx| {
                     state.focus_changed(true, cx);
@@ -250,6 +275,14 @@ impl TerminalState {
             .selection
             .and_then(|selection| selection.refresh(&self.frame, &snapshot.frame));
         self.frame = Arc::clone(&snapshot.frame);
+        if self
+            .reveal
+            .as_ref()
+            .is_some_and(|r| r.before.offset != self.frame.scroll.offset)
+            && let Some(reveal) = self.reveal.take()
+        {
+            self.finish_reveal(reveal, cx);
+        }
         self.at_prompt = snapshot.at_prompt;
         if snapshot.title != self.title.as_ref() {
             self.title = snapshot.title.clone().into();
@@ -573,11 +606,22 @@ impl TerminalState {
         self.send(TerminalInput::Text("\u{c}".to_owned()), cx);
     }
 
-    /// Paste the clipboard text.
+    /// Paste the clipboard: text as today, an image or copied files through the host's upload
+    /// (spec 012 FR-010).
     pub fn paste(&mut self, cx: &mut Context<Self>) {
-        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-            self.paste_text(text, cx);
+        match clipboard_content(cx) {
+            ClipboardContent::Text(text) => self.paste_text(text, cx),
+            ClipboardContent::Nothing => {}
+            upload => {
+                self.selection = None;
+                cx.emit(TerminalEvent::PasteUpload(upload));
+            }
         }
+    }
+
+    /// Whether Esc cancels a paste (the host shows its progress).
+    pub fn set_paste_busy(&mut self, busy: bool) {
+        self.paste_busy = busy;
     }
 
     /// Paste text, bracketed when the program asked for it.
@@ -609,6 +653,79 @@ impl TerminalState {
     #[must_use]
     pub fn is_scrolled(&self) -> bool {
         !self.frame.scroll.at_bottom()
+    }
+
+    /// Scrolls so the row `rows_from_end` rows above the last one is centred, then selects the
+    /// first match of `query` on the line holding `needle` near it (spec 019 jump to line). The
+    /// answer is whether the line was found on screen; the highlight goes with the next key or
+    /// click, or after [`crate::history::HIGHLIGHT_FOR`].
+    pub fn reveal(
+        &mut self,
+        rows_from_end: u32,
+        needle: String,
+        query: String,
+        cx: &mut Context<Self>,
+    ) -> tokio::sync::oneshot::Receiver<bool> {
+        let (answer, rx) = tokio::sync::oneshot::channel();
+        let before = self.frame.scroll;
+        let Some((target, offset)) =
+            crate::history::centred_offset(before.total_rows, before.viewport_rows, rows_from_end)
+        else {
+            let _ = answer.send(false);
+            return rx;
+        };
+        let delta = offset.cast_signed() - before.offset.cast_signed();
+        // A scroll that never shows up in a frame (nothing to move) settles after a second.
+        let timeout = cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(1))
+                .await;
+            let _ = this.update(cx, |state, cx| {
+                if let Some(reveal) = state.reveal.take() {
+                    state.finish_reveal(reveal, cx);
+                }
+            });
+        });
+        let reveal = Reveal {
+            before,
+            target,
+            needle,
+            query,
+            answer,
+            _timeout: timeout,
+        };
+        if delta == 0 {
+            self.finish_reveal(reveal, cx);
+        } else {
+            self.reveal = Some(reveal);
+            self.scroll(ScrollRequest::Lines(delta), cx);
+        }
+        rx
+    }
+
+    fn finish_reveal(&mut self, reveal: Reveal, cx: &mut Context<Self>) {
+        let estimate = reveal.target.saturating_sub(self.frame.scroll.offset);
+        let cells =
+            crate::history::match_cells(&self.frame.rows, estimate, &reveal.needle, &reveal.query);
+        if let Some(((c0, r0), (c1, r1))) = cells {
+            let mut mark = Selection::new(Cell::new(c0, r0), self.frame.content_revision, false);
+            mark.extend(Cell::new(c1, r1));
+            mark.finish();
+            self.selection = Some(mark);
+            self.highlight_timer = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(crate::history::HIGHLIGHT_FOR)
+                    .await;
+                let _ = this.update(cx, |state, cx| {
+                    if state.selection == Some(mark) {
+                        state.selection = None;
+                        cx.notify();
+                    }
+                });
+            }));
+            cx.notify();
+        }
+        let _ = reveal.answer.send(cells.is_some());
     }
 
     /// The focus handle.
@@ -703,12 +820,37 @@ impl TerminalState {
             return;
         }
         let keystroke = &event.keystroke;
+        if keystroke.key == "escape" && keystroke.modifiers == Default::default() && self.paste_busy
+        {
+            cx.emit(TerminalEvent::PasteCancel);
+            cx.stop_propagation();
+            return;
+        }
         if keystroke.key == "escape"
             && keystroke.modifiers == Default::default()
             && self.clear_selection(cx)
         {
             cx.stop_propagation();
             return;
+        }
+        // Ctrl+V / Alt+V with an image or files (no text) upload them; otherwise the key goes
+        // to the program exactly as before (spec 012 FR-009).
+        let m = &keystroke.modifiers;
+        let mods = KeyMods {
+            control: m.control,
+            alt: m.alt,
+            shift: m.shift,
+            platform: m.platform,
+        };
+        let macos = cfg!(target_os = "macos");
+        if paste::image_paste_keys() && paste::is_image_paste_key(&keystroke.key, mods, macos) {
+            let content = clipboard_content(cx);
+            if paste::takes_key(&keystroke.key, mods, macos, true, &content) {
+                self.selection = None;
+                cx.emit(TerminalEvent::PasteUpload(content));
+                cx.stop_propagation();
+                return;
+            }
         }
         if let Some(key) = keys::key(keystroke, keys::key_action(event.is_held)) {
             self.selection = None;
@@ -1003,6 +1145,33 @@ impl TerminalState {
             TerminalStatus::Starting | TerminalStatus::Live => None,
         }
     }
+}
+
+/// What the clipboard holds (entries read directly: `ClipboardItem::text` would turn copied
+/// files into text).
+fn clipboard_content(cx: &App) -> ClipboardContent {
+    use gpui_kit::{ClipboardEntry, ImageFormat};
+    let Some(item) = cx.read_from_clipboard() else {
+        return ClipboardContent::Nothing;
+    };
+    paste::classify(item.entries().iter().map(|e| match e {
+        ClipboardEntry::String(s) => ClipEntry::Text(s.text().clone()),
+        ClipboardEntry::ExternalPaths(p) => ClipEntry::Paths(p.paths().to_vec()),
+        ClipboardEntry::Image(image) => ClipEntry::Image {
+            format: match image.format {
+                ImageFormat::Png => ImgFormat::Png,
+                ImageFormat::Jpeg => ImgFormat::Jpeg,
+                ImageFormat::Webp => ImgFormat::Webp,
+                ImageFormat::Gif => ImgFormat::Gif,
+                ImageFormat::Svg => ImgFormat::Svg,
+                ImageFormat::Bmp => ImgFormat::Bmp,
+                ImageFormat::Tiff => ImgFormat::Tiff,
+                ImageFormat::Ico => ImgFormat::Ico,
+                ImageFormat::Pnm => ImgFormat::Pnm,
+            },
+            bytes: image.bytes.clone(),
+        },
+    }))
 }
 
 fn finish(text: &str, trim: bool) -> String {

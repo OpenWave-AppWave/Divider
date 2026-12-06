@@ -1,0 +1,28 @@
+---
+source: crates/divider-cli/src/tui/view/tests.rs
+expression: term.backend()
+---
+" ≡ vps · divider  ◆ web  +                                                               2 ports  ◆ 1  ✓ 1  connecting… "
+"╭ Sessions ──────────────────╮╭ ◆ api · claude · Waiting for you · 2m ────╮╭ ◔ web · codex · Working · 4m ─────────────╮"
+"│divider                    ◆││claude                                     ││$ npm run dev                              │"
+"│◆ api claude              2m││Allow Bash(ls)? [y/n]                      ││ready on :3000                             │"
+"│◔ web codex               4m││                                           ││$                                          │"
+"│└ ✓ tests claude          1m││                                           ││                                           │"
+"│~                          ○││                                           ││                                           │"
+"│○ shell                   1h││                                           ││                                           │"
+"│◌ old                  ╭ Ports on vps ────────────────────────────────────────────────────────╮                       │"
+"│                       │›3000   ◔ web          node 41233   http://localhost:3000/            │                       │"
+"│                       │ 5173   ◆ api          —            http://localhost:5173/ · announced│                       │"
+"│                       │ 8000   ✓ tests        python3 4120 0.0.0.0 · starting                │                       │"
+"│                       │ ── Other listeners (Tab) ──                                          │                       │"
+"│                       │                                                                      │                       │"
+"│                       │ Forward from your computer: divider forward --host vps 3000          │                       │"
+"│                       ╰──────────────────────────────────────────────────────────────────────╯                       │"
+"│                            ││                                           ││                                           │"
+"│                            ││                                           ││                                           │"
+"│                            ││                                           ││                                           │"
+"│                            ││                                           ││                                           │"
+"│                            ││                                           ││                                           │"
+"│                            ││                                           ││                                           │"
+"╰────────────────────────────╯╰───────────────────────────────────────────╯╰───────────────────────────────────────────╯"
+" ↑↓ move   enter open session   y copy URL   tab other listeners                                              esc close "

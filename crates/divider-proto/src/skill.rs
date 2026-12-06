@@ -22,7 +22,7 @@ pub fn plugin_json() -> String {
     serde_json::json!({
         "name": "divider",
         "description": "Divider session tools: run, wait for and read helper agents",
-        "version": env!("CARGO_PKG_VERSION"),
+        "version": crate::VERSION,
         "author": {"name": "Divider"},
     })
     .to_string()
@@ -42,6 +42,8 @@ mod tests {
             "divider send",
             "divider keys",
             "divider interrupt",
+            "divider search",
+            "divider history show",
             "One `divider wait` per tool call",
             "Never `sleep`",
             "<divider from=",

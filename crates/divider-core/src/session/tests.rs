@@ -32,6 +32,8 @@ fn spawn_with(id: u64, command: &[&str], env: Vec<(String, String)>, hub: Arc<Hu
             exec: None,
             helper: None,
             ended: None,
+            keys: Vec::new(),
+            history: None,
         },
         hub,
     )
@@ -620,3 +622,4 @@ fn session_info_carries_the_project() {
 
 mod agent;
 mod status;
+mod vault;

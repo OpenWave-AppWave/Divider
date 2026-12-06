@@ -147,6 +147,13 @@ pub fn material(mode: Mode) -> (Rgb, f32) {
     }
 }
 
+/// Opacity of the faint track under a usage meter (spec 014 Limits block); the fill is text.
+pub const METER_TRACK_ALPHA: f32 = 0.4;
+
+/// History search matches (spec 019): text at this opacity behind the matched characters (the
+/// terminal selection mix), drawn SemiBold in text colour on the overlay and content surfaces.
+pub const MATCH_ALPHA: f32 = 0.22;
+
 /// What a text pixel on `surface` sits on in the two worst cases (white and black wallpaper).
 #[must_use]
 pub fn worst_backdrops(mode: Mode, glass: Glass, surface: Surface) -> [Rgb; 2] {
@@ -290,6 +297,23 @@ mod tests {
     }
 
     #[test]
+    fn usage_meter_fill_stands_out_from_its_track() {
+        for mode in [Mode::Dark, Mode::Light] {
+            let t = mode.tokens();
+            for (name, glass) in cases() {
+                for bg in worst_backdrops(mode, glass, Surface::Sidebar) {
+                    let track = crate::palette::over(t.faint, METER_TRACK_ALPHA, bg);
+                    let ratio = crate::palette::contrast(t.text, track);
+                    assert!(
+                        ratio >= GRAPHIC_MIN,
+                        "{mode:?} {name} meter fill: {ratio:.2}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn ansi_text_colours_pass_on_the_terminal_layer() {
         for mode in [Mode::Dark, Mode::Light] {
             let ansi = crate::palette::ansi16(mode);
@@ -355,6 +379,77 @@ mod tests {
             assert!(ratio >= TEXT_MIN, "{mode:?} floor {ratio:.2}");
             let text = worst_contrast(mode, thinnest, Surface::Sidebar, tokens.text);
             assert!(text - ratio > 3.0, "{mode:?} floor too close to text");
+        }
+    }
+
+    /// Spec 016: diagnostic underlines and the Problems × use the error colour as a 1 px mark
+    /// on the editor's content surface (non-text contrast ≥ 3:1).
+    #[test]
+    fn the_error_mark_reads_on_the_content_surface() {
+        for mode in [Mode::Dark, Mode::Light] {
+            for glass in [Glass::new(TERMINAL_MIN, false), Glass::new(0.7, true)] {
+                let ratio = worst_contrast(mode, glass, Surface::Content, mode.tokens().error);
+                assert!(ratio >= 3.0, "{mode:?} error mark {ratio:.2}");
+            }
+        }
+    }
+
+    /// Spec 017: diff change backgrounds as gpui-kit's `Diff` composes them, of `success` =
+    /// ANSI green or `danger` = error: the whole row at 12 % (line numbers, muted) and an inline
+    /// change at 30 % over it behind code text. Both keep text readable on the content surface;
+    /// the green stays clear of the status colours.
+    #[test]
+    fn diff_change_tints_keep_text_readable() {
+        use crate::palette::{ansi16, contrast, delta_e, over};
+        for mode in [Mode::Dark, Mode::Light] {
+            let t = mode.tokens();
+            let green = ansi16(mode)[2];
+            for (name, glass) in cases() {
+                for bg in worst_backdrops(mode, glass, Surface::Content) {
+                    for (tint_name, tint) in [("green", green), ("error", t.error)] {
+                        let row = over(tint, 0.12, bg);
+                        let inline = over(tint, 0.30, row);
+                        for (ink, fg, under) in [("text", t.text, inline), ("muted", t.muted, row)]
+                        {
+                            let r = contrast(fg, under);
+                            assert!(
+                                r >= TEXT_MIN,
+                                "{mode:?} {name} {ink} on {tint_name}: {r:.2}"
+                            );
+                        }
+                    }
+                }
+            }
+            assert!(delta_e(green, t.done) >= 0.06, "{mode:?} green vs done");
+            assert!(
+                delta_e(green, t.red_light) >= 0.06,
+                "{mode:?} green vs red-light"
+            );
+        }
+    }
+
+    /// Spec 019: a history match (text SemiBold over text at [`MATCH_ALPHA`]) stays readable on
+    /// the overlay (results) and the content surface (viewer card, terminal), worst case.
+    #[test]
+    fn history_match_highlight_keeps_text_readable() {
+        use crate::palette::{contrast, over};
+        for mode in [Mode::Dark, Mode::Light] {
+            let t = mode.tokens();
+            for (name, glass) in cases()
+                .into_iter()
+                .chain([("thinnest", Glass::new(TERMINAL_MIN, false))])
+            {
+                for surface in [Surface::Overlay, Surface::Content] {
+                    for bg in worst_backdrops(mode, glass, surface) {
+                        let mark = over(t.text, MATCH_ALPHA, bg);
+                        let r = contrast(t.text, mark);
+                        assert!(
+                            r >= TEXT_MIN,
+                            "{mode:?} {name} match on {surface:?}: {r:.2}"
+                        );
+                    }
+                }
+            }
         }
     }
 }

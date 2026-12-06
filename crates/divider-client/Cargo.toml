@@ -7,20 +7,37 @@ license.workspace = true
 
 [dependencies]
 divider-proto = { path = "../divider-proto" }
+# The key vault file (spec 010 research R2): X25519 recipients, scrypt passphrase, armor.
+age = { version = "0.11", features = ["armor"] }
 getrandom = "0.2"
 serde = "1"
 serde_json = "1"
-sha2 = "0.10"
+sha2 = "0.11"
+uuid = { version = "1", features = ["v4", "serde"] }
+zeroize = "1"
+# Folder transfers (spec 015 research R9).
+tar = { version = "0.4", default-features = false }
+# Update manifest signatures (spec 013 research R3): minisign Ed25519, no dependencies.
+minisign-verify = "0.3"
 thiserror = "2"
 tokio = { version = "1", features = ["rt", "process", "io-util", "net", "sync", "time", "macros"] }
+# Forward listeners' socket options and the wildcard probe (spec 018 research R8).
+socket2 = { version = "0.6", features = ["all"] }
 
 # Elevation of this process (the local host's label, spec 007).
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security",
+    "Win32_Storage_FileSystem",
     "Win32_System_Threading",
+    "Win32_System_Time",
+    "Win32_Networking_WinSock",
 ] }
+
+# The local time zone of reset times (spec 014); already in the build through tokio.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "test-util"] }
