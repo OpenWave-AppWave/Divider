@@ -303,18 +303,21 @@ impl Indexer {
                 self.discover(store, settings.days);
             }
         }
-        // Back-fill: one transcript per round, so live text comes first.
+        // Back-fill: ≤ 4 MiB of one transcript per round, so live text comes
+        // first even behind huge files; the rest stays at the queue's front.
         if let Some(found) = self.queue.pop_front() {
             self.set_state(IndexState::Indexing);
             let t0 = Instant::now();
-            let read = self.ingest_transcript(store, &found);
+            let (read, more) = self.ingest_transcript(store, &found);
             self.status.lock().expect("status").progress.done_bytes += read;
             // ≤ 16 MiB/s.
             let budget = Duration::from_millis(read * 1000 / READ_RATE);
             if let Some(rest) = budget.checked_sub(t0.elapsed()) {
                 std::thread::sleep(rest.min(Duration::from_secs(2)));
             }
-            if self.queue.is_empty() {
+            if more {
+                self.queue.push_front(found);
+            } else if self.queue.is_empty() {
                 self.backfill_done();
             }
         } else if self.status.lock().expect("status").state != IndexState::Idle {
@@ -576,10 +579,11 @@ impl Indexer {
         self.queue = found.into();
     }
 
-    /// Reads a transcript's new lines; returns bytes read.
-    fn ingest_transcript(&mut self, store: &Arc<Store>, f: &Found) -> u64 {
+    /// Reads up to [`BATCH_BYTES`] of a transcript's new lines; returns bytes
+    /// read and whether more is left.
+    fn ingest_transcript(&mut self, store: &Arc<Store>, f: &Found) -> (u64, bool) {
         let Ok(sid) = SourceId::transcript(&f.path.to_string_lossy()) else {
-            return 0;
+            return (0, false);
         };
         let head = head_hash(f);
         let mut row = match self.w.source(sid.as_str()) {
@@ -590,7 +594,7 @@ impl Indexer {
                 path: f.path.to_string_lossy().into_owned(),
                 ..Default::default()
             },
-            Err(_) => return 0,
+            Err(_) => return (0, false),
         };
         let mut meta: TranscriptMeta =
             serde_json::from_str(&row.meta).unwrap_or_else(|_| TranscriptMeta {
@@ -632,7 +636,7 @@ impl Indexer {
         let start = row.offset;
         let mtime = f.mtime_ms;
         let mut tracked = self.tracked.remove(&row.sid).expect("inserted");
-        let result = (|| -> rusqlite::Result<u64> {
+        let result = (|| -> rusqlite::Result<(u64, bool)> {
             self.w.begin()?;
             if rewritten {
                 self.w.clear_source(row.id)?;
@@ -644,7 +648,7 @@ impl Indexer {
             let mut batch = 0usize;
             let skipped = &mut self.skipped;
             let w = &mut self.w;
-            let read = tracked.read(agent, &f.home, |line, off| {
+            let read = tracked.read_some(agent, &f.home, BATCH_BYTES as u64, |line, off| {
                 if err.is_some() {
                     return;
                 }
@@ -722,9 +726,13 @@ impl Indexer {
             if let Some(e) = err {
                 return Err(e);
             }
-            if let Err(e) = read {
-                log!("history: cannot read {}: {e}", f.path.display());
-            }
+            let more = match read {
+                Ok((_, more)) => more,
+                Err(e) => {
+                    log!("history: cannot read {}: {e}", f.path.display());
+                    false
+                }
+            };
             row.offset = tracked.offset();
             row.file_id = fid.clone();
             row.head_hash = head.clone();
@@ -735,17 +743,17 @@ impl Indexer {
             row.meta = serde_json::to_string(&meta).expect("json");
             self.w.put_source(&row)?;
             self.w.commit()?;
-            Ok(row.offset.saturating_sub(start))
+            Ok((row.offset.saturating_sub(start), more))
         })();
         match result {
-            Ok(n) => {
+            Ok(r) => {
                 self.tracked.insert(row.sid.clone(), tracked);
-                n
+                r
             }
             Err(e) => {
                 log!("history: ingest {}: {e}", f.path.display());
                 let _ = self.w.conn.execute_batch("ROLLBACK");
-                0
+                (0, false)
             }
         }
     }
@@ -974,7 +982,7 @@ pub(crate) fn run_once(store: &Arc<Store>) {
     if store.settings().transcripts {
         ix.discover(store, store.settings().days);
         while let Some(f) = ix.queue.pop_front() {
-            ix.ingest_transcript(store, &f);
+            while ix.ingest_transcript(store, &f).1 {}
         }
         ix.backfill_done();
     }

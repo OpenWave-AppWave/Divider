@@ -340,8 +340,10 @@ async fn two_daemons_share_one_history_store() {
     let (db, b_socket) = daemon(&r, "0.0.1-bbbbbbbbbbbbbbbb").await;
     db.set_history_free_space(Some(FREE));
     let b = common::endpoint_client(&b_socket).await.unwrap();
+    // More than `FLUSH_LINES` (256) newlines: fewer stay unjournaled, served as on-screen hits
+    // only (research R2), and this test is about recorded text.
     let lines =
-        |tag: &str| format!("for i in $(seq 1 200); do echo {tag}-$i; done; exec sleep 600");
+        |tag: &str| format!("for i in $(seq 1 600); do echo {tag}-$i; done; exec sleep 600");
     create(&a, "ha", &["sh", "-c", &lines("alpha019")]).await;
     create(&b, "hb", &["sh", "-c", &lines("beta019")]).await;
     for (client, query, owner) in [

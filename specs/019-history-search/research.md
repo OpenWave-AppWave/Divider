@@ -470,6 +470,14 @@ Daemon and CLI/TUI:
   in different zones; UTC is the one both agree on).
 - **Resume ids** must start with a letter or digit (security review): an id that started with `-`
   would reach the agent as a flag after `--resume`.
+- **Back-fill reads at most 4 MiB of one transcript per indexer round** (2026-12-06), the rest
+  stays at the front of the queue. Before, one round read a whole file: a 200 MB omp transcript
+  held live journal text back for ~10 s and was read unthrottled, against R7 ("live journal text
+  first", ≤ 16 MiB/s). Found by T042 on the dev VPS, whose real `~/.omp` (2 GB) the in-process
+  test daemons index.
+- **T042 prints 600 lines, not 200**: fewer than 256 newlines are never flushed while the session
+  is idle (R2 by design) and are served as on-screen hits only, so the test's "recorded hit" never
+  came. The test was wrong, not the product.
 
 Desktop (contracts/desktop.md deviations):
 
