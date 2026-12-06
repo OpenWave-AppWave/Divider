@@ -81,5 +81,5 @@ last-used defaults for new windows.
 ## `restart.json` (spec 013, legacy)
 
 No longer written. Read once by `updater::take_restart` only when `windows.json` is missing, then
-deleted (existing behaviour). Remove the reader in the first release after 021 ships to everyone
-(tracked in tasks.md polish).
+deleted (existing behaviour). The reader can go once every install has run a 021 build; ADR-032
+records that condition.

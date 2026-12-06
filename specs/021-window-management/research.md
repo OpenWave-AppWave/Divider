@@ -377,8 +377,9 @@ Decisions:
   Rejected: a low-level keyboard hook (`WH_KEYBOARD_LL`) that swallows the key selectively — runs in
   every keystroke's path, subject to `LowLevelHooksTimeout`, flagged by security tools.
 - **Conflicts**: registration failure (`ERROR_HOTKEY_ALREADY_REGISTERED`) at start or at a
-  re-registration → one notification ("Ctrl+` is used by another program; quake is off. Change
-  `quake.hotkey` in desktop.json and restart Divider."), quake off for the run (FR-040).
+  re-registration → one notification per run ("Ctrl+` is used by another program; quake is off.
+  Change `quake.hotkey` in desktop.json and restart Divider."); the thread retries at every
+  foreground change, so quake comes back if the other program releases the key (FR-040).
 - **Foreground**: the process that receives the hotkey may take the foreground
   ([SetForegroundWindow](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setforegroundwindow)
   rules: the process "received the last input event") [INFERENCE]; as in WT

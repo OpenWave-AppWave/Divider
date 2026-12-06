@@ -32,7 +32,7 @@ live in the daemons (constitution I); this feature is about the desktop's window
 
 The owner works on Windows 10 build 19045 today; Windows 11 is the primary target. macOS and
 Linux stay secondary: they keep compiling and keep their current behaviour, plus whatever of this
-feature they get for free (research R12). The owner is reachable only through the integrator; the
+feature they get for free (research R16). The owner is reachable only through the integrator; the
 open questions were answered conservatively from round 12 (Clarifications).
 
 **Baseline, not part of this feature** (`docs/decisions.md`, round 13): pane management inside a
@@ -450,8 +450,9 @@ pass-through, conflict notice, Windows animation effects on/off.
 - **FR-039**: While a pass-through program is in the foreground (default `Code.exe`,
   `Code - Insiders.exe`), Ctrl+` MUST reach that program; Divider MUST take the key back when that
   program leaves the foreground. The key and the list MUST be settable in `desktop.json`.
-- **FR-040**: If the key cannot be registered, Divider MUST show one notification naming the key and
-  the setting, keep quake off for that run and keep everything else working.
+- **FR-040**: If the key cannot be registered, Divider MUST show one notification per run naming
+  the key and the setting and keep everything else working; quake works as soon as the key is free
+  again (Divider retries whenever the foreground program changes).
 - **FR-041**: On macOS and Linux there is no global key in this feature; the quake window and its
   commands MUST be absent there and the code MUST still compile.
 
