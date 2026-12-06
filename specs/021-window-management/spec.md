@@ -35,6 +35,15 @@ Linux stay secondary: they keep compiling and keep their current behaviour, plus
 feature they get for free (research R12). The owner is reachable only through the integrator; the
 open questions were answered conservatively from round 12 (Clarifications).
 
+**Baseline, not part of this feature** (`docs/decisions.md`, round 13): pane management inside a
+window ships before the release as a separate fix — close × on panes and tabs, middle-click to
+close a tab, Ctrl+Shift+W also from a focused terminal, resizing panes with the mouse and with
+Alt+Shift+arrows, zoom (Ctrl+Shift+Enter, double-click on a pane header), moving a pane by
+dragging its header with a drop-zone preview, Ctrl+Alt+arrows to swap, and resizing and collapsing
+the sidebar and the explorer. This feature builds on it: tear-off starts from the same header
+drag and only adds what happens when the drop lands outside the window. File preview (images,
+video, PDF, Markdown, HTML, CSV) is spec 022. None of the keys above are reused here.
+
 ## Clarifications
 
 ### Session 2026-12-06
@@ -65,10 +74,12 @@ and consistently with round 12. The reasoning and alternatives are in `research.
   area), and hides on the next Ctrl+` while it is in front; it does not hide by itself when it
   loses focus. (decided by integrator-proxy)
 - Q: What does a window remember and reopen at the next start? → A: Its placement (monitor,
-  position, size, maximized), focus mode, explorer (shown, width, host, root, mode), its terminal
-  cards (by session) and editor cards (files, not unsaved text) in their split layout, and the
-  focused card. Not restored: full screen (the window reopens in the state it had before), diff
-  and history viewer cards, dialogs, unsaved editor text. (decided by integrator-proxy)
+  position, size, maximized), focus mode, the sidebar's and explorer's width and collapsed state
+  (from the round 13 baseline), explorer host, root and mode, its terminal cards (by session) and
+  editor cards (files, not unsaved text) in their split layout, and the focused card. Not
+  restored: full screen (the window reopens in the state it had before), a zoomed pane (reopens
+  unzoomed), diff and history viewer cards, dialogs, unsaved editor text. (decided by
+  integrator-proxy)
 
 ## User Scenarios & Testing *(mandatory)*
 
@@ -305,8 +316,8 @@ pass-through, conflict notice, Windows animation effects on/off.
   Manager) is in front, Windows may refuse to give Divider the keyboard (the window shows but may
   not take focus, a known Windows limit); the work area changed since the last summon (recomputed
   every time); Divider quit — Ctrl+` does nothing until Divider runs again (no tray, no autostart).
-- **Second copy of Divider**: Ctrl+` cannot be registered twice; the second copy shows the
-  "key taken" notice and never touches the window state.
+- **Second copy of Divider**: it does not register Ctrl+` (the first copy owns it), shows no
+  notice about it and never touches the window state.
 - **Full screen and focus mode together**: both apply; F11 leaves full screen with focus mode
   unchanged.
 - **Windows 10**: the snap layouts flyout does not exist there; everything else behaves the same.
@@ -389,8 +400,9 @@ pass-through, conflict notice, Windows animation effects on/off.
 - **FR-024**: All windows MUST share one connection per host, the host list and states, the sidebar
   contents, port forwards and their notices, the key vault's locked/unlocked state, and the update
   state; opening or closing a window MUST NOT open or close a host connection or prompt again.
-- **FR-025**: Each window MUST have its own cards, split layout, focused card, focus mode and
-  explorer, and remember them (Clarifications Q5).
+- **FR-025**: Each window MUST have its own cards, split layout, focused card, focus mode,
+  sidebar and explorer width and collapsed state, and explorer, and remember them
+  (Clarifications Q5).
 - **FR-026**: A session or an open file MUST be shown in at most one window; opening it anywhere
   else MUST bring its window to the front and focus it.
 - **FR-027**: X and Alt+F4 MUST close only that window when another normal window is open, after
@@ -405,7 +417,8 @@ pass-through, conflict notice, Windows animation effects on/off.
 
 **Tear-off (US5)**
 
-- **FR-030**: A card MUST be draggable out of its window by its header or its title-bar tab.
+- **FR-030**: A card MUST be draggable out of its window by its header (the round 13 header drag)
+  or its title-bar tab.
   Released outside every Divider window, it MUST open in a new window whose top-left corner is at
   the cursor (clamped as FR-004), with the source window's size, holding only that card.
 - **FR-031**: Released over another Divider window, the card MUST move into it next to its focused
