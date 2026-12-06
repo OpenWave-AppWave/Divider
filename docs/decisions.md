@@ -177,6 +177,20 @@ Kolejność spec'ów po 011: **012** wklejanie zrzutów → **013** automatyczne
 
 **Tempo (2026-12-04, decyzja właściciela):** wydania (`scripts/release.sh`, odświeżenie `artifacts/`) i długie testy (100 cykli SSH/lokalnie, 20 instalacji, łańcuch przekazań) tylko po spec'ach 016 i 020 albo na prośbę. Każdy spec nadal kończy się czystym `fmt`, clippy (Linux + Windows) i pełnym `cargo test`.
 
+## Odpowiedzi właściciela (runda 12 — zarządzanie oknem, spec 021)
+
+Stan przed: jedno okno z własnym paskiem tytułu (gpui-kit), zawsze 1440×900 na środku, bez pamięci rozmiaru i pozycji. Właścicielowi przeszkadza wszystko z listy: brak pamięci, za duże / poza ekranem (DPI, laptop), pasek tytułu (przeciąganie, przyciski, dwuklik), brak przyciągania Windows, kilka monitorów, tylko jedno okno.
+
+| # | Temat | Decyzja |
+|---|---|---|
+| 1 | Start | Przywróć stan z zamknięcia (rozmiar, pozycja, monitor, maksymalizacja); gdy monitora brak, okno na głównym, zawsze w granicach ekranu |
+| 2 | Wiele okien | Nowe okno (Ctrl+Shift+N), każde pamięta swój układ; **wyciąganie** kart (tab z panelami) i pojedynczych kart (edytor, diff, eksplorator) do osobnego okna i z powrotem do innego okna |
+| 3 | Pasek tytułu | Własny, zintegrowany (jak Windows Terminal), z natywnym zachowaniem Windows: przyciąganie, dwuklik, Alt+Spacja, układy przyciągania |
+| 4 | Zamknięcie | X zamyka aplikację; sesje i agenci żyją w daemonie (bez zasobnika, bez autostartu) |
+| 5 | Quake | Cały workspace Dividera jako okno wysuwane z góry ekranu, globalny skrót **Ctrl+`** |
+| 6 | Dodatki | F11 pełny ekran; tryb skupienia (ukrywa pasek boczny i linię statusu); bez „zawsze na wierzchu” |
+| 7 | Kolejność | Najpierw 020 i wydanie; spec 021 pisany równolegle, implementacja zaraz po wydaniu |
+
 ---
 
 ## ADR-001 — Serwer jest właścicielem workspace'u
