@@ -204,14 +204,30 @@ impl Tasks {
         // reply in its channel or its effect on the record.
         match result {
             Ok(_) => {
-                self.update(id, |r| {
-                    if r.prompt_state == PromptState::Waiting {
-                        r.prompt_state = PromptState::Delivered;
-                        r.prompt_error = None;
-                        r.delivered_turn = Some(turn);
-                    }
-                });
+                let session = self
+                    .update(id, |r| {
+                        (r.prompt_state == PromptState::Waiting).then(|| {
+                            r.prompt_state = PromptState::Delivered;
+                            r.prompt_error = None;
+                            r.delivered_turn = Some(turn);
+                            r.session
+                        })
+                    })
+                    .flatten()
+                    .flatten();
+                drop(replies);
                 log!("task {id}: prompt delivered");
+                // The agent may have ended its turn before the reply was
+                // taken (its status events found no delivered turn yet):
+                // settle on the status it shows now.
+                if let Some(sid) = session
+                    && let Some(status) = self.daemon().and_then(|d| {
+                        let sessions = d.sessions.lock().expect("sessions");
+                        sessions.get(&sid).map(|s| s.info().status)
+                    })
+                {
+                    self.on_status(sid, &status);
+                }
                 Some(Got::Delivered)
             }
             Err(e) if e.code == code::BLOCKED => Some(Got::Blocked),
