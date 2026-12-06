@@ -15,11 +15,10 @@ XWIN_TARGET=aarch64-pc-windows-msvc scripts/xwin.sh build -p divider-cli
 # Tests
 cargo test -p divider-proto history          # types, fold/find, SourceId
 cargo test -p divider-core history           # journal, files, redact, index, indexer, extractors
-cargo test -p divider-core --test daemon history   # stream, methods, relay store sharing
 cargo test -p divider-client history         # SearchStream, MultiSearch, nearest_row
-cargo test -p divider-cli history            # CLI e2e (private HOME), TUI snapshots
-cargo test -p divider-core -- --ignored history_bench   # SC-001, SC-003, SC-009 (prints numbers)
-cargo test -p divider-core -- --ignored handover        # includes the SC-002 flood across handover
+cargo test -p divider-cli history            # in-process daemons (v2: shared store, relay), CLI e2e (private HOME), TUI snapshots
+DIVIDER_BENCH_MB=100 cargo test --release -p divider-core --lib -- --ignored history::tests::bench_   # SC-001/003/004/009 numbers
+cargo test -p divider-cli --test e2e -- --ignored handover::history_journal_survives_a_handover_flood  # SC-002 across a handover
 ```
 
 Record the benchmark numbers and the static binary size before/after in research.md
