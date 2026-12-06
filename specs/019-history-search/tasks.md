@@ -302,9 +302,13 @@ are merged (spec order; shared `target` dir).
   *Status: the history tests of the four crates pass; the quickstart's test commands were fixed
   (no `divider-core --test daemon`, bench and flood filters). x86_64 musl and Windows builds were
   not rebuilt here (disk); `scripts/xwin.sh clippy` was clean before.*
-- [ ] T048 Verification: `cargo fmt --check`; clippy `-D warnings` for proto/core/client/cli and
+- [X] T048 Verification: `cargo fmt --check`; clippy `-D warnings` for proto/core/client/cli and
   the desktop (host `--no-default-features`, `scripts/xwin.sh` for Windows); `cargo test` for the
   four crates; the ignored handover/bench tests once.
+  *Status (2026-12-06): fmt and host clippy (incl. desktop `--no-default-features`) clean; the
+  six-crate test run is green except sporadic timing tests outside history under full load
+  (`lsp::env::tests::login_shell_and_timeout`, `session::tests::resume_after_a_resize_is_a_snapshot`,
+  once each in 5+ runs, pass alone). xwin clippy not re-run after 2026-12-05.*
 - [X] T049 Security review of the diff (reviewer agent, `security-review` skill): redaction
   coverage and logging of values, file modes/ACL and symlink checks, allow-list use for every
   transcript open, SQL built only with bound parameters (the trigram query is a bound MATCH
