@@ -3,6 +3,7 @@
 //! (longest first, ≥ 8 bytes) → `«key:NAME»`, then a fixed list of token
 //! formats → `«secret»`. No regex dependency: a hand-written scanner.
 
+use std::borrow::Cow;
 use std::fmt;
 
 use divider_proto::rpc::Secret;
@@ -45,13 +46,20 @@ impl Set {
 
     /// One journal line; `in_key` carries a private-key block across lines.
     pub fn line(&self, line: &str, in_key: &mut bool) -> String {
-        let mut s = line.to_owned();
+        let mut out = String::with_capacity(line.len());
+        self.push_line(line, in_key, &mut out);
+        out
+    }
+
+    /// [`Set::line`] appended to `out` (no allocation for an ordinary line).
+    pub fn push_line(&self, line: &str, in_key: &mut bool, out: &mut String) {
+        let mut s = Cow::Borrowed(line);
         for (repl, v) in &self.values {
             if memchr::memmem::find(s.as_bytes(), v.expose().as_bytes()).is_some() {
-                s = s.replace(v.expose(), repl);
+                s = Cow::Owned(s.replace(v.expose(), repl));
             }
         }
-        key_blocks(&tokens(&s), in_key)
+        key_blocks(&tokens(&s), in_key, out);
     }
 
     /// A multi-line text (a transcript message, a screen).
@@ -62,7 +70,7 @@ impl Set {
             if i > 0 {
                 out.push('\n');
             }
-            out.push_str(&self.line(l, &mut in_key));
+            self.push_line(l, &mut in_key, &mut out);
         }
         out
     }
@@ -136,9 +144,9 @@ fn token_at(b: &[u8], i: usize) -> Option<usize> {
 }
 
 /// Token formats → `«secret»`.
-fn tokens(s: &str) -> String {
+fn tokens(s: &str) -> Cow<'_, str> {
     let b = s.as_bytes();
-    let mut out = String::with_capacity(s.len());
+    let mut out = String::new();
     let (mut i, mut copied) = (0, 0);
     while i < b.len() {
         let boundary = i == 0 || !is_token(b[i - 1]);
@@ -154,16 +162,19 @@ fn tokens(s: &str) -> String {
         }
         i += 1;
     }
+    if copied == 0 {
+        return Cow::Borrowed(s);
+    }
     out.push_str(&s[copied..]);
-    out
+    Cow::Owned(out)
 }
 
 const BEGIN: &str = "-----BEGIN ";
 const END: &str = "-----END ";
 
-/// `-----BEGIN … PRIVATE KEY-----` up to `-----END … -----`, across lines.
-fn key_blocks(line: &str, in_key: &mut bool) -> String {
-    let mut out = String::new();
+/// `-----BEGIN … PRIVATE KEY-----` up to `-----END … -----`, across lines,
+/// appended to `out`.
+fn key_blocks(line: &str, in_key: &mut bool, out: &mut String) {
     let mut rest = line;
     loop {
         if *in_key {
@@ -177,7 +188,7 @@ fn key_blocks(line: &str, in_key: &mut bool) -> String {
                 }
                 None => {
                     out.push_str(SECRET);
-                    return out;
+                    return;
                 }
             }
         } else {
@@ -197,12 +208,12 @@ fn key_blocks(line: &str, in_key: &mut bool) -> String {
                         *in_key = false;
                     } else {
                         out.push_str(SECRET);
-                        return out;
+                        return;
                     }
                 }
                 None => {
                     out.push_str(rest);
-                    return out;
+                    return;
                 }
             }
         }

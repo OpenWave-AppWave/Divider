@@ -162,8 +162,8 @@ contentless_delete=1)`.
   `incremental_vacuum` after deletions, so retention shrinks the file.
 - Memory: `cache_size=-4096` (4 MiB), `mmap_size=0`, `temp_store=FILE` (no big sorts are issued);
   connections closed after 60 s idle (SC-009 budget).
-- Total disk ≈ text × 1.7 (text + 0.64 index + chunk metadata) [measured for transcripts; journal
-  text is less repetitive JSON, so the factor is re-measured in T046].
+- Total disk ≈ text × 1.7 (text + 0.64 index + chunk metadata) for transcripts; journal text
+  (contentless chunks) measured in T046: index = 0.38 × the journal text, so ≈ 1.4 × in total.
 
 Rejected: Tantivy (word tokenizer is poor for code and paths, segment management, larger binary
 — research-extras); ripgrep over raw JSONL (escaped JSON, GB-scale folders, no incremental state);
@@ -369,7 +369,7 @@ soon after the first back-fill starts; that is the designed behaviour and the ow
   T002 runs the musl and both MSVC builds of `divider-cli` with `rusqlite` before any other task;
   the chosen option is recorded here. The same blocker affects any `cc`-built dependency on MSVC
   (spec 010's `ring`).
-- **Size**: SQLite adds ≈ 1.5 MB to the static binary [UNVERIFIED; measured in T046].
+- **Size**: measured in T046 (Implementation notes): the static aarch64 binary grew by 2.7 MB.
 
 **T002 result (2026-12-05).** `divider-cli` (debug) with `rusqlite` 0.43 `bundled`, built before
 any history code existed:
@@ -479,6 +479,42 @@ Daemon and CLI/TUI:
   is idle (R2 by design) and are served as on-screen hits only, so the test's "recorded hit" never
   came. The test was wrong, not the product.
 
+Measurements (T043, T044, T046; 2026-12-06, dev VPS, Linux aarch64, 16 cores):
+
+- **Builds**: benchmarks in release (`DIVIDER_BENCH_MB=100`, in-process, no PTY); the handover
+  flood (T043) in debug (a release build of the e2e suite does not fit on the disk next to the
+  debug target).
+- **SC-003 output overhead, NOT met**: 100 MiB of build/test/log-like lines through a 120 × 40
+  terminal: bare emulator 0.25 s, recorded 2.33 s (+814 %; before the allocation-free
+  `clean_line`/redaction path of this change 3.0 s, +1,120 %). Where the time goes (100 MiB):
+  emulator 0.33 s, ghostty's plain formatter ≈ 1.0 s, wrap flags 0.1 s, clean + redaction 1.2 s
+  before / ≈ 0.5 s after (inferred from the totals). Recording runs at ≈ 43 MB/s on the session's
+  owner thread; a session that prints faster is slowed down to that. The reference here is the
+  bare emulator, not a whole non-recording session with its PTY, so the end-to-end ratio is
+  lower, but the gate is still missed by a wide margin. The formatter is the floor; meeting 10 %
+  would need a different capture design (owner decision, see Residual risks).
+- **Index (T046)**: a generated 100 MiB session log gives a 98.4 MiB journal and a 37.6 MiB index
+  (0.38 × the text); ingestion 7.9 MiB/s on the indexer thread. A full-speed flood outruns the
+  indexer (43 vs 7.9 MB/s), so during a long flood the newest lines become findable later than
+  SC-004's 5 s; ordinary output (and anything still unflushed, which searches see as on-screen
+  hits) is unaffected.
+- **SC-001 query latency** on that 100 MiB store: rare string (9 hits) first hit 1.3 ms, all
+  2.8 ms; a string with 1 hit 2.6 ms; a string with no hit (every candidate verified) 3.9 ms. The
+  1 GB store of SC-001 is a long run, deferred to the 020 gate.
+- **SC-009 back-fill**: 100 MiB of generated Claude transcripts (163 files) in 19.3 s = 5.2 MiB/s
+  (CPU-bound, under the 16 MiB/s throttle); index 100.3 MiB (1.0 × the JSONL: the generated
+  messages are all text). Echo latency and RSS during a 2 GB back-fill are a long run, deferred to
+  the 020 gate.
+- **SC-002 across a handover (T043)**: 1..200,000 printed while a handover runs: the journal holds
+  every number once, in order (passed, 8.7 s, debug).
+- **Binary size (T046)**: static `divider` for `aarch64-unknown-linux-musl`, release, stripped:
+  preview.225 (`artifacts/002`) 17,572,728 B → this branch 20,262,656 B, **+2.69 MB (+15 %)**,
+  under the 3 MB budget. The delta also holds everything merged since preview.225, not only
+  SQLite + history. x86_64 musl (20.2 MB in preview.225) was not rebuilt (disk).
+- **Journal ingestion in batches**: one indexer round ingests ≤ 4 MiB of a journal; a journal with
+  more left is queued again as live (2026-12-06). Before, the rest waited for the next 2 s scan
+  (2 MiB/s), and the T044 bench indexed only the first 4 MiB of its journal.
+
 Desktop (contracts/desktop.md deviations):
 
 - **Key: Ctrl+Shift+H (⌘⇧H)**, not Ctrl+Shift+F: spec 015's "Search in files" owns Ctrl+Shift+F
@@ -535,10 +571,13 @@ Error codes 90–99 are allocated to 019 (90–94 used).
    `max_gb` or free space; visible in every surface.
 4. **Undocumented transcript formats** — tolerant extractors, fixtures from real files, skip
    counters visible.
-5. **Journal overhead on floods** — R2 splits and flushes in bounded steps; SC-003 benchmark gate.
+5. **Journal overhead on floods** — SC-003 is missed: recording caps a flooding session at
+   ≈ 43 MB/s (+814 % over the bare emulator, Implementation notes). Owner decision: accept the
+   cap (ordinary output is far slower), or a different capture design.
 6. **Locate drift** when output arrives between locate and scroll — text search around the
    estimate (R11); fallback to the viewer.
-7. **Index size for journal text** not yet measured (transcript factor 1.7 × text measured) — T046.
+7. **Indexing lags behind floods** — journal ingestion runs at ≈ 8 MB/s, so after a long flood
+   the newest recorded lines take longer than SC-004's 5 s to become findable.
 
 ## ADR-028 (draft, added to `docs/decisions.md`)
 

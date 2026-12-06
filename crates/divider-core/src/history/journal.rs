@@ -3,6 +3,7 @@
 //! screen, before erases, and the final screen, with monotonic line numbers
 //! and time/gap/cut marks, redacted before it is written.
 
+use std::borrow::Cow;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::PathBuf;
@@ -525,8 +526,7 @@ impl Journal {
         }
         let count = lines.len() as u64;
         for l in &lines {
-            let clean = clean_line(l);
-            text.push_str(&redact.line(&clean, &mut self.in_key));
+            redact.push_line(&clean_line(l), &mut self.in_key, &mut text);
             text.push('\n');
         }
         match self.write(&text, &marks) {
@@ -834,12 +834,23 @@ fn gap_static(s: Option<&str>) -> Option<&'static str> {
 }
 
 /// Control characters except TAB removed; capped at 64 KiB with ` «cut»`.
-pub fn clean_line(l: &str) -> String {
-    let mut s: String = l
-        .trim_end()
-        .chars()
-        .filter(|c| *c == '\t' || !c.is_control())
-        .collect();
+pub fn clean_line(l: &str) -> Cow<'_, str> {
+    let l = l.trim_end();
+    // C0 controls and DEL are single bytes; C1 controls (U+0080–U+009F)
+    // start with 0xC2, which sends a line the slow way.
+    let plain = l
+        .bytes()
+        .all(|b| b == b'\t' || (b >= 0x20 && b != 0x7f && b != 0xc2));
+    if plain && l.len() <= MAX_LINE {
+        return Cow::Borrowed(l);
+    }
+    let mut s: String = if plain {
+        l.to_owned()
+    } else {
+        l.chars()
+            .filter(|c| *c == '\t' || !c.is_control())
+            .collect()
+    };
     if s.len() > MAX_LINE {
         let mut end = MAX_LINE;
         while !s.is_char_boundary(end) {
@@ -848,5 +859,5 @@ pub fn clean_line(l: &str) -> String {
         s.truncate(end);
         s.push_str(CUT);
     }
-    s
+    Cow::Owned(s)
 }

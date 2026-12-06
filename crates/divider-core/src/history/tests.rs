@@ -1,7 +1,7 @@
 //! Spec 019 core tests: SQLite, journals on a real emulator, the index,
 //! the indexer (journals, transcripts, retention, quota), read/search.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -603,6 +603,36 @@ fn indexer_ingests_journals_and_retention_removes_them() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// A journal larger than one indexer batch (4 MiB) is indexed to its end.
+#[test]
+fn journal_over_one_batch_is_indexed_to_the_end() {
+    let (store, root) = store("ixbig");
+    let mut r = Rig::on(store.clone(), root.clone(), 9, 80, 24);
+    let mut data = Vec::new();
+    for i in 0..400_000 {
+        data.extend_from_slice(format!("fill-019 {i}\r\n").as_bytes());
+    }
+    data.extend_from_slice(b"last-needle-019\r\n");
+    for c in data.chunks(64 * 1024) {
+        r.feed(c);
+    }
+    r.end();
+    assert!(super::files_bytes(store.sessions_dir()) > 5 << 20);
+    indexer::run_once(&store);
+    // Journal chunks keep no text: count the index's candidates.
+    let mut reader = Reader::open(&store.dir).unwrap().unwrap();
+    let mut n = 0;
+    reader
+        .scan("last-needle-019", &Arc::new(AtomicBool::new(false)), |_| {
+            n += 1;
+            true
+        })
+        .unwrap();
+    assert_eq!(n, 1);
+    drop(r);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn quota_evicts_ended_before_live() {
     let (store, root) = store("quota");
@@ -1083,15 +1113,21 @@ fn bench_index_size_ingest_and_query() {
         let fq = divider_proto::history::fold(q);
         let t = Instant::now();
         let (mut first, mut n) = (None, 0);
+        // Journal chunks keep no text: verified against the segment file, as a search does.
         reader
             .scan(q, &cancel, |c| {
-                if c.chunk
-                    .text
-                    .as_deref()
-                    .is_some_and(|x| divider_proto::history::fold(x).contains(&fq))
+                let (Some(seg), Some(off)) = (c.chunk.seg, c.chunk.off) else {
+                    return true;
+                };
+                let path = Path::new(&c.source.path).join(super::files::segment_name(seg));
+                for (_, text) in
+                    super::files::read_lines_at(&path, off, c.chunk.n as usize, usize::MAX)
+                        .unwrap_or_default()
                 {
-                    n += 1;
-                    first.get_or_insert_with(|| t.elapsed());
+                    if divider_proto::history::fold(&text).contains(&fq) {
+                        n += 1;
+                        first.get_or_insert_with(|| t.elapsed());
+                    }
                 }
                 n < 100
             })

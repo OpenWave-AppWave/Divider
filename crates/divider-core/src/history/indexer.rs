@@ -288,11 +288,7 @@ impl Indexer {
             return;
         }
         // Live journal text first.
-        while let Some(sid) = self.live.pop_front() {
-            if let Some(dir) = sid.journal_dir() {
-                self.ingest_journal(store, dir);
-            }
-        }
+        self.ingest_live(store);
         if now >= self.journal_at {
             self.journal_at = now + JOURNAL_SCAN;
             self.scan_journals(store);
@@ -350,6 +346,15 @@ impl Indexer {
         );
     }
 
+    /// One batch of each queued journal; one with more left queues again.
+    fn ingest_live(&mut self, store: &Arc<Store>) {
+        for sid in std::mem::take(&mut self.live) {
+            if let Some(dir) = sid.journal_dir() {
+                self.ingest_journal(store, dir);
+            }
+        }
+    }
+
     /// Every journal folder whose files changed since the last pass, and
     /// rows of journals whose folder is gone.
     fn scan_journals(&mut self, store: &Arc<Store>) {
@@ -376,8 +381,8 @@ impl Indexer {
         }
     }
 
-    /// Ingests a journal's new lines by segment offset, re-chunking its
-    /// open tail chunk.
+    /// Ingests up to one batch of a journal's new lines by segment offset,
+    /// re-chunking its open tail chunk; with more left it queues as live.
     fn ingest_journal(&mut self, store: &Arc<Store>, name: &str) {
         let Ok(sid) = SourceId::parse(&format!("s:{name}")) else {
             return;
@@ -420,6 +425,7 @@ impl Indexer {
         row.meta = meta_json;
         let marks = files::read_marks(&dir);
         let started = meta.started_ms;
+        let before = (row.seg, row.offset);
         let result = (|| -> rusqlite::Result<()> {
             self.w.begin()?;
             if row.id == 0 {
@@ -523,6 +529,11 @@ impl Indexer {
         if let Err(e) = result {
             log!("history: ingest {sid}: {e}");
             let _ = self.w.conn.execute_batch("ROLLBACK");
+            return;
+        }
+        let done = row.seg == Some(last_first) && row.offset >= last_size;
+        if !done && (row.seg, row.offset) != before && !self.live.contains(&sid) {
+            self.live.push_back(sid);
         }
     }
 
@@ -979,6 +990,9 @@ pub(crate) fn run_once(store: &Arc<Store>) {
     let status = Arc::new(Mutex::new(Status::default()));
     let mut ix = Indexer::open(Arc::downgrade(store), status, rx).expect("index opens");
     ix.scan_journals(store);
+    while !ix.live.is_empty() {
+        ix.ingest_live(store);
+    }
     if store.settings().transcripts {
         ix.discover(store, store.settings().days);
         while let Some(f) = ix.queue.pop_front() {
