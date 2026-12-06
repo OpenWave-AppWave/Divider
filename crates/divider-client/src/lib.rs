@@ -21,6 +21,8 @@ mod problem;
 mod ssh;
 pub mod sshconfig;
 mod stream;
+pub mod tasks;
+pub mod trackers;
 pub mod update;
 pub mod usage;
 pub mod vault;
@@ -65,7 +67,11 @@ pub use divider_proto::rpc::{
     short_duration,
 };
 pub use divider_proto::skill;
+/// Task wire types (spec 020).
+pub use divider_proto::task;
 pub use divider_proto::version;
+/// Tracker references, slug, prompt helpers (spec 020).
+pub use divider_tracker as tracker;
 pub use error::Error;
 pub use files::{
     CaseMode, Conflict, CreateKind, Downloaded, Entry, EntryKind, FileContent, FindItem,
@@ -1461,6 +1467,7 @@ impl Shared {
             capability::CHANGES,
             capability::PORTS,
             capability::HISTORY,
+            capability::TASKS,
         ];
         let first = hello(PROTOCOL_VERSION, caps.map(String::from).to_vec());
         match link.call(method::HELLO, first).await {
@@ -2312,6 +2319,23 @@ mod retry_tests {
             }
         });
         (ours, end)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn task_calls_need_the_tasks_capability() {
+        // Not negotiated: refused here, nothing sent.
+        let client = Client::connect_with(|| async { Ok(fake_daemon(&["streams"]).0) })
+            .await
+            .unwrap();
+        let e = client.task_list(false).await.unwrap_err();
+        assert!(crate::tasks::is_unsupported(&e), "{e}");
+        // Negotiated, but the daemon does not know the method: the same.
+        let client = Client::connect_with(|| async { Ok(fake_daemon(&["tasks"]).0) })
+            .await
+            .unwrap();
+        assert!(client.has_tasks());
+        let e = client.task_show("x").await.unwrap_err();
+        assert!(crate::tasks::is_unsupported(&e), "{e}");
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -7,6 +7,10 @@ license.workspace = true
 
 [dependencies]
 divider-proto = { path = "../divider-proto" }
+# References, slug and prompt helpers for task surfaces (spec 020).
+divider-tracker = { path = "../divider-tracker" }
+# `trackers.toml` (spec 020; same features as divider-core).
+toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] }
 # The key vault file (spec 010 research R2): X25519 recipients, scrypt passphrase, armor.
 age = { version = "0.11", features = ["armor"] }
 getrandom = "0.2"
