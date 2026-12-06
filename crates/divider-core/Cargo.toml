@@ -11,6 +11,8 @@ testkit = []
 
 [dependencies]
 divider-proto = { path = "../divider-proto" }
+# Tracker providers without I/O (spec 020).
+divider-tracker = { path = "../divider-tracker" }
 ghostty-vt = "=0.9.0"
 memchr = "2"
 portable-pty = "0.9"

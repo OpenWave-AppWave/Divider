@@ -1793,6 +1793,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "divider-proto",
+ "divider-tracker",
  "getrandom 0.2.17",
  "ghostty-vt",
  "grep-matcher",
@@ -1857,6 +1858,17 @@ dependencies = [
  "serde",
  "serde_json",
  "zeroize",
+]
+
+[[package]]
+name = "divider-tracker"
+version = "0.0.1"
+dependencies = [
+ "base64 0.22.1",
+ "divider-proto",
+ "percent-encoding",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
