@@ -15,7 +15,7 @@ use gpui_kit::component::diff::{
     Diff, DiffChangeIndicator, DiffFile, DiffGutterMarker, DiffHoverHighlight, DiffHunkSeparator,
     DiffLinePosition, DiffMode, DiffSide, DiffState,
 };
-use gpui_kit::component::dock::{Panel, PanelEvent};
+use gpui_kit::component::dock::{Panel, PanelEvent, PanelId, TabGroup};
 use gpui_kit::component::list::ListItem;
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::notification::Notification;
@@ -33,6 +33,7 @@ use crate::changes::model::{
 use crate::glass::Surface;
 use crate::roster::Mark;
 use crate::settings::{DiffMode as ModeSetting, Settings};
+use crate::ui::dock_chrome::{self, Slot};
 use crate::ui::files::run;
 use crate::ui::marks::{status_mark, sweep_at};
 use crate::ui::theme::{
@@ -884,6 +885,8 @@ pub struct DiffCard {
     anchor: Option<(LineSide, u32)>,
     mode: ModeSetting,
     focus: FocusHandle,
+    /// The dock tab group holding this card (header drag, zoom).
+    slot: Slot,
     seq: u64,
     listener: Option<Task<()>>,
 }
@@ -903,6 +906,21 @@ impl Focusable for DiffCard {
 impl gpui_kit::component::dock::BasePanel for DiffCard {
     fn panel_name(&self) -> &'static str {
         "DiffCard"
+    }
+
+    fn on_added_to(&mut self, group: WeakEntity<TabGroup>, _: &mut Window, cx: &mut Context<Self>) {
+        self.slot.added_to(group);
+        cx.notify();
+    }
+
+    fn set_zoomed(&mut self, zoomed: bool, _: &mut Window, cx: &mut Context<Self>) {
+        self.slot.set_zoomed(zoomed);
+        cx.notify();
+    }
+
+    /// A tab's close in the dock removes the card without the workspace: tell it.
+    fn on_removed(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(DiffCardEvent::Closed);
     }
 }
 
@@ -943,6 +961,7 @@ impl DiffCard {
             anchor: None,
             mode,
             focus: cx.focus_handle(),
+            slot: Slot::default(),
             seq: 0,
             listener: None,
         };
@@ -1160,7 +1179,14 @@ impl DiffCard {
                     cx.listener(move |card, _, window, cx| card.set_mode(mode, window, cx)),
                 )
             };
-        let mut bar = h_flex()
+        let card = cx.entity().downgrade();
+        let controls = dock_chrome::controls(&self.slot, "Close", move |_, cx| {
+            let _ = card.update(cx, |_, cx| cx.emit(DiffCardEvent::Closed));
+        });
+        let panel = PanelId::from(cx.entity_id());
+        let header = h_flex().id("diff-header");
+        let name = SharedString::from(t.name().to_owned());
+        let mut bar = dock_chrome::header(header, panel, &self.slot, name, cx)
             .h(px(42.))
             .px(px(12.))
             .gap(px(6.))
@@ -1246,7 +1272,7 @@ impl DiffCard {
                     ),
             );
         }
-        bar
+        bar.child(controls)
     }
 
     fn empty_state(

@@ -3,15 +3,16 @@
 //! Hosts view and attach picker (spec 011), the glass dialog, the empty state and the demo
 //! toggles.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use gpui_kit::base::Placement;
+use gpui_kit::base::{Placement, resize_handle};
 use gpui_kit::base::{h_flex, v_flex};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dock::{
-    DockArea, DockLayout, DockPlacement, DockSkin, InsertTarget, NodeId, Panel, PanelId,
-    panel_handle,
+    DockArea, DockLayout, DockPlacement, DockSkin, InsertTarget, NodeId, PaneNode, PaneRef,
+    PaneTree, Panel, PanelId, panel_handle,
 };
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
@@ -28,11 +29,16 @@ use crate::glass::{Glass, Surface};
 use crate::hostprefs::{self, PrefsFile};
 use crate::hosts_flow::{self, OpenTarget, OwnerStep};
 use crate::palette::Mode;
+use crate::panes::{self, Dir};
 use crate::remote::{HostCommand, HostEvent, RemoteSource, host_label};
 use crate::roster::{HostState, Mark, Roster, Row, RowKey};
-use crate::settings::{Settings, UpdateSettings};
+use crate::settings::{
+    EXPLORER_WIDTH_MAX, EXPLORER_WIDTH_MIN, SIDEBAR_WIDTH_MAX, SIDEBAR_WIDTH_MIN, Settings,
+    UpdateSettings,
+};
 use crate::terminal::TerminalEvent;
 use crate::ui::changes::{self as changes_ui, DiffCard, DiffCardEvent};
+use crate::ui::dock_chrome::{self, Geometry, PaneSkin};
 use crate::ui::editor::{
     self as editor_ui, CardEvent, Document, EditorCard, EditorCommand, EditorRegistry, Goto,
     OpenRequest, RegistryEvent,
@@ -88,22 +94,57 @@ gpui_kit::actions!(
         FocusUp,
         /// Move focus to the card below.
         FocusDown,
+        /// Zoom the focused card to the whole dock area, or back.
+        ZoomPane,
+        /// Move the focused card's border left.
+        ResizeLeft,
+        /// Move the focused card's border right.
+        ResizeRight,
+        /// Move the focused card's border up.
+        ResizeUp,
+        /// Move the focused card's border down.
+        ResizeDown,
+        /// Swap the focused card with the one on the left.
+        SwapLeft,
+        /// Swap the focused card with the one on the right.
+        SwapRight,
+        /// Swap the focused card with the one above.
+        SwapUp,
+        /// Swap the focused card with the one below.
+        SwapDown,
+        /// Show or hide the sidebar card.
+        ToggleSidebar,
     ]
 );
 
 /// The workspace key bindings (contract "Keys", [`crate::keys`]); the F-keys only in `--demo`.
 #[must_use]
-pub fn key_bindings(demo: bool) -> Vec<KeyBinding> {
+pub fn key_bindings(demo: bool, cx: &App) -> Vec<KeyBinding> {
     use crate::keys;
+    // Loaded through the platform's keyboard mapper: Windows reports Alt+Shift+= as Alt++, so a
+    // binding written with Shift and a punctuation key only matches once mapped.
+    let bind = |keys: &str, action: Box<dyn Action>| {
+        KeyBinding::load(keys, action, None, false, None, cx).expect("a valid workspace key")
+    };
     let mut bindings = vec![
-        KeyBinding::new(keys::PALETTE, OpenPalette, None),
-        KeyBinding::new(keys::SPLIT_RIGHT, SplitRight, None),
-        KeyBinding::new(keys::SPLIT_DOWN, SplitDown, None),
-        KeyBinding::new(keys::CLOSE_PANE, ClosePane, None),
-        KeyBinding::new(keys::FOCUS_LEFT, FocusLeft, None),
-        KeyBinding::new(keys::FOCUS_RIGHT, FocusRight, None),
-        KeyBinding::new(keys::FOCUS_UP, FocusUp, None),
-        KeyBinding::new(keys::FOCUS_DOWN, FocusDown, None),
+        bind(keys::PALETTE, Box::new(OpenPalette)),
+        bind(keys::SPLIT_RIGHT, Box::new(SplitRight)),
+        bind(keys::SPLIT_DOWN, Box::new(SplitDown)),
+        bind(keys::CLOSE_PANE, Box::new(ClosePane)),
+        bind(keys::FOCUS_LEFT, Box::new(FocusLeft)),
+        bind(keys::FOCUS_RIGHT, Box::new(FocusRight)),
+        bind(keys::FOCUS_UP, Box::new(FocusUp)),
+        bind(keys::FOCUS_DOWN, Box::new(FocusDown)),
+        bind(keys::ZOOM_PANE, Box::new(ZoomPane)),
+        bind(keys::RESIZE_LEFT, Box::new(ResizeLeft)),
+        bind(keys::RESIZE_RIGHT, Box::new(ResizeRight)),
+        bind(keys::RESIZE_UP, Box::new(ResizeUp)),
+        bind(keys::RESIZE_DOWN, Box::new(ResizeDown)),
+        bind(keys::SWAP_LEFT, Box::new(SwapLeft)),
+        bind(keys::SWAP_RIGHT, Box::new(SwapRight)),
+        bind(keys::SWAP_UP, Box::new(SwapUp)),
+        bind(keys::SWAP_DOWN, Box::new(SwapDown)),
+        bind(keys::SIDEBAR, Box::new(ToggleSidebar)),
     ];
     bindings.extend(files_ui::key_bindings());
     bindings.extend(editor_ui::key_bindings());
@@ -132,6 +173,10 @@ pub struct Workspace {
     kind: Kind,
     dock: Entity<DockArea>,
     _skin: Rc<DockSkin>,
+    /// Where the dock last laid out its splits and cards (keyboard resize and swap).
+    geometry: Rc<RefCell<Geometry>>,
+    /// The dock card last focused (by click or key), for pane keys when focus is elsewhere.
+    active_panel: Option<PanelId>,
     panes: Vec<Entity<TerminalPane>>,
     /// When each local/replay pane opened (its roster row's age).
     opened: HashMap<EntityId, u64>,
@@ -175,6 +220,12 @@ pub struct Workspace {
     /// The explorer card and whether it shows (spec 015).
     explorer: Entity<ExplorerView>,
     explorer_visible: bool,
+    explorer_width: u16,
+    /// The sidebar card: shown, and its width (dragged; both in `desktop.json`).
+    sidebar_visible: bool,
+    sidebar_width: u16,
+    /// Writes dragged widths shortly after the drag stops.
+    side_save: Option<Task<()>>,
     /// Editor cards in the dock, and the order they were focused in (newest last).
     editor_cards: Vec<Entity<EditorCard>>,
     card_focus: Vec<EntityId>,
@@ -223,9 +274,16 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (dock, skin) = DockSkin::dock_area("workspace", Some(1), window, cx);
+        let (dock, skin, geometry) = PaneSkin::dock_area(window, cx);
         skin.set_toggle_button_visible(false, cx);
         skin.set_split_divider_line_visible(false, cx);
+        // Cards dropped onto another card's centre share a tab bar; its tabs get a close.
+        skin.set_close_button_visible(true, cx);
+        let sidebar_settings = if kind == Kind::Live {
+            Settings::load().sidebar
+        } else {
+            crate::settings::SidebarSettings::default()
+        };
         let roster = cx.new(|_| RosterState {
             roster: if kind == Kind::Demo {
                 Roster::from_rows(crate::demo::rows(now_ms()))
@@ -234,7 +292,8 @@ impl Workspace {
             },
             selected: None,
         });
-        let sidebar = cx.new(|cx| Sidebar::new(roster.clone(), cx));
+        let sidebar_width = f32::from(sidebar_settings.width);
+        let sidebar = cx.new(|cx| Sidebar::new(roster.clone(), sidebar_width, cx));
         let opacity = cx.new(|_| {
             SliderState::new()
                 .min(70.)
@@ -422,6 +481,8 @@ impl Workspace {
             kind,
             dock,
             _skin: skin,
+            geometry,
+            active_panel: None,
             panes: Vec::new(),
             opened: HashMap::new(),
             selected: None,
@@ -446,6 +507,10 @@ impl Workspace {
             updates,
             explorer,
             explorer_visible: explorer_settings.visible && kind != Kind::Bench,
+            explorer_width: explorer_settings.width,
+            sidebar_visible: sidebar_settings.visible,
+            sidebar_width: sidebar_settings.width,
+            side_save: None,
             editor_cards: Vec::new(),
             card_focus: Vec::new(),
             diff_cards: Vec::new(),
@@ -1057,6 +1122,7 @@ impl Workspace {
                 CardEvent::Focused => {
                     this.card_focus.retain(|c| *c != id);
                     this.card_focus.push(id);
+                    this.active_panel = Some(PanelId::from(id));
                 }
                 CardEvent::Empty => {
                     this.editor_cards.retain(|c| c.entity_id() != id);
@@ -1153,6 +1219,7 @@ impl Workspace {
                 DiffCardEvent::Focused => {
                     this.diff_focus.retain(|c| *c != id);
                     this.diff_focus.push(id);
+                    this.active_panel = Some(PanelId::from(id));
                 }
                 DiffCardEvent::Closed => {
                     this.diff_cards.retain(|c| c.entity_id() != id);
@@ -1264,13 +1331,7 @@ impl Workspace {
         if self.explorer_visible {
             self.explorer.update(cx, |e, cx| e.focus_tree(window, cx));
         }
-        if self.kind == Kind::Live {
-            let mut settings = Settings::load();
-            settings.explorer.visible = self.explorer_visible;
-            if let Err(error) = settings.save() {
-                window.push_notification(format!("Setting not saved: {error}"), cx);
-            }
-        }
+        self.save_sides(window, cx);
         cx.notify();
     }
 
@@ -1517,7 +1578,7 @@ impl Workspace {
             &card,
             window,
             move |this, card, event: &ViewerEvent, window, cx| match event {
-                ViewerEvent::Focused => {}
+                ViewerEvent::Focused => this.active_panel = Some(PanelId::from(id)),
                 ViewerEvent::Closed => {
                     this.viewer_cards.retain(|c| c.entity_id() != id);
                     let card = card.clone();
@@ -1795,6 +1856,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.selected = Some(pane.entity_id());
+        self.active_panel = Some(PanelId::from(pane.entity_id()));
         pane.read(cx).focus_handle(cx).focus(window, cx);
         self.sync(cx);
     }
@@ -1929,10 +1991,8 @@ impl Workspace {
         self.focus_pane(&pane, window, cx);
     }
 
-    /// Bookkeeping for a new pane: dock handle for header drags, open time, focus tracking.
+    /// Bookkeeping for a new pane: open time, focus tracking, the pane's own requests.
     fn track(&mut self, pane: &Entity<TerminalPane>, window: &mut Window, cx: &mut Context<Self>) {
-        let dock = self.dock.downgrade();
-        pane.update(cx, |p, _| p.set_dock(dock));
         self.opened.insert(pane.entity_id(), now_ms());
         let id = pane.entity_id();
         let terminal = pane.read(cx).terminal().clone();
@@ -1942,6 +2002,7 @@ impl Workspace {
             move |this, _, event: &TerminalEvent, _, cx| {
                 if matches!(event, TerminalEvent::Focused) && this.selected != Some(id) {
                     this.selected = Some(id);
+                    this.active_panel = Some(PanelId::from(id));
                     this.sync(cx);
                 }
             },
@@ -1955,6 +2016,7 @@ impl Workspace {
             pane,
             window,
             |this, pane, event: &PaneEvent, window, cx| match event {
+                PaneEvent::Close => this.close_pane(pane.entity_id(), window, cx),
                 PaneEvent::SignIn(host) => this.host_command(host, HostCommand::SignIn, cx),
                 PaneEvent::ShowPorts(name) => {
                     this.open_ports_view(Some(name.clone()), window, cx);
@@ -2062,34 +2124,200 @@ impl Workspace {
         self.insert_pane(pane, placement, window, cx);
     }
 
-    /// Moves focus to the nearest card whose centre lies in `direction` (dx, dy) from the
-    /// focused card's centre.
-    fn move_focus(&mut self, dx: f32, dy: f32, window: &mut Window, cx: &mut Context<Self>) {
-        let center = |b: Bounds<Pixels>| {
-            let c = b.center();
-            (f32::from(c.x), f32::from(c.y))
-        };
-        let Some(current) = self
-            .selected
-            .and_then(|id| self.panes.iter().find(|p| p.entity_id() == id))
-        else {
+    /// Moves focus to the nearest terminal card in `dir` from the focused one.
+    fn move_focus(&mut self, dir: Dir, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(current) = self.selected else {
             return;
         };
-        let (x0, y0) = center(current.read(cx).bounds());
-        let target = self
+        let rects: Vec<(u64, panes::Rect)> = self
             .panes
             .iter()
-            .filter(|p| p.entity_id() != current.entity_id())
-            .filter_map(|p| {
-                let (x, y) = center(p.read(cx).bounds());
-                let along = (x - x0) * dx + (y - y0) * dy;
-                let across = ((x - x0) * dy - (y - y0) * dx).abs();
-                (along > 1.).then_some((along + 2. * across, p.clone()))
+            .map(|p| {
+                (
+                    p.entity_id().as_u64(),
+                    dock_chrome::rect(p.read(cx).bounds()),
+                )
             })
-            .min_by(|a, b| a.0.total_cmp(&b.0))
-            .map(|(_, p)| p);
+            .collect();
+        let target = panes::neighbour(&rects, current.as_u64(), dir)
+            .and_then(|id| self.panes.iter().find(|p| p.entity_id().as_u64() == id))
+            .cloned();
         if let Some(pane) = target {
             self.focus_pane(&pane, window, cx);
+        }
+    }
+
+    /// The dock card with keyboard focus, else the one last focused.
+    fn focused_panel(&self, window: &Window, cx: &App) -> Option<PanelId> {
+        let dock = self.dock.read(cx);
+        let tree = dock.layout(DockPlacement::Center)?;
+        tree.panels()
+            .find(|id| {
+                dock.panel(*id)
+                    .is_some_and(|view| view.focus_handle(cx).contains_focused(window, cx))
+            })
+            .or_else(|| {
+                self.editor_cards
+                    .iter()
+                    .find(|c| c.read(cx).outer_focus().contains_focused(window, cx))
+                    .map(|c| PanelId::from(c.entity_id()))
+            })
+            .or_else(|| self.active_panel.filter(|id| tree.contains_panel(*id)))
+    }
+
+    /// Ctrl+Shift+Enter: the focused card fills the dock area, or the zoom ends.
+    fn toggle_zoom(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let node = self.focused_panel(window, cx).and_then(|panel| {
+            self.dock
+                .read(cx)
+                .layout(DockPlacement::Center)?
+                .find_panel_node(panel)
+        });
+        self.dock.update(cx, |dock, cx| {
+            if dock.is_zoomed() {
+                dock.set_zoomed_out(window, cx);
+            } else if let Some(node) = node {
+                dock.set_zoomed_in(node, window, cx);
+            }
+        });
+    }
+
+    /// Alt+Shift+arrow: the focused card's border moves one step that way.
+    fn resize_pane(&mut self, dir: Dir, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(panel) = self.focused_panel(window, cx) else {
+            return;
+        };
+        let edit = {
+            let dock = self.dock.read(cx);
+            dock.layout(DockPlacement::Center).and_then(|tree| {
+                let leaf = tree.find_panel_node(panel)?;
+                let (split, border) =
+                    panes::resize_target(&plain(tree.root()), leaf.as_u64(), dir)?;
+                let split = tree
+                    .node_ids()
+                    .into_iter()
+                    .find(|id| id.as_u64() == split)?;
+                let sizes = dock_chrome::child_sizes(dock, &self.geometry.borrow(), split)?;
+                let step = if dir.forward() {
+                    panes::RESIZE_STEP
+                } else {
+                    -panes::RESIZE_STEP
+                };
+                let sizes = panes::move_border(&sizes, border, step, panes::MIN_PANE);
+                Some((split, sizes.into_iter().map(px).collect::<Vec<_>>()))
+            })
+        };
+        let Some((split, sizes)) = edit else {
+            return;
+        };
+        self.dock.update(cx, |dock, cx| {
+            dock.set_zoomed_out(window, cx);
+            dock.set_split_sizes(split, sizes, window, cx);
+        });
+    }
+
+    /// Ctrl+Alt+arrow: the focused card and its neighbour that way trade places (sizes stay
+    /// with the places); focus stays on the card.
+    fn swap_pane(&mut self, dir: Dir, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(panel) = self.focused_panel(window, cx) else {
+            return;
+        };
+        let layout = {
+            let dock = self.dock.read(cx);
+            let geometry = self.geometry.borrow();
+            dock.layout(DockPlacement::Center).and_then(|tree| {
+                let from = tree.find_panel_node(panel)?;
+                let groups: Vec<(u64, panes::Rect)> = tree
+                    .node_ids()
+                    .into_iter()
+                    .filter(|id| {
+                        tree.find_node(*id)
+                            .is_some_and(|n| matches!(n.kind(), PaneRef::Tabs { .. }))
+                    })
+                    .filter_map(|id| {
+                        Some((id.as_u64(), dock_chrome::rect(*geometry.groups.get(&id)?)))
+                    })
+                    .collect();
+                let to = panes::neighbour(&groups, from.as_u64(), dir)?;
+                let to = tree.node_ids().into_iter().find(|id| id.as_u64() == to)?;
+                Some(rebuild(tree.root(), tree, (from, to), dock, &geometry, cx))
+            })
+        };
+        let Some(layout) = layout else {
+            return;
+        };
+        self.dock.update(cx, |dock, cx| {
+            dock.set_zoomed_out(window, cx);
+            dock.set_center(layout, window, cx);
+        });
+        let view = self.dock.read(cx).panel(panel).cloned();
+        if let Some(view) = view {
+            view.focus_handle(cx).focus(window, cx);
+        }
+    }
+
+    /// The button or the palette: the sidebar card hides or shows.
+    fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sidebar_visible = !self.sidebar_visible;
+        self.save_sides(window, cx);
+        cx.notify();
+    }
+
+    /// A side card's edge dragged to window x `x`: its width follows (clamped).
+    fn drag_side(&mut self, side: Side, x: f32, window: &mut Window, cx: &mut Context<Self>) {
+        match side {
+            Side::Sidebar => {
+                let w = panes::edge_width(x, GAP, SIDEBAR_WIDTH_MIN, SIDEBAR_WIDTH_MAX);
+                if w == self.sidebar_width {
+                    return;
+                }
+                self.sidebar_width = w;
+                self.sidebar.update(cx, |s, cx| {
+                    s.width = f32::from(w);
+                    cx.notify();
+                });
+            }
+            Side::Explorer => {
+                let start = if self.sidebar_visible {
+                    GAP + f32::from(self.sidebar_width) + GAP
+                } else {
+                    GAP
+                };
+                let w = panes::edge_width(x, start, EXPLORER_WIDTH_MIN, EXPLORER_WIDTH_MAX);
+                if w == self.explorer_width {
+                    return;
+                }
+                self.explorer_width = w;
+                self.explorer.update(cx, |e, cx| {
+                    e.width = f32::from(w);
+                    cx.notify();
+                });
+            }
+        }
+        cx.notify();
+        if self.kind == Kind::Live {
+            // Written once the drag has been still for half a second.
+            self.side_save = Some(cx.spawn_in(window, async move |this, cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(500))
+                    .await;
+                let _ = this.update_in(cx, |ws, window, cx| ws.save_sides(window, cx));
+            }));
+        }
+    }
+
+    /// The side cards' visibility and widths into `desktop.json` (normal use only).
+    fn save_sides(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.kind != Kind::Live {
+            return;
+        }
+        let mut settings = Settings::load();
+        settings.sidebar.visible = self.sidebar_visible;
+        settings.sidebar.width = self.sidebar_width;
+        settings.explorer.visible = self.explorer_visible;
+        settings.explorer.width = self.explorer_width;
+        if let Err(error) = settings.save() {
+            window.push_notification(format!("Setting not saved: {error}"), cx);
         }
     }
 
@@ -2200,6 +2428,10 @@ impl Workspace {
             PaletteCommand::GoToFile => files_ui::open_quick(self.explorer.clone(), window, cx),
             PaletteCommand::SearchFiles => self.show_search(window, cx),
             PaletteCommand::ToggleFiles => self.toggle_explorer(window, cx),
+            PaletteCommand::ToggleSidebar => self.toggle_sidebar(window, cx),
+            PaletteCommand::ZoomPane => self.toggle_zoom(window, cx),
+            PaletteCommand::ResizePane(dir) => self.resize_pane(dir, window, cx),
+            PaletteCommand::SwapPane(dir) => self.swap_pane(dir, window, cx),
             PaletteCommand::ShowChanges => self.show_changes(window, cx),
             PaletteCommand::RefreshChanges => {
                 self.explorer.update(cx, |e, cx| e.refresh_changes(cx));
@@ -3178,6 +3410,52 @@ impl Workspace {
                 .text_size(px(TEXT_BODY))
                 .child(app_mark)
                 .child(
+                    Button::new("toggle-sidebar")
+                        .ghost()
+                        .small()
+                        .icon(if self.sidebar_visible {
+                            IconName::PanelLeftClose
+                        } else {
+                            IconName::PanelLeftOpen
+                        })
+                        .tooltip_with_action(
+                            if self.sidebar_visible {
+                                "Hide sidebar"
+                            } else {
+                                "Show sidebar"
+                            },
+                            &ToggleSidebar,
+                            None,
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_sidebar(window, cx);
+                        })),
+                )
+                .when(self.kind != Kind::Bench, |s| {
+                    s.child(
+                        Button::new("toggle-files")
+                            .ghost()
+                            .small()
+                            .icon(if self.explorer_visible {
+                                IconName::FolderOpen
+                            } else {
+                                IconName::Folder
+                            })
+                            .tooltip_with_action(
+                                if self.explorer_visible {
+                                    "Hide files"
+                                } else {
+                                    "Show files"
+                                },
+                                &files_ui::ToggleExplorer,
+                                None,
+                            )
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_explorer(window, cx);
+                            })),
+                    )
+                })
+                .child(
                     h_flex()
                         .id("tabs")
                         .min_w_0()
@@ -3363,7 +3641,8 @@ impl Workspace {
     }
 }
 
-/// One title-bar tab: mark, label, and a close button on the active tab.
+/// One title-bar tab: mark, label, and a close button (shown on the active tab, on hover on the
+/// others); a middle click closes too. The session keeps running.
 fn tab(
     id: EntityId,
     label: SharedString,
@@ -3372,8 +3651,11 @@ fn tab(
     look: &Look,
     cx: &mut Context<Workspace>,
 ) -> AnyElement {
-    let base = h_flex()
-        .id(ElementId::Name(format!("tab-{}", id.as_u64()).into()))
+    let group: SharedString = format!("tab-{}", id.as_u64()).into();
+    let muted = look.muted;
+    h_flex()
+        .id(ElementId::Name(group.clone()))
+        .group(group.clone())
         .flex_none()
         .max_w(px(200.))
         .h(px(28.))
@@ -3398,9 +3680,12 @@ fn tab(
             if let Some(pane) = this.panes.iter().find(|p| p.entity_id() == id).cloned() {
                 this.focus_pane(&pane, window, cx);
             }
-        }));
-    if active {
-        base.child(
+        }))
+        .on_mouse_down(
+            MouseButton::Middle,
+            cx.listener(move |this, _, window, cx| this.close_pane(id, window, cx)),
+        )
+        .child(
             div()
                 .id(ElementId::Name(format!("tab-close-{}", id.as_u64()).into()))
                 .flex_none()
@@ -3409,14 +3694,18 @@ fn tab(
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_color(look.muted)
+                .text_color(if active {
+                    muted
+                } else {
+                    gpui_kit::transparent_black()
+                })
+                .group_hover(group, move |s| s.text_color(muted))
                 .hover(|s| s.text_color(look.text).bg(look.hover))
                 .child(gpui_kit::component::Icon::new(IconName::Close).xsmall())
                 .tooltip(|window, cx| {
-                    gpui_kit::component::tooltip::Tooltip::new(
-                        "Close pane (the session keeps running)",
-                    )
-                    .build(window, cx)
+                    Tooltip::new("Close pane (the session keeps running)")
+                        .action(&ClosePane, None)
+                        .build(window, cx)
                 })
                 .on_click(cx.listener(move |this, _, window, cx| {
                     cx.stop_propagation();
@@ -3424,9 +3713,6 @@ fn tab(
                 })),
         )
         .into_any_element()
-    } else {
-        base.into_any_element()
-    }
 }
 
 /// An editor card's title-bar tab: file icon, active file name, the drawn modified dot; the
@@ -3469,12 +3755,40 @@ fn editor_tab(
             s.child(div().flex_none().size(px(8.)).rounded_full().bg(look.text))
         })
         .tooltip(move |window, cx| Tooltip::new(files.clone()).build(window, cx))
-        .on_click(move |_, window, cx| {
-            if let Some(card) = card.upgrade() {
-                let handle = card.read(cx).focus_handle(cx);
-                window.focus(&handle, cx);
+        .on_click({
+            let card = card.clone();
+            move |_, window, cx| {
+                if let Some(card) = card.upgrade() {
+                    let handle = card.read(cx).focus_handle(cx);
+                    window.focus(&handle, cx);
+                }
             }
         })
+        .on_mouse_down(MouseButton::Middle, {
+            let card = card.clone();
+            move |_, window, cx| {
+                let _ = card.update(cx, |c, cx| c.close_card(window, cx));
+            }
+        })
+        .child(
+            div()
+                .id(ElementId::Name(
+                    format!("editor-close-{}", id.as_u64()).into(),
+                ))
+                .flex_none()
+                .size(px(16.))
+                .rounded(px(4.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(look.muted)
+                .hover(|s| s.text_color(look.text).bg(look.hover))
+                .child(gpui_kit::component::Icon::new(IconName::Close).xsmall())
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    let _ = card.update(cx, |c, cx| c.close_card(window, cx));
+                }),
+        )
         .into_any_element()
 }
 
@@ -3492,6 +3806,104 @@ fn grid_layout(panes: &[Entity<TerminalPane>], columns: usize, cx: &App) -> Dock
         rows = rows.child(row, None);
     }
     rows
+}
+
+/// The dock's split tree as the plain tree [`panes`] works on.
+fn plain(node: &PaneNode) -> panes::Node {
+    match node.kind() {
+        PaneRef::Split { axis, children, .. } => panes::Node::Split {
+            id: node.id().as_u64(),
+            horizontal: axis == Axis::Horizontal,
+            children: children.iter().map(plain).collect(),
+        },
+        PaneRef::Tabs { .. } => panes::Node::Leaf(node.id().as_u64()),
+    }
+}
+
+/// `node` rebuilt as a layout with the tab groups `swap` trading their cards; every split keeps
+/// the sizes it is laid out at.
+fn rebuild(
+    node: &PaneNode,
+    tree: &PaneTree,
+    swap: (NodeId, NodeId),
+    dock: &DockArea,
+    geometry: &Geometry,
+    cx: &App,
+) -> DockLayout {
+    match node.kind() {
+        PaneRef::Split {
+            axis,
+            children,
+            sizes,
+        } => {
+            let mut layout = match axis {
+                Axis::Horizontal => DockLayout::h_split(),
+                Axis::Vertical => DockLayout::v_split(),
+            };
+            for (child, size) in children.iter().zip(sizes) {
+                let size = geometry.extent(child.id(), axis).map(px).or(*size);
+                layout = layout.child(rebuild(child, tree, swap, dock, geometry, cx), size);
+            }
+            layout
+        }
+        PaneRef::Tabs { .. } => {
+            let source = match node.id() {
+                id if id == swap.0 => swap.1,
+                id if id == swap.1 => swap.0,
+                id => id,
+            };
+            let mut layout = DockLayout::tabs();
+            if let Some(PaneRef::Tabs { panels, active_ix }) =
+                tree.find_node(source).map(PaneNode::kind)
+            {
+                for panel in panels {
+                    if let Some(view) = dock.panel(*panel) {
+                        layout = layout.panel_view(view.clone(), cx);
+                    }
+                }
+                layout = layout.active_index(active_ix);
+            }
+            layout
+        }
+    }
+}
+
+/// A side card whose trailing edge is dragged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Side {
+    Sidebar,
+    Explorer,
+}
+
+/// The drag of a side card's edge; draws nothing (the border line is the affordance).
+#[derive(Clone)]
+struct SideEdge(Side);
+
+impl Render for SideEdge {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        Empty
+    }
+}
+
+/// `card` with a resize handle on its trailing edge, centred in the gap after it.
+fn side_card(card: impl IntoElement, side: Side) -> Div {
+    let id = match side {
+        Side::Sidebar => "sidebar-edge",
+        Side::Explorer => "explorer-edge",
+    };
+    div().relative().h_full().flex_none().child(card).child(
+        div()
+            .absolute()
+            .top_0()
+            .h_full()
+            .right(px(-GAP / 2.))
+            .w(px(0.))
+            .child(
+                resize_handle::<SideEdge, SideEdge>(id, Axis::Horizontal)
+                    .with_appearance(dock_chrome::border_appearance())
+                    .on_drag(SideEdge(side), |edge, _, _, cx| cx.new(|_| edge.clone())),
+            ),
+    )
 }
 
 impl Render for Workspace {
@@ -3575,17 +3987,53 @@ impl Render for Workspace {
                 }
             }))
             .on_action(cx.listener(|this, _: &FocusLeft, window, cx| {
-                this.move_focus(-1., 0., window, cx);
+                this.move_focus(Dir::Left, window, cx);
             }))
             .on_action(cx.listener(|this, _: &FocusRight, window, cx| {
-                this.move_focus(1., 0., window, cx);
+                this.move_focus(Dir::Right, window, cx);
             }))
             .on_action(cx.listener(|this, _: &FocusUp, window, cx| {
-                this.move_focus(0., -1., window, cx);
+                this.move_focus(Dir::Up, window, cx);
             }))
             .on_action(cx.listener(|this, _: &FocusDown, window, cx| {
-                this.move_focus(0., 1., window, cx);
+                this.move_focus(Dir::Down, window, cx);
             }))
+            .on_action(cx.listener(|this, _: &ZoomPane, window, cx| {
+                this.toggle_zoom(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ResizeLeft, window, cx| {
+                this.resize_pane(Dir::Left, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ResizeRight, window, cx| {
+                this.resize_pane(Dir::Right, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ResizeUp, window, cx| {
+                this.resize_pane(Dir::Up, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ResizeDown, window, cx| {
+                this.resize_pane(Dir::Down, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SwapLeft, window, cx| {
+                this.swap_pane(Dir::Left, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SwapRight, window, cx| {
+                this.swap_pane(Dir::Right, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SwapUp, window, cx| {
+                this.swap_pane(Dir::Up, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SwapDown, window, cx| {
+                this.swap_pane(Dir::Down, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleSidebar, window, cx| {
+                this.toggle_sidebar(window, cx);
+            }))
+            .on_drag_move(
+                cx.listener(|this, event: &DragMoveEvent<SideEdge>, window, cx| {
+                    let side = event.drag(cx).0;
+                    this.drag_side(side, f32::from(event.event.position.x), window, cx);
+                }),
+            )
             .font_family(UI_FAMILY)
             .text_color(look.text)
             .child(self.title_bar(&look, window, cx))
@@ -3596,9 +4044,11 @@ impl Render for Workspace {
                     .px(px(GAP))
                     .pt(px(4.))
                     .gap(px(GAP))
-                    .child(self.sidebar.clone())
+                    .when(self.sidebar_visible, |s| {
+                        s.child(side_card(self.sidebar.clone(), Side::Sidebar))
+                    })
                     .when(self.explorer_visible && self.kind != Kind::Bench, |s| {
-                        s.child(self.explorer.clone())
+                        s.child(side_card(self.explorer.clone(), Side::Explorer))
                     })
                     .child(center),
             )

@@ -8,9 +8,7 @@ use std::time::Instant;
 
 use gpui_kit::base::{h_flex, v_flex};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::dock::{
-    BasePanel, DockArea, DockPlacement, DragPanel, Panel, PanelEvent, PanelId,
-};
+use gpui_kit::component::dock::{BasePanel, Panel, PanelEvent, PanelId, TabGroup};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{IconName, Sizable as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -22,6 +20,7 @@ use crate::remote::{RemoteSource, RemoteStatus, SessionLink, Tone};
 use crate::replay::{Recording, ReplaySource};
 use crate::roster::{Group, HostMark, HostState, Row, RowKey};
 use crate::terminal::{Engine, Terminal, TerminalConfig, TerminalEvent, TerminalState};
+use crate::ui::dock_chrome::{self, Slot};
 use crate::ui::marks::{host_mark, status_mark, sweep_at};
 use crate::ui::sidebar::now_ms;
 use crate::ui::theme::{GAP, Look, RADIUS_LG, RADIUS_MD, TEXT_BODY, TEXT_SMALL};
@@ -41,6 +40,9 @@ pub enum PaneEvent {
     Record(bool),
     /// "Forget recorded history…".
     ForgetHistory,
+    /// The header's close button, or the dock closed the pane: the workspace lets it go (the
+    /// session keeps running).
+    Close,
 }
 
 /// The header's status phrase.
@@ -72,8 +74,8 @@ pub struct TerminalPane {
     link: Option<SessionLink>,
     /// The roster row this pane shows, pushed by the workspace.
     row: Option<Row>,
-    /// The dock holding this pane: the header drags the pane to another card's edge.
-    dock: Option<WeakEntity<DockArea>>,
+    /// The dock tab group holding this pane: the header drags it from there and shows its zoom.
+    slot: Slot,
     /// Where the card was last laid out (directional focus moves).
     bounds: Rc<Cell<Bounds<Pixels>>>,
     /// The pane's host state, pushed by the workspace from the roster.
@@ -237,7 +239,7 @@ impl TerminalPane {
             remote_status: None,
             link: None,
             row: None,
-            dock: None,
+            slot: Slot::default(),
             bounds: Rc::default(),
             host_state: HostState::Idle,
             _status_task: None,
@@ -539,10 +541,6 @@ impl TerminalPane {
         cx.notify();
     }
 
-    pub fn set_dock(&mut self, dock: WeakEntity<DockArea>) {
-        self.dock = Some(dock);
-    }
-
     /// The host turned recording off (`HISTORY_OFF`, spec 019).
     pub fn set_history_off(&mut self, off: bool, cx: &mut Context<Self>) {
         if self.history_off != off {
@@ -715,6 +713,21 @@ impl BasePanel for TerminalPane {
     fn panel_name(&self) -> &'static str {
         "TerminalPane"
     }
+
+    fn on_added_to(&mut self, group: WeakEntity<TabGroup>, _: &mut Window, cx: &mut Context<Self>) {
+        self.slot.added_to(group);
+        cx.notify();
+    }
+
+    fn set_zoomed(&mut self, zoomed: bool, _: &mut Window, cx: &mut Context<Self>) {
+        self.slot.set_zoomed(zoomed);
+        cx.notify();
+    }
+
+    /// A tab's close in the dock removes the pane without the workspace: tell it.
+    fn on_removed(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(PaneEvent::Close);
+    }
 }
 
 impl Panel for TerminalPane {
@@ -847,28 +860,18 @@ impl Render for TerminalPane {
         let radius = px(RADIUS_MD);
         let label = self.label(cx);
         let panel = PanelId::from(cx.entity_id());
-        let node = self.dock.as_ref().and_then(|dock| {
-            dock.upgrade()?
-                .read(cx)
-                .layout(DockPlacement::Center)?
-                .find_panel_node(panel)
-        });
         let focus = self.terminal.read(cx).focus_handle().clone();
-        let header = h_flex()
-            .id("pane-header")
+        let controls =
+            dock_chrome::controls(&self.slot, "Close pane (the session keeps running)", {
+                let pane = cx.entity().downgrade();
+                move |_, cx| {
+                    let _ = pane.update(cx, |_, cx| cx.emit(PaneEvent::Close));
+                }
+            });
+        let header = dock_chrome::header(h_flex().id("pane-header"), panel, &self.slot, label, cx)
             .relative()
-            .cursor_grab()
             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                 focus.focus(window, cx)
-            })
-            .when_some(node, |s, node| {
-                s.on_drag(DragPanel::new(panel, node), move |drag, offset, _, cx| {
-                    cx.stop_propagation();
-                    drag.set_drag_offset(offset);
-                    drag.set_preview_size(size(px(180.), px(30.)));
-                    let label = label.clone();
-                    cx.new(|_| DragPreview { label })
-                })
             })
             .flex_none()
             .h(px(42.))
@@ -911,7 +914,8 @@ impl Render for TerminalPane {
             .children(badge)
             .children(pasting)
             .children(phrase)
-            .children(history);
+            .children(history)
+            .child(controls);
         let card = v_flex()
             .size_full()
             .rounded(radius)
@@ -995,26 +999,5 @@ impl Render for TerminalPane {
                     .size_full(),
             )
             .child(card)
-    }
-}
-
-/// What follows the pointer while a card is dragged by its header.
-struct DragPreview {
-    label: SharedString,
-}
-
-impl Render for DragPreview {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let look = Look::get(cx);
-        div()
-            .px(px(12.))
-            .py(px(6.))
-            .rounded(px(crate::ui::theme::RADIUS_SM))
-            .bg(look.fill(Surface::Overlay))
-            .border_1()
-            .border_color(look.edge_outer)
-            .text_size(px(TEXT_SMALL))
-            .text_color(look.text)
-            .child(self.label.clone())
     }
 }

@@ -121,13 +121,21 @@ the empty-state heading. Terminal: Geist Mono 13.5 px, ligatures off; glyphs Gei
 
 ## Layout (1440 × 900 reference)
 
-- Title bar 44 px: app mark (ring with a red-light dot while someone needs you), tab strip, `+`,
-  then hosts and glass buttons before the window controls.
-- Sidebar card 300 px wide, 8 px from the window edge; content card fills the rest, 8 px gap.
+- Title bar 44 px: app mark (ring with a red-light dot while someone needs you), sidebar and
+  files toggles (ghost icons), tab strip, `+`, then hosts and glass buttons before the window
+  controls.
+- Sidebar card 300 px wide by default, 8 px from the window edge; content card fills the rest,
+  8 px gap. The sidebar and the explorer card take their width from a drag on their trailing edge
+  (sidebar 240–480 px, explorer 200–480 px) and hide from the title bar or the palette; both are
+  remembered in `desktop.json`.
 - Status line 36 px: hosts · sessions · connection on the left; drawn-mark counts on the right.
 - Panes: the content area is the dock's split tree of cards (splits, draggable dividers, drag a
-  card's header onto another card's edge to split there), 8 px between cards, no tab strip inside
-  a card; the title-bar strip has one tab per card and marks the focused one.
+  card's header onto another card's edge to split there, or onto its centre to share a tab bar),
+  8 px between cards, no tab strip inside a card; the title-bar strip has one tab per card and
+  marks the focused one. A divider (and a side card's edge) is a 9 px grab band that rests
+  invisible and shows a 2 px text-colour line on hover (45 %) and while held or dragged (90 %) —
+  no accent hue; a double-click on a divider gives that split equal sizes. Zoom fills the dock
+  area with one card. Drop zones are a text tint at 10 %.
 
 ## Status marks
 
@@ -172,13 +180,16 @@ legibility. Needs-you and done rows never dim; exited rows sit on the floor.
 - **Jump field**: an input-shaped button ("Jump to agent or host…", "Ctrl Shift K" / "⌘ K")
   opening the palette. Plain Ctrl K always goes to the focused terminal.
 - **Tab**: 28 px, mark + label, max 200 px; active = raised chip with hairline and catch-light and
-  a close button (the session keeps running).
+  a close button, which the other tabs show on hover; a middle click closes too (the session
+  keeps running).
 - **Pane header**: 42 px — mark · agent · project · host · cwd · status phrase ("Waiting for you · 2m"
   in red-light, "Working · 4m", "Done · 1m", connection states; disconnected in error colour).
   After the cwd, up to two **port links** (spec 018): gpui-kit ghost xsmall buttons
   `localhost:5173` (text colour) for the session's forwarded, direct or this-computer ports, by
   port, then `+n` opening the Ports view filtered to the session; tooltip = full URL and
-  `node 41233`. They shrink and clip before the cwd (which keeps ≥ 120 px).
+  `node 41233`. They shrink and clip before the cwd (which keeps ≥ 120 px). Every card header
+  (terminal, editor strip, diff, history) ends with ghost xsmall zoom (Maximize / Minimize) and
+  close icons; dragging the header moves the card, a double-click zooms it.
 - **Ports view** (spec 018): overlay glass, 680 px, list ≤ 50 % of the window height. Filter input
   ("Filter by port, session or process"), per host an 11 px SemiBold uppercase label, rows, a
   muted chevron row `Other listeners (n)`, then "Forward a port…" (host menu when > 1 host, port

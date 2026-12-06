@@ -2,7 +2,8 @@
 //!
 //! Plain Ctrl+K belongs to the focused terminal (readline kill-line, agents' own bindings), so
 //! the command palette sits on Ctrl+Shift+K (Cmd+K on macOS). Pane keys follow Windows
-//! Terminal: Alt+Shift+= / Alt+Shift+- split, Ctrl+Shift+W closes, Alt+arrows move focus.
+//! Terminal: Alt+Shift+= / Alt+Shift+- split, Ctrl+Shift+W closes, Alt+arrows move focus,
+//! Alt+Shift+arrows resize, Ctrl+Shift+Enter zooms; Ctrl+Alt+arrows swap with the neighbour.
 
 const MAC: bool = cfg!(target_os = "macos");
 
@@ -48,9 +49,24 @@ pub const REVERT_CHANGE: &str = "alt-r";
 /// Search history (spec 019). Ctrl+Shift+F (the contract's first choice) is spec 015's search in
 /// files, so history takes Ctrl+Shift+H ("history"), Cmd+Shift+H on macOS.
 pub const HISTORY: &str = pick("cmd-shift-h", "ctrl-shift-h");
+/// Zoom the focused card to the whole dock area and back.
+pub const ZOOM_PANE: &str = pick("cmd-shift-enter", "ctrl-shift-enter");
+/// Move the focused card's border (Windows Terminal's resize keys; Cmd+Ctrl on macOS, where
+/// Cmd+Alt moves focus).
+pub const RESIZE_LEFT: &str = pick("cmd-ctrl-left", "alt-shift-left");
+pub const RESIZE_RIGHT: &str = pick("cmd-ctrl-right", "alt-shift-right");
+pub const RESIZE_UP: &str = pick("cmd-ctrl-up", "alt-shift-up");
+pub const RESIZE_DOWN: &str = pick("cmd-ctrl-down", "alt-shift-down");
+/// Swap the focused card with its neighbour.
+pub const SWAP_LEFT: &str = pick("cmd-alt-shift-left", "ctrl-alt-left");
+pub const SWAP_RIGHT: &str = pick("cmd-alt-shift-right", "ctrl-alt-right");
+pub const SWAP_UP: &str = pick("cmd-alt-shift-up", "ctrl-alt-up");
+pub const SWAP_DOWN: &str = pick("cmd-alt-shift-down", "ctrl-alt-down");
+/// Show / hide the sidebar card.
+pub const SIDEBAR: &str = pick("cmd-b", "ctrl-shift-b");
 
 /// Every global workspace key.
-pub const WORKSPACE: [&str; 14] = [
+pub const WORKSPACE: [&str; 24] = [
     PALETTE,
     SPLIT_RIGHT,
     SPLIT_DOWN,
@@ -65,6 +81,16 @@ pub const WORKSPACE: [&str; 14] = [
     PROBLEMS,
     CHANGES,
     HISTORY,
+    ZOOM_PANE,
+    RESIZE_LEFT,
+    RESIZE_RIGHT,
+    RESIZE_UP,
+    RESIZE_DOWN,
+    SWAP_LEFT,
+    SWAP_RIGHT,
+    SWAP_UP,
+    SWAP_DOWN,
+    SIDEBAR,
 ];
 
 /// The editor's key context (spec 016 contracts/desktop.md "Keys"): bound only
@@ -132,16 +158,21 @@ pub const EDITOR: &[(&str, EditorKey)] = &[
     ),
 ];
 
-/// macOS editor keys that are also global keys (VS Code's meaning wins in an
-/// editor; the global action stays in the palette and in terminals).
-pub const MAC_EDITOR_EXCEPTIONS: [&str; 6] = [
-    "cmd-d",
-    "cmd-w",
-    "cmd-alt-up",
-    "cmd-alt-down",
-    "cmd-alt-left",
-    "cmd-alt-right",
-];
+/// Editor keys that are also global keys (VS Code's meaning wins in an editor; the global
+/// action stays in the palette and in terminals).
+pub const EDITOR_EXCEPTIONS: &[&str] = if MAC {
+    &[
+        "cmd-d",
+        "cmd-w",
+        "cmd-alt-up",
+        "cmd-alt-down",
+        "cmd-alt-left",
+        "cmd-alt-right",
+    ]
+} else {
+    // Add cursor above / below.
+    &["ctrl-alt-up", "ctrl-alt-down"]
+};
 
 #[cfg(test)]
 mod tests {
@@ -200,14 +231,10 @@ mod tests {
             .map(|(k, _)| *k)
             .filter(|k| WORKSPACE.contains(k))
             .collect();
-        if MAC {
-            assert!(
-                overlap.iter().all(|k| MAC_EDITOR_EXCEPTIONS.contains(k)),
-                "{overlap:?}"
-            );
-        } else {
-            assert!(overlap.is_empty(), "{overlap:?}");
-        }
+        assert!(
+            overlap.iter().all(|k| EDITOR_EXCEPTIONS.contains(k)),
+            "{overlap:?}"
+        );
         assert_ne!(PROBLEMS, "ctrl-k");
         assert!(!QUICK_OPEN_LOCAL_CONTEXTS.contains(&"Terminal"));
         assert_ne!(EDITOR_CONTEXT, "Terminal");
