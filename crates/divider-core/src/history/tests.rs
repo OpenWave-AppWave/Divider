@@ -708,7 +708,14 @@ fn one_indexer_per_folder() {
     b.elect();
     assert!(a.is_indexer() && !b.is_indexer());
     a.release();
+    // A child forked meanwhile by a parallel test holds the released lock's
+    // descriptor until it execs: elect again until it is free.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     b.elect();
+    while !b.is_indexer() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        b.elect();
+    }
     assert!(b.is_indexer());
     b.release();
     let _ = std::fs::remove_dir_all(&root);

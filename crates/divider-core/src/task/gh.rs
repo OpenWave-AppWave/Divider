@@ -96,14 +96,11 @@ pub async fn token(how: &GhCommand, host: &str) -> Result<Secret, TrackerError> 
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     fn script(name: &str, body: &str) -> GhCommand {
         let dir = std::env::temp_dir().join(format!("taskgh-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let p = dir.join(name);
-        std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let p = crate::usage::testutil::script(&dir, name, body);
         GhCommand::Program(vec![p.to_string_lossy().into_owned()])
     }
 

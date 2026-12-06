@@ -399,12 +399,9 @@ async fn domain_gate_refuses_before_connecting() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn github_through_gh_posts_with_a_hidden_marker() {
-    use std::os::unix::fs::PermissionsExt;
     let e = env("gh").await;
     e.fake.add_issue("o/r#12", "Crash", json!("Body"));
-    let gh = e.root.join("fake-gh");
-    std::fs::write(&gh, "#!/bin/sh\necho gho_GHTOKEN\n").unwrap();
-    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let gh = crate::usage::testutil::script(&e.root, "fake-gh", "echo gho_GHTOKEN");
     e.tasks.set_gh(gh::GhCommand::Program(vec![
         gh.to_string_lossy().into_owned(),
     ]));
