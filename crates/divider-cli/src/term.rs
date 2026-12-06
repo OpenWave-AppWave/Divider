@@ -10,12 +10,18 @@ use tokio::sync::{Mutex, mpsc};
 use zeroize::Zeroize;
 
 /// Keyboard bytes from a reader thread, shared by the attach loop and
-/// prompts (a prompt takes the lock while it reads a line).
+/// prompts (a prompt takes the lock while it reads a line). The thread
+/// starts on the first read, so a command that never prompts leaves the
+/// terminal to programs it runs (`$EDITOR`, spec 020).
 #[derive(Clone)]
-pub struct Input(Arc<Mutex<mpsc::UnboundedReceiver<Vec<u8>>>>);
+pub struct Input(Arc<Mutex<Option<mpsc::UnboundedReceiver<Vec<u8>>>>>);
 
 impl Input {
     pub fn start() -> Input {
+        Input(Arc::new(Mutex::new(None)))
+    }
+
+    fn reader() -> mpsc::UnboundedReceiver<Vec<u8>> {
         let (tx, rx) = mpsc::unbounded_channel();
         std::thread::spawn(move || {
             let mut stdin = std::io::stdin();
@@ -40,12 +46,17 @@ impl Input {
                 }
             }
         });
-        Input(Arc::new(Mutex::new(rx)))
+        rx
     }
 
     /// The next chunk of input; `None` at end of input.
     pub async fn recv(&self) -> Option<Vec<u8>> {
-        self.0.lock().await.recv().await
+        self.0
+            .lock()
+            .await
+            .get_or_insert_with(Self::reader)
+            .recv()
+            .await
     }
 }
 
@@ -210,7 +221,8 @@ async fn read_line(input: &Input, text: &str, secret: bool) -> Option<Vec<u8>> {
     let _ = err.flush();
     // Room for any password without a reallocation leaving copies behind.
     let mut line: Vec<u8> = Vec::with_capacity(4096);
-    let mut rx = input.0.lock().await;
+    let mut guard = input.0.lock().await;
+    let rx = guard.get_or_insert_with(Input::reader);
     'read: loop {
         let Some(mut chunk) = rx.recv().await else {
             line.zeroize();
