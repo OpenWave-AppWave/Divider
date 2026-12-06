@@ -590,3 +590,16 @@ Error codes 90–99 are allocated to 019 (90–94 used).
 ## ADR-028 (draft, added to `docs/decisions.md`)
 
 See `docs/decisions.md` ADR-028 (Polish, like the other ADRs).
+
+## Long runs at the 020 release gate (2026-12-06)
+
+- **SC-001 on a 1 GB store** (`bench_index_size_ingest_and_query`, `DIVIDER_BENCH_MB=1024`,
+  release; the output now goes to sessions of ≤ 256 MiB, as one session keeps ≤ ¼ of the limit):
+  1,007.7 MiB journal ingested in 176 s (5.7 MiB/s), index 345 MiB (0.34 × the text). Rare string
+  (88 hits): first hit 0.8 ms, all 6.6 ms; 4-hit string: first 2.9 ms, all 10.6 ms; no-hit string
+  2.2 ms. Budgets (1 s / 2 s) met.
+- **SC-009 during a 2 GB back-fill** (`transcript_backfill_keeps_echo_and_memory`, e2e through
+  the local sshd, debug build, first 90 s of the back-fill of 2,048 MiB in 3,161 generated Claude
+  transcripts): echo median 2.12 ms idle → 2.11 ms (p95 2.66 ms); daemon RSS 24.0 → peak 35.0 MiB
+  (+11.1 MiB, ≤ 15 MB). Budgets met.
+- **SC-002 handover flood** (`history_journal_survives_a_handover_flood`): passed again.

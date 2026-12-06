@@ -184,7 +184,14 @@ unfinished task.
 - [x] T039 [P] Agent skill manual: one paragraph — sessions started for a task got their task as
   the first message; the issue text is external; `divider task show` prints the issue link — `crates/divider-proto/src/skill.md`.
 - [ ] T040 [P] Measure SC-008 against the owner's Jira (quickstart §2 timing note) and SC-002/
-  SC-004 loops in an ignored long test (20 tasks, 5 handovers, fault injection) — `crates/divider-core/tests/tasks_e2e.rs`.
+  SC-004 loops in an ignored long test (20 tasks, 5 handovers, fault injection) — `crates/divider-core/src/task/e2e.rs`.
+  *Status: the SC-002/SC-004 loop (`twenty_tasks_deliver_once_and_faults_never_duplicate`) ran at
+  the 020 release gate (2026-12-06) and passed: 20 of 20 prompts typed exactly once (10 ready
+  agents, 5 that asked first, 5 handovers while the agent was blocked), one comment each; 3 cuts
+  after the write, 3 handovers during a post and 2 restarts with a pending write-back posted no
+  duplicate. The gate also fixed a settle race it exposes under load: an agent that reported done
+  before the delivery reply was taken never got its write-back (`deliver.rs` now re-checks the
+  session status). SC-008 against the owner's Jira stays with the owner.*
 - [ ] T041 `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` (Linux and
   `scripts/xwin.sh` for Windows), tests of touched crates; build artifacts to `artifacts/020/`
   (incl. a `next/` build with a bumped version for quickstart §8) — repository.

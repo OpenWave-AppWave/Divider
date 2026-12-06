@@ -567,3 +567,18 @@ choice is the conservative one and is listed here for review.)
 25. **Clippy fixes** found by `scripts/xwin.sh clippy` (toolchain 1.100): an unreachable
     statement after the non-Unix symlink refusal, complex types (now aliases), a `while let`
     loop, `contains`, and the TUI's large `Mode::Changes` variant (now boxed).
+
+## Long runs (T035, 020 release gate, 2026-12-06)
+
+Dev VPS (aarch64, shared load), `crates/divider-core/src/changes/tests.rs` ignored tests, debug
+build unless noted; captures, lists and diffs run the real git 2.43.
+
+| Check | Result |
+|---|---|
+| SC-003 warm end capture (10 changed files + a 2,000-line rewrite) | 107 ms at 10,000 files (≤ 300 ms); 512 ms at 100,000 files (≤ 2 s). Cold first capture 113 ms / 436 ms. |
+| SC-001 at 100,000 files | head list 164 ms (≤ 1 s); 2,000-line diff 27 ms (≤ 500 ms). |
+| SC-004 interleaving | 250 turns = 500 captures, 500 lists, 250 restores in 50 s while the owner loop made 2,847 commits (`add -A` + `commit`): no lock collision, every turn listed its change, every restore applied. |
+| SC-005 hook path | 50 turns with a write right after each acknowledgement: every turn shows exactly its file; slowest acknowledgement 1.13 s (< 2 s). |
+| SC-007 handovers | 20 handovers at random points (8 before the start capture, 5 mid-turn, 7 at the end): every turn has its start and end, exactly its file, 40 refs, none duplicated. |
+| SC-008 timeline and sweep | 50 namespaces × 200 turns (20,000 refs): `changes.turns` 925 ms in release (1.16 s debug; ≤ 1 s asserted in release); one sweep removed the 10,000 refs of 25 ended namespaces older than 7 days in 3.7 s and kept the 25 live ones. |
+| SC-009 memory | process RSS 24,188 → 24,372 KiB with three watched 10,000-file trees (+184 KiB, < 20 MB); unchanged after unwatch. |

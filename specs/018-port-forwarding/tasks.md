@@ -182,11 +182,15 @@ unfinished task.
 
 ## Phase 10: Polish & cross-cutting
 
-- [ ] T031 [P] Long tests (ignored): 100 MB through a forward while a visible terminal echoes —
+- [x] T031 [P] Long tests (ignored): 100 MB through a forward while a visible terminal echoes —
   echo latency within +10 % (SC-006); scan cost with 200 listeners and 1,000 connections (< 1 %
   CPU over 60 s, < 2 MB table memory; SC-003) — `crates/divider-cli/tests/e2e.rs`,
-  `crates/divider-core/src/ports/tests.rs`. **Deferred to the 020 release gate** (no long runs on
-  the branch).
+  `crates/divider-core/src/ports/tests.rs`. *Status (020 release gate, 2026-12-06): SC-006 echo
+  median 2.15 ms quiet → 2.48 ms during a 100 MiB download through a forward over the local sshd
+  (+0.33 ms, debug build; within the 1 ms noise allowance asserted in release). SC-003 first
+  missed (1.18 % of a core in release: the kernel formats every socket into `/proc/net/tcp`,
+  7.6 ms per scan); the Linux source now asks `sock_diag` netlink for LISTEN sockets only (R1),
+  `/proc` stays the fallback: 0.22 % of a core over 60 s, RSS +456 KiB.*
 - [x] T032 [P] DESIGN.md "Components": Ports view row and pane-header port link (words and
   metrics from contracts/desktop.md); docs/decisions.md M2 status line once merged — `DESIGN.md`,
   `docs/decisions.md`.
