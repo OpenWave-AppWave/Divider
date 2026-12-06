@@ -315,9 +315,9 @@ async fn issue_to_agent_to_one_comment_and_rollback() {
     let _ = std::fs::remove_dir_all(&w.root);
 }
 
-/// Freezes A's sessions, flushes tasks, writes the header JSON and
-/// restores everything into a new daemon of build B.
-async fn hand_over(w: &World, a: &Arc<Daemon>) -> Arc<Daemon> {
+/// Freezes `a`'s sessions, flushes tasks, writes the header JSON and
+/// restores everything into a new daemon of build `to`.
+async fn hand_over(w: &World, a: &Arc<Daemon>, to: &str) -> Arc<Daemon> {
     a.tasks.prepare().await.unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
     let mut n = 0;
@@ -343,7 +343,7 @@ async fn hand_over(w: &World, a: &Arc<Daemon>) -> Arc<Daemon> {
         state.master_fd = state.master_fd.map(|fd| unsafe { libc::dup(fd) });
     }
     let handed: Option<super::handover::Handed> = serde_json::from_slice(&header).unwrap();
-    let paths = Paths::new(&w.root.join(".divider"), B);
+    let paths = Paths::new(&w.root.join(".divider"), to);
     paths.create().unwrap();
     std::fs::write(&paths.pid, std::process::id().to_string()).unwrap();
     let listener = crate::ipc::Listener::bind(&paths).unwrap();
@@ -354,8 +354,8 @@ async fn hand_over(w: &World, a: &Arc<Daemon>) -> Arc<Daemon> {
         crate::session::Session::restore_all(frozen, &b.status, &b.ended, Some(&b.history))
             .unwrap();
     b.adopt(restored);
-    b.tasks.load(Some(A), handed);
-    tokio::spawn(b.clone().serve(vec![(B.to_owned(), listener)]));
+    b.tasks.load(Some(&a.tasks.instance), handed);
+    tokio::spawn(b.clone().serve(vec![(to.to_owned(), listener)]));
     b
 }
 
@@ -376,7 +376,7 @@ async fn handover_keeps_the_waiting_prompt_and_the_token_in_memory() {
     tokio::time::sleep(Duration::from_millis(800)).await;
     assert_eq!(info(&a, &id).prompt_state, PromptState::Waiting);
     assert!(a.tasks.holds_token(&id));
-    let b = hand_over(&w, &a).await;
+    let b = hand_over(&w, &a, B).await;
     assert!(b.tasks.holds_token(&id), "the token moved in memory");
     assert_eq!(b.tasks.record(&id).unwrap().instance, B);
     // The owner answers after the handover: B types the prompt once.
@@ -556,7 +556,6 @@ async fn cleanup_offers_only_merged_clean_ended_tasks() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn tracker_methods_detect_the_jira_api_and_read_github_through_gh() {
-    use std::os::unix::fs::PermissionsExt;
     let w = world("tracker").await;
     w.fake
         .state
@@ -624,9 +623,7 @@ async fn tracker_methods_detect_the_jira_api_and_read_github_through_gh() {
     assert_eq!(e.data.unwrap()["host"], JIRA_SITE);
     assert_eq!(w.fake.seen().len(), before);
     // GitHub through `gh`, `gh:#12` resolved from the repository's origin.
-    let gh = w.root.join("gh");
-    std::fs::write(&gh, "#!/bin/sh\necho gho_E2E\n").unwrap();
-    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let gh = crate::usage::testutil::script(&w.root, "gh", "echo gho_E2E");
     d.tasks.set_gh(super::gh::GhCommand::Program(vec![
         gh.to_string_lossy().into_owned(),
     ]));
@@ -674,5 +671,183 @@ async fn tracker_methods_detect_the_jira_api_and_read_github_through_gh() {
     .await
     .unwrap_err();
     assert_eq!(e.code, divider_proto::rpc::code::TRACKER_ISSUE_NOT_FOUND);
+    let _ = std::fs::remove_dir_all(&w.root);
+}
+
+/// Whether every write-back entry of `id` is posted (and there is one).
+fn posted(d: &Arc<Daemon>, id: &str) -> bool {
+    d.tasks.record(id).is_some_and(|r| {
+        !r.entries.is_empty() && r.entries.iter().all(|e| e.state == EntryState::Posted)
+    })
+}
+
+/// T040 (SC-002, SC-004): 20 tasks type their prompt exactly once (5 with
+/// a handover while the agent is blocked, 5 whose agent first asks the
+/// owner, others meanwhile in flight); fault-injected write-backs (a cut
+/// after the write, a handover during the post, a restart with a pending
+/// write-back) never post a duplicate comment.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "long: run with --ignored"]
+async fn twenty_tasks_deliver_once_and_faults_never_duplicate() {
+    use crate::testkit::tracker::Fault;
+    let w = world("long").await;
+    let mut d = daemon(&w, A).await;
+    let mut daemons = vec![d.clone()];
+    let mut generation = 1;
+    let mut next_build = || {
+        generation += 1;
+        format!("0.0.{generation}-h{generation}")
+    };
+    let task = |k: u32, settle: u32, finish: bool| {
+        let key = format!("DIV-{k}");
+        w.fake.add_issue(
+            &key,
+            "Long run",
+            json!({"type": "doc", "version": 1, "content": [{"type": "paragraph", "content": [
+                {"type": "text", "text": format!("Issue {k}")}]}]}),
+        );
+        let (typed, go) = (
+            w.root.join(format!("typed{k}.txt")),
+            w.root.join(format!("go{k}")),
+        );
+        let mut p = create_params(
+            &w,
+            &format!("PROMPT-{k}-ONCE\n"),
+            agent(&typed, &go),
+            settle,
+        );
+        p.issue.url = format!("https://{JIRA_SITE}/browse/{key}");
+        p.issue.key = key;
+        p.branch = Some(format!("DIV-{k}-long"));
+        if !finish {
+            p.write_back.finish_status = None;
+        }
+        (p, typed, go)
+    };
+    let create = async |d: &Arc<Daemon>, p: TaskCreate| -> String {
+        let r = rpc(d, "task.create", json!(p)).await.unwrap();
+        r["task"]["id"].as_str().unwrap().to_owned()
+    };
+
+    // SC-002: 10 ready agents, 5 that ask first, 5 handovers.
+    let mut tasks = Vec::new();
+    for k in 1..=10 {
+        let (p, typed, go) = task(k, 0, true);
+        std::fs::write(&go, "").unwrap();
+        tasks.push((k, create(&d, p).await, typed));
+    }
+    let mut asking = Vec::new();
+    for k in 11..=15 {
+        let (p, typed, go) = task(k, 0, true);
+        let id = create(&d, p).await;
+        asking.push((id.clone(), go));
+        tasks.push((k, id, typed));
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    for (id, go) in asking {
+        assert_eq!(info(&d, &id).prompt_state, PromptState::Waiting);
+        std::fs::write(&go, "").unwrap();
+    }
+    for k in 16..=20 {
+        let (p, typed, go) = task(k, 0, true);
+        let id = create(&d, p).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(info(&d, &id).prompt_state, PromptState::Waiting);
+        let t = Instant::now();
+        d = hand_over(&w, &d, &next_build()).await;
+        eprintln!("task {k}: handed over in {:?}", t.elapsed());
+        daemons.push(d.clone());
+        std::fs::write(&go, "").unwrap();
+        tasks.push((k, id, typed));
+    }
+    for (k, id, _) in &tasks {
+        until(&format!("task {k} delivered and posted"), 120, || {
+            (info(&d, id).prompt_state == PromptState::Delivered && posted(&d, id)).then_some(())
+        })
+        .await;
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    for (k, _, typed) in &tasks {
+        assert_eq!(count(typed, &format!("PROMPT-{k}-ONCE")), 1, "task {k}");
+        assert_eq!(w.fake.comments(&format!("DIV-{k}")).len(), 1, "task {k}");
+    }
+    eprintln!("SC-002: 20 of 20 prompts typed once, one comment each");
+
+    // SC-004 (a): the connection is cut after the comment is written.
+    for k in 21..=23 {
+        let (p, _, go) = task(k, 0, false);
+        std::fs::write(&go, "").unwrap();
+        w.fake.fault(Fault::CutAfterWrite);
+        let id = create(&d, p).await;
+        until(&format!("task {k} posted after a cut"), 120, || {
+            posted(&d, &id).then_some(())
+        })
+        .await;
+    }
+    // (b) A handover while the post waits for its answer.
+    for k in 24..=26 {
+        let (p, _, go) = task(k, 0, false);
+        std::fs::write(&go, "").unwrap();
+        w.fake.fault(Fault::Delay(Duration::from_secs(3)));
+        let id = create(&d, p).await;
+        until(&format!("task {k} comment written"), 60, || {
+            (w.fake.comments(&format!("DIV-{k}")).len() == 1).then_some(())
+        })
+        .await;
+        d = hand_over(&w, &d, &next_build()).await;
+        daemons.push(d.clone());
+        until(&format!("task {k} posted after a handover"), 120, || {
+            posted(&d, &id).then_some(())
+        })
+        .await;
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    for k in 21..=26 {
+        assert_eq!(w.fake.comments(&format!("DIV-{k}")).len(), 1, "task {k}");
+    }
+    // (c) The host restarts while the write-back waits for the settle time
+    // (the other tasks' sessions are lost too: only these are counted).
+    for k in 27..=28 {
+        let (p, typed, go) = task(k, 3600, false);
+        std::fs::write(&go, "").unwrap();
+        let id = create(&d, p).await;
+        until(&format!("task {k} agent done"), 60, || {
+            (count(&typed, "201~") == 1
+                && sh(
+                    &w.repo,
+                    &["log", "--format=%s", "-n1", &format!("DIV-{k}-long")],
+                ) == "Agent work")
+                .then_some(())
+        })
+        .await;
+        d.tasks.prepare().await.unwrap();
+        let dead = Paths::new(&w.root.join(".divider"), &d.tasks.instance);
+        std::fs::write(&dead.pid, "999999999").unwrap();
+        d = daemon(&w, &next_build()).await;
+        daemons.push(d.clone());
+        until(&format!("task {k} adopted"), 30, || {
+            let t = d.tasks.info_of(&id)?;
+            (t.write_back.state == WriteBackState::NeedsCredential).then_some(())
+        })
+        .await;
+        rpc(&d, "task.arm", json!({"auth": jira_auth(&[JIRA_SITE])}))
+            .await
+            .unwrap();
+        until(&format!("task {k} posted after a restart"), 120, || {
+            posted(&d, &id).then_some(())
+        })
+        .await;
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    for k in 27..=28 {
+        assert_eq!(w.fake.comments(&format!("DIV-{k}")).len(), 1, "task {k}");
+    }
+    eprintln!("SC-004: 3 cuts, 3 handovers during a post, 2 restarts: no duplicate comment");
+    for d in &daemons {
+        for s in d.sessions.lock().unwrap().values() {
+            s.send(Cmd::Kill);
+        }
+    }
     let _ = std::fs::remove_dir_all(&w.root);
 }

@@ -1086,18 +1086,23 @@ fn bench_output_overhead() {
 }
 
 /// T046 / SC-001 / SC-004: index size factor and ingestion rate of journal text, then query
-/// latency (first verified hit, and up to 100 verified hits) on that index.
+/// latency (first verified hit, and up to 100 verified hits) on that index. The output goes to
+/// sessions of at most 256 MiB each (one session keeps at most a quarter of the history limit).
 #[test]
 #[ignore = "bench: DIVIDER_BENCH_MB (default 32); run in release"]
 fn bench_index_size_ingest_and_query() {
     use std::time::Instant;
     let mb = bench_mb();
     let (store, root) = store("bench-ix");
-    let mut r = Rig::on(store.clone(), root.clone(), 1, 160, 40);
-    for c in bench_output(mb).chunks(64 * 1024) {
-        r.feed(c);
+    let mut rigs = Vec::new();
+    for (i, part) in (0..mb).step_by(256).map(|s| (mb - s).min(256)).enumerate() {
+        let mut r = Rig::on(store.clone(), root.clone(), i as u64 + 1, 160, 40);
+        for c in bench_output(part).chunks(64 * 1024) {
+            r.feed(c);
+        }
+        r.end();
+        rigs.push(r);
     }
-    r.end();
     let journal = super::files_bytes(store.sessions_dir());
     let t = Instant::now();
     indexer::run_once(&store);
@@ -1144,7 +1149,7 @@ fn bench_index_size_ingest_and_query() {
             t.elapsed()
         );
     }
-    drop(r);
+    drop(rigs);
     let _ = std::fs::remove_dir_all(&root);
 }
 
