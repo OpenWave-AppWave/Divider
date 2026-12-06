@@ -324,16 +324,68 @@ non-optional desktop dependencies so their logic is tested on Linux.
 3. Decode on the client with explicit bounds; GPUI's own loaders are not used for untrusted bytes (R1, R3).
 4. SVG through our own `usvg` options with every external reference refused.
 5. Markdown: side-by-side by default, Ctrl+K V toggle persisted, live from the buffer, approximate one-way scroll sync (R6).
-6. HTML: static native "Simplified page" by default, Code switch persisted, explicit single-file "Open in browser"; no web view, no local server (R5).
+6. HTML: static native "Simplified page" by default, Code switch persisted; no web view. "Open in browser" was a single-file copy; **superseded by the owner** (round 13 follow-up): a static server on the host through a forwarded port (R17), the copy kept only as the fallback for older hosts.
 7. PDF: hayro on the client behind a size/quality gate; pdfium-render as the named fallback; MuPDF rejected (AGPL) (R4).
 8. Video and audio: host ffprobe/ffmpeg found on the login PATH; graceful degradation without them; same card for audio with cover art; no in-app playback (R8).
-9. Play / Open with system app: resumable download into `%TEMP%\Divider\open\`, 2 GiB LRU + 7 days, MOTW, extension allowlist (R10).
-10. Remote content is never fetched by previews; links act on click with an allowlist (R11).
+9. Play / Open with system app: resumable download into `%TEMP%\Divider\open\`, 2 GiB LRU + 7 days, MOTW, extension allowlist (R10); Play ≤ 4 GiB with a confirmation above 500 MB (owner).
+10. Remote content is never fetched by previews, **except** web images in the Markdown preview, which always load (owner, R18); links act on click with an allowlist (R11).
 11. CSV: csv-core + chardetng; sniffed delimiter; header toggle; view-only sort; limits (R7).
 12. Previews follow host changes like editor documents.
 13. Terminal `file://` links open in Divider on the session's host (R13).
 14. No TUI/CLI changes; no byte cache for in-app previews; no media settings.
 15. Capability `media`, stream `media.probe`, codes 140–144 (R15); ADR-033.
+
+## R17 — "Open in browser" through a static server on the host (owner, round 13 follow-up)
+
+The owner chose a faithful page over R5's single-file copy: CSS, scripts and relative paths must
+work. The shape follows the owner's words (server on the host, 127.0.0.1, the file's folder, a
+spec 018 forwarded port); the rest is decided by integrator-proxy, conservatively:
+
+- **Protocol**: capability `serve` (needs `streams` and `ports`), RPCs `serve.start {path}` →
+  `{id, port, url_path}` and `serve.stop {id}`; codes 145 `SERVE_UNSUPPORTED` (client-side) and 146
+  `SERVE_LIMIT`; 147–149 reserved. `path` follows 015's rules and must be a regular `.html`/`.htm`/
+  `.xhtml` file (else `WRONG_KIND`).
+- **Server** (`divider-core::serve`, hyper 1 http1, already a core dependency): binds `127.0.0.1:0`
+  only (never a wildcard or another address); every URL is `/<32 hex random token>/<path below the
+  folder>`; anything else → 404. `Host` must name `127.0.0.1`, `localhost` or `[::1]` (any port), else
+  403 (DNS rebinding). GET and HEAD only (405). Each path segment is percent-decoded and refused when
+  empty, `.`/`..`, hidden (leading `.`: `.env`, `.git`), or holding `/`, `\`, `:` or NUL; the joined path
+  is canonicalised and must stay under the canonical folder (symbolic links leaving it → 404); only
+  regular files are served — folders get 404 (no listing, no index file). Responses carry
+  `Content-Type` from a small extension table, `X-Content-Type-Options: nosniff`, `Cache-Control:
+  no-store`, `Referrer-Policy: no-referrer`; files are streamed in 64 KiB chunks.
+- **Reuse and limits**: one server per (connection, folder) — a second `serve.start` for the same
+  folder on the same connection returns the running one; at most 4 per connection and 16 per
+  daemon (`SERVE_LIMIT`).
+- **Lifetime**: stopped by `serve.stop` (the desktop sends it when the tab or card closes), after
+  15 minutes without a request (idle), when the connection that started it ends (disconnect,
+  handover, app exit), and with the daemon. Nothing goes into the handover state.
+- **Port forwarding**: spec 018's `port.connect` refuses ports only Divider listens on; a served
+  port is registered with the port service while its server lives and is dialled at `127.0.0.1`
+  only. The desktop forwards it with the host's `Forwarder` (manual forward, visible in the Ports
+  view) and opens `http://127.0.0.1:<local>/<token>/<name>`; closing the tab stops the forward.
+- **Residual risk (stated in the tooltip)**: the page's scripts run in the browser and can read the
+  other (non-hidden) files of that folder and send them anywhere; another local user of the host
+  cannot guess the token. Hosts without `serve` (older daemons): the R5 single-file copy.
+
+## R18 — Web images in the Markdown preview (owner, round 13 follow-up)
+
+The owner wants web images (README badges, screenshots on GitHub) to always load; there is no
+click-to-load gate. Decided by integrator-proxy: the **PC** fetches them (as a browser or VS Code
+does; the host may have no outbound network), with `ureq` 3 (rustls, already in Cargo.lock through
+`ghostty-vt-sys`'s build script) under the `gui` feature: `http`/`https` only, 10 s timeout, ≤ 5
+redirects, no cookies, no credentials (URLs with user info refused), body ≤ 16 MiB, counted in the
+50-image budget, decoded by the same bounded decoder (SVG badges through the safe `usvg` options).
+The simplified HTML page keeps web images as alt text (the owner named Markdown only).
+
+## Decisions taken during implementation
+
+(Owner reachable only through the integrator; each item decided conservatively.)
+
+1. Re-check after merging main (specs 009–020, ADR-034 panes): the editor card's `Body`, the
+   `fs.read` client path, `keys.rs`/`settings.rs`, terminal links and the port service match the
+   assumptions; the dock tab × (ADR-034) closes editor tabs through `Panel::on_removed`, so a
+   tab's preview resources (loads, downloads, HTML servers) are released on drop of its document.
 
 ## Sources
 

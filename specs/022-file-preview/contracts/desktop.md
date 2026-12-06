@@ -94,8 +94,13 @@ segment (selected = raised chip tint as 016's active tab; accessible name "View:
   one-line muted notice at the top: `Simplified page — no styles or scripts. Open in browser for the
   real page.` (the last words are a link-styled button running Open in browser).
 - Code: 016 editor. The switch persists `preview.html_view`.
-- Open in browser: `ensure_local` (cache) → `open_with_system`. Tooltip: `Copies this file to your PC
-  and opens it in your browser. Scripts in it will run there; linked files are not copied.`
+- Open in browser (owner, research R17): host with `serve` and `ports` → `serve_start(path)` →
+  the host's `Forwarder::forward(port, Same)` → `cx.open_url("http://127.0.0.1:<local>/<token>/<name>")`;
+  the tab remembers `(server id, port)` and on close sends `serve_stop` and stops the forward. Older
+  host → `ensure_local` (cache) → `open_with_system`. Tooltip: `Serves this file's folder from
+  <host> to your browser through a forwarded port. Scripts in the page run in your browser and can
+  read the other files in this folder.` (fallback: `Copies this file to your PC and opens it in your
+  browser. Scripts in it will run there; linked files are not copied.`)
 
 ## Links and images in documents (Markdown, HTML)
 
@@ -103,7 +108,9 @@ segment (selected = raised chip tint as 016's active tab; accessible name "View:
   `Host(path)` → per-document loader (≤ 50 images, `read_bytes(path, 16 MiB)`, `image::decode`/`svg`
   under the same bounds) exposed as `ImageSource::Custom` returning `None` while loading, the
   `RenderImage` when ready, an error (alt text drawn) when failed or over the budget;
-  `Data{..}` → decoded the same way (≤ 4 MiB); `Blocked` → error (alt text).
+  `Data{..}` → decoded the same way (≤ 4 MiB); `Web(url)` (Markdown only, research R18) → fetched by
+  the PC (`ureq`, ≤ 16 MiB, 10 s, ≤ 5 redirects) and decoded the same way, within the 50-image
+  budget; `Blocked` (and `Web` in HTML) → error (alt text).
 - `.link(f)`: `resolve_link` → `None` → drawn as plain text; else kept. `.link_tooltip`: the target
   (`Opens <path> on <host>` / the URL). `.on_link_click`: `Host(path)` → `editor::open` (Preview mode,
   same host); `External(url)` → `cx.open_url(url)`.
@@ -160,7 +167,8 @@ segment (selected = raised chip tint as 016's active tab; accessible name "View:
   `Type`, `Size` + muted line `Install ffmpeg on <host> to see details and a preview frame.`; Old →
   `Details need a newer Divider on <host>.`; Failed → `Details unavailable: <reason>.`; poster
   `no_tool` → glyph + `Install ffmpeg on <host> for a preview frame.`
-- Play: cache hit → `Opening…` then idle; miss → the button becomes a progress row
+- Play: files over 500 MB not in the cache → confirmation dialog `Download 1.2 GB to play it?`
+  [Cancel] [Download and play]; cache hit → `Opening…` then idle; miss → the button becomes a progress row
   `Downloading 120 of 412 MB` + `Cancel` (ghost); completion → `open_with_system`; failure → muted
   error line + `Play` again. Closing the tab cancels.
 - The card re-probes when the file changes on disk (fs.changed) and once after a reconnect.

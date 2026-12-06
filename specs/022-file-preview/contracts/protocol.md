@@ -43,3 +43,22 @@ other entries → `WRONG_KIND`.
   the desktop retries once after reconnecting.
 - Instance relay (009) and host links (011) do not forward `media.probe` (files belong to their host),
   as for `fs.*`.
+
+## Capability `serve` (owner, research R17)
+
+"Open in browser" for HTML: a static server on the host reached through a spec 018 forward.
+Announced by every 022 daemon; used only with `streams` and `ports`. Types:
+`crates/divider-proto/src/media.rs` (`ServeParams`, `ServeResult`, `ServeStopParams`).
+
+| Method | Params | Result | Errors |
+|---|---|---|---|
+| `serve.start` | `{path}` (015 path rules; a regular `.html`/`.htm`/`.xhtml` file) | `{id, port, url_path}` — `url_path` = `/<token>/<file name percent-encoded>` | `INVALID_PATH`, `NOT_FOUND`, `WRONG_KIND`, `PERMISSION_DENIED`, `SERVE_LIMIT` (146), `IO_ERROR` |
+| `serve.stop` | `{id}` | `{}` (unknown ids too) | — |
+
+Codes: 145 `SERVE_UNSUPPORTED` (client-side, nothing sent), 146 `SERVE_LIMIT` (4 per connection,
+16 per daemon); 147–149 reserved. The server binds `127.0.0.1` only, serves the file's folder under
+the random token, refuses hidden segments, `..`, symbolic links leaving the folder, folders (no
+listing), methods other than GET/HEAD and non-loopback `Host` headers; it stops on `serve.stop`,
+after 15 minutes without a request, and when its connection ends. `port.connect` dials a served
+port (normally refused as Divider's own) at `127.0.0.1` while the server lives. Not forwarded by
+relays or host links (the folder belongs to its host); nothing in the handover state.
