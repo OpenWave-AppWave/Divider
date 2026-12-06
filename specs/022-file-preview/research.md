@@ -3,8 +3,9 @@
 Owner unreachable for this pass: every choice below that the owner did not make in round 13 #7–#8 is
 marked **decided by integrator-proxy** and listed again under "Decisions". Sources are at the end;
 local sources are the vendored/extracted crate sources read on the dev VPS (`vendor/gpui-pre-windows`,
-`.dev/tmp/src021/{gpui-pre-0.3.14,gpui-base-0.11.0,gpui-component-0.11.0}` — the exact versions the
-desktop builds with, gpui-kit 0.11.0 pinning gpui-pre 0.3.14).
+and a temporary extract `.dev/tmp/src021/{gpui-pre-0.3.14,gpui-base-0.11.0,gpui-component-0.11.0}`
+of the crates.io packages — the exact versions the desktop builds with, gpui-kit 0.11.0 pinning
+gpui-pre 0.3.14; the extract may be gone later, the same files are in the crates.io packages).
 
 ## R1 — What GPUI and gpui-kit already do for pictures, Markdown, HTML and tables
 
@@ -235,10 +236,11 @@ tab cancels it (009 CANCEL). No range reads: every preview needs the whole file.
 
 - **Cache folder** (decided by integrator-proxy): `%TEMP%\Divider\open\` (macOS/Linux:
   `$TMPDIR/Divider/open/`), next to spec 015's `drag\`. Entry = folder `<16 hex>` of
-  SHA-256(`host \0 path \0 etag`) holding the file under its safe local name (015's
-  `local_name_for`), plus `.part` while downloading. Last use = folder mtime touched on use. Sweep at
-  app start and after each completed download: remove entries older than 7 days, then least recently
-  used until ≤ 2 GiB, skipping `.part` entries of running downloads.
+  SHA-256(`host \0 path \0 size \0 mtime_ms`) — the version from `fs.stat`, whose `Entry` has no
+  etag — holding the file under its safe local name (015's `local_name_for`) and 015's partial file
+  while downloading. Last use = folder mtime touched on use. Sweep at app start and after each
+  completed download: remove entries older than 7 days, then least recently used until ≤ 2 GiB,
+  keeping running downloads and the entry just made (a 3 GiB video stays until the next sweep).
 - **Download**: spec 015's resumable `download_to` (offset + `if_match`) into `.part`, renamed on
   completion; a `CONFLICT` (file changed meanwhile) restarts once as 015 does.
 - **Open**: `cx.open_with_system(path)` (GPUI: `ShellExecuteW` "open" on Windows, `open` on macOS,

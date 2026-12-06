@@ -62,7 +62,7 @@ segment (selected = raised chip tint as 016's active tab; accessible name "View:
   (8 px squares, night: raised and content tints; dawn: `#FFFFFF`/`#E9EEF6`; no warm or status colour).
 - Fit (default): `fit_percent` (never above 100 % at actual size); Actual (`1:1`): one image pixel per
   device pixel; Percent: `STEPS` with `+`/`−`, Ctrl+wheel = one step anchored at the pointer
-  (`zoom_at`); pinch on touchpads = continuous zoom (GPUI `ZoomGesture` when available, else ignored).
+  (`zoom_at`); touchpad pinch arrives as Ctrl+wheel on Windows precision touchpads and needs nothing more.
 - Pan when larger than the body: drag (cursor grab/grabbing), wheel/shift+wheel, arrow keys 40 px,
   Page keys one body height; `clamp_pan` keeps edges in view; smaller images stay centred.
 - Animation: GPUI frame timing; `Stop` shows frame 0 (a single-frame `RenderImage` from the same
@@ -152,7 +152,10 @@ segment (selected = raised chip tint as 016's active tab; accessible name "View:
     Video (`H.264 High`), Audio (`AAC · 48 kHz · Stereo`), Container (`MP4`), Size (`412 MB`), Bit rate,
     `+2 audio tracks · 1 subtitle` when present.
   - Audio: Duration, Title, Artist, Album, Codec, Sample rate, Channels, Bit rate, Size.
-  - then the primary button `Play (412 MB)` (gpui-kit primary; `Play` when cached).
+  - then the primary button `Play (412 MB)` (gpui-kit primary; `Play` when cached); files over 4 GiB
+    show `Download to…` (015) as the primary button instead, with the muted line `Too large to play from the cache`.
+- Opening: `fs_stat` (size and modification time for Type/Size, the Play label and the 4 GiB rule)
+  and, when `has_media()`, `media_probe(path, poster: true)` in parallel.
 - States: Probing → skeleton lines (gpui-kit `Skeleton`, static under reduce motion); NoTool → facts
   `Type`, `Size` + muted line `Install ffmpeg on <host> to see details and a preview frame.`; Old →
   `Details need a newer Divider on <host>.`; Failed → `Details unavailable: <reason>.`; poster

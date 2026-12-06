@@ -287,8 +287,8 @@ image and a PDF; try it on a `.sh` file (not offered).
 
 - **FR-025**: For video and audio files the host MUST report, when its media tools are available, the container, duration, overall bit rate, and per stream (first video, first audio, and counts of others): codec, resolution, frame rate, sample rate, channels, and the title/artist tags; and MUST produce a poster picture (a frame from early in the video, or embedded cover art) no wider than 640 px.
 - **FR-026**: The host MUST find its media tools on the owner's login PATH there (as for language servers, spec 016), run them only on the requested regular file, never let them open other files or network addresses, limit them to 10 s (details) and 15 s (poster), at most 2 at a time per host, and stop them when the request is cancelled or the connection ends.
-- **FR-027**: The media card MUST show the poster (or a type glyph), the details in words, and "Play (<size>)"; without tools on the host, with an older host daemon, or after a failure it MUST say which (FR acceptance US6 #3, #6) and keep Play.
-- **FR-028**: Play MUST download the file into the preview cache in the background (resumable as spec 015 downloads, progress and Cancel in the card; closing the tab cancels and removes the partial file), then open it with the PC's default app for its type; a cached copy of the same file version MUST be reused without downloading.
+- **FR-027**: The media card MUST show the poster (or a type glyph), the details in words, and "Play (<size>)"; without tools on the host, with an older host daemon, or after a failure it MUST say which (US6 #3, #6) and keep Play.
+- **FR-028**: Play MUST download the file (up to 4 GiB; larger files offer "Download to…" instead) into the preview cache in the background (resumable as spec 015 downloads, progress and Cancel in the card; closing the tab cancels and removes the partial file), then open it with the PC's default app for its type; a cached copy of the same file version MUST be reused without downloading.
 
 **Preview cache and system apps**
 
@@ -324,7 +324,7 @@ image and a PDF; try it on a `.sh` file (not offered).
 - **SC-006**: On a host with ffmpeg, the details and poster of a 1 GB MP4 appear within 3 s of opening it; without ffmpeg the card says so immediately.
 - **SC-007**: Play on a 200 MB video opens the system player when the download completes; a second Play of the same version opens within 1 s without network traffic.
 - **SC-008**: The first page of a 100-page PDF is visible within 3 s after its download, and moving to another typical page draws it within 1 s.
-- **SC-009**: The preview cache never exceeds 2 GiB after a sweep, and no entry is older than 7 days after the app starts.
+- **SC-009**: After a sweep the preview cache holds at most 2 GiB plus the copy just opened, and no entry is older than 7 days after the app starts.
 - **SC-010**: The owner can open, zoom, page through and switch every preview by keyboard alone, and a screen reader names every control (owner check on Windows with Narrator).
 
 ## Assumptions

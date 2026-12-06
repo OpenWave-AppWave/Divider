@@ -35,12 +35,15 @@ impl Client {
 ## Desktop preview cache (`divider-desktop::preview::cache`, internal)
 
 ```rust
-/// Ensures a local copy of `(host, path, etag)` exists in the cache and returns its path.
-/// Cache hit → touches the entry and returns at once. Miss → `fs_stat` for the `Entry`, then 015's
+/// Ensures a local copy of the current version of `(host, path)` exists in the cache and returns
+/// its path. The version is `(size, mtime_ms)` from `fs_stat` (015 `Entry` carries no etag).
+/// Cache hit → touches the entry and returns at once. Miss → 015's
 /// `Client::download_to(entry, entry_dir, safe_name, Conflict::Replace, vec![], progress)` (resumable
-/// across reconnects; it writes its own partial file and renames it on success), `mark_downloaded`,
-/// then a sweep. Refuses when `!openable_externally(name)` or `size > OPEN_MAX`.
-pub async fn ensure_local(client: &Client, host: &str, path: &str, etag: &str, size: u64,
+/// across reconnects; it writes its own partial file and renames it on success), a second `fs_stat`
+/// (changed meanwhile → the entry is stored under the new version's key), `mark_downloaded`, then a
+/// sweep that never removes the entry just made. Refuses when `!openable_externally(name)` or the
+/// size exceeds `OPEN_MAX`.
+pub async fn ensure_local(client: &Client, host: &str, path: &str,
                           progress: impl FnMut(u64, u64)) -> Result<PathBuf, CacheError>;
 pub enum CacheError { NotAllowed, TooLarge, Download(divider_client::Error), Io(std::io::Error) }
 /// At app start (background): plan_sweep over the root, then delete.

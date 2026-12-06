@@ -19,7 +19,7 @@ pub struct MediaParams {
 #[derive(Serialize, Deserialize, Default)]
 pub struct MediaInfo {
     pub size: u64,                        // bytes (stat)
-    pub etag: String,                     // 015 version tag without hash (stat-based)
+    pub mtime_ms: u64,                    // stat at probe time (lets the card notice a changed file)
     pub container: Option<String>,        // ffprobe format_name first entry, e.g. "mov", "matroska"
     pub container_long: Option<String>,   // format_long_name, ≤ TEXT_MAX
     pub duration_ms: Option<u64>,
@@ -60,7 +60,7 @@ pub struct PosterFailed { pub poster_error: String /* "timeout" | "failed: <firs
 ```rust
 struct Tools { ffprobe: Option<PathBuf>, ffmpeg: Option<PathBuf>, checked: Instant }  // re-check after 60 s when missing
 struct MediaService { tools: Mutex<Tools>, slots: Semaphore /* 2 */, queued: AtomicU32 /* ≤ 8 */ }
-fn parse_ffprobe(json: &[u8], size: u64, etag: String) -> Result<MediaInfo, String>;  // pure, tested
+fn parse_ffprobe(json: &[u8], size: u64, mtime_ms: u64) -> Result<MediaInfo, String>;  // pure, tested
 fn poster_seek(duration_ms: Option<u64>, cover_only: bool) -> Duration;                // min(10 %, 10 s); 0
 struct Limits { probe: 10 s, poster: 15 s, probe_out: 1 MiB, poster_out: 2 MiB, stderr: 4 KiB }
 ```
@@ -215,10 +215,10 @@ pub fn facts(probe: &MediaProbe) -> Vec<(String /* label */, String /* value */)
 
 ```rust
 pub fn root() -> PathBuf;                                       // temp_dir()/Divider/open
-pub fn key(host: &str, path: &str, etag: &str) -> String;       // 16 hex of SHA-256(host \0 path \0 etag)
+pub fn key(host: &str, path: &str, size: u64, mtime_ms: u64) -> String;   // 16 hex of SHA-256(host \0 path \0 size \0 mtime_ms)
 pub fn entry_path(root: &Path, key: &str, name: &str, windows: bool) -> PathBuf;   // 015 local_name_for
 pub struct Entry { pub dir: PathBuf, pub size: u64, pub used: SystemTime, pub partial: bool }
-pub fn plan_sweep(entries: &[Entry], now: SystemTime, max_bytes: u64 /* 2 GiB */, max_age: Duration /* 7 d */, busy: &[PathBuf]) -> Vec<PathBuf>;
+pub fn plan_sweep(entries: &[Entry], now: SystemTime, max_bytes: u64 /* 2 GiB */, max_age: Duration /* 7 d */, keep: &[PathBuf] /* running downloads + the entry just made */) -> Vec<PathBuf>;
 pub fn mark_downloaded(path: &Path) -> io::Result<()>;          // Windows: ":Zone.Identifier" ZoneId=3; elsewhere no-op
 pub const OPEN_MAX: u64 = 4 * 1024 * 1024 * 1024;
 ```
