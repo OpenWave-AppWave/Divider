@@ -20,6 +20,7 @@ pub mod palette;
 pub mod panes;
 pub mod paste;
 pub mod ports;
+pub mod preview;
 pub mod remote;
 pub mod replay;
 pub mod roster;

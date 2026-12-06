@@ -31,7 +31,7 @@ use crate::{Client, Error, RpcError};
 const MAX_RESUMES: u32 = 3;
 
 /// Errors after which a transfer waits for the reconnect and continues.
-fn cut(e: &Error) -> bool {
+pub(crate) fn cut(e: &Error) -> bool {
     match e {
         Error::Disconnected => true,
         Error::Rpc(e) => e.code == code::HANDOVER,
@@ -40,7 +40,7 @@ fn cut(e: &Error) -> bool {
 }
 
 /// A stream's refusal or error as the daemon's error object.
-fn stream_error(e: Error) -> Error {
+pub(crate) fn stream_error(e: Error) -> Error {
     match e {
         Error::Stream { code: c, message } if c == close::REFUSED || c == close::ERROR => {
             Error::Rpc(parse_close_message(&message))
@@ -49,23 +49,23 @@ fn stream_error(e: Error) -> Error {
     }
 }
 
-fn rpc(code: i64, message: impl Into<String>) -> Error {
+pub(crate) fn rpc(code: i64, message: impl Into<String>) -> Error {
     Error::Rpc(RpcError::new(code, message))
 }
 
 /// A stream read as JSON lines and raw bytes.
-struct Reader {
-    s: Stream,
+pub(crate) struct Reader {
+    pub(crate) s: Stream,
     buf: Vec<u8>,
 }
 
 impl Reader {
-    fn new(s: Stream) -> Reader {
+    pub(crate) fn new(s: Stream) -> Reader {
         Reader { s, buf: Vec::new() }
     }
 
     /// The next `\n`-terminated JSON line.
-    async fn line<T: DeserializeOwned>(&mut self) -> Result<T, Error> {
+    pub(crate) async fn line<T: DeserializeOwned>(&mut self) -> Result<T, Error> {
         loop {
             if let Some(i) = self.buf.iter().position(|b| *b == b'\n') {
                 let rest = self.buf.split_off(i + 1);
@@ -83,7 +83,7 @@ impl Reader {
 
     /// The next raw bytes (what followed the last line first); `None`
     /// after the daemon's END.
-    async fn chunk(&mut self) -> Option<Result<Vec<u8>, Error>> {
+    pub(crate) async fn chunk(&mut self) -> Option<Result<Vec<u8>, Error>> {
         if !self.buf.is_empty() {
             return Some(Ok(std::mem::take(&mut self.buf)));
         }
@@ -623,6 +623,60 @@ impl Client {
         }
         *attempt += 1;
         self.shared.next_link(link).await.map_err(|_| e)
+    }
+
+    /// The content of any file of at most `max` bytes, binary included,
+    /// reporting `progress(received, size)` after each chunk; a larger
+    /// file returns only the header (`Skipped`). Resumes like `read_file`
+    /// (two tries; progress starts again). Dropping the future cancels.
+    pub async fn read_bytes(
+        &self,
+        path: &str,
+        max: u64,
+        mut progress: impl FnMut(u64, u64),
+    ) -> Result<ReadFile, Error> {
+        let mut link = self.shared.link()?;
+        let mut attempt = 0;
+        loop {
+            match self.read_bytes_once(&link, path, max, &mut progress).await {
+                Err(e) if cut(&e) && attempt == 0 => {
+                    attempt += 1;
+                    link = self.shared.next_link(&link).await.map_err(|_| e)?;
+                }
+                r => return r,
+            }
+        }
+    }
+
+    async fn read_bytes_once(
+        &self,
+        link: &Arc<Link>,
+        path: &str,
+        max: u64,
+        progress: &mut impl FnMut(u64, u64),
+    ) -> Result<ReadFile, Error> {
+        let params = ReadParams {
+            path: path.into(),
+            ..Default::default()
+        };
+        let mut r = self.open_fs(link, pfs::STREAM_FS_READ, params)?;
+        r.s.finish();
+        let ReadHeader::File {
+            size, etag, binary, ..
+        } = r.line().await?
+        else {
+            return Err(rpc(code::FS_WRONG_KIND, format!("{path} is a folder")));
+        };
+        if size > max {
+            return Ok(ReadFile::Skipped { size, binary, etag });
+        }
+        let mut bytes = Vec::with_capacity(size as usize);
+        progress(0, size);
+        while let Some(c) = r.chunk().await {
+            bytes.extend_from_slice(&c?);
+            progress(bytes.len() as u64, size);
+        }
+        Ok(ReadFile::Content(FileContent { bytes, etag, size }))
     }
 
     /// The content and tag of a file when the header says it is at most

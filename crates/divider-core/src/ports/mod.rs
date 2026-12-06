@@ -148,6 +148,9 @@ pub struct Ports {
     wake: Notify,
     /// Open `port.connect` streams per connection.
     streams: Mutex<HashMap<u64, usize>>,
+    /// Ports of the daemon's own static servers (spec 022 research R17):
+    /// dialled at 127.0.0.1 although Divider listens on them.
+    served: Mutex<std::collections::HashSet<u16>>,
 }
 
 /// Milliseconds since the epoch (the table's clock).
@@ -175,11 +178,27 @@ impl Ports {
             ephemeral,
             wake: Notify::new(),
             streams: Mutex::new(HashMap::new()),
+            served: Mutex::new(std::collections::HashSet::new()),
         })
     }
 
     pub fn names(&self) -> &url::HostNames {
         &self.names
+    }
+
+    /// `port.connect` may dial `port` (a static server of this daemon)
+    /// while `on`.
+    pub fn set_served(&self, port: u16, on: bool) {
+        let mut s = self.served.lock().expect("served");
+        if on {
+            s.insert(port);
+        } else {
+            s.remove(&port);
+        }
+    }
+
+    pub(crate) fn is_served(&self, port: u16) -> bool {
+        self.served.lock().expect("served").contains(&port)
     }
 
     /// Replaces the source (tests); the next scan uses it.

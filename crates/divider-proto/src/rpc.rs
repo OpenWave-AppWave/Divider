@@ -63,6 +63,13 @@ pub mod capability {
     /// Tasks from tracker issues (spec 020): `tracker.*`, `task.*`,
     /// `SessionInfo.task`.
     pub const TASKS: &str = "tasks";
+    /// Video and audio details on the host (spec 022): stream kind
+    /// `media.probe`. Used only with `files` and `streams`.
+    pub const MEDIA: &str = "media";
+    /// "Open in browser" (spec 022 research R17): `serve.start`,
+    /// `serve.stop`, a static server reached through a `port.connect`
+    /// forward. Used only with `ports` and `streams`.
+    pub const SERVE: &str = "serve";
 }
 
 /// Method and notification names.
@@ -163,6 +170,9 @@ pub mod method {
     pub const PORTS_CHANGED: &str = "ports.changed";
     /// Notification: a port went away.
     pub const PORTS_REMOVED: &str = "ports.removed";
+    /// Static server for "Open in browser" (spec 022 contracts/protocol.md).
+    pub const SERVE_START: &str = "serve.start";
+    pub const SERVE_STOP: &str = "serve.stop";
     /// Session history (spec 019 contracts/protocol.md).
     pub const HISTORY_STATE: &str = "history.state";
     pub const HISTORY_READ: &str = "history.read";
@@ -312,6 +322,21 @@ pub mod code {
     pub const TASK_NOT_FOUND: i64 = 128;
     /// `data: {reasons}`.
     pub const TASK_REFUSED: i64 = 129;
+    /// Client side only, or REFUSED by a daemon: `media` not negotiated
+    /// (spec 022).
+    pub const MEDIA_UNSUPPORTED: i64 = 140;
+    /// `data: {tool, tried}`.
+    pub const MEDIA_NO_TOOL: i64 = 141;
+    /// `data: {stderr}`.
+    pub const MEDIA_PROBE_FAILED: i64 = 142;
+    /// `data: {seconds}`.
+    pub const MEDIA_TIMEOUT: i64 = 143;
+    pub const MEDIA_BUSY: i64 = 144;
+    /// Client side only: the host offers no static server (spec 022).
+    pub const SERVE_UNSUPPORTED: i64 = 145;
+    /// 4 servers per connection or 16 per daemon are running.
+    pub const SERVE_LIMIT: i64 = 146;
+    // 147–149 reserved (spec 022).
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

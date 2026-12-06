@@ -18,6 +18,7 @@ use super::common::{self, COLS, ROWS, create, next_status};
 
 mod files;
 mod lsp;
+mod media;
 mod paste;
 mod ports;
 

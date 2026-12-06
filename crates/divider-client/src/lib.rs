@@ -16,6 +16,7 @@ mod hosts;
 mod link;
 mod local;
 pub mod lsp;
+mod media;
 mod paste;
 pub mod ports;
 mod problem;
@@ -54,6 +55,7 @@ pub use askpass::askpass_main;
 pub use bootstrap::ConnectReport;
 pub use divider_proto::RpcError;
 pub use divider_proto::fs::LIST_PAGE_MAX;
+pub use divider_proto::media::{AudioStream, MediaInfo, PosterPlan, ServeResult, VideoStream};
 pub use divider_proto::rpc::{
     AccountUsage, Billing, CostSource, LimitWindow, Merge, SessionUsage, Tokens, UsageChanged,
     UsageSnapshot, UsageSource,
@@ -85,6 +87,7 @@ pub use hosts::{HostAddress, HostEntry, elevated, hosts, resolve, ssh_config_use
 pub use link::{BoxRead, BoxWrite};
 use link::{Link, Sink};
 pub use lsp::{LspConn, LspError, LspEvent, StopTarget};
+pub use media::MediaProbe;
 pub use paste::{PasteUpload, Pasted, over_limit, paste_limit, sniff_mime};
 pub use problem::problem;
 pub use stream::Stream;
@@ -1469,6 +1472,8 @@ impl Shared {
             capability::PORTS,
             capability::HISTORY,
             capability::TASKS,
+            capability::MEDIA,
+            capability::SERVE,
         ];
         let first = hello(PROTOCOL_VERSION, caps.map(String::from).to_vec());
         match link.call(method::HELLO, first).await {
