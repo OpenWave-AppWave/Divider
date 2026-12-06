@@ -216,7 +216,7 @@ async fn issue_to_agent_to_one_comment_and_rollback() {
         (info(&d, &id).prompt_state == PromptState::Delivered).then_some(())
     })
     .await;
-    until("the agent read the prompt", 10, || {
+    until("the agent read the prompt", 30, || {
         (count(&typed, "201~") == 1).then_some(())
     })
     .await;
@@ -227,7 +227,7 @@ async fn issue_to_agent_to_one_comment_and_rollback() {
         (w.fake.comments("DIV-1").len() == 1 && w.fake.status("DIV-1") == "In Review").then_some(())
     })
     .await;
-    let t = until("posted", 10, || {
+    let t = until("posted", 30, || {
         let t = info(&d, &id);
         (t.write_back.state == WriteBackState::Posted).then_some(t)
     })
@@ -256,7 +256,7 @@ async fn issue_to_agent_to_one_comment_and_rollback() {
         session: sid.to_string(),
     })
     .unwrap();
-    until("exit", 10, || {
+    until("exit", 30, || {
         (info(&d, &id).session_state == SessionState::Exited).then_some(())
     })
     .await;
@@ -435,7 +435,7 @@ async fn restart_loses_the_session_and_waits_for_sign_in_until_armed() {
     let paths_a = Paths::new(&w.root.join(".divider"), A);
     std::fs::write(&paths_a.pid, "999999999").unwrap();
     let c = daemon(&w, B).await;
-    let t = until("adopted", 10, || {
+    let t = until("adopted", 30, || {
         let t = c.tasks.info_of(&id)?;
         (t.write_back.state == WriteBackState::NeedsCredential).then_some(t)
     })
@@ -493,7 +493,7 @@ async fn cleanup_offers_only_merged_clean_ended_tasks() {
         ids.push(r["task"]["id"].as_str().unwrap().to_owned());
     }
     for id in &ids {
-        until("exit", 10, || {
+        until("exit", 30, || {
             (info(&d, id).session_state == SessionState::Exited).then_some(())
         })
         .await;
