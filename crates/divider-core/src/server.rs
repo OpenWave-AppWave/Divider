@@ -2224,41 +2224,6 @@ fn check_name(sessions: &BTreeMap<u64, Session>, name: &str) -> Result<(), RpcEr
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn helpers_end_with_their_parent_except_outliving_ones() {
-        // 1 ─ 2 ─ 3
-        //   └ 4 (outlives) ─ 5
-        // 6 (unrelated)
-        let all = [
-            (1, None, false),
-            (2, Some(1), false),
-            (3, Some(2), false),
-            (4, Some(1), true),
-            (5, Some(4), false),
-            (6, None, false),
-        ];
-        let mut doomed = subtree(all.into_iter(), 1);
-        doomed.sort();
-        assert_eq!(doomed, [2, 3]);
-        assert_eq!(subtree(all.into_iter(), 4), [5]);
-        assert!(subtree(all.into_iter(), 6).is_empty());
-        // The root may already be gone (killed): its helpers still end.
-        assert_eq!(subtree(all[1..].iter().copied(), 1).len(), 2);
-    }
-
-    #[test]
-    fn lineage_is_sixteen_hex_digits_and_new_each_time() {
-        let a = new_lineage("0.0.1-x");
-        assert_eq!(a.len(), 16);
-        assert!(a.bytes().all(|b| b.is_ascii_hexdigit()));
-        assert_ne!(a, new_lineage("0.0.1-x"));
-    }
-}
-
 fn internal(message: String) -> RpcError {
     RpcError::new(code::INTERNAL, message)
 }
@@ -2323,4 +2288,38 @@ fn history_opener(me: std::sync::Weak<Daemon>) -> streams::Opener {
             crate::history::search::run(io, p, ctx).await;
         })
     })
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn helpers_end_with_their_parent_except_outliving_ones() {
+        // 1 ─ 2 ─ 3
+        //   └ 4 (outlives) ─ 5
+        // 6 (unrelated)
+        let all = [
+            (1, None, false),
+            (2, Some(1), false),
+            (3, Some(2), false),
+            (4, Some(1), true),
+            (5, Some(4), false),
+            (6, None, false),
+        ];
+        let mut doomed = subtree(all.into_iter(), 1);
+        doomed.sort();
+        assert_eq!(doomed, [2, 3]);
+        assert_eq!(subtree(all.into_iter(), 4), [5]);
+        assert!(subtree(all.into_iter(), 6).is_empty());
+        // The root may already be gone (killed): its helpers still end.
+        assert_eq!(subtree(all[1..].iter().copied(), 1).len(), 2);
+    }
+
+    #[test]
+    fn lineage_is_sixteen_hex_digits_and_new_each_time() {
+        let a = new_lineage("0.0.1-x");
+        assert_eq!(a.len(), 16);
+        assert!(a.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_ne!(a, new_lineage("0.0.1-x"));
+    }
 }

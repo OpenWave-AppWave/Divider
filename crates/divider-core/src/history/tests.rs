@@ -606,9 +606,11 @@ fn indexer_ingests_journals_and_retention_removes_them() {
 #[test]
 fn quota_evicts_ended_before_live() {
     let (store, root) = store("quota");
-    let mut s = HistorySettings::default();
     // Fixed settings skip the 0.1 GB floor: 500 kB.
-    s.max_gb = 0.0005;
+    let s = HistorySettings {
+        max_gb: 0.0005,
+        ..Default::default()
+    };
     store.set_settings(s.clone());
     let mut ended = Rig::on(store.clone(), root.clone(), 1, 200, 24);
     let line = format!("{}\r\n", "e".repeat(190));
@@ -873,8 +875,10 @@ fn transcript_append_partial_truncate_and_rewrite() {
     indexer::run_once(&store);
     assert!(hits(&store, "lorem_ipsum").is_empty());
     // Switch off: transcript rows go at the next pass.
-    let mut s = HistorySettings::default();
-    s.transcripts = false;
+    let s = HistorySettings {
+        transcripts: false,
+        ..Default::default()
+    };
     store.set_settings(s);
     indexer::run_once(&store);
     assert!(hits(&store, "orders_v2").is_empty());
