@@ -125,6 +125,10 @@ pub enum Action {
     KeysTab,
     /// Grants on this host, revoke, audit, lock (spec 010).
     KeysView,
+    /// A new task from a tracker issue (spec 020).
+    Task,
+    /// The host's tasks (spec 020).
+    Tasks,
     Sidebar,
     Copy,
     Help,
@@ -238,6 +242,20 @@ pub const BINDINGS: &[Binding] = &[
         key_label: "i",
         hint: "inbox",
         help: "inbox: blocked and done sessions",
+    },
+    Binding {
+        keys: &[c('t')],
+        action: Action::Task,
+        key_label: "t",
+        hint: "task",
+        help: "new task from an issue",
+    },
+    Binding {
+        keys: &[c('T')],
+        action: Action::Tasks,
+        key_label: "T",
+        hint: "tasks",
+        help: "tasks",
     },
     Binding {
         keys: &[c('P')],
@@ -482,6 +500,8 @@ mod tests {
             Action::Reconnect,
             Action::KeysTab,
             Action::KeysView,
+            Action::Task,
+            Action::Tasks,
         ] {
             assert!(binding(action).is_some_and(|b| !b.hint.is_empty()));
         }

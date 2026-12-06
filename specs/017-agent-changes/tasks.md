@@ -213,14 +213,15 @@ unfinished task.
 - [x] T034 [P] Docs: DESIGN.md "Diffs" paragraph (green/magenta tints from existing palette
   values, signs and gutters, no warm hue, `theme.warning` unused); check ADR-030 text against the
   final contracts; AGENTS.md pointer update left to the integrator — `DESIGN.md`, `docs/decisions.md`.
-- [ ] T035 Ignored long tests: 100,000-file fixture — head list ≤ 1 s and a 2,000-line diff
+- [x] T035 Ignored long tests: 100,000-file fixture — head list ≤ 1 s and a 2,000-line diff
   ≤ 500 ms daemon-side (SC-001), capture ≤ 300 ms at 10,000 / ≤ 2 s at 100,000 files warm
   (SC-003), 1,000 interleaved captures/restores/lists with the owner loop running `add`,
   `commit`, `rebase`, `checkout` (SC-004), 50 hook-path turns with immediate writes (SC-005),
   20 handovers at random points of a turn (SC-007), 50 namespaces × 200 turns timeline ≤ 1 s
   and sweep (SC-008), daemon RSS with three watched trees < 20 MB extra and back after unwatch
-  (SC-009); record numbers in research.md R12/R21 — `crates/divider-cli/tests/e2e.rs`, `specs/017-agent-changes/research.md`.
-  *Deferred to the 020 release gate (long runs).*
+  (SC-009); record numbers in research.md R12/R21 — `crates/divider-core/src/changes/tests.rs`, `specs/017-agent-changes/research.md`.
+  *Status: run at the 020 release gate (2026-12-06), all budgets met; numbers in research.md
+  "Long runs (T035)". The owner loop runs `add` + `commit` (no `rebase`/`checkout`).*
 - [ ] T036 Desktop measurement (owner build, quickstart §2 rows 3–5): parse + first paint of a
   4 MiB diff off the UI thread without a dropped frame over 2× budget; record in research.md R15
   — `specs/017-agent-changes/research.md` (depends on T015). *Owner, with the next build.*

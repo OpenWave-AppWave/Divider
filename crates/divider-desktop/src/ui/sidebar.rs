@@ -18,8 +18,6 @@ use crate::ui::marks::{status_mark, sweep_at};
 use crate::ui::theme::{Look, RADIUS_SM, TEXT_BODY, TEXT_LABEL, TEXT_SMALL};
 use crate::ui::vault::keys_badge;
 
-/// Sidebar card width, px (approved mock).
-pub const SIDEBAR_WIDTH: f32 = 300.0;
 const FRAME: Duration = Duration::from_millis(42);
 const IDLE_TICK: Duration = Duration::from_secs(1);
 const AGE_REFRESH_MS: u64 = 30_000;
@@ -29,8 +27,8 @@ const LIMIT_LINES: usize = 3;
 
 /// A group's rows, each with its usage text (spec 014).
 type GroupRows = Vec<(Row, Option<RowUsage>)>;
-/// The width a Limits line has inside the card (8 px padding each side).
-const LIMIT_WIDTH: f32 = SIDEBAR_WIDTH - 16.0;
+/// The Limits line's inner padding (8 px each side).
+const LIMIT_PADDING: f32 = 16.0;
 
 pub use crate::roster::now_ms;
 
@@ -49,6 +47,8 @@ pub enum SidebarEvent {
 
 pub struct Sidebar {
     roster: Entity<RosterState>,
+    /// Card width, px (dragged by the owner; 300 in the approved mock).
+    pub width: f32,
     _timer: Task<()>,
     _observe: Subscription,
 }
@@ -56,7 +56,7 @@ pub struct Sidebar {
 impl EventEmitter<SidebarEvent> for Sidebar {}
 
 impl Sidebar {
-    pub fn new(roster: Entity<RosterState>, cx: &mut Context<Self>) -> Self {
+    pub fn new(roster: Entity<RosterState>, width: f32, cx: &mut Context<Self>) -> Self {
         let observe = cx.observe(&roster, |_, _, cx| cx.notify());
         let timer = cx.spawn(async move |this, cx| {
             let mut last = now_ms();
@@ -78,6 +78,7 @@ impl Sidebar {
         });
         Self {
             roster,
+            width,
             _timer: timer,
             _observe: observe,
         }
@@ -285,6 +286,7 @@ impl Render for Sidebar {
             &state.roster.account_chips(),
             state.roster.usage_legend(),
             &look,
+            self.width - LIMIT_PADDING,
         );
         let mut pinned = Vec::new();
         let mut scrolled = Vec::new();
@@ -307,7 +309,7 @@ impl Render for Sidebar {
         }
         let empty = pinned.is_empty() && scrolled.is_empty();
         look.card(Surface::Sidebar)
-            .w(px(SIDEBAR_WIDTH))
+            .w(px(self.width))
             .h_full()
             .flex_none()
             .flex()
@@ -340,13 +342,18 @@ impl Render for Sidebar {
 
 /// The Limits block (contracts/ui.md): account lines, then the `*` legend; `None` when there is
 /// nothing to show.
-fn limits_block(chips: &[AccountChip], legend: bool, look: &Look) -> Option<AnyElement> {
+fn limits_block(
+    chips: &[AccountChip],
+    legend: bool,
+    look: &Look,
+    width: f32,
+) -> Option<AnyElement> {
     if chips.is_empty() && !legend {
         return None;
     }
     let small = |text: String, color: Hsla| div().flex_none().text_color(color).child(text);
     let lines = chips.iter().enumerate().map(|(i, chip)| {
-        let fit = chip_layout(chip, LIMIT_WIDTH);
+        let fit = chip_layout(chip, width);
         let tip: SharedString = chip.tooltip.join("\n").into();
         let mut line = h_flex()
             .id(ElementId::Name(format!("limit-{i}").into()))

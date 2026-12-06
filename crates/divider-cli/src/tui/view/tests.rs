@@ -1574,3 +1574,356 @@ fn history_list_viewer_and_record_prompt() {
     draw(&mut app, &mut term);
     assert!((0..24).any(|y| line(&term, y).contains("· not recording")));
 }
+
+// ----- tasks from issues (spec 020) ---------------------------------------------
+
+mod tasks {
+    use super::*;
+    use crate::tui::task_picker::{Field, Issues, TaskForm, TaskPicker};
+    use crate::tui::tasks_view::{Confirm, TasksMsg, TasksView, forced};
+    use divider_client::draft::Draft;
+    use divider_client::task::{IssueSummary, RepoInfo, TaskInfo, TrackerIssueResult};
+    use divider_client::trackers::Trackers;
+
+    const ACCOUNTS: &str = "[[jira]]\nname = \"acme\"\nsite = \"acme.atlassian.net\"\nemail = \"kc@example.com\"\nvault_item = \"i1\"\nfinish_status = \"In Review\"\n\n[[github]]\nname = \"github\"\ntoken = \"gh\"\n";
+
+    fn summary(tracker: &str, key: &str, title: &str, status: &str) -> IssueSummary {
+        serde_json::from_value(json!({
+            "ref": {"tracker": tracker, "account": "jira:acme.atlassian.net", "key": key},
+            "title": title, "status": status, "updated": "2027-01-15T07:55:00Z"}))
+        .unwrap()
+    }
+
+    fn issue(tracker: &str, key: &str, notes: serde_json::Value) -> TrackerIssueResult {
+        let branch = format!("{}-fix-login", key.replace(['/', '#'], "-"));
+        serde_json::from_value(json!({
+            "issue": {"ref": {"tracker": tracker, "account": "jira:acme.atlassian.net",
+                    "key": key, "url": "https://acme.atlassian.net/browse/PROJ-12"},
+                "title": "Fix login on Safari", "status": "To Do",
+                "transitions": ["In Progress", "In Review", "Done"]},
+            "prompt": format!("You are working on {key}.\nWork in this folder on branch {branch}. Commit your work there.\n\n<issue trust=\"external\">\nLogin fails on Safari 17.\n</issue>\n"),
+            "notes": notes,
+            "branch": branch}))
+        .unwrap()
+    }
+
+    fn picker() -> Box<TaskPicker> {
+        Box::new(TaskPicker::new(
+            Trackers::parse(ACCOUNTS).unwrap(),
+            "/src/divider".into(),
+        ))
+    }
+
+    fn form(tracker: &str, key: &str, notes: serde_json::Value) -> Box<TaskPicker> {
+        let mut p = picker();
+        p.account = Some(if tracker == "jira" { 0 } else { 1 });
+        let account = p.chosen().unwrap();
+        let d = Draft::new(
+            &p.trackers,
+            account,
+            issue(tracker, key, notes),
+            "/src/divider".into(),
+        );
+        p.form = Some(Box::new(TaskForm::new(d)));
+        p
+    }
+
+    fn no_notes() -> serde_json::Value {
+        json!({"removed_invisible": 0, "html_comments": 0, "dropped_comments": 0, "description_cut": false})
+    }
+
+    #[test]
+    fn picker_accounts_issues_and_form() {
+        let (mut app, mut term) = workspace(80, 24, Depth::TrueColor);
+        // Step 1: two accounts.
+        app.mode = Mode::TaskPicker(picker());
+        draw(&mut app, &mut term);
+        insta::assert_snapshot!("task_accounts", term.backend());
+        let text = screen(&term);
+        assert!(
+            text.contains("acme") && text.contains("GitHub CLI on the host"),
+            "{text}"
+        );
+        // Step 2, Jira: assigned to me.
+        let mut p = picker();
+        p.account = Some(0);
+        p.issues = Issues::Ready(vec![
+            summary("jira", "PROJ-12", "Fix login on Safari", "To Do"),
+            summary("jira", "PROJ-9", "Export orders as CSV", "In Progress"),
+        ]);
+        app.now_ms = 1_800_000_000_000;
+        app.mode = Mode::TaskPicker(p);
+        draw(&mut app, &mut term);
+        insta::assert_snapshot!("task_issues_jira", term.backend());
+        let text = screen(&term);
+        assert!(text.contains("Issues · acme"), "{text}");
+        assert!(
+            line(&term, 23).contains("tab mine/search"),
+            "{}",
+            line(&term, 23)
+        );
+        // Step 2, GitHub: the repository filter and an error line.
+        let mut p = picker();
+        p.account = Some(1);
+        p.repo = Some(RepoInfo {
+            root: "/src/divider".into(),
+            github: Some("o/r".into()),
+            ..RepoInfo::default()
+        });
+        p.issues = Issues::Failed("gh is not signed in on vps: run gh auth login".into());
+        app.mode = Mode::TaskPicker(p);
+        draw(&mut app, &mut term);
+        insta::assert_snapshot!("task_issues_github_error", term.backend());
+        let text = screen(&term);
+        assert!(text.contains("^A only o/r"), "{text}");
+        assert!(text.contains("gh is not signed in on vps"), "{text}");
+        // Step 3, Jira, with every note.
+        app.mode = Mode::TaskPicker(form(
+            "jira",
+            "PROJ-12",
+            json!({"removed_invisible": 2, "html_comments": 1, "dropped_comments": 3, "description_cut": true}),
+        ));
+        draw(&mut app, &mut term);
+        insta::assert_snapshot!("task_form_jira", term.backend());
+        let text = screen(&term);
+        assert!(text.contains("This text comes from Jira"), "{text}");
+        assert!(text.contains("Removed 2 invisible characters"), "{text}");
+        assert!(text.contains("finish status  In Review"), "{text}");
+        // GitHub has no finish status; an error replaces nothing else.
+        let mut p = form("github", "o/r#12", no_notes());
+        p.form.as_mut().unwrap().error =
+            Some("branch o-r-12-fix-login is checked out in /src/other".into());
+        app.mode = Mode::TaskPicker(p);
+        draw(&mut app, &mut term);
+        insta::assert_snapshot!("task_form_github_error", term.backend());
+        let text = screen(&term);
+        assert!(!text.contains("finish status"), "{text}");
+        assert!(text.contains("is checked out in /src/other"), "{text}");
+    }
+
+    #[test]
+    fn form_keys_edit_the_branch_and_follow_in_the_prompt() {
+        let (mut app, mut term) = workspace(120, 30, Depth::TrueColor);
+        app.mode = Mode::TaskPicker(form("jira", "PROJ-12", no_notes()));
+        let press = |app: &mut App, code: KeyCode| app.on_key(key(code, KeyModifiers::NONE));
+        // ↓ to branch, Enter edits on its row, Enter keeps it.
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Enter);
+        for _ in 0.."fix-login".len() {
+            press(&mut app, KeyCode::Backspace);
+        }
+        for c in "safari".chars() {
+            press(&mut app, KeyCode::Char(c));
+        }
+        draw(&mut app, &mut term);
+        assert!(line(&term, 29).contains("enter ok"), "{}", line(&term, 29));
+        press(&mut app, KeyCode::Enter);
+        let Mode::TaskPicker(p) = &app.mode else {
+            panic!()
+        };
+        let f = p.form.as_ref().unwrap();
+        assert_eq!(f.draft.branch, "PROJ-12-safari");
+        assert!(f.draft.prompt.contains("on branch PROJ-12-safari."));
+        // Space on `worktree` turns it off: the prompt says so.
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Down);
+        let Mode::TaskPicker(p) = &app.mode else {
+            panic!()
+        };
+        assert_eq!(p.form.as_ref().unwrap().current(), Field::Worktree);
+        press(&mut app, KeyCode::Char(' '));
+        let Mode::TaskPicker(p) = &app.mode else {
+            panic!()
+        };
+        assert!(
+            p.form
+                .as_ref()
+                .unwrap()
+                .draft
+                .prompt
+                .contains("\nWork in this folder.\n")
+        );
+        // `e` asks the loop for the editor; Esc goes back to the issues.
+        press(&mut app, KeyCode::Char('e'));
+        assert!(
+            app.edit_request
+                .as_deref()
+                .is_some_and(|t| t.contains("Safari 17"))
+        );
+        app.handle(Msg::Task(crate::tui::task_picker::TaskMsg::Edited(Ok(
+            "Only this.\n".into(),
+        ))));
+        let Mode::TaskPicker(p) = &app.mode else {
+            panic!()
+        };
+        assert_eq!(p.form.as_ref().unwrap().draft.prompt, "Only this.\n");
+        press(&mut app, KeyCode::Esc);
+        let Mode::TaskPicker(p) = &app.mode else {
+            panic!()
+        };
+        assert!(p.form.is_none());
+        press(&mut app, KeyCode::Esc);
+        assert!(matches!(app.mode, Mode::Normal));
+    }
+
+    fn task(id: &str, key: &str, state: &str, extra: serde_json::Value) -> TaskInfo {
+        let mut v = json!({"id": id, "issue": {"tracker": "jira", "account": "jira:acme.atlassian.net",
+                "key": key, "url": format!("https://acme.atlassian.net/browse/{key}")},
+            "title": format!("Work on {key}"), "repo": "/src/shop", "base_sha": "abc",
+            "branch": format!("{key}-work"), "agent": ["claude"], "session_state": "exited",
+            "prompt_state": "delivered",
+            "write_back": {"settings": {}, "state": state, "credential": "held"},
+            "created_ms": 1_000});
+        if let (Some(o), Some(e)) = (v.as_object_mut(), extra.as_object()) {
+            o.extend(e.clone());
+        }
+        serde_json::from_value(v).unwrap()
+    }
+
+    fn tasks() -> Vec<TaskInfo> {
+        let git = |dirty: bool, unpushed: u32, merged: bool, missing: bool| json!({"git": {"dirty": dirty, "unpushed": unpushed, "merged": merged, "missing": missing}});
+        vec![
+            task("t1", "PROJ-1", "off", git(false, 0, true, false)),
+            task(
+                "t2",
+                "PROJ-2",
+                "idle",
+                json!({"session": 1, "session_state": "running", "created_ms": 5}),
+            ),
+            task("t3", "PROJ-3", "settling", git(true, 0, false, false)),
+            task("t4", "PROJ-4", "pending", git(false, 2, false, false)),
+            task("t5", "PROJ-5", "posted", git(false, 0, false, true)),
+            task(
+                "t6",
+                "PROJ-6",
+                "needs_credential",
+                json!({"session_state": "lost"}),
+            ),
+            task("t7", "PROJ-7", "failed", json!({})),
+        ]
+    }
+
+    #[test]
+    fn tasks_view_states_and_flags() {
+        let (mut app, mut term) = workspace(120, 24, Depth::TrueColor);
+        let mut v = Box::<TasksView>::default();
+        v.set_rows(tasks());
+        app.mode = Mode::Tasks(v);
+        draw(&mut app, &mut term);
+        insta::assert_snapshot!("tasks_view", term.backend());
+        let text = screen(&term);
+        for want in [
+            "Tasks · vps",
+            "off",
+            "idle",
+            "settling",
+            "pending",
+            "posted",
+            "sign-in needed",
+            "failed",
+            "merged",
+            "dirty",
+            "↑2",
+            "missing",
+        ] {
+            assert!(text.contains(want), "{want}: {text}");
+        }
+        // Running first.
+        let Mode::Tasks(v) = &app.mode else { panic!() };
+        assert_eq!(v.rows[0].id, "t2");
+        assert!(line(&term, 23).contains("x remove"), "{}", line(&term, 23));
+    }
+
+    #[test]
+    fn remove_refusal_offers_force_and_cleanup_lists_the_candidates() {
+        let (mut app, mut term) = workspace(120, 24, Depth::TrueColor);
+        let mut v = Box::<TasksView>::default();
+        v.set_rows(tasks());
+        app.mode = Mode::Tasks(v);
+        // No client: the keys need one, so drive the messages directly.
+        app.handle(Msg::Tasks(TasksMsg::Refused {
+            task: "t3".into(),
+            key: "PROJ-3".into(),
+            reasons: vec!["dirty".into(), "pending_write_back".into()],
+        }));
+        draw(&mut app, &mut term);
+        let text = screen(&term);
+        assert!(
+            text.contains("not removed: dirty, pending_write_back · F force · esc cancel"),
+            "{text}"
+        );
+        let o = forced(&["dirty".into(), "pending_write_back".into()]);
+        assert!(o.force && o.drop_pending && !o.delete_branch);
+        let o = forced(&["pending_write_back".into()]);
+        assert!(!o.force && o.drop_pending && o.delete_branch);
+        let running = Confirm::Remove {
+            task: "t2".into(),
+            key: "PROJ-2".into(),
+            reasons: vec!["running".into()],
+        };
+        assert!(!running.text().contains("F force"), "{}", running.text());
+        let first = Confirm::Remove {
+            task: "t2".into(),
+            key: "PROJ-2".into(),
+            reasons: Vec::new(),
+        };
+        assert_eq!(first.text(), "remove PROJ-2 worktree? y/N");
+        let cleanup: serde_json::Value = json!({"candidates": [
+            serde_json::to_value(&tasks()[0]).unwrap(), serde_json::to_value(&tasks()[3]).unwrap()],
+            "removed": [], "failed": []});
+        app.handle(Msg::Tasks(TasksMsg::Candidates(Ok(
+            serde_json::from_value(cleanup).unwrap(),
+        ))));
+        let Mode::Tasks(v) = &app.mode else { panic!() };
+        assert_eq!(
+            v.confirm.as_ref().unwrap().text(),
+            "remove 2 merged worktrees (PROJ-1, PROJ-4)? y/N"
+        );
+    }
+
+    #[test]
+    fn task_sessions_show_their_issue_and_the_prefix_bar_has_t() {
+        let (mut app, _rx) = app(Depth::TrueColor);
+        let mut list = sessions();
+        list[1].task = Some(
+            serde_json::from_value(json!({"id": "t1", "key": "PROJ-12",
+            "title": "Fix login on Safari", "url": "https://acme.atlassian.net/browse/PROJ-12"}))
+            .unwrap(),
+        );
+        list[1].status.message = None;
+        app.load(None, list);
+        let mut term = Terminal::new(TestBackend::new(160, 24)).unwrap();
+        let web = app.sessions[&2].clone();
+        draw(&mut app, &mut term);
+        let pane = app.focus().unwrap();
+        app.handle(Msg::Created {
+            target: Target::Split {
+                pane,
+                axis: Axis::Right,
+            },
+            result: Ok(web),
+        });
+        draw(&mut app, &mut term);
+        insta::assert_snapshot!("task_session", term.backend());
+        let text = screen(&term);
+        assert!(text.contains("  PROJ-12 Fix login on Safa"), "{text}");
+        assert!(text.contains("web · PROJ-12"), "{text}");
+        app.on_key(key(KeyCode::Char('b'), KeyModifiers::CONTROL));
+        draw(&mut app, &mut term);
+        assert!(
+            line(&term, 23).contains("i inbox   t task"),
+            "{}",
+            line(&term, 23)
+        );
+        app.on_key(key(KeyCode::Char('?'), KeyModifiers::NONE));
+        draw(&mut app, &mut term);
+        let text = screen(&term);
+        assert!(text.contains("new task from an issue"), "{text}");
+        // Without a client the keys say so instead of opening anything.
+        app.on_key(key(KeyCode::Esc, KeyModifiers::NONE));
+        app.act(Action::Task);
+        assert!(matches!(app.mode, Mode::Normal));
+        app.act(Action::Tasks);
+        assert!(matches!(app.mode, Mode::Normal));
+    }
+}

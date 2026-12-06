@@ -452,4 +452,27 @@ mod tests {
             }
         }
     }
+
+    /// Spec 020: the pane header's issue chip (muted on the content card), the task dialog's
+    /// notes (text and muted on overlays) and its inline errors (error on overlays).
+    #[test]
+    fn task_chip_notes_and_errors_are_readable() {
+        for mode in [Mode::Dark, Mode::Light] {
+            let t = mode.tokens();
+            for (name, glass) in cases() {
+                for (role, surface, color) in [
+                    ("chip", Surface::Content, t.muted),
+                    ("external note", Surface::Overlay, t.text),
+                    ("note", Surface::Overlay, t.muted),
+                    ("error", Surface::Overlay, t.error),
+                ] {
+                    let ratio = worst_contrast(mode, glass, surface, color);
+                    assert!(
+                        ratio >= TEXT_MIN,
+                        "{mode:?} {name} {role} on {surface:?}: {ratio:.2}"
+                    );
+                }
+            }
+        }
+    }
 }

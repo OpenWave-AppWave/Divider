@@ -1,0 +1,28 @@
+---
+source: crates/divider-cli/src/tui/view/tests.rs
+expression: term.backend()
+---
+" ≡ vps · divider  ◆ web  +                                                                                                                ◆ 1  ✓ 1  connecting… "
+"╭ Sessions ──────────────────╮╭ ◆ api · claude · Waiting for you · 2m · attaching… ───────────╮╭ ◔ web · PROJ-12 · codex · Working · 4m · attaching… ──────────╮"
+"│divider                    ◆││                                                               ││                                                               │"
+"│◆ api claude              2m││                                                               ││                                                               │"
+"│◔ web codex               4m││                                                               ││                                                               │"
+"│  PROJ-12 Fix login on Safa…││                                                               ││                                                               │"
+"│└ ✓ tests claude          1m││                                                               ││                                                               │"
+"│~                          ○││                                                               ││                                                               │"
+"│○ shell                   1h││                                                               ││                                                               │"
+"│◌ old                     1h││                                                               ││                                                               │"
+"│                            ││                                                               ││                                                               │"
+"│                            ││                                                               ││                                                               │"
+"│                            ││                                                               ││                                                               │"
+"│                            ││                                                               ││                                                               │"
+"│                            ││                                                               ││                                                               │"
+"│                            ││                                                               ││                                                               │"
+"│                            ││                                                               ││                                                               │"
+"│                            ││                                                               ││                                                               │"
+"│                            ││                                                               ││                                                               │"
+"│                            ││                                                               ││                                                               │"
+"│                            ││                                                               ││                                                               │"
+"│                            ││                                                               ││                                                               │"
+"╰────────────────────────────╯╰───────────────────────────────────────────────────────────────╯╰───────────────────────────────────────────────────────────────╯"
+" ^B prefix   ^B v split   ^B ←→ move   ^B c new tab   ^B g goto   ^B i inbox   ^B f file   ^B [ scroll   ^B ? keys                                    ^B q quit "

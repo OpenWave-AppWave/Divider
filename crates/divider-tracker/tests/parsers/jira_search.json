@@ -1,0 +1,7 @@
+{"isLast": true, "issues": [
+ {"id": "10001", "key": "DIV-1", "self": "https://acme.atlassian.net/rest/api/3/issue/10001",
+  "fields": {"summary": "Popraw przekierowanie po zalogowaniu", "status": {"name": "In Progress", "statusCategory": {"key": "indeterminate"}},
+   "issuetype": {"name": "Bug"}, "priority": {"name": "High"}, "updated": "2026-11-30T10:00:00.000+0100", "project": {"key": "DIV"}}},
+ {"id": "10002", "key": "DIV-2", "fields": {"summary": "Second", "status": {"name": "To Do"}, "issuetype": {"name": "Task"},
+   "priority": null, "updated": "2026-11-29T09:00:00.000+0100", "project": {"key": "DIV"}}}
+]}

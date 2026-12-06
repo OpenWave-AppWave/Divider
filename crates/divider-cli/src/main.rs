@@ -18,6 +18,7 @@ mod ports;
 mod skill;
 mod status;
 mod target;
+mod task;
 mod term;
 mod tui;
 mod update;
@@ -152,6 +153,8 @@ enum Command {
     },
     /// What changed in a repository: since the last commit, or in an agent turn
     Changes(changes::ChangesArgs),
+    /// Tasks from tracker issues: an agent on an issue in its own worktree
+    Task(task::TaskArgs),
     /// Language servers a host runs for the editor (ls, stop)
     Lsp {
         #[command(subcommand)]
@@ -590,6 +593,9 @@ async fn run(cli: &Cli) -> Result<ExitCode, Error> {
         }
         Command::Forward(a) => return ports::forward(&hosts, a).await,
         Command::Changes(a) => return changes::run(&hosts, a).await,
+        Command::Task(a) => {
+            return Ok(task::run(a, &input, async |h| hosts.connect(h).await).await);
+        }
         Command::Keys(a) => {
             let client = hosts.connect(a.host.host.clone()).await?;
             return agent::keys(&client, &a.session, a.keys.clone()).await;

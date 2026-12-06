@@ -290,3 +290,51 @@ fn handover_state_round_trip_keeps_identity() {
     assert_eq!(b.ports.infos(now), t.ports.infos(now));
     assert_eq!(b.ports.infos(now)[&3000].since_ms, 1_000);
 }
+
+/// T031 (SC-003): watched ports on a host with 200 listeners and 1,000
+/// connections cost under 1 % of one core over 60 s (asserted in release
+/// builds) and under 2 MB.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "long: run with --ignored; 60 s"]
+async fn scan_cost_with_two_hundred_listeners_and_a_thousand_connections() {
+    fn cpu_secs() -> f64 {
+        // SAFETY: getrusage fills the struct it is given.
+        let mut u: libc::rusage = unsafe { std::mem::zeroed() };
+        unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut u) };
+        let s = |t: libc::timeval| t.tv_sec as f64 + t.tv_usec as f64 / 1e6;
+        s(u.ru_utime) + s(u.ru_stime)
+    }
+    fn rss_kib() -> u64 {
+        std::fs::read_to_string("/proc/self/status")
+            .unwrap_or_default()
+            .lines()
+            .find_map(|l| l.strip_prefix("VmRSS:"))
+            .and_then(|v| v.trim().trim_end_matches("kB").trim().parse().ok())
+            .unwrap_or(0)
+    }
+    let listeners: Vec<std::net::TcpListener> = (0..200)
+        .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
+        .collect();
+    let conns: Vec<std::net::TcpStream> = (0..1000)
+        .map(|i| std::net::TcpStream::connect(listeners[i % 200].local_addr().unwrap()).unwrap())
+        .collect();
+    let ports = Ports::new(scan::platform(), Box::new(Ctx::default), "vps-1");
+    let (out, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    ports.subscribe(1, &out).await;
+    let (cpu, rss) = (cpu_secs(), rss_kib());
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    let (cpu, grown) = (cpu_secs() - cpu, rss_kib().saturating_sub(rss));
+    let listed = ports.inner.lock().unwrap().listeners.len();
+    eprintln!(
+        "SC-003: {listed} listeners in the table; {:.2} % of a core over 60 s, RSS +{grown} KiB",
+        cpu / 60.0 * 100.0
+    );
+    assert!(listed >= 200);
+    if !cfg!(debug_assertions) {
+        assert!(cpu / 60.0 < 0.01, "{cpu:.3} s of CPU");
+    }
+    assert!(grown < 2 << 10, "{grown} KiB");
+    while rx.try_recv().is_ok() {}
+    drop((conns, listeners));
+}

@@ -29,6 +29,7 @@ pub mod session;
 pub mod settings;
 pub mod status;
 pub mod streams;
+pub mod task;
 pub mod upload;
 pub mod usage;
 pub mod vault;

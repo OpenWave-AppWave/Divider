@@ -17,7 +17,7 @@ use gpui_kit::base::{h_flex, v_flex};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::command::{Command, CommandItem, CommandState};
 use gpui_kit::component::diff::{Diff, DiffFile, DiffMode, DiffState};
-use gpui_kit::component::dock::{Panel, PanelEvent};
+use gpui_kit::component::dock::{Panel, PanelEvent, PanelId, TabGroup};
 use gpui_kit::component::input::RopeExt as _;
 use gpui_kit::component::input::{
     Editor, EditorState, Input, InputEditsEvent, InputState, Position, Replace, Rope,
@@ -1274,6 +1274,8 @@ pub struct EditorCard {
     tabs: Tabs,
     items: Vec<(u64, Item)>,
     focus: FocusHandle,
+    /// The dock tab group holding this card (strip drag, zoom).
+    slot: crate::ui::dock_chrome::Slot,
     hover: Option<Hover>,
     next_compare: u64,
     subscriptions: HashMap<u64, Vec<Subscription>>,
@@ -1302,6 +1304,27 @@ impl gpui_kit::component::dock::BasePanel for EditorCard {
     fn panel_name(&self) -> &'static str {
         "EditorCard"
     }
+
+    /// A dock tab's close has no way to ask about unsaved changes, so it is offered only when
+    /// there are none; the card's own close asks.
+    fn closable(&self, cx: &App) -> bool {
+        self.modified_names(cx).is_empty()
+    }
+
+    fn on_added_to(&mut self, group: WeakEntity<TabGroup>, _: &mut Window, cx: &mut Context<Self>) {
+        self.slot.added_to(group);
+        cx.notify();
+    }
+
+    fn set_zoomed(&mut self, zoomed: bool, _: &mut Window, cx: &mut Context<Self>) {
+        self.slot.set_zoomed(zoomed);
+        cx.notify();
+    }
+
+    /// A dock tab's close removed the card: its documents go with it (nothing is unsaved).
+    fn on_removed(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.close_all(cx);
+    }
 }
 
 impl Panel for EditorCard {
@@ -1325,6 +1348,7 @@ impl EditorCard {
             tabs: Tabs::default(),
             items: Vec::new(),
             focus: cx.focus_handle(),
+            slot: crate::ui::dock_chrome::Slot::default(),
             hover: None,
             // Compare tabs get ids that no entity has (top bit set).
             next_compare: 1 << 63,
@@ -2136,6 +2160,8 @@ impl EditorCard {
                         })
                         .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                         .on_click(cx.listener(move |card, ev: &ClickEvent, window, cx| {
+                            // A double-click pins the tab; it must not zoom the card too.
+                            cx.stop_propagation();
                             if ev.click_count() >= 2 {
                                 card.tabs.pin(id);
                             }
@@ -2153,16 +2179,33 @@ impl EditorCard {
                 )
             })
             .collect();
-        h_flex()
-            .id("editor-tabs")
+        let card = cx.entity().downgrade();
+        let controls =
+            crate::ui::dock_chrome::controls(&self.slot, "Close card", move |window, cx| {
+                let _ = card.update(cx, |c, cx| c.close_card(window, cx));
+            });
+        let panel = PanelId::from(cx.entity_id());
+        let label = SharedString::from(self.title_text(cx));
+        let strip = h_flex().id("editor-strip");
+        crate::ui::dock_chrome::header(strip, panel, &self.slot, label, cx)
             .h(px(32.))
             .flex_none()
-            .px(px(4.))
-            .gap(px(2.))
+            .pr(px(6.))
             .items_center()
-            .overflow_x_scroll()
-            .text_size(px(TEXT_BODY))
-            .children(tabs)
+            .child(
+                h_flex()
+                    .id("editor-tabs")
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .px(px(4.))
+                    .gap(px(2.))
+                    .items_center()
+                    .overflow_x_scroll()
+                    .text_size(px(TEXT_BODY))
+                    .children(tabs),
+            )
+            .child(controls)
     }
 
     fn path_bar(

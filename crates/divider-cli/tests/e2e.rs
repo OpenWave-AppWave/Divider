@@ -1741,6 +1741,147 @@ async fn paste_upload_keeps_echo_fast_and_small_pastes_quick() {
     }
 }
 
+/// Spec 018 T031 (SC-006): keystroke echo on a visible terminal while a
+/// 100 MiB download comes through a forward of the same host, through the
+/// local sshd. The +10 % budget (1 ms of noise allowed) is asserted in
+/// release builds.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "long: run with --ignored"]
+async fn forward_download_keeps_echo_fast() {
+    use divider_client::ports::forward::{Forwarder, HostKind};
+    use divider_client::ports::local::LocalPort;
+    use tokio::io::AsyncReadExt;
+    let mut sshd = Sshd::start();
+    let home = sshd.home("fwdlong", &[], "", true);
+    let client = connect(&sshd, &home).await;
+    create(&client, "cat", &["sh", "-c", "stty raw -echo; exec cat"]).await;
+    let mut att = client.attach("cat", COLS, ROWS).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // A server outside any session sends 100 MiB to each connection.
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = server.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for s in server.incoming() {
+            let Ok(mut s) = s else { return };
+            std::thread::spawn(move || {
+                let chunk = vec![7u8; 1 << 20];
+                for _ in 0..100 {
+                    if s.write_all(&chunk).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    let fwd = Forwarder::new(client.clone(), HostKind::Remote, false);
+    let local = fwd
+        .forward(port, LocalPort::Same)
+        .await
+        .unwrap()
+        .local_port();
+    let quiet = echo_ms(&mut att, 40).await;
+    let down = tokio::spawn(async move {
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", local))
+            .await
+            .unwrap();
+        let (mut buf, mut n, t) = (vec![0u8; 1 << 16], 0u64, Instant::now());
+        loop {
+            match s.read(&mut buf).await.unwrap() {
+                0 => return (n, t.elapsed()),
+                k => n += k as u64,
+            }
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let busy = echo_during(&mut att, &down).await;
+    let (n, took) = down.await.unwrap();
+    assert_eq!(n, 100 << 20);
+    println!(
+        "SC-006: echo median {quiet:.2} ms quiet, {busy:.2} ms during a 100 MiB download through a forward (in {took:?})"
+    );
+    fwd.close().await;
+    if !cfg!(debug_assertions) {
+        assert!(busy <= quiet * 1.1 + 1.0, "{busy:.2} vs {quiet:.2} ms");
+    }
+}
+
+/// Spec 019 T029 (SC-009): keystroke echo and the daemon's memory while
+/// the first indexing of `DIVIDER_BACKFILL_MIB` (default 2048) MiB of
+/// Claude transcripts runs, through the local sshd, over the first 90 s
+/// of the back-fill. The budgets (median within 5 ms of idle, RSS +15 MB)
+/// are asserted in release builds.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "long: run with --ignored; writes DIVIDER_BACKFILL_MIB (default 2048) MiB"]
+async fn transcript_backfill_keeps_echo_and_memory() {
+    use divider_client::history::IndexState;
+    let mib: usize = std::env::var("DIVIDER_BACKFILL_MIB")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(2048);
+    let mut sshd = Sshd::start();
+    let home = sshd.home("backfill", &[], "", true);
+    let client = connect(&sshd, &home).await;
+    create(&client, "cat", &["sh", "-c", "stty raw -echo; exec cat"]).await;
+    let mut att = client.attach("cat", COLS, ROWS).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let daemon = daemon_pids(&home.dir)[0];
+    let quiet = echo_ms(&mut att, 40).await;
+    let idle_rss = rss_kib(daemon);
+    let dir = home.dir.join(".claude/projects/-tmp");
+    std::fs::create_dir_all(&dir).unwrap();
+    let (mut written, mut files, t) = (0usize, 0, Instant::now());
+    while written < mib << 20 {
+        let id = format!("5b1c0e2a-1111-4c3d-9e8f-{files:012}");
+        let mut f = std::io::BufWriter::new(
+            std::fs::File::create(dir.join(format!("{id}.jsonl"))).unwrap(),
+        );
+        for m in 0..2000 {
+            let line = serde_json::json!({
+                "type": if m % 2 == 0 { "user" } else { "assistant" },
+                "message": {"role": if m % 2 == 0 { "user" } else { "assistant" },
+                    "content": [{"type": "text", "text": format!(
+                        "message {m} of {id}: cargo build --release, warning: unused variable `value_{m}`, GET /api/items/{m} 200"
+                    )}]},
+                "uuid": format!("u{m}"),
+                "timestamp": "2026-12-01T10:00:00.000Z",
+                "cwd": "/tmp",
+                "sessionId": id,
+            });
+            let s = format!("{line}\n");
+            written += s.len();
+            f.write_all(s.as_bytes()).unwrap();
+        }
+        files += 1;
+    }
+    println!(
+        "wrote {mib} MiB in {files} transcripts in {:?}",
+        t.elapsed()
+    );
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while client.history_state().await.unwrap().state != IndexState::Indexing {
+        assert!(Instant::now() < deadline, "the back-fill did not start");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let (mut samples, mut peak) = (Vec::new(), idle_rss);
+    let end = Instant::now() + Duration::from_secs(90);
+    while Instant::now() < end {
+        samples.push(echo_once(&mut att).await);
+        peak = peak.max(rss_kib(daemon));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let progress = client.history_state().await.unwrap().progress;
+    let (busy, p95) = common::median_p95(samples);
+    println!(
+        "SC-009: echo median {quiet:.2} ms idle, {busy:.2} ms (p95 {p95:.2}) during the back-fill; \
+         daemon RSS {idle_rss} KiB idle, peak {peak} KiB (+{} KiB); progress {progress:?}",
+        peak - idle_rss
+    );
+    if !cfg!(debug_assertions) {
+        assert!(busy <= quiet + 5.0, "{busy:.2} vs {quiet:.2} ms");
+        assert!(peak - idle_rss <= 15 << 10, "+{} KiB", peak - idle_rss);
+    }
+}
+
 /// Spec 015 T041 (SC-005): an upload and a download of a large file through
 /// the local sshd against `scp` of the same file, keystroke echo in another
 /// session measured during each. `DIVIDER_BIG_MIB` sets the size (default

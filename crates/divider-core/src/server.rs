@@ -63,6 +63,7 @@ pub const CAPABILITIES: &[&str] = &[
     capability::CHANGES,
     capability::PORTS,
     capability::HISTORY,
+    capability::TASKS,
 ];
 
 /// What connections and accept loops do (a handover pauses, then closes).
@@ -137,6 +138,8 @@ pub struct Daemon {
     pub(crate) ports: Arc<crate::ports::Ports>,
     /// Session history (spec 019).
     pub(crate) history: Arc<crate::history::Store>,
+    /// Tasks from tracker issues (spec 020).
+    pub(crate) tasks: Arc<crate::task::Tasks>,
 }
 
 impl Daemon {
@@ -213,6 +216,7 @@ impl Daemon {
             divider_proto::changes::STREAM_CHANGES_DIFF.to_owned(),
             (changes.opener(), Priority::Bulk),
         );
+        let tasks = crate::task::Tasks::new(&paths, changes.git(), vault.clone());
         let daemon = Arc::new_cyclic(|me: &std::sync::Weak<Daemon>| {
             // Ports (spec 018): attribution asks the daemon for its sessions.
             let weak = me.clone();
@@ -271,9 +275,11 @@ impl Daemon {
                 changes,
                 ports,
                 history,
+                tasks,
             }
         });
         daemon.changes.attach(Arc::downgrade(&daemon));
+        daemon.tasks.attach(Arc::downgrade(&daemon));
         daemon
     }
 
@@ -316,6 +322,23 @@ impl Daemon {
         self.ports.set_source(source);
     }
 
+    /// Tracker calls go to these names with these roots (tests: a fake
+    /// tracker over local HTTPS).
+    #[cfg(any(test, feature = "testkit"))]
+    pub fn set_tracker_network(
+        &self,
+        roots: rustls::RootCertStore,
+        resolve: HashMap<String, std::net::SocketAddr>,
+    ) {
+        self.vault.set_test_network(roots, resolve);
+    }
+
+    /// The task service (tests).
+    #[cfg(any(test, feature = "testkit"))]
+    pub fn tasks(&self) -> &Arc<crate::task::Tasks> {
+        &self.tasks
+    }
+
     /// Offers stream kind `kind` (tests; production kinds are added in `build`).
     #[cfg(any(test, feature = "testkit"))]
     pub fn register_stream_kind(&self, kind: &str, opener: streams::Opener) {
@@ -335,6 +358,13 @@ impl Daemon {
             let daemon = self.clone();
             tokio::spawn(async move {
                 while let Some(id) = rx.recv().await {
+                    let code = daemon
+                        .sessions
+                        .lock()
+                        .expect("sessions")
+                        .get(&id)
+                        .and_then(|s| s.info().exit_code);
+                    daemon.tasks.session_ended(id, code);
                     daemon.vault.session_ended(id, true);
                     daemon.paste.mark_ended(id);
                     daemon.end_helpers(id);
@@ -348,6 +378,7 @@ impl Daemon {
         self.usage.start();
         self.files.start();
         self.changes.start(&self.status);
+        self.tasks.start(&self);
         let mut accepts = tokio::task::JoinSet::new();
         for (instance, listener) in listeners {
             #[cfg(unix)]
@@ -1155,6 +1186,14 @@ impl Daemon {
                 self.history_request(conn, id, m, params);
                 return None;
             }
+            // Tasks (spec 020): with `tasks`; mutations of another running
+            // daemon's tasks go there through its relay.
+            m if (m.starts_with("task.") || m.starts_with("tracker."))
+                && conn.caps.contains(capability::TASKS) =>
+            {
+                self.tasks.request(&conn.out, id, m, params);
+                return None;
+            }
             m if m.starts_with("fs.") && conn.caps.contains(capability::FILES) => {
                 self.files.request(conn.id, &conn.out, id, m, params);
                 return None;
@@ -1680,6 +1719,7 @@ impl Daemon {
             origin: None,
             last_input_ms: 0,
             record,
+            task: None,
         };
         Some((
             store.clone(),
