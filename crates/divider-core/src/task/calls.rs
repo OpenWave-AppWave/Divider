@@ -124,7 +124,7 @@ impl Tasks {
         self: &Arc<Self>,
         p: TrackerCheckParams,
     ) -> Result<Value, RpcError> {
-        p.auth.check().map_err(|e| super::invalid(e))?;
+        p.auth.check().map_err(super::invalid)?;
         let r = match &p.auth {
             TrackerAuth::Vault {
                 tracker: Tracker::Jira,

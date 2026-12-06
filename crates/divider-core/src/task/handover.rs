@@ -113,13 +113,11 @@ mod tests {
             }],
         };
         let json = serde_json::to_string(&h).unwrap();
-        assert!(
-            json.contains("ATATT3xJIRASECRET"),
-            "the memory file carries the token"
-        );
+        let token = super::super::tests::JIRA_TOKEN.as_str();
+        assert!(json.contains(token), "the memory file carries the token");
         let back: Handed = serde_json::from_str(&json).unwrap();
         assert!(back.check().is_ok());
-        assert!(!format!("{back:?}").contains("ATATT3xJIRASECRET"));
+        assert!(!format!("{back:?}").contains(token));
         let bad: Handed = serde_json::from_str(&json.replace("7f3a9c21", "../x")).unwrap();
         assert!(bad.check().is_err());
         let wrong: Handed =

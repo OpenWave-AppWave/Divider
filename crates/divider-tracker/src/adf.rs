@@ -135,7 +135,7 @@ impl Renderer<'_> {
             "media" => self.media_text(n),
             "blockCard" | "embedCard" => format!("<{}>", n["attrs"]["url"].as_str().unwrap_or("")),
             _ => match content {
-                Some(c) if c.iter().any(|x| is_block(x)) => self.blocks(Some(c), depth),
+                Some(c) if c.iter().any(is_block) => self.blocks(Some(c), depth),
                 Some(c) => self.inlines(Some(c), depth),
                 None => self.inline(n, depth),
             },

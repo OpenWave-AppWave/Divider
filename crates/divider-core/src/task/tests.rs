@@ -15,13 +15,22 @@ use super::record::{FORMAT, Record};
 use super::*;
 use crate::testkit::tracker::{FakeTracker, Fault, JIRA_SITE};
 
-const JIRA_TOKEN: &str = "ATATT3xJIRASECRET";
+/// Random per run: no file outside this run (a transcript, a binary) can
+/// hold it, so a byte search for it finds only real leaks.
+pub(crate) static JIRA_TOKEN: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    let mut b = [0u8; 12];
+    getrandom::getrandom(&mut b).unwrap();
+    format!(
+        "ATATT3x{}",
+        b.iter().map(|x| format!("{x:02x}")).collect::<String>()
+    )
+});
 
-fn jira_basic() -> String {
+pub(crate) fn jira_basic() -> String {
     use base64::Engine;
     format!(
         "Basic {}",
-        base64::engine::general_purpose::STANDARD.encode(format!("kc@example.com:{JIRA_TOKEN}"))
+        base64::engine::general_purpose::STANDARD.encode(format!("kc@example.com:{}", *JIRA_TOKEN))
     )
 }
 
@@ -33,7 +42,7 @@ pub(crate) fn jira_auth(hosts: &[&str]) -> TrackerAuth {
         email: Some("kc@example.com".into()),
         api: Some(JiraApi::Site),
         cloud_id: None,
-        token: Secret::new(JIRA_TOKEN.into()),
+        token: Secret::new(JIRA_TOKEN.clone()),
         hosts: hosts.iter().map(|h| (*h).to_owned()).collect(),
         key: VaultKey {
             item: "item-1".into(),
@@ -227,9 +236,9 @@ async fn settle_posts_one_comment_and_the_finish_transition_and_not_again_withou
                 && a.status == Some(201))
     );
     let log = std::fs::read(e.tasks.vault.audit_log().path()).unwrap();
-    assert!(!String::from_utf8_lossy(&log).contains(JIRA_TOKEN));
+    assert!(!String::from_utf8_lossy(&log).contains(JIRA_TOKEN.as_str()));
     let rec = std::fs::read(record::path(&e.tasks.dir, "0000000a")).unwrap();
-    assert!(!String::from_utf8_lossy(&rec).contains(JIRA_TOKEN));
+    assert!(!String::from_utf8_lossy(&rec).contains(JIRA_TOKEN.as_str()));
     let _ = std::fs::remove_dir_all(&e.root);
 }
 

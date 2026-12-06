@@ -1328,5 +1328,7 @@ pub(crate) fn info(
     }
 }
 
+#[cfg(all(test, unix))]
+mod e2e;
 #[cfg(test)]
 mod tests;

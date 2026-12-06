@@ -33,10 +33,13 @@ pub(crate) enum Got {
     Failed,
 }
 
+type Replies = UnboundedReceiver<(Priority, Vec<u8>)>;
+
 /// Replies outstanding and the delivery tasks, per task id.
 #[derive(Default)]
 pub(crate) struct Deliveries {
-    replies: Mutex<HashMap<String, UnboundedReceiver<(Priority, Vec<u8>)>>>,
+    /// The reply channel and the session's turn when the prompt was sent.
+    replies: Mutex<HashMap<String, (Replies, u64)>>,
     tasks: Mutex<HashMap<String, tokio::task::AbortHandle>>,
 }
 
@@ -92,10 +95,7 @@ impl Tasks {
 
     async fn deliver(self: Arc<Self>, id: &str) {
         let mut budget = READY_TIMEOUT;
-        loop {
-            let Some((session, prompt)) = self.waiting(id) else {
-                break;
-            };
+        while let Some((session, prompt)) = self.waiting(id) {
             let Some(daemon) = self.daemon() else { break };
             let status = daemon
                 .sessions
@@ -120,11 +120,14 @@ impl Tasks {
                 break;
             }
             let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            // The agent is ready (idle) when the text goes in, so this is
+            // the turn before the prompt's: it may start working before the
+            // reply is read.
             self.deliveries
                 .replies
                 .lock()
                 .expect("replies")
-                .insert(id.to_owned(), rx);
+                .insert(id.to_owned(), (rx, info.status.turn));
             let sent = daemon
                 .sessions
                 .lock()
@@ -176,7 +179,8 @@ impl Tasks {
     /// Takes and applies the reply of `id` if it arrived.
     pub(crate) fn take_reply(&self, id: &str) -> Option<Got> {
         let mut replies = self.deliveries.replies.lock().expect("replies");
-        let rx = replies.get_mut(id)?;
+        let (rx, turn) = replies.get_mut(id)?;
+        let turn = *turn;
         let (_, bytes) = match rx.try_recv() {
             Ok(m) => m,
             Err(tokio::sync::mpsc::error::TryRecvError::Empty) => return None,
@@ -200,7 +204,6 @@ impl Tasks {
         // reply in its channel or its effect on the record.
         match result {
             Ok(_) => {
-                let turn = self.session_turn(id);
                 self.update(id, |r| {
                     if r.prompt_state == PromptState::Waiting {
                         r.prompt_state = PromptState::Delivered;
@@ -218,26 +221,6 @@ impl Tasks {
                 Some(Got::Failed)
             }
         }
-    }
-
-    fn session_turn(&self, id: &str) -> u64 {
-        let session = self
-            .state
-            .lock()
-            .expect("tasks")
-            .records
-            .get(id)
-            .and_then(|r| r.session);
-        self.daemon()
-            .zip(session)
-            .and_then(|(d, s)| {
-                d.sessions
-                    .lock()
-                    .expect("sessions")
-                    .get(&s)
-                    .map(|x| x.info().status.turn)
-            })
-            .unwrap_or(0)
     }
 
     /// Applies every reply that arrived (handover, after the freeze).

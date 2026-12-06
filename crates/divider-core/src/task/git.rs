@@ -43,7 +43,7 @@ pub fn last_line(stderr: &str) -> String {
     let lines = || stderr.lines().map(str::trim).filter(|l| !l.is_empty());
     lines()
         .find(|l| l.starts_with("error:") || l.starts_with("fatal:"))
-        .or_else(|| lines().last())
+        .or_else(|| lines().next_back())
         .map(first_lines)
         .unwrap_or_else(|| "no message".into())
 }

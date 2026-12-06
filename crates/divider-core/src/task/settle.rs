@@ -27,24 +27,20 @@ impl Settle {
             AgentState::Working | AgentState::Blocked => self.since_ms = None,
             AgentState::Done | AgentState::Error if s.turn > turn => {
                 self.error = s.state == AgentState::Error;
-                if self.since_ms.is_none() {
-                    self.since_ms = Some(if s.changed_ms > 0 {
-                        s.changed_ms
-                    } else {
-                        now_ms
-                    });
-                }
+                self.start(s, now_ms);
             }
-            AgentState::Idle if s.seen && s.turn > turn => {
-                if self.since_ms.is_none() {
-                    self.since_ms = Some(if s.changed_ms > 0 {
-                        s.changed_ms
-                    } else {
-                        now_ms
-                    });
-                }
-            }
+            AgentState::Idle if s.seen && s.turn > turn => self.start(s, now_ms),
             _ => {}
+        }
+    }
+
+    fn start(&mut self, s: &SessionStatus, now_ms: u64) {
+        if self.since_ms.is_none() {
+            self.since_ms = Some(if s.changed_ms > 0 {
+                s.changed_ms
+            } else {
+                now_ms
+            });
         }
     }
 
