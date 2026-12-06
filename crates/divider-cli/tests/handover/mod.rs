@@ -128,7 +128,16 @@ async fn handover_keeps_sessions_programs_and_streams() {
     .await;
     let before = old.list_sessions().await.unwrap();
     let programs = common::children_of(daemon);
-    assert_eq!(programs.len(), before.len(), "one program per session");
+    assert_eq!(
+        programs.len(),
+        before.len(),
+        "one program per session: {:?} vs {:?}",
+        programs
+            .iter()
+            .map(|p| common::exe_of(*p))
+            .collect::<Vec<_>>(),
+        before.iter().map(|s| &s.name).collect::<Vec<_>>()
+    );
     let screens_before: Vec<String> = {
         let mut v = Vec::new();
         for name in ["agent", "trap"] {

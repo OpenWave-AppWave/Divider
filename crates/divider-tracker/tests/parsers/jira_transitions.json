@@ -1,0 +1,5 @@
+{"expand": "transitions", "transitions": [
+ {"id": "11", "name": "To Do", "to": {"name": "To Do"}},
+ {"id": "21", "name": "Start", "to": {"name": "In Progress"}},
+ {"id": "31", "name": "Review it", "to": {"name": "In Review"}}
+]}

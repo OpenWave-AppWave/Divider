@@ -115,6 +115,10 @@ pub enum Msg {
     Ports(divider_client::ports::PortEvent),
     /// History search, viewer and recording answers (spec 019).
     History(super::history::HistoryMsg),
+    /// Task picker answers (spec 020).
+    Task(super::task_picker::TaskMsg),
+    /// Tasks view answers (spec 020).
+    Tasks(super::tasks_view::TasksMsg),
 }
 
 /// Where a new session goes.
@@ -149,6 +153,10 @@ pub enum Mode {
     Viewer(Box<super::history::Viewer>),
     /// `W`: the focused session's recording.
     Record(super::history::RecordPrompt),
+    /// `t`: a new task from a tracker issue (spec 020).
+    TaskPicker(Box<super::task_picker::TaskPicker>),
+    /// `T`: the host's tasks (spec 020).
+    Tasks(Box<super::tasks_view::TasksView>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -265,6 +273,8 @@ pub enum PromptKind {
     Ssh(oneshot::Sender<Option<String>>),
     /// The vault password, for the space's resolved project folder.
     VaultPassword(VaultResolveResult),
+    /// The vault password for a tracker token or task keys (spec 020).
+    TaskVault(Box<super::task_picker::Resume>),
 }
 
 /// What a click on a recorded region does.
@@ -360,6 +370,8 @@ pub struct App {
     pub(super) usage: UsageBoard,
     /// The host's ports, live while the TUI runs (spec 018).
     pub(super) ports: PortsBoard,
+    /// The prompt to edit in `$EDITOR` (the loop leaves the screen for it).
+    pub edit_request: Option<String>,
 }
 
 /// The board key of the TUI's one host.
@@ -442,6 +454,7 @@ impl App {
             next_generation: 0,
             usage: UsageBoard::default(),
             ports: PortsBoard::default(),
+            edit_request: None,
         }
     }
 
@@ -464,6 +477,9 @@ impl App {
             d = d.min(t);
         }
         if let Some(t) = self.history_deadline() {
+            d = d.min(t);
+        }
+        if let Some(t) = self.task_deadline() {
             d = d.min(t);
         }
         if let Mode::Ports(PortsList {
@@ -497,6 +513,7 @@ impl App {
         self.idle_lock_check(now);
         self.finder_tick(now);
         self.history_tick(now);
+        self.task_tick(now);
         if let Mode::Ports(l) = &mut self.mode
             && l.copied
                 .is_some_and(|t| now >= t + super::ports::COPIED_FOR)
@@ -615,6 +632,8 @@ impl App {
             }
             Msg::Ports(event) => self.ports.apply(event),
             Msg::History(m) => self.on_history(m),
+            Msg::Task(m) => self.on_task(m),
+            Msg::Tasks(m) => self.on_tasks(m),
         }
     }
 
@@ -1342,6 +1361,8 @@ impl App {
             },
             Action::KeysTab => self.keys_tab(),
             Action::KeysView => self.keys_view(),
+            Action::Task => self.open_task_picker(),
+            Action::Tasks => self.open_tasks(),
             Action::Sidebar => {
                 if self.geo.narrow {
                     self.sidebar_narrow = !self.sidebar_narrow;
@@ -1731,6 +1752,22 @@ impl App {
             Mode::Picker(p) => p.query.push_str(text.lines().next().unwrap_or("")),
             Mode::Attach(p) => p.query.push_str(text.lines().next().unwrap_or("")),
             Mode::Finder(f) => f.query.push_str(text.lines().next().unwrap_or("")),
+            Mode::TaskPicker(p) => {
+                let line = text.lines().next().unwrap_or("");
+                match p.form.as_deref_mut() {
+                    Some(f) => {
+                        if let Some(e) = f.edit.as_mut() {
+                            e.push_str(line);
+                        }
+                    }
+                    None if p.account.is_some() => {
+                        p.mine = false;
+                        p.query.push_str(line);
+                        p.search_at = Some(Instant::now() + super::task_picker::SEARCH_AFTER);
+                    }
+                    None => {}
+                }
+            }
             _ => {
                 let bytes = self
                     .focus()
@@ -1794,6 +1831,8 @@ impl App {
             Mode::History(v) => self.history_key(v, &ev),
             Mode::Viewer(v) => self.viewer_key(v, &ev),
             Mode::Record(p) => self.record_key(p, &ev),
+            Mode::TaskPicker(p) => self.task_picker_key(p, &ev),
+            Mode::Tasks(v) => self.tasks_key(v, &ev),
         }
     }
 
@@ -1958,9 +1997,18 @@ impl App {
                 }
                 // Zeroized on drop.
                 PromptKind::VaultPassword(_) => drop(Secret::new(p.text)),
+                PromptKind::TaskVault(r) => {
+                    drop(Secret::new(p.text));
+                    self.resume_task(*r, false);
+                }
                 _ => {}
             },
-            KeyCode::Enter if matches!(p.kind, PromptKind::VaultPassword(_)) => {
+            KeyCode::Enter
+                if matches!(
+                    p.kind,
+                    PromptKind::VaultPassword(_) | PromptKind::TaskVault(_)
+                ) =>
+            {
                 self.submit_password(p);
             }
             KeyCode::Enter => self.finish_prompt(p),
@@ -1986,7 +2034,9 @@ impl App {
             PromptKind::Ssh(reply) => {
                 let _ = reply.send(Some(p.text));
             }
-            PromptKind::VaultPassword(_) => unreachable!("submitted in prompt_key"),
+            PromptKind::VaultPassword(_) | PromptKind::TaskVault(_) => {
+                unreachable!("submitted in prompt_key")
+            }
             PromptKind::RenameSpace => {
                 if let Some(s) = self.layout.space_mut() {
                     s.name = (!text.is_empty()).then_some(text);

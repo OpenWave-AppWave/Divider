@@ -4,6 +4,7 @@
 
 pub mod fake_lsp;
 pub mod tls;
+pub mod tracker;
 
 use ghostty_vt::Terminal;
 use ghostty_vt::fmt::{Format, Formatter, FormatterOptions};

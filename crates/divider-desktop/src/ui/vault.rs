@@ -79,7 +79,7 @@ impl VaultState {
 }
 
 /// Runs `f` with the vault for an action (restarts the idle timer); `None` when locked.
-fn use_vault<R>(
+pub(crate) fn use_vault<R>(
     state: &Entity<VaultState>,
     cx: &mut App,
     f: impl FnOnce(&mut Vault) -> R,
@@ -110,7 +110,7 @@ fn off_thread<T: Send + 'static>(
 }
 
 /// Runs `work` on the client runtime.
-fn on_runtime<T: Send + 'static>(
+pub(crate) fn on_runtime<T: Send + 'static>(
     work: impl Future<Output = T> + Send + 'static,
 ) -> smol::channel::Receiver<T> {
     let (tx, rx) = smol::channel::bounded(1);
@@ -121,7 +121,7 @@ fn on_runtime<T: Send + 'static>(
 }
 
 /// Hands the answer on `rx` to the view, if it is still open.
-fn deliver<V: 'static, T: 'static>(
+pub(crate) fn deliver<V: 'static, T: 'static>(
     rx: smol::channel::Receiver<T>,
     window: &mut Window,
     cx: &mut Context<V>,
@@ -136,7 +136,7 @@ fn deliver<V: 'static, T: 'static>(
     .detach();
 }
 
-fn input<V: 'static>(
+pub(crate) fn input<V: 'static>(
     window: &mut Window,
     cx: &mut Context<V>,
     placeholder: &'static str,
@@ -149,11 +149,11 @@ fn input<V: 'static>(
     })
 }
 
-fn text_of(input: &Entity<InputState>, cx: &App) -> String {
+pub(crate) fn text_of(input: &Entity<InputState>, cx: &App) -> String {
     input.read(cx).value().to_string()
 }
 
-fn set(input: &Entity<InputState>, text: &str, window: &mut Window, cx: &mut App) {
+pub(crate) fn set(input: &Entity<InputState>, text: &str, window: &mut Window, cx: &mut App) {
     input.update(cx, |state, cx| state.set_value(text, window, cx));
 }
 
@@ -165,21 +165,21 @@ fn home_dir() -> PathBuf {
 
 // ----- shared pieces -------------------------------------------------------------------------
 
-fn small(text: impl Into<SharedString>, look: &Look) -> Div {
+pub(crate) fn small(text: impl Into<SharedString>, look: &Look) -> Div {
     div()
         .text_size(px(TEXT_SMALL))
         .text_color(look.muted)
         .child(text.into())
 }
 
-fn problem(text: impl Into<SharedString>, look: &Look) -> Div {
+pub(crate) fn problem(text: impl Into<SharedString>, look: &Look) -> Div {
     div()
         .text_size(px(TEXT_SMALL))
         .text_color(look.error)
         .child(text.into())
 }
 
-fn heading(text: impl Into<SharedString>, look: &Look) -> Div {
+pub(crate) fn heading(text: impl Into<SharedString>, look: &Look) -> Div {
     div()
         .text_size(px(TEXT_BODY))
         .font_weight(FontWeight::SEMIBOLD)
@@ -187,7 +187,7 @@ fn heading(text: impl Into<SharedString>, look: &Look) -> Div {
         .child(text.into())
 }
 
-fn mono(text: impl Into<SharedString>, look: &Look) -> Div {
+pub(crate) fn mono(text: impl Into<SharedString>, look: &Look) -> Div {
     div()
         .font_family(MONO_FAMILY)
         .text_size(px(TEXT_SMALL))
@@ -195,14 +195,14 @@ fn mono(text: impl Into<SharedString>, look: &Look) -> Div {
         .child(text.into())
 }
 
-fn field(label: &'static str, control: impl IntoElement, look: &Look) -> Div {
+pub(crate) fn field(label: &'static str, control: impl IntoElement, look: &Look) -> Div {
     v_flex()
         .gap(px(4.))
         .child(small(label, look))
         .child(control)
 }
 
-fn card(look: &Look) -> Div {
+pub(crate) fn card(look: &Look) -> Div {
     v_flex()
         .gap(px(8.))
         .p(px(12.))
@@ -298,7 +298,7 @@ fn notes(list: &[String], look: &Look) -> Div {
 
 /// Opens `then` once the vault is unlocked: at once when it is, else after the unlock dialog
 /// (or the create flow on first use).
-fn with_unlocked(
+pub(crate) fn with_unlocked(
     state: Entity<VaultState>,
     window: &mut Window,
     cx: &mut App,

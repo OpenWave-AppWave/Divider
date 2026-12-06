@@ -65,15 +65,20 @@ pub enum PaletteCommand {
     SearchHistory,
     /// A terminal on this computer that is not recorded into history (spec 019).
     NewLocalUnrecorded,
+    /// "New task from issue…" (spec 020).
+    NewTask,
+    /// "Tracker accounts…" (spec 020).
+    TrackerAccounts,
 }
 
-const COMMANDS: [(&str, PaletteCommand); 18] = [
+const COMMANDS: [(&str, PaletteCommand); 20] = [
     ("Search history…", PaletteCommand::SearchHistory),
     ("New terminal on this computer", PaletteCommand::NewLocal),
     (
         "New terminal on this computer (not recorded)",
         PaletteCommand::NewLocalUnrecorded,
     ),
+    ("New task from issue…", PaletteCommand::NewTask),
     ("Split right", PaletteCommand::SplitRight),
     ("Split down", PaletteCommand::SplitDown),
     ("Close pane", PaletteCommand::ClosePane),
@@ -82,6 +87,7 @@ const COMMANDS: [(&str, PaletteCommand); 18] = [
     ("Glass opacity…", PaletteCommand::Glass),
     ("Keys…", PaletteCommand::Keys),
     ("New session in project…", PaletteCommand::NewInProject),
+    ("Tracker accounts…", PaletteCommand::TrackerAccounts),
     ("Show usage", PaletteCommand::Usage),
     ("Go to file…", PaletteCommand::GoToFile),
     ("Search in files…", PaletteCommand::SearchFiles),
@@ -101,6 +107,7 @@ enum Section {
     Updates,
     NewOn,
     KeyHosts,
+    TaskHosts,
 }
 
 fn two_lines(look: &Look, title: String, second: String) -> Div {
@@ -182,11 +189,13 @@ fn host_item(entry: &HostEntry, state: &HostState, look: &Look) -> CommandItem {
 /// Opens the palette over `workspace` with these agents and hosts (with their states);
 /// `key_hosts` (address, label) are the connected hosts offered as `Session keys on <host>…`;
 /// `updates` are the update commands available now (spec 013).
+#[allow(clippy::too_many_arguments)]
 pub fn open(
     workspace: WeakEntity<Workspace>,
     rows: Vec<Row>,
     hosts: Vec<(HostEntry, HostState)>,
     key_hosts: Vec<(String, String)>,
+    task_hosts: Vec<(String, String, bool)>,
     updates: Vec<(&'static str, PaletteCommand)>,
     window: &mut Window,
     cx: &mut App,
@@ -201,6 +210,7 @@ pub fn open(
             .map(|(address, _)| address.clone())
             .collect(),
     );
+    let task_addresses: Rc<Vec<(String, String, bool)>> = Rc::new(task_hosts);
     let first = Cell::new(true);
     window.open_dialog(cx, move |dialog, window, cx| {
         if first.replace(false) {
@@ -254,11 +264,22 @@ pub fn open(
                 .iter()
                 .map(|(_, label)| CommandItem::new().label(format!("Session keys on {label}…"))),
         );
-        let (workspace, keys, addresses, key_addresses) = (
+        let task_group = CommandGroup::new()
+            .label("Tasks")
+            .items(task_addresses.iter().map(|(_, label, ready)| {
+                let item = CommandItem::new().label(format!("Tasks on {label}…"));
+                if *ready {
+                    item
+                } else {
+                    item.keywords(["too old"])
+                }
+            }));
+        let (workspace, keys, addresses, key_addresses, task_addresses) = (
             workspace.clone(),
             keys.clone(),
             addresses.clone(),
             key_addresses.clone(),
+            task_addresses.clone(),
         );
         let hint = look.muted;
         // Empty groups are left out, so the confirmed section is looked up, not assumed.
@@ -290,6 +311,10 @@ pub fn open(
         if !key_hosts.is_empty() {
             command = command.group(key_group);
             sections.push(Section::KeyHosts);
+        }
+        if !task_addresses.is_empty() {
+            command = command.group(task_group);
+            sections.push(Section::TaskHosts);
         }
         overlay_dialog(dialog, cx)
             .w(px(600.))
@@ -341,6 +366,19 @@ pub fn open(
                             Some(Section::KeyHosts) => {
                                 if let Some(address) = key_addresses.get(path.row) {
                                     ws.open_session_keys(address, window, cx);
+                                }
+                            }
+                            Some(Section::TaskHosts) => {
+                                if let Some((address, label, ready)) = task_addresses.get(path.row)
+                                {
+                                    if *ready {
+                                        ws.open_tasks(address, window, cx);
+                                    } else {
+                                        window.push_notification(
+                                            crate::tasks_flow::t_too_old(label),
+                                            cx,
+                                        );
+                                    }
                                 }
                             }
                             None => {}

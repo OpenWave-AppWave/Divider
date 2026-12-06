@@ -606,6 +606,7 @@ impl Session {
             origin: None,
             last_input_ms: 0,
             record: spec.history.as_ref().is_some_and(|(_, m)| m.record),
+            task: None,
         };
         let (tx, rx) = mpsc::channel();
         let io = Io::start(spec.id, Pty::Native(pty.master), reader, writer, wait, &tx)?;
@@ -758,6 +759,11 @@ impl Session {
     /// Who started the session from another host (spec 011), sanitised.
     pub fn set_origin(&self, origin: &str) {
         self.meta.lock().expect("meta").origin = Some(divider_proto::rpc::clean_origin(origin));
+    }
+
+    /// The tracker issue the session works on (spec 020).
+    pub fn set_task(&self, task: divider_proto::task::TaskLink) {
+        self.meta.lock().expect("meta").task = Some(task);
     }
 
     /// The keys the session now holds (after a revoke, spec 010).

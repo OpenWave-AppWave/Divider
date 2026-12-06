@@ -14,6 +14,7 @@ pub mod platform;
 pub mod ports_view;
 pub mod prompt;
 pub mod sidebar;
+pub mod task;
 pub mod theme;
 pub mod updates_view;
 pub mod vault;

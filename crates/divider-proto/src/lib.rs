@@ -11,6 +11,7 @@ pub mod ports;
 pub mod rpc;
 pub mod skill;
 pub mod stream;
+pub mod task;
 pub mod vault;
 pub mod version;
 

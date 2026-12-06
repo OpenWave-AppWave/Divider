@@ -238,7 +238,7 @@ fn usage(m: impl Into<String>) -> Fail {
     Fail::Code(USAGE, m.into())
 }
 
-type R<T> = Result<T, Fail>;
+pub(crate) type R<T> = Result<T, Fail>;
 
 /// The exit of a failed vault step.
 pub fn exit(f: Fail) -> Result<ExitCode, Error> {
@@ -293,7 +293,7 @@ async fn ask_twice(input: &Input, what: &str) -> R<Secret> {
     Ok(a)
 }
 
-async fn ask_line(input: &Input, text: &str) -> R<String> {
+pub(crate) async fn ask_line(input: &Input, text: &str) -> R<String> {
     need_terminal()?;
     term::line(input, text)
         .await
@@ -313,7 +313,7 @@ fn record(path: &Path, event: AuditEvent, f: impl FnOnce(&mut AuditEntry)) {
 
 /// Asks for the password and opens the vault; a wrong password is
 /// recorded.
-async fn unlock(input: &Input) -> R<Vault> {
+pub(crate) async fn unlock(input: &Input) -> R<Vault> {
     need_terminal()?;
     let path = vault_path()?;
     if !path.exists() {

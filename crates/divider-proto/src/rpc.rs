@@ -60,6 +60,9 @@ pub mod capability {
     /// `history.{state,read,locate,forget}`, `session.record`,
     /// `CreateOptions.record`, `SessionInfo.record`. Needs `streams`.
     pub const HISTORY: &str = "history";
+    /// Tasks from tracker issues (spec 020): `tracker.*`, `task.*`,
+    /// `SessionInfo.task`.
+    pub const TASKS: &str = "tasks";
 }
 
 /// Method and notification names.
@@ -166,6 +169,22 @@ pub mod method {
     pub const HISTORY_LOCATE: &str = "history.locate";
     pub const HISTORY_FORGET: &str = "history.forget";
     pub const SESSION_RECORD: &str = "session.record";
+    /// Tracker calls run on the host (spec 020 contracts/rpc.md).
+    pub const TRACKER_CHECK: &str = "tracker.check";
+    pub const TRACKER_SEARCH: &str = "tracker.search";
+    pub const TRACKER_ISSUE: &str = "tracker.issue";
+    /// Tasks (spec 020).
+    pub const TASK_REPO: &str = "task.repo";
+    pub const TASK_CREATE: &str = "task.create";
+    pub const TASK_LIST: &str = "task.list";
+    pub const TASK_SHOW: &str = "task.show";
+    pub const TASK_FINISH: &str = "task.finish";
+    pub const TASK_RETRY: &str = "task.retry";
+    pub const TASK_ARM: &str = "task.arm";
+    pub const TASK_DELIVER: &str = "task.deliver";
+    pub const TASK_WRITE_BACK: &str = "task.write_back";
+    pub const TASK_REMOVE: &str = "task.remove";
+    pub const TASK_CLEANUP: &str = "task.cleanup";
 }
 
 /// Error codes: JSON-RPC's own, then Divider's (positive).
@@ -275,6 +294,24 @@ pub mod code {
     pub const CHANGES_NOT_RESTORABLE: i64 = 116;
     pub const CHANGES_GIT_TIMEOUT: i64 = 117;
     // 118–119 unused.
+    /// Client side only: the host offers no tasks (spec 020).
+    pub const TASKS_UNSUPPORTED: i64 = 120;
+    /// The tracker refused the token, `gh` is missing or signed out, or no
+    /// token is held.
+    pub const TRACKER_AUTH: i64 = 121;
+    /// `data: {retryable, status?}`.
+    pub const TRACKER_FAILED: i64 = 122;
+    pub const TRACKER_ISSUE_NOT_FOUND: i64 = 123;
+    // 124 unused (CLI exit 124 means timeout).
+    /// `data: {host, key}`.
+    pub const TRACKER_DOMAIN: i64 = 125;
+    /// `data: {reason}`.
+    pub const TASK_REPO_INVALID: i64 = 126;
+    /// `data: {path}`.
+    pub const TASK_BRANCH_IN_USE: i64 = 127;
+    pub const TASK_NOT_FOUND: i64 = 128;
+    /// `data: {reasons}`.
+    pub const TASK_REFUSED: i64 = 129;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -586,6 +623,10 @@ pub struct SessionInfo {
     /// `true` from daemons without `history`, which clients ignore.
     #[serde(default = "yes")]
     pub record: bool,
+    /// The tracker issue this session works on (spec 020); absent for
+    /// other sessions and from older daemons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<crate::task::TaskLink>,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -1522,6 +1563,11 @@ pub enum AuditEvent {
     Recovered,
     RecoveryFailed,
     RecoveryReplaced,
+    // Spec 020: host, then client.
+    TrackerUse,
+    TaskHold,
+    TaskDrop,
+    TrackerSent,
 }
 
 /// One line of a vault audit log (host or client). Holds names, ids,
@@ -1554,6 +1600,12 @@ pub struct AuditEntry {
     /// `skipped` when a response body was compressed and not scrubbed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scrub: Option<String>,
+    /// Tracker account id (spec 020).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    /// Task id (spec 020).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<String>,
 }
 
 impl AuditEntry {
@@ -1576,6 +1628,8 @@ impl AuditEntry {
             reason: None,
             count: None,
             scrub: None,
+            account: None,
+            task: None,
         }
     }
 }
@@ -2075,6 +2129,34 @@ mod tests {
         })
         .unwrap();
         assert_eq!(v["last_input_ms"], 5);
+    }
+
+    #[test]
+    fn session_task_link_is_optional_and_errors_without_data_stay_the_same() {
+        let old = json!({"id": 3, "name": "a", "command": [], "cwd": "/", "cols": 80, "rows": 24,
+            "state": "running", "exit_code": null, "created_ms": 1, "last_activity_ms": 2,
+            "attached": 0, "seq": 0});
+        let info: SessionInfo = serde_json::from_value(old).unwrap();
+        assert_eq!(info.task, None);
+        assert!(serde_json::to_value(&info).unwrap().get("task").is_none());
+        let link = crate::task::TaskLink {
+            id: "7f3a9c21".into(),
+            key: "PROJ-1".into(),
+            title: "Fix".into(),
+            url: "https://acme.atlassian.net/browse/PROJ-1".into(),
+        };
+        let with = SessionInfo {
+            task: Some(link.clone()),
+            ..info
+        };
+        let back: SessionInfo =
+            serde_json::from_value(serde_json::to_value(&with).unwrap()).unwrap();
+        assert_eq!(back.task, Some(link));
+        let e = RpcError::new(code::TASK_NOT_FOUND, "no task");
+        assert_eq!(
+            serde_json::to_string(&e).unwrap(),
+            r#"{"code":128,"message":"no task"}"#
+        );
     }
 
     #[test]

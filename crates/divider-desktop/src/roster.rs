@@ -112,6 +112,8 @@ pub struct Row {
     pub remote: Option<RemoteRef>,
     /// "<host label>/<id> <name>" of the session that started this one on another host.
     pub origin: Option<String>,
+    /// The task the session works on (`SessionInfo.task`, spec 020).
+    pub task: Option<divider_client::task::TaskLink>,
     /// The host's state while it is not connected ("offline", "reconnecting", …): the row is
     /// drawn stale (dashed ring, recency floor, group Idle), never with its last mark.
     link_note: Option<&'static str>,
@@ -188,6 +190,7 @@ impl Row {
             cached: false,
             remote: session.remote.clone(),
             origin: session.origin.clone().filter(|o| !o.is_empty()),
+            task: session.task.clone(),
             link_note: None,
         };
         row.apply_status(&session.status);
@@ -249,6 +252,7 @@ impl Row {
             cached: false,
             remote: None,
             origin: None,
+            task: None,
             link_note: None,
         }
     }
@@ -317,6 +321,13 @@ impl Row {
                 Some(code) if code != 0 => format!("exit {code}"),
                 _ => "exited".into(),
             });
+        }
+        // Spec 020: a task session without a status message shows its issue.
+        if let Some(t) = &self.task
+            && self.message.is_none()
+            && !matches!(self.state, AgentState::Blocked | AgentState::Error)
+        {
+            return Some(format!("{} {}", t.key, t.title));
         }
         let message = self.message.clone();
         match self.state {
@@ -1438,6 +1449,7 @@ mod tests {
             origin: None,
             last_input_ms: 0,
             record: true,
+            task: None,
         }
     }
 
@@ -2157,5 +2169,22 @@ mod tests {
                 second: false
             }
         );
+    }
+
+    #[test]
+    fn task_sessions_show_their_issue_without_a_message() {
+        let mut s = session(7, "/src/shop.worktrees/PROJ-12-fix", AgentState::Working, 5);
+        s.task = Some(divider_client::task::TaskLink {
+            id: "t1".into(),
+            key: "PROJ-12".into(),
+            title: "Fix login".into(),
+            url: "https://acme.atlassian.net/browse/PROJ-12".into(),
+        });
+        let row = Row::from_session("vps", "vps", &s);
+        assert_eq!(row.second_line(), "vps · PROJ-12 Fix login");
+        // A status message wins.
+        s.status.message = Some("Running tests".into());
+        let row = Row::from_session("vps", "vps", &s);
+        assert_eq!(row.second_line(), "vps · Running tests");
     }
 }

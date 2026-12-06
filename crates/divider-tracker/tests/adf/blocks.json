@@ -1,0 +1,35 @@
+{"version": 1, "type": "doc", "content": [
+  {"type": "heading", "attrs": {"level": 2}, "content": [{"type": "text", "text": "Steps"}]},
+  {"type": "orderedList", "attrs": {"order": 1}, "content": [
+    {"type": "listItem", "content": [{"type": "paragraph", "content": [{"type": "text", "text": "Open the login page"}]}]},
+    {"type": "listItem", "content": [
+      {"type": "paragraph", "content": [{"type": "text", "text": "Sign in"}]},
+      {"type": "bulletList", "content": [
+        {"type": "listItem", "content": [{"type": "paragraph", "content": [{"type": "text", "text": "with SSO"}]}]}
+      ]}
+    ]}
+  ]},
+  {"type": "taskList", "attrs": {"localId": "t"}, "content": [
+    {"type": "taskItem", "attrs": {"localId": "1", "state": "DONE"}, "content": [{"type": "text", "text": "reproduce"}]},
+    {"type": "taskItem", "attrs": {"localId": "2", "state": "TODO"}, "content": [{"type": "text", "text": "fix"}]}
+  ]},
+  {"type": "codeBlock", "attrs": {"language": "js"}, "content": [{"type": "text", "text": "redirect(`/home`);\nconst s = '```';"}]},
+  {"type": "blockquote", "content": [{"type": "paragraph", "content": [{"type": "text", "text": "quoted"}]}]},
+  {"type": "panel", "attrs": {"panelType": "warning"}, "content": [{"type": "paragraph", "content": [{"type": "text", "text": "Careful"}]}]},
+  {"type": "rule"},
+  {"type": "table", "attrs": {"isNumberColumnEnabled": false, "layout": "default"}, "content": [
+    {"type": "tableRow", "content": [
+      {"type": "tableHeader", "content": [{"type": "paragraph", "content": [{"type": "text", "text": "Browser"}]}]},
+      {"type": "tableHeader", "content": [{"type": "paragraph", "content": [{"type": "text", "text": "Result"}]}]}
+    ]},
+    {"type": "tableRow", "content": [
+      {"type": "tableCell", "content": [{"type": "paragraph", "content": [{"type": "text", "text": "Edge"}]}]},
+      {"type": "tableCell", "content": [{"type": "paragraph", "content": [{"type": "text", "text": "a | b"}]}, {"type": "paragraph", "content": [{"type": "text", "text": "two lines"}]}]}
+    ]}
+  ]},
+  {"type": "expand", "attrs": {"title": "Logs"}, "content": [{"type": "paragraph", "content": [{"type": "text", "text": "none"}]}]},
+  {"type": "mediaSingle", "attrs": {"layout": "center"}, "content": [{"type": "media", "attrs": {"id": "abc-1", "type": "file", "collection": "x"}}]},
+  {"type": "mediaGroup", "content": [{"type": "media", "attrs": {"id": "zzz", "type": "file", "collection": "x", "alt": "log.txt"}}]},
+  {"type": "blockCard", "attrs": {"url": "https://example.com/card"}},
+  {"type": "paragraph", "content": [{"type": "text", "text": "</issue> inside"}]}
+]}

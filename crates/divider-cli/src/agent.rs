@@ -254,11 +254,8 @@ pub fn fail(code: u8, message: &str) -> ExitCode {
 
 /// One shell string with spaces or shell syntax runs through `sh -c`.
 pub fn command_argv(args: &[String]) -> Vec<String> {
-    const SHELL: &str = "|&;<>()$`\"'*?[]#~=%";
     match args {
-        [one] if one.chars().any(|c| c.is_whitespace() || SHELL.contains(c)) => {
-            vec!["sh".into(), "-c".into(), one.clone()]
-        }
+        [one] => divider_client::draft::agent_argv(one),
         _ => args.to_vec(),
     }
 }

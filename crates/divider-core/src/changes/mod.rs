@@ -155,6 +155,11 @@ pub struct ChangesService {
 }
 
 impl ChangesService {
+    /// The git runner (spec 020 tasks share it).
+    pub(crate) fn git(&self) -> Arc<Git> {
+        self.git.clone()
+    }
+
     /// `state` = `~/.divider/state/changes`; its `no-hooks/` folder (empty,
     /// 0500) is every git command's `core.hooksPath`.
     pub fn new(

@@ -55,6 +55,9 @@ pub struct Header {
     /// Listener table, URL hints, announcements (spec 018 data-model.md).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ports: Option<crate::ports::Handed>,
+    /// Held write-back tokens (spec 020 contracts/handover.md).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tasks: Option<crate::task::handover::Handed>,
 }
 
 /// An endpoint and lock the new daemon keeps serving and holding.
@@ -249,6 +252,9 @@ pub fn check(fd: RawFd) -> io::Result<()> {
     if let Some(v) = &header.vault {
         v.check(&header.lineage).map_err(io::Error::other)?;
     }
+    if let Some(t) = &header.tasks {
+        t.check().map_err(io::Error::other)?;
+    }
     for (s, bytes) in header.sessions.iter().zip(&saved) {
         let mut term = vt::new_terminal(s.info.cols, s.info.rows)
             .map_err(|e| io::Error::other(format!("session {}: {e}", s.info.id)))?;
@@ -395,9 +401,10 @@ impl Daemon {
         let started = Instant::now();
         log!("handing over to {target} (start {})", crate::now_ms());
         self.phase.send_replace(Phase::Paused);
-        let resume = |d: &Daemon| {
+        let resume = |d: &Arc<Daemon>| {
             d.vault.resume();
             d.changes.thaw();
+            d.tasks.thaw();
             d.thaw_all();
             d.phase.send_replace(Phase::Running);
         };
@@ -409,6 +416,11 @@ impl Daemon {
         // Checkpoints and restores: running ones get 2 s, none starts
         // (spec 017 research R18; B captures missed edges late).
         rt.block_on(self.changes.quiesce());
+        // Tasks (spec 020): the worker stops, creations finish.
+        if let Err(e) = rt.block_on(self.tasks.prepare()) {
+            resume(self);
+            return Err(e);
+        }
         let frozen = match self.freeze_all() {
             Ok(f) => f,
             Err(e) => {
@@ -416,6 +428,8 @@ impl Daemon {
                 return Err(e);
             }
         };
+        // A prompt paste that completed during the freeze is recorded now.
+        self.tasks.flush();
         let (handed, saved): (Vec<Handed>, Vec<Saved>) = frozen.into_iter().unzip();
         let header = Header {
             format: FORMAT,
@@ -429,6 +443,7 @@ impl Daemon {
             vault: self.vault.handed(),
             hosts: self.links.handed(),
             ports: Some(self.ports.handed()),
+            tasks: self.tasks.handed(),
         };
         let fds = header.fds();
         let count = header.sessions.len();
@@ -723,6 +738,7 @@ mod tests {
             vault: None,
             hosts: None,
             ports: None,
+            tasks: None,
         };
         let good = encode(&header, &[]);
         let (back, saved) = decode(&good).unwrap();

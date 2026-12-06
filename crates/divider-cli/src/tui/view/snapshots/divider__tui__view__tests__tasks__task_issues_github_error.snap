@@ -1,0 +1,28 @@
+---
+source: crates/divider-cli/src/tui/view/tests.rs
+expression: term.backend()
+---
+" ≡ vps · divider  ◆ web  +                           ◆ 1  ✓ 1  2/2  connecting… "
+"╭ ◔ web · codex · Working · 4m ────────────────────────────────────────────────╮"
+"│$ npm run dev                                                                 │"
+"│ready on :3000                                                                │"
+"│$                                                                             │"
+"│                                                                              │"
+"│                                                                              │"
+"│                                                                              │"
+"│                                                                              │"
+"│   ╭ Issues · github ─────────────────────────────────────────────────────╮   │"
+"│   │assigned to me  search   ^A only o/r                                  │   │"
+"│   │type or tab to search                                                 │   │"
+"│   │gh is not signed in on vps: run gh auth login                         │   │"
+"│   │                                                                      │   │"
+"│   ╰──────────────────────────────────────────────────────────────────────╯   │"
+"│                                                                              │"
+"│                                                                              │"
+"│                                                                              │"
+"│                                                                              │"
+"│                                                                              │"
+"│                                                                              │"
+"│                                                                              │"
+"╰──────────────────────────────────────────────────────────────────────────────╯"
+" ↑↓ move   enter open   tab mine/search                               esc close "
