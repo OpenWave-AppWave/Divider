@@ -8,6 +8,7 @@
 mod askpass;
 pub mod bootstrap;
 pub mod changes;
+pub mod draft;
 mod error;
 mod files;
 pub mod history;

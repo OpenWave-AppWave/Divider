@@ -1,0 +1,28 @@
+---
+source: crates/divider-cli/src/tui/view/tests.rs
+expression: term.backend()
+---
+" ≡ vps · divider  ◆ web  +                           ◆ 1  ✓ 1  2/2  connecting… "
+"╭ PROJ-12 · Fix login on Safari ───────────────────────────────────────────────╮"
+"│This text comes from Jira and was written by other people. The agent will act │"
+"│on it with full permissions on vps. Read it before you start.                 │"
+"│Removed 2 invisible characters from the issue.                                │"
+"│The issue contains 1 HTML comments, hidden on GitHub but visible to the agent.│"
+"│The prompt was shortened: 3 older comments and the end of the description were│"
+"│left out.                                                                     │"
+"│                                                                              │"
+"│› repository     /src/divider                                                 │"
+"│  branch         PROJ-12-fix-login                                            │"
+"│  base           HEAD                                                         │"
+"│  worktree       [x]                                                          │"
+"│  agent          claude                                                       │"
+"│  write-back     [x]                                                          │"
+"│  finish status  In Review                                                    │"
+"│  settle         5 min                                                        │"
+"│  keys           none                                                         │"
+"│                                                                              │"
+"│── prompt ──                                                                  │"
+"│You are working on PROJ-12.                                                   │"
+"│Work in this folder on branch PROJ-12-fix-login. Commit your work there.      │"
+"╰──────────────────────────────────────────────────────────────────────────────╯"
+" ↑↓ field   enter edit   space toggle   e edit prompt   s start        esc back "

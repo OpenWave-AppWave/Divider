@@ -8,9 +8,8 @@ use std::time::{Duration, Instant};
 
 use clap::{Args, Subcommand};
 use divider_client::task::{
-    Credential, PromptNotes, PromptState, RemoveOptions, SessionState, TaskCreate, TaskInfo,
-    Tracker, TrackerAuth, TrackerIssueParams, TrackerSearchParams, WriteBackSettings,
-    WriteBackState,
+    Credential, PromptState, RemoveOptions, SessionState, TaskCreate, TaskInfo, Tracker,
+    TrackerAuth, TrackerIssueParams, TrackerSearchParams, WriteBackSettings, WriteBackState,
 };
 use divider_client::tracker::refs::{self, RefInput};
 use divider_client::trackers::{self, Account, Purpose, Trackers};
@@ -354,42 +353,9 @@ async fn pick_repo(x: &NewArgs, c: &Client, r: &RefInput) -> R<String> {
         .ok_or_else(|| usage("give --repo (the repository folder on the host)"))
 }
 
-fn notes_lines(tracker: Tracker, host: &str, n: &PromptNotes) -> Vec<String> {
-    let mut out = vec![format!(
-        "This text comes from {} and was written by other people. The agent will act on it with full permissions on {host}. Read it before you start.",
-        tracker.label()
-    )];
-    if n.removed_invisible > 0 {
-        out.push(format!(
-            "Removed {} invisible characters from the issue.",
-            n.removed_invisible
-        ));
-    }
-    if n.html_comments > 0 {
-        out.push(format!(
-            "The issue contains {} HTML comments, hidden on GitHub but visible to the agent.",
-            n.html_comments
-        ));
-    }
-    if n.dropped_comments > 0 || n.description_cut {
-        let mut parts = Vec::new();
-        if n.dropped_comments > 0 {
-            parts.push(format!("{} older comments", n.dropped_comments));
-        }
-        if n.description_cut {
-            parts.push("the end of the description".into());
-        }
-        out.push(format!(
-            "The prompt was shortened: {} were left out.",
-            parts.join(" and ")
-        ));
-    }
-    out
-}
-
 /// `$VISUAL`, `$EDITOR`, else `vi` (`notepad` on Windows) on a private
 /// temporary file; the edited text.
-fn edit(text: &str) -> R<String> {
+pub(crate) fn edit(text: &str) -> R<String> {
     let editor = std::env::var("VISUAL")
         .ok()
         .filter(|e| !e.trim().is_empty())
@@ -563,7 +529,7 @@ async fn new(x: &NewArgs, trackers: &Trackers, c: &Client, input: &Input) -> R<E
             }
         ));
         lines.push(String::new());
-        lines.extend(notes_lines(tracker, &host, &issue.notes));
+        lines.extend(divider_client::draft::notes(tracker, &host, &issue.notes));
         lines.push(String::new());
         let out = lines.join("\n");
         if tty {
@@ -805,7 +771,7 @@ fn prompt_text(s: PromptState) -> &'static str {
     }
 }
 
-fn git_text(t: &TaskInfo) -> String {
+pub(crate) fn git_text(t: &TaskInfo) -> String {
     let Some(g) = &t.git else {
         return String::new();
     };
@@ -1257,20 +1223,10 @@ mod tests {
     }
 
     #[test]
-    fn ages_and_notes() {
+    fn ages() {
         assert_eq!(short_age(5_000), "5s");
         assert_eq!(short_age(180_000), "3m");
         assert_eq!(short_age(7_200_000), "2h");
         assert_eq!(short_age(3 * 86_400_000), "3d");
-        let n = PromptNotes {
-            removed_invisible: 3,
-            html_comments: 1,
-            dropped_comments: 2,
-            description_cut: true,
-        };
-        let lines = notes_lines(Tracker::Github, "vps", &n);
-        assert_eq!(lines.len(), 4);
-        assert!(lines[0].starts_with("This text comes from GitHub"));
-        assert!(lines[3].contains("2 older comments and the end of the description"));
     }
 }

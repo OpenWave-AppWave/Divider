@@ -272,6 +272,8 @@ impl App {
             Mode::Help => self.draw_help(buf),
             Mode::Keys(_) => self.draw_checklist(buf),
             Mode::Grants(_) => self.draw_grants(buf),
+            Mode::TaskPicker(_) => cursor = self.draw_task_picker(buf),
+            Mode::Tasks(_) => self.draw_tasks(buf),
             _ => {}
         }
         if let Some(c) = self.draw_hint(buf) {
@@ -535,6 +537,16 @@ impl App {
                         Some(Click::Session(s.id)),
                     ));
                 }
+                // Spec 020: a task session without a status message shows
+                // its issue.
+                let message = s.status.message.as_deref().is_some_and(|m| !m.is_empty());
+                if let Some(task) = s.task.as_ref().filter(|_| !message) {
+                    rows.push((
+                        vec![seg(format!("  {} {}", task.key, task.title), t.muted())],
+                        None,
+                        Some(Click::Session(s.id)),
+                    ));
+                }
             }
         }
         // The usage footer (spec 014) takes the last rows when there is room.
@@ -673,6 +685,9 @@ impl App {
                 let mark = Mark::of(s);
                 spans.push(Span::styled(format!("{} ", mark.glyph()), t.mark(mark)));
                 spans.push(Span::styled(display_name(s), t.strong()));
+                if let Some(task) = &s.task {
+                    spans.push(Span::styled(format!(" · {}", task.key), t.muted()));
+                }
                 if let Some(origin) = &s.origin {
                     spans.push(Span::styled(format!(" ← {origin}"), t.muted()));
                 }
@@ -777,6 +792,7 @@ impl App {
             let hint = match p.kind {
                 PromptKind::Ssh(_) => "enter answer · esc cancel",
                 PromptKind::VaultPassword(_) => "enter unlock · esc cancel",
+                PromptKind::TaskVault(_) => "enter unlock · esc cancel",
                 _ => "enter ok · esc cancel",
             };
             let segs = vec![seg(label, t.muted()), seg(shown, t.text())];
@@ -824,6 +840,7 @@ impl App {
                     Action::Zoom,
                     Action::Goto,
                     Action::Inbox,
+                    Action::Task,
                     Action::Ports,
                     Action::History,
                     Action::Record,
@@ -939,6 +956,49 @@ impl App {
                     None,
                 ),
                 item("L".into(), "lock vault", None),
+                item("esc".into(), "close", cancel.clone()),
+            ],
+            Mode::TaskPicker(p) => match p.form.as_deref() {
+                Some(f) if f.keys.is_some() => vec![
+                    item("↑↓".into(), "move", None),
+                    item("space".into(), "tick", None),
+                    item("enter".into(), "done", cancel.clone()),
+                ],
+                Some(f) if f.edit.is_some() => vec![
+                    item("enter".into(), "ok", None),
+                    item("esc".into(), "cancel", cancel.clone()),
+                ],
+                Some(_) => vec![
+                    item("↑↓".into(), "field", None),
+                    item("enter".into(), "edit", None),
+                    item("space".into(), "toggle", None),
+                    item("e".into(), "edit prompt", None),
+                    item("s".into(), "start", None),
+                    item("PgUp/PgDn".into(), "scroll", None),
+                    item("esc".into(), "back", cancel.clone()),
+                ],
+                None if p.account.is_none() => vec![
+                    item("↑↓".into(), "move", None),
+                    item("enter".into(), "choose", None),
+                    item("esc".into(), "close", cancel.clone()),
+                ],
+                None => vec![
+                    item("↑↓".into(), "move", None),
+                    item("enter".into(), "open", None),
+                    item("tab".into(), "mine/search", None),
+                    item("esc".into(), "close", cancel.clone()),
+                ],
+            },
+            Mode::Tasks(_) => vec![
+                item("↑↓".into(), "move", None),
+                item("enter".into(), "open", None),
+                item("f".into(), "finish", None),
+                item("r".into(), "retry", None),
+                item("d".into(), "deliver", None),
+                item("w".into(), "write-back", None),
+                item("x".into(), "remove", None),
+                item("C".into(), "clean up", None),
+                item("y".into(), "copy URL", None),
                 item("esc".into(), "close", cancel.clone()),
             ],
             Mode::Help => vec![
@@ -2142,6 +2202,8 @@ fn tree<'a>(sessions: &[&'a SessionInfo]) -> Vec<(usize, &'a SessionInfo)> {
     }
     out
 }
+
+mod task;
 
 #[cfg(test)]
 mod tests;
