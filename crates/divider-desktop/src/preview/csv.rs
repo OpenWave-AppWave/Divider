@@ -279,7 +279,7 @@ pub fn parse(text: &str, d: Delimiter, cancel: &AtomicBool) -> Result<Table, Can
                         ReadFieldResult::Field { .. } => {
                             push_field(
                                 &mut t,
-                                &mut out,
+                                &out,
                                 &mut buf_len,
                                 field_start,
                                 &mut in_record,
@@ -303,7 +303,7 @@ pub fn parse(text: &str, d: Delimiter, cancel: &AtomicBool) -> Result<Table, Can
             ReadFieldResult::Field { record_end } => {
                 push_field(
                     &mut t,
-                    &mut out,
+                    &out,
                     &mut buf_len,
                     field_start,
                     &mut in_record,

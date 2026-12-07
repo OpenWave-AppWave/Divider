@@ -60,7 +60,7 @@ pub fn channels_label(n: u16, layout: Option<&str>) -> String {
 
 /// "29.97 fps", "25 fps".
 pub fn fps_label(milli: u32) -> String {
-    if milli % 1000 == 0 {
+    if milli.is_multiple_of(1000) {
         format!("{} fps", milli / 1000)
     } else {
         let s = format!("{:.2}", f64::from(milli) / 1000.0);

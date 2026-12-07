@@ -105,7 +105,7 @@ fn limits(b: &Bounds) -> Limits {
 
 /// RGBA → BGRA in place.
 pub fn to_bgra(px: &mut [u8]) {
-    for p in px.chunks_exact_mut(4) {
+    for p in px.as_chunks_mut::<4>().0 {
         p.swap(0, 2);
     }
 }

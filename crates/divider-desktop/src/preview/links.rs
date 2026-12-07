@@ -122,10 +122,8 @@ pub fn normalise(dir: &str, rel: &str, platform: HostPlatform) -> Option<String>
         ("~".to_owned(), r)
     } else if windows && dir.len() >= 2 && dir.as_bytes()[1] == b':' {
         (format!("{}\\", &dir[..2]), &dir[2..])
-    } else if let Some(r) = dir.strip_prefix('/') {
-        ("/".to_owned(), r)
     } else {
-        return None;
+        ("/".to_owned(), dir.strip_prefix('/')?)
     };
     let mut parts: Vec<&str> = rest.split(seps).filter(|p| !p.is_empty()).collect();
     for seg in rel.split(seps) {

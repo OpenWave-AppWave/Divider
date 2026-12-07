@@ -152,7 +152,7 @@ impl Queue {
         };
     }
 
-    pub fn next(&mut self) -> Option<RenderRequest> {
+    pub fn pop(&mut self) -> Option<RenderRequest> {
         if self.pages.is_empty() {
             return None;
         }
@@ -279,7 +279,7 @@ fn run(
                 Err(mpsc::TryRecvError::Disconnected) => return,
             }
         }
-        let Some(req) = queue.next() else { continue };
+        let Some(req) = queue.pop() else { continue };
         let result = match pages.get(req.page) {
             None => Err("no such page".to_owned()),
             Some(page) => catch_unwind(AssertUnwindSafe(|| {
@@ -445,11 +445,11 @@ mod tests {
     fn the_newest_wish_wins_and_pages_are_unique() {
         let mut q = Queue::default();
         q.set(1, 1.0, vec![3, 4, 3]);
-        assert_eq!(q.next().map(|r| (r.page, r.generation)), Some((3, 1)));
+        assert_eq!(q.pop().map(|r| (r.page, r.generation)), Some((3, 1)));
         q.set(2, 2.0, vec![7]);
-        let r = q.next().unwrap();
+        let r = q.pop().unwrap();
         assert_eq!((r.page, r.scale, r.generation), (7, 2.0, 2));
-        assert_eq!(q.next(), None);
+        assert_eq!(q.pop(), None);
     }
 
     #[test]

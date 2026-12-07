@@ -78,6 +78,8 @@ gpui_kit::actions!(
         RestartServer,
         OpenServerLog,
         ReopenWithEditor,
+        /// Markdown: the preview beside the editor on/off (Ctrl+K V, spec 022).
+        TogglePreview,
     ]
 );
 
@@ -117,6 +119,7 @@ pub fn key_bindings() -> Vec<KeyBinding> {
                 EditorKey::Fold => KeyBinding::new(key, FoldAtCursor, ctx),
                 EditorKey::Unfold => KeyBinding::new(key, UnfoldAtCursor, ctx),
                 EditorKey::SoftWrap => KeyBinding::new(key, ToggleSoftWrap, ctx),
+                EditorKey::TogglePreview => KeyBinding::new(key, TogglePreview, ctx),
                 // gpui-kit binds these keys to its own add-cursor actions.
                 EditorKey::AddCursorAbove | EditorKey::AddCursorBelow => return None,
             })
@@ -2067,6 +2070,17 @@ impl EditorCard {
         .detach();
     }
 
+    /// Ctrl+K V: Markdown's preview beside the editor on/off, persisted
+    /// (`preview.markdown_side`).
+    fn toggle_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut s = Settings::load();
+        s.preview.markdown_side = !s.preview.markdown_side;
+        if let Err(e) = s.save() {
+            window.push_notification(format!("Setting not saved: {e}"), cx);
+        }
+        cx.notify();
+    }
+
     // ----- render ---------------------------------------------------------------------------
 
     fn tab_strip(&self, look: &Look, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2825,6 +2839,7 @@ impl Render for EditorCard {
                     cx.write_to_clipboard(ClipboardItem::new_string(key.1));
                 }
             }))
+            .on_action(cx.listener(|c, _: &TogglePreview, w, cx| c.toggle_preview(w, cx)))
             .child(
                 look.card(Surface::Content)
                     .size_full()
