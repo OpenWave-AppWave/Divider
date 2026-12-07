@@ -380,3 +380,42 @@ removed.
   exit codes 1 and 50).
 - **D12 Tag rules**: `v<base>[-preview.<count>]`, commit on `main`, newer than every published release
   of its channel; `workflow_dispatch` builds without publishing (dry run).
+
+## Implementation notes (2026-12-07)
+
+- **17 assets, not 19**: 3 (list, signature, zip) + 14 package files (2 desktop, 8 Windows host,
+  2 Linux, 2 macOS). The contracts said 19 by a counting slip; corrected in the contracts, tasks
+  and quickstart.
+- `install.ps1` never calls `exit`: under `irm | iex` it would close the owner's PowerShell
+  window. A failure prints `divider install: <reason>` on stderr and sets `$LASTEXITCODE = 1`.
+- `install.sh` reports an oversized download as `<url> is larger than expected` (curl exit 63 or
+  the test layout), a same-size change as `divider does not match its fingerprint`.
+- The panel commits a typed folder on blur before a click on "GitHub" lands; if that folder
+  check is still running, the GitHub selection is saved but its check waits for the next one.
+- CLI test homes write `[update] source = <missing folder>` (and every `reset_home` restores it),
+  the e2e TUI test gets its own `XDG_CONFIG_HOME`: no test reaches GitHub.
+
+## Gate results (T009, 2026-12-07)
+
+- **Dry run** `workflow_dispatch` on `main` (run 47921733688): `version`, both `linux`, both
+  `windows`, `macos-desktop` green; `macos` was never given a runner ("not acquired … macOS arm64
+  capacity"), `publish` skipped as designed. Fix: `macos-desktop` now waits for `macos`.
+- **Tag `v0.0.1-preview.301`** (`main` at `316350dc63`, run 47930442614): green on the first run,
+  24 min 51 s tag push → public release (SC-001 ≤ 60 min). Jobs: version 4 s, linux x86_64 10 min 3 s,
+  linux aarch64 8 min 28 s, macos 7 min 47 s, windows-x64 23 min 40 s (native MSVC + ghostty from
+  source; no R7 fallback needed), windows-arm64 10 min 59 s, macos-desktop 14 min 26 s, publish 1 min.
+- **Release**: pre-release, not a draft, 17 assets, 324.3 MB; zip 90.3 MB, `divider-desktop.exe`
+  72.75 MB (the cross-built 293: 72.77 MB), `Divider.exe` 387 KB. Verified from the VPS: signature
+  with `primary.pub` (`Trusted comment: divider preview 0.0.1-preview.301 2026-12-07T22:31:18Z`), all
+  26 list entries' URLs point at the release with matching size and SHA-256, packages and paths
+  equal the folder feed's (293), the zip holds `current` and `app-…/.complete`. The run log holds
+  no key material (counts 0 for `secret key` and for the key's base64 line).
+- **macOS desktop** (experimental artifact, not released): builds; `divider-desktop` 63.3 MB and
+  `divider-launcher` 0.5 MB (arm64), never started.
+- **Clients** (T019, released 301 binary, empty `HOME`): `divider update --check --channel preview`
+  → up to date, `source: github.com/OpenWave-AppWave/Divider`; `--channel stable` → `No stable release
+  on GitHub yet`, exit 1; API requests counted: preview check +1, stable check +0. The 293 CLI reads
+  the GitHub list from a folder copy (bridge §3b): finds 301, downloads and verifies it from GitHub.
+- **install.sh** (T024): the script served from `raw.githubusercontent.com/…/main` installs 301 into
+  a temp `HOME` on the VPS (pinned minisign 0.12 downloaded and checked) and in `alpine` and
+  `ubuntu:24.04` containers (aarch64); `divider --version` prints `0.0.1-preview.301`.
