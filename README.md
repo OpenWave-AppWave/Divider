@@ -1,17 +1,101 @@
 # Divider
 
-Remote-first, agent-first workspace. Connect to your servers over plain SSH, run Claude Code, Codex,
-omp or any other coding agent there, browse and edit files, review diffs, forward ports — from a native
-desktop app (Windows, macOS, Linux) or a TUI on the server itself. Agents keep running when you
-disconnect.
+A remote-first, agent-first workspace. Connect to your servers over plain SSH and run Claude
+Code, Codex, omp or any other coding agent there. From one app you can browse and edit files,
+review what the agents changed, search past sessions and forward ports. Sessions live in a small
+daemon on each machine, so agents keep working when your laptop sleeps or the connection drops.
 
-Status: design phase. See `docs/decisions.md` for the architecture and roadmap.
+> **Status: preview.** The daemon, CLI and TUI are covered by automated tests on Linux. The
+> native desktop app (GPUI) is cross-built for Windows from Linux and is in its first rounds of
+> real-use testing, so expect rough edges. macOS desktop builds are not verified yet.
+
+## What it does
+
+- **Sessions that survive disconnects.** `dividerd` owns the terminals, agents, files and git on
+  each host: a server over SSH, this computer, WSL, or native Windows. Reattach from any client
+  and the screen comes back as it was. Daemon upgrades hand live sessions over without killing
+  them.
+- **Agent awareness.** Each session shows what its agent is doing (working, waiting for you,
+  done). Agents can drive other sessions through the CLI (`divider --skill` prints their manual).
+- **Native desktop** (Windows first, then macOS and Linux) with tabs, splits and a dock:
+  - a hosts list built from `~/.ssh/config`; one click installs Divider on a host;
+  - a file explorer, quick open, search, and resumable transfers, including drag-out to Explorer;
+  - an editor with language servers running on the host;
+  - previews for images, Markdown, HTML, CSV, PDF and media;
+  - per-turn diffs of agent changes, with revert;
+  - port forwarding with "Open" notifications;
+  - history search;
+  - tasks started from Jira or GitHub issues;
+  - multiple windows, tear-off cards, and a quake-style drop-down (Ctrl+`).
+- **TUI** for the same workspace inside any terminal on the server (`divider tui`).
+- **Key vault.** API keys reach agents without being written to disk or shown to them (hidden
+  mode).
+- **History.** Session output and Claude/Codex/omp transcripts are indexed on the host, with
+  secrets redacted. Search them with `divider search` or Ctrl+Shift+H.
+- **Usage.** Subscription limits (5 h / weekly) and per-session token cost.
+- **Signed auto-updates.** The launcher keeps the previous version and rolls back if a new one
+  fails to start.
+
+Nothing listens on the network. Everything goes through your system OpenSSH (`~/.ssh/config`,
+agents, ProxyJump and 2FA all work), and forwarded ports bind to localhost only.
+
+## Quick start (CLI)
+
+```sh
+divider hosts                                  # hosts from ~/.ssh/config, plus local and WSL
+divider connect myserver                       # installs the daemon there if needed
+divider new myserver                           # a shell that survives disconnects
+divider run --host myserver --bg --name fix -- claude
+divider tui --host myserver                    # full-screen workspace
+divider status                                 # what every agent is doing
+divider search --host myserver "connection refused"
+```
+
+`HOST` is `local`, `wsl:<distro>`, or an SSH host. Inside a Divider session it can be omitted.
+`divider <command> --help` documents each command.
+
+## Building
+
+Rust stable ≥ 1.96 (required by `ghostty-vt`).
+
+```sh
+. scripts/dev-env.sh                      # keeps build output, caches and tools under .dev/
+cargo build --release -p divider-cli      # `divider`: daemon, CLI and TUI in one binary
+cargo test -p divider-proto -p divider-core -p divider-client -p divider-cli
+```
+
+- **Windows desktop from Linux:** `scripts/xwin.sh build --release -p divider-desktop`. It needs
+  Zig 0.17 and `cargo-xwin`; see `CLAUDE.md` › Toolchain.
+- **Static Linux host binaries:** `cargo zigbuild --target {aarch64,x86_64}-unknown-linux-musl`.
+- **All targets plus a signed update feed:** `scripts/release.sh`.
+
+## Layout
+
+```
+crates/
+  divider-proto      wire protocol (JSON-RPC + multiplexed streams)
+  divider-core       the daemon: sessions, PTYs, files, git, LSP, ports, history, tasks
+  divider-client     connection, SSH bootstrap, reconnect, client APIs
+  divider-cli        `divider`: CLI, TUI, daemon entry point
+  divider-desktop    native GPUI desktop app
+  divider-launcher   `Divider.exe`: picks the installed version, rolls back on failure
+  divider-tracker    Jira / GitHub issue access for tasks
+vendor/              locally patched third-party crates (see vendor/README.md)
+specs/NNN-*/         feature specs, plans and tasks (Spec Kit)
+docs/                architecture decisions and research (decisions.md is in Polish)
+```
 
 ## Contributing
 
-Spec-driven development with [Spec Kit](https://github.com/github/spec-kit) and the
-[Ponytail](https://github.com/DietrichGebert/ponytail) ruleset. Start with `AGENTS.md`.
+Development is spec-driven: [Spec Kit](https://github.com/github/spec-kit) for features, the
+[Ponytail](https://github.com/DietrichGebert/ponytail) rules for minimal changes. Start with
+`CLAUDE.md` and `.specify/memory/constitution.md`. The visual system is described in `DESIGN.md`.
 
 ## License
 
-Apache-2.0, see `LICENSE`.
+Apache-2.0, see [`LICENSE`](LICENSE). Vendored crates keep their upstream licences. Agent
+skills under `.claude/skills` come from other projects; see
+[`.claude/skills/THIRD-PARTY.md`](.claude/skills/THIRD-PARTY.md).
+
+Built on [libghostty](https://github.com/ghostty-org/ghostty) (terminal emulation),
+[GPUI](https://github.com/zed-industries/zed) and [gpui-kit](https://github.com/longbridge/gpui-kit).
