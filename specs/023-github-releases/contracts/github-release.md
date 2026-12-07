@@ -44,9 +44,9 @@ including both Windows host dirs with ConPTY files) plus `<dist>/BUILD`.
 2. Check every expected file (the `publish` list of `release.sh`, plus `host-windows-aarch64/*`, which
    is required here) exists; refuse keys inside the repository; `<keys>/primary.key` must exist
    (`--keys` default as `publish`).
-3. Check `scripts/install.sh` and `scripts/install.ps1` each contain both public keys of
-   `crates/divider-client/src/update/keys.rs` (string match of the two `RW…` values), else
-   `release: scripts/install.sh does not carry the keys of keys.rs`.
+3. Each of `scripts/install.sh` and `scripts/install.ps1` that exists (they land after US1, in US3/US4)
+   must contain both public keys of `crates/divider-client/src/update/keys.rs` (string match of the
+   two `RW…` values), else `release: scripts/install.sh does not carry the keys of keys.rs`.
 4. `<out>/assets/`: copy every `<dist>/<package dir>/<file>` to `<out>/assets/<package dir>-<file>`.
 5. Write `<out>/assets/manifest.json` with the **same writer** as `publish` (one Python function, now
    taking a URL function): packages and paths unchanged; `url` =
@@ -68,7 +68,8 @@ No preview mirror (one list per release; client rule in client-github.md). Nothi
 `notes` (in the manifest) = `git log --format=%s <prev>..<commit>`, newest first, cut to 2,000 chars at
 a line boundary (as `publish`), where `<prev>` = the highest-version tag in `--published FILE` (same
 format as `tag-version`) of the channel set that is below this version; without such a tag, the
-subjects of the last 50 commits. `NOTES.md`:
+subjects of the last 50 commits. `NOTES.md` (the **Install** paragraph only when both install
+scripts exist in the tagged commit; otherwise only the zip sentence):
 
 ```markdown
 <one line per commit subject, "- " prefixed>
