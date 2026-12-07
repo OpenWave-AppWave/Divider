@@ -54,7 +54,7 @@ shape equal to the 288 feed).
 - [ ] T006 [US1] Tests per contracts/github-release.md "Tests": temporary git repo for
   `tag-version` (valid preview/stable, malformed, wrong base, wrong count, not on main, not newer
   incl. preview vs newer stable, stable vs stable only, `--head`); `github` on the fake dist tree
-  (19 assets, names, absolute URLs resolving to assets with matching size/SHA-256, packages and paths
+  (17 assets, names, absolute URLs resolving to assets with matching size/SHA-256, packages and paths
   equal to `publish` on the same dist, zip with `current` + `.complete`, `TAG ≠ v<version>` refused,
   missing arm64 file refused, install-script copy without keys refused); copy the produced manifest +
   signature into `crates/divider-client/src/update/testdata/` as `github-stable` fixtures (test key) —
@@ -76,7 +76,7 @@ shape equal to the 288 feed).
   quickstart §1 (environment `release` with tag rule `v*`, `gh secret set DIVIDER_RELEASE_KEY --env
   release < ~/.config/divider-release/primary.key` without printing it, immutable releases and tag
   ruleset if the owner agrees), runs the §2 dry run, pushes the first preview tag (§3) and runs the §3
-  verification: 19 assets, pre-release, signature verifies with the primary key, every file's size and
+  verification: 17 assets, pre-release, signature verifies with the primary key, every file's size and
   SHA-256, all URLs point at the release, package shape equals `artifacts/feed/preview/manifest.json`
   (288), zip layout; the run logs hold no key material (`gh run view --log` piped to `grep -c` for
   `secret key` and for the secret key's base64 line read from the file — counts only, never printed). On a Windows

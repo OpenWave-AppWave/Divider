@@ -65,7 +65,7 @@ Verify from the VPS (nothing here needs the secret key):
 ```sh
 G=artifacts/023-gate/$V; mkdir -p "$G"
 gh release view "v$V" --repo "$R" --json isPrerelease,isDraft,assets --jq '{isPrerelease,isDraft,n:(.assets|length)}'
-#   → {"isPrerelease":true,"isDraft":false,"n":19}
+#   → {"isPrerelease":true,"isDraft":false,"n":17}
 gh release download "v$V" --repo "$R" -D "$G"
 PUB=$(sed -n 2p ~/.config/divider-release/primary.pub)
 rsign verify -P "$PUB" -x "$G/manifest.json.minisig" "$G/manifest.json"

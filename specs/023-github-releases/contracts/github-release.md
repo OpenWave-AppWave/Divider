@@ -86,7 +86,7 @@ release key (`manifest.json.minisig`).
 |---|---|
 | Tag / name | `v<version>` / `Divider <version>` |
 | Pre-release | preview versions; stable versions are normal releases marked latest |
-| Assets | `manifest.json`, `manifest.json.minisig`, `Divider-<version>-windows-x86_64.zip`, and 16 package files: `desktop-windows-x86_64-{Divider.exe,divider-desktop.exe}`, `host-windows-{x86_64,aarch64}-{divider.exe,conpty.dll,OpenConsole.exe,CONPTY-LICENSE.txt}`, `host-linux-{x86_64,aarch64}-divider`, `host-macos-{aarch64,x86_64}-divider` (19 assets) |
+| Assets | `manifest.json`, `manifest.json.minisig`, `Divider-<version>-windows-x86_64.zip`, and 14 package files: `desktop-windows-x86_64-{Divider.exe,divider-desktop.exe}`, `host-windows-{x86_64,aarch64}-{divider.exe,conpty.dll,OpenConsole.exe,CONPTY-LICENSE.txt}`, `host-linux-{x86_64,aarch64}-divider`, `host-macos-{aarch64,x86_64}-divider` (17 assets; earlier drafts said 19, a counting slip) |
 | Manifest packages | `desktop/windows-x86_64` (launcher, desktop, 4 Windows x86_64 host files, `divider-hosts/<p>/…` for linux-x86_64, linux-aarch64, macos-aarch64, macos-x86_64, windows-aarch64), and `host/<p>` for the 6 host platforms — as `release.sh publish` writes |
 
 Example file entry:
@@ -115,7 +115,7 @@ prunes only `files/` dirs).
   preview and stable tags print the four lines; refused: malformed tag, wrong base, wrong count, commit
   not on `main`, version not newer than a `--published` entry (preview against a newer stable too),
   stable compared only with stable lines; `--head` prints the commit count.
-- `github` on the fake dist tree of the existing test (plus `host-windows-aarch64`): 19 assets with the
+- `github` on the fake dist tree of the existing test (plus `host-windows-aarch64`): 17 assets with the
   expected names; the manifest verifies with the test key; every `url` is
   `https://github.com/<repo>/releases/download/<tag>/<asset>` naming an existing asset whose size and
   SHA-256 match; packages and paths equal those of a `publish` run on the same dist; the zip holds

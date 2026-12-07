@@ -242,6 +242,13 @@ SHA-256 in the crate's `GHOSTTY.lock`.
   - Workflow dependency lockfiles (newer GitHub feature) are noted but not adopted: SHA pinning of four
     first-party actions is enough.
 
+**Pins** (T001, looked up 2026-12-07 with `gh api repos/actions/<name>/releases/latest` and the tag's
+commit): `actions/checkout` v7.0.1 `3d3c42e5aac5ba805825da76410c181273ba90b1`, `actions/cache` v6.1.0
+`55cc8345863c7cc4c66a329aec7e433d2d1c52a9`, `actions/upload-artifact` v7.0.2
+`cf430e030ddbb5b0abf93d22962f4752f3646cd9`, `actions/download-artifact` v8.0.2 (`pattern` +
+`merge-multiple`) `9000827ccba6bdab643e8b6fd33ac0654aef8333`. Zig 0.17.1 SHA-256 values of
+contracts/workflow.md re-checked against `https://ziglang.org/download/index.json`: all four equal.
+
 **Skills / crates**: `npx skills find "github actions release"` and `"rust cross compile ci"` return
 only generic low-install skills (≤ 25 installs); none adopted. No new crate: `curl`, `serde_json`,
 `semver`, `minisign-verify` are already used by `divider-client`.
