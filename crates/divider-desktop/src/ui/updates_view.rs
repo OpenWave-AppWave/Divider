@@ -97,7 +97,7 @@ impl UpdatesView {
     fn new(workspace: Entity<Workspace>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let committed = workspace
             .read(cx)
-            .update_settings()
+            .update_settings(cx)
             .source
             .clone()
             .unwrap_or_default();
@@ -128,7 +128,7 @@ impl UpdatesView {
     }
 
     fn state<'a>(&self, cx: &'a App) -> &'a State {
-        &self.workspace.read(cx).updates().state
+        &self.workspace.read(cx).updates(cx).state
     }
 
     /// Enter or blur saves the source; a changed, non-empty one starts a check.
@@ -172,8 +172,8 @@ impl Render for UpdatesView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let look = Look::get(cx).clone();
         let ws = self.workspace.read(cx);
-        let updates = ws.updates();
-        let settings = ws.update_settings().clone();
+        let updates = ws.updates(cx);
+        let settings = ws.update_settings(cx).clone();
         let state = updates.state.clone();
         let previous = updates
             .install

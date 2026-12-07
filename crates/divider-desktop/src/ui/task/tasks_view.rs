@@ -109,7 +109,7 @@ impl TasksView {
                     let host = this.host.clone();
                     let notes = this
                         .workspace
-                        .update(cx, |ws, _| ws.watch_write_back(&host, &tasks))
+                        .update(cx, |ws, cx| ws.watch_write_back(&host, &tasks, cx))
                         .unwrap_or_default();
                     super::notify_write_back(this.workspace.clone(), notes, window, cx);
                     this.rows = tasks;

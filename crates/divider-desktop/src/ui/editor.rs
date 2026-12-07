@@ -430,6 +430,9 @@ pub struct Document {
     disk_note: Option<String>,
     _load: Option<crate::ui::preview::Job>,
     _preview_subs: Vec<Subscription>,
+    /// Unsaved text of the same file in the window it moved from (spec 021 tear-off): it
+    /// replaces the loaded text, which stays the saved baseline.
+    carry: Option<String>,
 }
 
 impl EventEmitter<DocEvent> for Document {}
@@ -473,6 +476,7 @@ impl Document {
             disk_note: None,
             _load: None,
             _preview_subs: Vec::new(),
+            carry: None,
         };
         let me = cx.weak_entity();
         let _ = registry.update(cx, |r, _| r.register(me));
@@ -494,6 +498,20 @@ impl Document {
 
     pub fn is_modified(&self, _: &App) -> bool {
         self.modified
+    }
+
+    /// The editor's text while it has unsaved changes (what a card move carries along).
+    #[must_use]
+    pub fn unsaved_text(&self, cx: &App) -> Option<String> {
+        match &self.body {
+            Body::Editor(e) if self.modified => Some(e.read(cx).text().to_string()),
+            _ => None,
+        }
+    }
+
+    /// Sets the unsaved text this document takes over once it loaded (a card move).
+    pub fn carry_text(&mut self, text: String) {
+        self.carry = Some(text);
     }
 
     pub fn read_only(&self) -> bool {
@@ -658,8 +676,13 @@ impl Document {
             }
             e
         });
+        let carried = self.carry.take();
         editor.update(cx, |e, cx| {
-            e.set_value(decoded.clone(), window, cx);
+            e.set_value(
+                carried.clone().unwrap_or_else(|| decoded.clone()),
+                window,
+                cx,
+            );
             if lossy {
                 e.set_readonly(true, cx);
             }
@@ -673,7 +696,7 @@ impl Document {
         self.attach_text_preview(&decoded, false, window, cx);
         self.model = Some(DocModel::new(decoded, format, c.etag, lossy));
         self.body = Body::Editor(editor);
-        self.modified = false;
+        self.modified = carried.is_some();
         self.apply_goto(window, cx);
         cx.emit(DocEvent::Loaded);
         if !lossy && self.language.is_some() {

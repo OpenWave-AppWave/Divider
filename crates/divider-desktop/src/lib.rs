@@ -29,6 +29,7 @@ pub mod tasks_flow;
 pub mod terminal;
 pub mod updater;
 pub mod vault_flow;
+pub mod windowing;
 pub mod workloads;
 
 #[cfg(feature = "gui")]

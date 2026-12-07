@@ -18,23 +18,26 @@ pub mod preview_pdf;
 pub mod preview_table;
 pub mod preview_text;
 pub mod prompt;
+pub mod quake;
+pub mod shell;
 pub mod sidebar;
 pub mod task;
 pub mod theme;
 pub mod updates_view;
 pub mod vault;
+pub mod window;
 pub mod workspace;
 
 use std::borrow::Cow;
 
-use gpui_kit::component::TitleBar;
 use gpui_kit::*;
 
 use crate::cli::Options;
-use crate::glass::Glass;
 use crate::settings::Settings;
-use crate::ui::theme::Look;
-use crate::ui::workspace::{Kind, Workspace};
+use crate::ui::shell::{Shell, WindowKind};
+use crate::ui::window::Place;
+use crate::ui::workspace::Kind;
+use crate::windowing::{placement, state};
 
 gpui_kit::assets::icon_assets!(ExtraIcons, [Film, Key, Music, Pin, PinOff]);
 
@@ -68,7 +71,8 @@ const FONTS: &[&[u8]] = &[
     include_bytes!("../../assets/fonts/GeistMono-BoldItalic.ttf"),
 ];
 
-/// Opens the window and runs until it closes (or the benchmark exits the process).
+/// Opens the remembered windows (or the first one) and runs until Divider quits (or the
+/// benchmark exits the process).
 pub fn run(options: Options) {
     gpui_kit::application()
         .with_assets(AppAssets)
@@ -83,12 +87,6 @@ pub fn run(options: Options) {
             cx.bind_keys(crate::terminal::default_key_bindings());
             let workspace_keys = workspace::key_bindings(options.demo, cx);
             cx.bind_keys(workspace_keys);
-            let mut window_options = TitleBar::window_options();
-            window_options.window_bounds = Some(WindowBounds::Windowed(Bounds::centered(
-                None,
-                size(px(1440.), px(900.)),
-                cx,
-            )));
             let kind = if options.bench.is_some() {
                 Kind::Bench
             } else if options.demo {
@@ -106,63 +104,109 @@ pub fn run(options: Options) {
                     crate::preview::cache::sweep_now(&crate::preview::cache::root(), &[]);
                 });
             }
-            let level = match kind {
-                Kind::Live => Settings::load().terminal_level(),
-                Kind::Demo | Kind::Bench => crate::glass::TERMINAL_DEFAULT,
+            // The window state belongs to one process (FR-010); the demo, the benchmark,
+            // replays and `--remote` leave it alone (FR-011).
+            let persist =
+                kind == Kind::Live && options.replays.is_empty() && options.remote.is_none();
+            let lock = if persist {
+                state::lock_path()
+                    .zip(state::windows_path())
+                    .and_then(|(lock, path)| state::WindowLock::acquire(&lock).map(|l| (l, path)))
+            } else {
+                None
             };
-            let opaque = options.opaque;
-            let result = gpui_kit::open_window(window_options, cx, move |window, cx| {
-                let solid = opaque || !platform::glass_available();
-                let look = Look::new(
-                    theme::mode_for(window.appearance()),
-                    Glass::new(level, solid),
-                    kind == Kind::Bench || platform::reduced_motion(),
-                );
-                window.set_background_appearance(look.window_background());
-                theme::install(look, window, cx);
-                let bench = options.bench.clone();
-                let replays = options.replays.clone();
-                let remote = options.remote.clone();
+            let saved = lock.as_ref().and_then(|(_, path)| state::load(path));
+            let owner = lock.is_some();
+            let shell = Shell::install(kind, options.opaque, lock, cx);
+            if kind == Kind::Live {
                 let rolled_back = options.rolled_back.clone();
-                let workspace = cx.new(|cx| {
-                    let mut workspace = Workspace::new(kind, opaque, level, window, cx);
-                    if kind == Kind::Live {
-                        workspace.set_rolled_back(rolled_back);
-                        // After "Restart to update": the previous run's panes (spec 013).
-                        let restart = crate::updater::restart_path().and_then(|p| {
-                            crate::updater::take_restart(&p, crate::roster::now_ms())
-                        });
-                        if replays.is_empty() && remote.is_none() {
-                            match restart {
-                                Some(record) if !record.panes.is_empty() => {
-                                    workspace.watch_local(cx);
-                                    workspace.restore(record, window, cx);
-                                }
-                                // This computer: its daemon's sessions outlive the app (spec 006).
-                                _ => workspace.reopen("local", window, cx),
-                            }
-                        } else {
-                            workspace.watch_local(cx);
-                        }
-                        if let Some(host) = &remote {
-                            workspace.add_remote(host, window, cx);
-                        }
-                        for path in &replays {
-                            workspace.add_replay(path, window, cx);
-                        }
-                        // Pinned and recent hosts, watched quietly (spec 011 startup policy).
-                        workspace.start_hosts(cx);
+                shell.update(cx, |s, _| s.set_rolled_back(rolled_back));
+            }
+            let (monitors, displays) = window::monitors(cx);
+            let mut quake_record = None;
+            match saved {
+                Some(file) if !file.windows.is_empty() => {
+                    if let Some(q) = file.quake {
+                        shell.update(cx, |s, _| s.quake_height = q.height);
+                        quake_record = Some(q.window);
                     }
-                    workspace
-                });
-                if let Some(bench) = bench {
-                    crate::bench::runner::start(workspace.clone(), bench, remote, window, cx);
+                    // Back to front, so the front window opens last and ends in front.
+                    for record in file.windows.into_iter().rev() {
+                        let place = placement::resolve(record.placement.as_ref(), &monitors)
+                            .map(|o| Place::on(o, &displays));
+                        let id = record.id;
+                        window::open(
+                            &shell,
+                            WindowKind::Normal,
+                            id,
+                            place,
+                            cx,
+                            move |ws, window, cx| {
+                                ws.apply_record(record, window, cx);
+                            },
+                        );
+                    }
                 }
-                workspace
+                _ => {
+                    let place =
+                        placement::resolve(None, &monitors).map(|o| Place::on(o, &displays));
+                    let replays = options.replays.clone();
+                    let remote = options.remote.clone();
+                    let id = state::new_id(&[]);
+                    let opened = window::open(
+                        &shell,
+                        WindowKind::Normal,
+                        id,
+                        place,
+                        cx,
+                        move |ws, window, cx| {
+                            if kind != Kind::Live {
+                                return;
+                            }
+                            // After an update from a build before spec 021: its `restart.json`.
+                            let restart = crate::updater::restart_path().and_then(|p| {
+                                crate::updater::take_restart(&p, crate::roster::now_ms())
+                            });
+                            if replays.is_empty() && remote.is_none() {
+                                match restart {
+                                    Some(record) if !record.panes.is_empty() => {
+                                        ws.watch_local(cx);
+                                        ws.restore(record, window, cx);
+                                    }
+                                    // This computer: its daemon's sessions outlive the app (spec 006).
+                                    _ => ws.reopen("local", window, cx),
+                                }
+                            } else {
+                                ws.watch_local(cx);
+                            }
+                            if let Some(host) = &remote {
+                                ws.add_remote(host, window, cx);
+                            }
+                            for path in &replays {
+                                ws.add_replay(path, window, cx);
+                            }
+                        },
+                    );
+                    let Some((handle, workspace)) = opened else {
+                        std::process::exit(2);
+                    };
+                    if let Some(bench) = options.bench.clone() {
+                        let remote = options.remote.clone();
+                        let _ = handle.update(cx, |_, window, cx| {
+                            crate::bench::runner::start(workspace, bench, remote, window, cx);
+                        });
+                    }
+                }
+            }
+            // This computer and the pinned and recent hosts, watched quietly (spec 011 startup
+            // policy); restored windows watch their own hosts as they open.
+            shell.update(cx, |s, cx| {
+                s.watch("local", divider_client::PromptPolicy::Initial, cx);
+                s.start_hosts(cx);
             });
-            if let Err(error) = result {
-                eprintln!("divider: cannot open the window: {error}");
-                std::process::exit(2);
+            // The quake key belongs to the process that owns the window state (Windows).
+            if owner {
+                quake::start(quake_record, cx);
             }
         });
 }

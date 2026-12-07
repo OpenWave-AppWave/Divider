@@ -439,13 +439,15 @@ fn restart_record_round_trip_and_age_limit() {
             focused: true,
         }],
     };
-    write_restart(&path, &record).unwrap();
+    // A file left by a build before spec 021 (nothing writes it any more).
+    let legacy = serde_json::to_string(&record).unwrap();
+    std::fs::write(&path, &legacy).unwrap();
     assert_eq!(
         take_restart(&path, 1_000_000 + RESTART_MAX_AGE_MS),
         Some(record.clone())
     );
     assert!(!path.exists(), "read once, then deleted");
-    write_restart(&path, &record).unwrap();
+    std::fs::write(&path, &legacy).unwrap();
     assert_eq!(take_restart(&path, 1_000_001 + RESTART_MAX_AGE_MS), None);
     assert!(!path.exists());
     std::fs::write(&path, "not json").unwrap();
@@ -506,7 +508,7 @@ fn panes_match_by_lineage_or_by_owner_name_and_creation() {
     );
     assert_eq!(
         restore.listed("local", &relayed),
-        vec![("local".to_string(), 1, true)]
+        vec![(0, "local".to_string(), 1, true)]
     );
     assert!(!restore.done());
     assert_eq!(restore.notice(&|h| h.to_owned()), None, "vps still pending");
@@ -525,6 +527,12 @@ fn panes_match_by_lineage_or_by_owner_name_and_creation() {
     assert_eq!(
         ended.notice(&|h| h.to_owned()).as_deref(),
         Some("1 pane was not reopened: their sessions ended")
+    );
+    // A window's editor card whose host never connected counts in the same notice.
+    ended.missed("vps");
+    assert_eq!(
+        ended.notice(&|h| h.to_owned()).as_deref(),
+        Some("2 panes were not reopened: sessions ended or vps is not reachable")
     );
     let _ = SessionState::Running;
 }

@@ -123,7 +123,12 @@ the empty-state heading. Terminal: Geist Mono 13.5 px, ligatures off; glyphs Gei
 
 - Title bar 44 px: app mark (ring with a red-light dot while someone needs you), sidebar and
   files toggles (ghost icons), tab strip, `+`, then hosts and glass buttons before the window
-  controls.
+  controls. On Windows only the empty parts of the bar (the app mark, the strip's empty space,
+  the flexible space) are the window caption: drag moves with Aero Snap, double-click maximizes,
+  right-click or Alt+Space opens the system menu (Alt+Space never reaches a terminal program);
+  tabs and buttons are ordinary controls; the maximize button shows the Windows 11 snap layouts.
+  In full screen (F11) the window controls give way to one ghost "Exit full screen" button; the
+  quake window's bar has no window controls and no caption (spec 021).
 - Sidebar card 300 px wide by default, 8 px from the window edge; content card fills the rest,
   8 px gap. The sidebar and the explorer card take their width from a drag on their trailing edge
   (sidebar 240–480 px, explorer 200–480 px) and hide from the title bar or the palette; both are
@@ -136,6 +141,11 @@ the empty-state heading. Terminal: Geist Mono 13.5 px, ligatures off; glyphs Gei
   invisible and shows a 2 px text-colour line on hover (45 %) and while held or dragged (90 %) —
   no accent hue; a double-click on a divider gives that split equal sizes. Zoom fills the dock
   area with one card. Drop zones are a text tint at 10 %.
+- Focus mode (Shift+F11) draws neither the sidebar card nor the status line; the content starts
+  at the window edge with the usual 8 px gap. A window whose cards all moved elsewhere shows its
+  empty content card with the single muted line "Drag a card here or press +". While a card
+  dragged in another window hovers over this one, a 2 px `text` 40 % hairline outlines the
+  content area (no colour).
 
 ## Status marks
 
@@ -247,8 +257,9 @@ legibility. Needs-you and done rows never dim; exited rows sit on the floor.
 
 ## Motion
 
-Only the tracking arc moves (≤ 24 frames/s, the sidebar view alone re-renders); everything else
-changes state without animation. Windows "Animation effects" off stops it.
+Only the tracking arc moves (≤ 24 frames/s, the sidebar view alone re-renders), and the quake
+window's 200 ms top-down reveal and conceal (spec 021); everything else changes state without
+animation. Windows "Animation effects" off stops both (the quake window then appears at once).
 
 ## TUI / CLI (spec 005)
 

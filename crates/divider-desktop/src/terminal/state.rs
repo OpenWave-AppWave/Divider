@@ -232,6 +232,18 @@ impl TerminalState {
         state
     }
 
+    /// Re-creates the window-bound focus hooks after the terminal moved to another window
+    /// (spec 021 research R12); the attachment and the emulator are untouched.
+    pub fn rebind(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let focus = self.focus.clone();
+        self._subscriptions[0] = cx.on_focus_in(&focus, window, |state: &mut Self, _, cx| {
+            state.focus_changed(true, cx);
+        });
+        self._subscriptions[1] = cx.on_focus_out(&focus, window, |state: &mut Self, _, _, cx| {
+            state.focus_changed(false, cx);
+        });
+    }
+
     fn start(&mut self, source: Box<dyn FrameSource>, cx: &mut Context<Self>) {
         let (sink, wake) = FrameSink::new();
         let options = StartOptions {

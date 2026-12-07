@@ -51,9 +51,13 @@ pub(crate) fn claim(action: &str, keystroke: &Keystroke) -> Claim {
 /// Translate a keystroke into terminal key input.
 ///
 /// Returns `None` for platform command chords so application shortcuts
-/// such as Cmd-C keep working; every other chord is the terminal's.
+/// such as Cmd-C keep working, and for keys the system owns (Alt+Space on
+/// Windows opens the window menu, spec 021); every other chord is the
+/// terminal's.
 pub(crate) fn key(keystroke: &Keystroke, action: KeyAction) -> Option<KeyInput> {
-    if keystroke.modifiers.platform {
+    let m = &keystroke.modifiers;
+    if m.platform || crate::keys::leaves_to_system(&keystroke.key, m.control, m.alt, m.shift, false)
+    {
         return None;
     }
     Some(KeyInput {

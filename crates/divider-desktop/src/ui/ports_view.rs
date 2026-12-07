@@ -166,7 +166,11 @@ impl PortsView {
                 return;
             }
         };
-        let Some(task) = self.workspace.read(cx).forward_task(&host, remote, local) else {
+        let Some(task) = self
+            .workspace
+            .read(cx)
+            .forward_task(&host, remote, local, cx)
+        else {
             return;
         };
         cx.spawn_in(window, async move |this, cx| {
