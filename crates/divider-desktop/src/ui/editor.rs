@@ -14,7 +14,7 @@ use divider_client::lsp::encoding::Encoding;
 use divider_client::lsp::languages::{Language, language_for};
 use divider_client::{Client, ReadFile};
 use gpui_kit::base::{h_flex, v_flex};
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants as _};
 use gpui_kit::component::command::{Command, CommandItem, CommandState};
 use gpui_kit::component::diff::{Diff, DiffFile, DiffMode, DiffState};
 use gpui_kit::component::dock::{Panel, PanelEvent, PanelId, TabGroup};
@@ -23,11 +23,11 @@ use gpui_kit::component::input::{
     Editor, EditorState, Input, InputEditsEvent, InputState, Position, Replace, Rope,
     ShowCompletions, TabSize,
 };
-use gpui_kit::component::menu::DropdownMenu as _;
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{Icon, IconName, Sizable as _, WindowExt as _};
+use gpui_kit::component::{Icon, IconName, Selectable as _, Sizable as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use serde_json::{Value, json};
@@ -50,6 +50,12 @@ use crate::ui::files::run;
 use crate::ui::theme::{
     GAP, Look, MONO_FAMILY, MONO_SIZE, RADIUS_SM, TEXT_BODY, TEXT_SMALL, overlay_dialog,
 };
+
+use crate::preview::PreviewKind;
+
+#[path = "editor_preview.rs"]
+mod doc_preview;
+pub use doc_preview::{Preview, PreviewView, Served, Shown};
 
 gpui_kit::actions!(
     divider_editor,
@@ -78,6 +84,8 @@ gpui_kit::actions!(
         RestartServer,
         OpenServerLog,
         ReopenWithEditor,
+        /// Markdown: the preview beside the editor on/off (Ctrl+K V, spec 022).
+        TogglePreview,
     ]
 );
 
@@ -117,6 +125,7 @@ pub fn key_bindings() -> Vec<KeyBinding> {
                 EditorKey::Fold => KeyBinding::new(key, FoldAtCursor, ctx),
                 EditorKey::Unfold => KeyBinding::new(key, UnfoldAtCursor, ctx),
                 EditorKey::SoftWrap => KeyBinding::new(key, ToggleSoftWrap, ctx),
+                EditorKey::TogglePreview => KeyBinding::new(key, TogglePreview, ctx),
                 // gpui-kit binds these keys to its own add-cursor actions.
                 EditorKey::AddCursorAbove | EditorKey::AddCursorBelow => return None,
             })
@@ -360,6 +369,16 @@ pub enum Body {
         size: u64,
     },
     Failed(String),
+    /// A preview with no text body (image, PDF, media, a CSV over the editor limits):
+    /// the document's `preview` is shown alone.
+    Preview,
+    /// The bytes are not the kind the name says (spec 022 "Opening files" 3).
+    NotValid {
+        title: String,
+        detail: String,
+        /// The content reads as text: "Open as text" is offered.
+        text: Option<divider_client::FileContent>,
+    },
 }
 
 pub enum DocEvent {
@@ -367,6 +386,10 @@ pub enum DocEvent {
     Edited,
     /// The text is in the view (the active tab takes focus).
     Loaded,
+    /// A preview's "Download to…".
+    DownloadTo,
+    /// HTML "Open in browser".
+    OpenInBrowser,
 }
 
 pub struct Document {
@@ -392,6 +415,21 @@ pub struct Document {
     hub: Entity<LspHub>,
     _watch: Vec<Task<()>>,
     _subscriptions: Vec<Subscription>,
+    /// The preview kind of the file name (spec 022), `None` for 016's rules.
+    pub kind: Option<PreviewKind>,
+    pub preview: Option<Preview>,
+    /// Bytes read so far of a preview load.
+    progress: crate::ui::preview::Progress,
+    load_started: Instant,
+    /// The HTML page's static server and forward ("Open in browser").
+    pub served: Option<Served>,
+    registry: WeakEntity<EditorRegistry>,
+    /// A preview fed by the buffer renders again after the pause.
+    refresh: Option<Task<()>>,
+    /// A preview-only body could not follow the file ("Deleted on disk", …).
+    disk_note: Option<String>,
+    _load: Option<crate::ui::preview::Job>,
+    _preview_subs: Vec<Subscription>,
 }
 
 impl EventEmitter<DocEvent> for Document {}
@@ -425,6 +463,16 @@ impl Document {
             hub,
             _watch: Vec::new(),
             _subscriptions: Vec::new(),
+            kind: crate::preview::kind_for_name(name_of(&request.path)),
+            preview: None,
+            progress: Default::default(),
+            load_started: Instant::now(),
+            served: None,
+            registry: registry.clone(),
+            refresh: None,
+            disk_note: None,
+            _load: None,
+            _preview_subs: Vec::new(),
         };
         let me = cx.weak_entity();
         let _ = registry.update(cx, |r, _| r.register(me));
@@ -524,6 +572,17 @@ impl Document {
             ));
             return;
         };
+        match self.kind {
+            Some(k @ (PreviewKind::Video | PreviewKind::Audio)) => {
+                self.open_media(k, client, window, cx);
+                return;
+            }
+            Some(k) if !k.is_text() => {
+                self.load_bytes(k, client, window, cx);
+                return;
+            }
+            _ => {}
+        }
         let path = self.path.clone();
         let rx = run(async move { client.read_file(&path, READ_MAX).await });
         cx.spawn_in(window, async move |this, cx| {
@@ -561,6 +620,7 @@ impl Document {
         let too_large = text::exceeds_limits(&decoded);
         let editable_anyway = self.force_edit && c.bytes.len() <= EDIT_MAX_BYTES;
         if let Some(reason) = too_large.filter(|_| !editable_anyway && !lossy) {
+            self.attach_text_preview(&decoded, true, window, cx);
             let view = cx.new(|cx| LargeView::new(decoded, window, cx));
             if let Some(g) = self.goto.take() {
                 view.update(cx, |v, cx| v.go_to(g.start.0 as usize, cx));
@@ -606,6 +666,11 @@ impl Document {
         });
         self._subscriptions
             .push(cx.subscribe(&editor, |d, _, ev: &InputEditsEvent, cx| d.edited(ev, cx)));
+        if self.kind == Some(PreviewKind::Markdown) {
+            self._subscriptions
+                .push(cx.observe(&editor, |d, e, cx| d.sync_scroll(&e, cx)));
+        }
+        self.attach_text_preview(&decoded, false, window, cx);
         self.model = Some(DocModel::new(decoded, format, c.etag, lossy));
         self.body = Body::Editor(editor);
         self.modified = false;
@@ -678,6 +743,7 @@ impl Document {
         if let (Some((_, rope)), Some(m)) = (ev.edits().last(), &self.model) {
             self.modified = !rope_eq(rope, &m.saved);
         }
+        self.schedule_refresh(cx);
         if !std::mem::take(&mut self.quiet) {
             cx.emit(DocEvent::Edited);
         }
@@ -836,9 +902,13 @@ impl Document {
         let Some(client) = self.client.clone() else {
             return;
         };
+        if matches!(self.body, Body::Preview) {
+            self.preview_disk_changed(client, window, cx);
+            return;
+        }
         if matches!(
             self.body,
-            Body::Loading | Body::Failed(_) | Body::Summary { .. }
+            Body::Loading | Body::Failed(_) | Body::Summary { .. } | Body::NotValid { .. }
         ) {
             return;
         }
@@ -905,6 +975,7 @@ impl Document {
             m.reloaded(new.clone(), etag, format);
         }
         self.quiet = true;
+        self.disk_reloaded(cx);
         editor.update(cx, |e, cx| {
             let line = e.cursor_position().line;
             let scroll = e.scroll_offset();
@@ -941,10 +1012,15 @@ impl Document {
         match r {
             Ok(ReadFile::Content(c)) => {
                 let (t, _, _) = text::decode(&c.bytes);
+                let shown = self.preview.is_some().then(|| t.clone());
                 view.update(cx, |v, cx| v.set_text(t, cx));
                 *changed = false;
                 if let Some(m) = self.model.as_mut() {
                     m.base_etag = Some(c.etag);
+                }
+                if let Some(t) = shown {
+                    self.disk_reloaded(cx);
+                    self.refresh_with(t, cx);
                 }
             }
             Ok(ReadFile::Skipped { .. }) => *changed = true,
@@ -962,6 +1038,9 @@ impl Document {
         hub.update(cx, |h, cx| h.closed(doc, &path, key, cx));
         self.sync = None;
         self._subscriptions.clear();
+        self._preview_subs.clear();
+        self.preview = None;
+        self.disk_note = None;
         self.force_edit = force_edit;
         self.body = Body::Loading;
         self.model = None;
@@ -1009,6 +1088,7 @@ impl Document {
         let doc = cx.entity_id();
         hub.update(cx, |h, cx| h.closed(doc, &path, key, cx));
         self._watch.clear();
+        self.stop_serving();
         if let Some(client) = self.client.clone() {
             let p = vec![self.path.clone()];
             run(async move { client.fs_unwatch(&p).await });
@@ -1261,6 +1341,8 @@ pub enum CardEvent {
         cwd: String,
         command: Vec<String>,
     },
+    /// HTML "Open in browser" (spec 022 R17): the workspace serves and forwards it.
+    OpenInBrowser(WeakEntity<Document>),
 }
 
 /// The keyboard hover popover.
@@ -1289,11 +1371,17 @@ impl EventEmitter<CardEvent> for EditorCard {}
 impl Focusable for EditorCard {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
         match self.active() {
-            Some(Item::Doc(d)) => match &d.read(cx).body {
-                Body::Editor(e) => e.focus_handle(cx),
-                Body::Large { view, .. } => view.focus_handle(cx),
-                _ => self.focus.clone(),
-            },
+            Some(Item::Doc(d)) => {
+                let doc = d.read(cx);
+                if let Some(f) = doc.preview_focus(cx) {
+                    return f;
+                }
+                match &doc.body {
+                    Body::Editor(e) => e.focus_handle(cx),
+                    Body::Large { view, .. } => view.focus_handle(cx),
+                    _ => self.focus.clone(),
+                }
+            }
             Some(Item::Compare(c)) => c.state.focus_handle(cx),
             None => self.focus.clone(),
         }
@@ -1428,7 +1516,7 @@ impl EditorCard {
             cx.subscribe_in(
                 &doc,
                 window,
-                move |card, _, ev: &DocEvent, window, cx| match ev {
+                move |card, doc, ev: &DocEvent, window, cx| match ev {
                     DocEvent::Edited => {
                         card.tabs.pin(id);
                         cx.notify();
@@ -1437,6 +1525,12 @@ impl EditorCard {
                         if card.tabs.active_id() == Some(id) {
                             card.focus_active(window, cx);
                         }
+                    }
+                    DocEvent::DownloadTo => {
+                        cx.emit(CardEvent::DownloadTo(doc.read(cx).path.clone()));
+                    }
+                    DocEvent::OpenInBrowser => {
+                        cx.emit(CardEvent::OpenInBrowser(doc.downgrade()));
                     }
                 },
             ),
@@ -2067,6 +2161,62 @@ impl EditorCard {
         .detach();
     }
 
+    /// Ctrl+K V: Markdown's preview beside the editor on/off, persisted
+    /// (`preview.markdown_side`).
+    fn toggle_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(d) = self.active_doc()
+            && d.update(cx, |d, cx| d.toggle_side(window, cx))
+        {
+            return;
+        }
+        // No Markdown preview here: only the stored preference flips.
+        let mut s = Settings::load();
+        s.preview.markdown_side = !s.preview.markdown_side;
+        if let Err(e) = s.save() {
+            window.push_notification(format!("Setting not saved: {e}"), cx);
+        }
+        cx.notify();
+    }
+
+    /// A preview's `⋯` menu: Open with system app, Download to…, Copy path.
+    fn more_menu(&self, doc: &Entity<Document>, cx: &Context<Self>) -> AnyElement {
+        let d = doc.read(cx);
+        let system = crate::preview::openable_externally(d.name());
+        let (host, path, client) = (d.host.clone(), d.path.clone(), d.client.clone());
+        let weak = cx.entity().downgrade();
+        Button::new("preview-more")
+            .ghost()
+            .xsmall()
+            .icon(IconName::Ellipsis)
+            .tooltip("More")
+            .dropdown_menu(move |mut menu, _, _| {
+                if system {
+                    let (host, path, client) = (host.clone(), path.clone(), client.clone());
+                    menu = menu.item(PopupMenuItem::new("Open with system app").on_click(
+                        move |_, window, cx| {
+                            crate::ui::preview::open_with_system_app(
+                                &host,
+                                &path,
+                                client.clone(),
+                                window,
+                                cx,
+                            );
+                        },
+                    ));
+                }
+                let (p1, p2, w) = (path.clone(), path.clone(), weak.clone());
+                menu.item(
+                    PopupMenuItem::new("Download to…").on_click(move |_, _, cx| {
+                        let _ = w.update(cx, |_, cx| cx.emit(CardEvent::DownloadTo(p1.clone())));
+                    }),
+                )
+                .item(PopupMenuItem::new("Copy path").on_click(move |_, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(p2.clone()));
+                }))
+            })
+            .into_any_element()
+    }
+
     // ----- render ---------------------------------------------------------------------------
 
     fn tab_strip(&self, look: &Look, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2292,19 +2442,32 @@ impl EditorCard {
                 );
             }
         }
-        if let Some(l) = d.language {
-            right.push(muted(l.id.to_owned()));
-        }
-        if let Some(e) = d.editor() {
-            let p = e.read(cx).cursor_position();
-            right.push(muted(format!("Ln {}, Col {}", p.line + 1, p.character + 1)));
-        }
-        if let Some(m) = &d.model
-            && !matches!(d.body, Body::Large { .. })
-        {
-            right.push(muted(m.format.indent.label()));
-            for n in m.format.notes() {
-                right.push(muted(n.to_owned()));
+        // A preview on screen alone: its facts replace the editor's.
+        let alone = d
+            .preview_shown()
+            .filter(|p| matches!(d.body, Body::Preview) || p.shown == Shown::Rendered);
+        if let Some(p) = alone {
+            let facts = if d.kind == Some(PreviewKind::Html) {
+                vec!["Simplified page".to_owned()]
+            } else {
+                p.view.facts(cx)
+            };
+            right.extend(facts.into_iter().map(muted));
+        } else {
+            if let Some(l) = d.language {
+                right.push(muted(l.id.to_owned()));
+            }
+            if let Some(e) = d.editor() {
+                let p = e.read(cx).cursor_position();
+                right.push(muted(format!("Ln {}, Col {}", p.line + 1, p.character + 1)));
+            }
+            if let Some(m) = &d.model
+                && !matches!(d.body, Body::Large { .. })
+            {
+                right.push(muted(m.format.indent.label()));
+                for n in m.format.notes() {
+                    right.push(muted(n.to_owned()));
+                }
             }
         }
         let mut row = h_flex()
@@ -2316,6 +2479,59 @@ impl EditorCard {
                 row = row.child(div().text_color(look.muted).child("·"));
             }
             row = row.child(el);
+        }
+        if let Some(p) = alone {
+            row = row.children(p.view.controls(cx));
+        }
+        let switch = d.switch();
+        if !switch.is_empty() {
+            let current = d.preview.as_ref().map(|p| p.shown);
+            let doc_s = doc.clone();
+            let segments = switch.clone();
+            row = row.child(
+                ButtonGroup::new("preview-switch")
+                    .compact()
+                    .xsmall()
+                    .children(switch.into_iter().map(|(label, shown)| {
+                        Button::new(SharedString::from(format!("preview-switch-{label}")))
+                            .xsmall()
+                            .label(label)
+                            .tooltip(format!("View: {label}"))
+                            .accessibility_label(format!("View: {label}"))
+                            .selected(current == Some(shown))
+                    }))
+                    .on_click(move |ix: &Vec<usize>, window, cx| {
+                        if let Some((_, shown)) = ix.first().and_then(|i| segments.get(*i)) {
+                            let shown = *shown;
+                            doc_s.update(cx, |d, cx| d.set_shown(shown, window, cx));
+                        }
+                    }),
+            );
+        }
+        if d.kind == Some(PreviewKind::Html) && d.client.is_some() {
+            let serves = d.client.as_ref().is_some_and(Client::has_serve);
+            let tip = if serves {
+                format!(
+                    "Serves this file's folder from {} to your browser through a forwarded port. Scripts in the page run in your browser and can read the other files in this folder.",
+                    crate::remote::host_label(&d.host)
+                )
+            } else {
+                "Copies this file to your PC and opens it in your browser. Scripts in it will run there; linked files are not copied.".to_owned()
+            };
+            let weak = doc.downgrade();
+            row = row.child(
+                Button::new("html-open-browser")
+                    .ghost()
+                    .xsmall()
+                    .label("Open in browser")
+                    .tooltip(tip)
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        cx.emit(CardEvent::OpenInBrowser(weak.clone()));
+                    })),
+            );
+        }
+        if d.kind.is_some() {
+            row = row.child(self.more_menu(doc, cx));
         }
         h_flex()
             .h(px(28.))
@@ -2357,6 +2573,22 @@ impl EditorCard {
                 .text_size(px(TEXT_BODY))
                 .child(div().flex_1().min_w_0().truncate().child(text))
         };
+        if let Some(problem) = d.preview_problem(cx) {
+            let doc = doc.clone();
+            return Some(
+                base(problem)
+                    .child(
+                        Button::new("preview-reload")
+                            .ghost()
+                            .small()
+                            .label("Reload")
+                            .on_click(move |_, window, cx| {
+                                doc.update(cx, |d, cx| d.reopen(false, window, cx));
+                            }),
+                    )
+                    .into_any_element(),
+            );
+        }
         if let Body::Large {
             editable, reason, ..
         } = &d.body
@@ -2534,17 +2766,79 @@ impl EditorCard {
 
     fn body(&self, doc: &Entity<Document>, look: &Look, cx: &mut Context<Self>) -> AnyElement {
         let d = doc.read(cx);
+        if let Some(p) = &d.preview {
+            match (&d.body, p.shown) {
+                (Body::Preview, _) | (Body::Editor(_) | Body::Large { .. }, Shown::Rendered) => {
+                    return div()
+                        .size_full()
+                        .font_family(crate::ui::theme::UI_FAMILY)
+                        .text_size(px(TEXT_BODY))
+                        .child(p.view.element())
+                        .into_any_element();
+                }
+                (Body::Editor(e), Shown::Side) => {
+                    return h_flex()
+                        .size_full()
+                        .gap(px(GAP / 2.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .h_full()
+                                .child(Editor::new(e).bordered(false).h_full()),
+                        )
+                        .child(div().w(px(1.)).h_full().flex_none().bg(look.divider))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .h_full()
+                                .font_family(crate::ui::theme::UI_FAMILY)
+                                .text_size(px(TEXT_BODY))
+                                .child(p.view.element()),
+                        )
+                        .into_any_element();
+                }
+                _ => {}
+            }
+        }
         match &d.body {
-            Body::Loading => div().size_full().into_any_element(),
+            Body::Loading => match d.loading() {
+                Some((percent, words)) => v_flex()
+                    .size_full()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(8.))
+                    .font_family(crate::ui::theme::UI_FAMILY)
+                    .child(div().w(px(200.)).child(
+                        gpui_kit::component::progress::Progress::new("doc-loading").value(percent),
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(TEXT_SMALL))
+                            .text_color(look.muted)
+                            .child(words),
+                    )
+                    .into_any_element(),
+                None => div().size_full().into_any_element(),
+            },
             Body::Editor(e) => Editor::new(e).bordered(false).h_full().into_any_element(),
             Body::Large { view, .. } => view.clone().into_any_element(),
+            Body::Preview => div().size_full().into_any_element(),
             Body::Summary { binary, size } => {
-                let title = if *binary {
+                let preview = d.kind.is_some_and(|k| !k.is_text());
+                let title = if preview {
+                    format!("Too large to preview · {}", human_size(*size))
+                } else if *binary {
                     format!("Binary file · {}", human_size(*size))
                 } else {
                     format!("Too large to open · {}", human_size(*size))
                 };
+                let system = d.kind.is_some()
+                    && crate::preview::openable_externally(d.name())
+                    && *size <= crate::preview::cache::OPEN_MAX;
                 let path = d.path.clone();
+                let doc = doc.clone();
                 v_flex()
                     .size_full()
                     .items_center()
@@ -2558,21 +2852,84 @@ impl EditorCard {
                             .child(title),
                     )
                     .child(
-                        Button::new("editor-download")
-                            .primary()
-                            .label("Download to…")
-                            .on_click(cx.listener(move |_, _, _, cx| {
-                                cx.emit(CardEvent::DownloadTo(path.clone()));
-                            })),
+                        h_flex()
+                            .gap(px(8.))
+                            .child(
+                                Button::new("editor-download")
+                                    .primary()
+                                    .label("Download to…")
+                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                        cx.emit(CardEvent::DownloadTo(path.clone()));
+                                    })),
+                            )
+                            .when(system, |el| {
+                                el.child(
+                                    Button::new("editor-system-open")
+                                        .ghost()
+                                        .label("Open with system app")
+                                        .on_click(move |_, window, cx| {
+                                            let d = doc.read(cx);
+                                            let (host, path, client) =
+                                                (d.host.clone(), d.path.clone(), d.client.clone());
+                                            crate::ui::preview::open_with_system_app(
+                                                &host, &path, client, window, cx,
+                                            );
+                                        }),
+                                )
+                            }),
                     )
                     .into_any_element()
             }
-            Body::Failed(e) => div()
-                .p(px(16.))
-                .font_family(crate::ui::theme::UI_FAMILY)
-                .text_color(look.error)
-                .child(e.clone())
-                .into_any_element(),
+            Body::NotValid {
+                title,
+                detail,
+                text,
+            } => {
+                let mut buttons = Vec::new();
+                if text.is_some() {
+                    let doc = doc.clone();
+                    buttons.push(
+                        Button::new("editor-open-as-text")
+                            .small()
+                            .label("Open as text")
+                            .on_click(move |_, window, cx| {
+                                doc.update(cx, |d, cx| d.open_as_text(window, cx));
+                            })
+                            .into_any_element(),
+                    );
+                }
+                let path = d.path.clone();
+                buttons.push(
+                    Button::new("editor-not-valid-download")
+                        .small()
+                        .ghost()
+                        .label("Download to…")
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            cx.emit(CardEvent::DownloadTo(path.clone()));
+                        }))
+                        .into_any_element(),
+                );
+                crate::ui::preview::message(title.clone(), Some(detail.clone()), buttons, look)
+            }
+            Body::Failed(e) => {
+                let doc = doc.clone();
+                v_flex()
+                    .p(px(16.))
+                    .gap(px(8.))
+                    .items_start()
+                    .font_family(crate::ui::theme::UI_FAMILY)
+                    .child(div().text_color(look.error).child(e.clone()))
+                    .child(
+                        Button::new("editor-failed-reload")
+                            .ghost()
+                            .small()
+                            .label("Reload")
+                            .on_click(move |_, window, cx| {
+                                doc.update(cx, |d, cx| d.reopen(false, window, cx));
+                            }),
+                    )
+                    .into_any_element()
+            }
         }
     }
 
@@ -2825,6 +3182,7 @@ impl Render for EditorCard {
                     cx.write_to_clipboard(ClipboardItem::new_string(key.1));
                 }
             }))
+            .on_action(cx.listener(|c, _: &TogglePreview, w, cx| c.toggle_preview(w, cx)))
             .child(
                 look.card(Surface::Content)
                     .size_full()
@@ -2885,7 +3243,7 @@ fn group_digits(n: usize) -> String {
 }
 
 #[derive(Clone, Copy)]
-enum Style {
+pub(crate) enum Style {
     Plain,
     Primary,
     Danger,
@@ -2897,7 +3255,7 @@ pub type Act = Rc<dyn Fn(&mut Window, &mut App)>;
 type OpenAt = Rc<dyn Fn((String, Goto), &mut App)>;
 
 /// A dialog with buttons (the last is the default); every button closes it.
-fn confirm(
+pub(crate) fn confirm(
     window: &mut Window,
     cx: &mut App,
     title: String,

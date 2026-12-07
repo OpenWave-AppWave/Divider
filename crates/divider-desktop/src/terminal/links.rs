@@ -137,12 +137,81 @@ fn columns_for(row: &TerminalRow, text: Range<usize>) -> Option<Range<u16>> {
     columns.filter(|range| range.start < range.end)
 }
 
+/// Where a `file://` link points (spec 022 research R13).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FileLink {
+    /// A path on the session's host.
+    Host(String),
+    /// A link naming another machine.
+    OtherMachine(String),
+    NotFile,
+}
+
+/// A `file://` URL as a path on the session's host when its authority is
+/// empty, `localhost` or one of `host_names` (case-insensitive). A Windows
+/// host's `/C:/…` loses the slash before the drive.
+#[must_use]
+pub fn file_link(url: &str, host_names: &[&str], windows_host: bool) -> FileLink {
+    let Some(rest) = url.trim().strip_prefix("file://") else {
+        return FileLink::NotFile;
+    };
+    let Some(slash) = rest.find('/') else {
+        return FileLink::NotFile;
+    };
+    let authority = &rest[..slash];
+    let mine = authority.is_empty()
+        || authority.eq_ignore_ascii_case("localhost")
+        || host_names.iter().any(|n| n.eq_ignore_ascii_case(authority));
+    if !mine {
+        return FileLink::OtherMachine(authority.to_owned());
+    }
+    let raw = rest[slash..].split(['?', '#']).next().unwrap_or("");
+    let Some(path) = crate::preview::links::percent_decode(raw)
+        .and_then(|b| String::from_utf8(b).ok())
+        .filter(|p| !p.contains('\0'))
+    else {
+        return FileLink::NotFile;
+    };
+    if windows_host && path.as_bytes().get(2) == Some(&b':') {
+        return FileLink::Host(path[1..].to_owned());
+    }
+    FileLink::Host(path)
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
     use super::*;
     use crate::terminal::frame::CellSpan;
+
+    #[test]
+    fn file_links_on_the_session_host() {
+        let names = ["vps-1", "vps.example.com"];
+        assert_eq!(
+            file_link("file:///home/u/shot.png", &names, false),
+            FileLink::Host("/home/u/shot.png".into())
+        );
+        assert_eq!(
+            file_link("file://localhost/home/u/a%20b.pdf", &names, false),
+            FileLink::Host("/home/u/a b.pdf".into())
+        );
+        assert_eq!(
+            file_link("file://VPS-1/tmp/x", &names, false),
+            FileLink::Host("/tmp/x".into())
+        );
+        assert_eq!(
+            file_link("file:///C:/Users/u/r.html", &names, true),
+            FileLink::Host("C:/Users/u/r.html".into())
+        );
+        assert_eq!(
+            file_link("file://laptop/home/x", &names, false),
+            FileLink::OtherMachine("laptop".into())
+        );
+        assert_eq!(file_link("https://x.dev", &names, false), FileLink::NotFile);
+        assert_eq!(file_link("file://host", &names, false), FileLink::NotFile);
+        assert_eq!(file_link("file:///a%00b", &names, false), FileLink::NotFile);
+    }
 
     fn row(text: &str) -> TerminalRow {
         let cells: Vec<CellSpan> = text

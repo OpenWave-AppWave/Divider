@@ -122,6 +122,8 @@ pub enum EditorKey {
     SoftWrap,
     AddCursorAbove,
     AddCursorBelow,
+    /// Markdown: the preview beside the editor on/off (spec 022).
+    TogglePreview,
 }
 
 /// The editor key table (Windows/Linux keys; macOS uses Cmd and the noted
@@ -156,6 +158,37 @@ pub const EDITOR: &[(&str, EditorKey)] = &[
         pick("cmd-alt-down", "ctrl-alt-down"),
         EditorKey::AddCursorBelow,
     ),
+    (pick("cmd-k v", "ctrl-k v"), EditorKey::TogglePreview),
+];
+
+/// The preview key context (spec 022 contracts/desktop.md "Keys"): bound
+/// while an image, PDF, table or media body has focus.
+pub const PREVIEW_CONTEXT: &str = "Preview";
+
+/// Preview actions with keys (arrows, Page Up/Down, Home/End are read by
+/// the views themselves).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreviewKey {
+    ZoomIn,
+    ZoomOut,
+    Fit,
+    ActualSize,
+    ToggleAnimation,
+    GoToPage,
+    TogglePreview,
+    Copy,
+}
+
+pub const PREVIEW: &[(&str, PreviewKey)] = &[
+    (pick("cmd-=", "ctrl-="), PreviewKey::ZoomIn),
+    (pick("cmd-+", "ctrl-+"), PreviewKey::ZoomIn),
+    (pick("cmd--", "ctrl--"), PreviewKey::ZoomOut),
+    (pick("cmd-0", "ctrl-0"), PreviewKey::Fit),
+    (pick("cmd-1", "ctrl-1"), PreviewKey::ActualSize),
+    ("space", PreviewKey::ToggleAnimation),
+    (pick("cmd-g", "ctrl-g"), PreviewKey::GoToPage),
+    (pick("cmd-k v", "ctrl-k v"), PreviewKey::TogglePreview),
+    (pick("cmd-c", "ctrl-c"), PreviewKey::Copy),
 ];
 
 /// Editor keys that are also global keys (VS Code's meaning wins in an editor; the global
@@ -177,6 +210,22 @@ pub const EDITOR_EXCEPTIONS: &[&str] = if MAC {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_keys_never_shadow_global_keys() {
+        for (key, _) in PREVIEW {
+            assert!(!WORKSPACE.contains(key), "{key} is a workspace key");
+            assert_ne!(*key, "ctrl-k", "plain Ctrl+K stays with the terminal");
+        }
+        for key in ["ctrl-=", "ctrl-0", "ctrl--", "cmd-=", "cmd-0"] {
+            assert!(!WORKSPACE.contains(&key), "{key} is terminal/preview only");
+        }
+        assert!(
+            EDITOR
+                .iter()
+                .any(|(k, a)| *a == EditorKey::TogglePreview && k.ends_with("-k v"))
+        );
+    }
 
     #[test]
     fn ctrl_k_stays_with_the_terminal() {

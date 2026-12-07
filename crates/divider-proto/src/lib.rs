@@ -7,6 +7,7 @@ pub mod fs;
 pub mod history;
 pub mod hosts;
 pub mod lsp;
+pub mod media;
 pub mod ports;
 pub mod rpc;
 pub mod skill;

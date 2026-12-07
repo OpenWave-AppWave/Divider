@@ -181,7 +181,7 @@ impl LspService {
 
     /// The login environment, resolved again when `refresh` and the last
     /// resolution is a minute old.
-    async fn login_env(&self, refresh: bool) -> LoginEnv {
+    pub(crate) async fn login_env(&self, refresh: bool) -> LoginEnv {
         let fixed = self.test.lock().expect("test").env.clone();
         if let Some(e) = fixed {
             return e;

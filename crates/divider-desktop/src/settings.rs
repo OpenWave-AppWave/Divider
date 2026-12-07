@@ -42,6 +42,9 @@ pub struct Settings {
     /// Forward ports that sessions open or print automatically (spec 018).
     #[serde(default = "default_true")]
     pub ports_auto_forward: bool,
+    /// File previews (spec 022).
+    #[serde(default)]
+    pub preview: PreviewSettings,
 }
 
 /// `sidebar`: the card's width (dragged) and whether it shows.
@@ -86,6 +89,35 @@ pub enum DiffMode {
     #[default]
     Unified,
     Split,
+}
+
+/// `preview` (spec 022 data-model.md "Settings").
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreviewSettings {
+    /// Markdown opens with its preview beside the editor (Ctrl+K V).
+    #[serde(default = "default_true")]
+    pub markdown_side: bool,
+    /// The view HTML files open in.
+    #[serde(default)]
+    pub html_view: HtmlView,
+}
+
+impl Default for PreviewSettings {
+    fn default() -> Self {
+        Self {
+            markdown_side: true,
+            html_view: HtmlView::Page,
+        }
+    }
+}
+
+/// `preview.html_view`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HtmlView {
+    #[default]
+    Page,
+    Code,
 }
 
 /// `editor` (spec 016 data-model.md "Settings").
@@ -194,6 +226,7 @@ impl Default for Settings {
             editor: EditorSettings::default(),
             changes: ChangesSettings::default(),
             ports_auto_forward: true,
+            preview: PreviewSettings::default(),
         }
     }
 }
@@ -284,6 +317,20 @@ pub fn path() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_defaults_and_round_trip() {
+        let s = Settings::parse(r#"{"terminal_opacity": 80}"#);
+        assert!(s.preview.markdown_side);
+        assert_eq!(s.preview.html_view, HtmlView::Page);
+        let s = Settings::parse(r#"{"preview": {"html_view": "code"}}"#);
+        assert!(s.preview.markdown_side);
+        assert_eq!(s.preview.html_view, HtmlView::Code);
+        let mut t = Settings::default();
+        t.preview.markdown_side = false;
+        let back = Settings::parse(&serde_json::to_string(&t).unwrap());
+        assert_eq!(back.preview, t.preview);
+    }
 
     #[test]
     fn editor_settings_default_and_round_trip() {

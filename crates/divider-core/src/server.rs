@@ -64,6 +64,8 @@ pub const CAPABILITIES: &[&str] = &[
     capability::PORTS,
     capability::HISTORY,
     capability::TASKS,
+    capability::MEDIA,
+    capability::SERVE,
 ];
 
 /// What connections and accept loops do (a handover pauses, then closes).
@@ -140,6 +142,10 @@ pub struct Daemon {
     pub(crate) history: Arc<crate::history::Store>,
     /// Tasks from tracker issues (spec 020).
     pub(crate) tasks: Arc<crate::task::Tasks>,
+    /// Video and audio details (spec 022).
+    pub(crate) media: Arc<crate::media::MediaService>,
+    /// Static servers for "Open in browser" (spec 022).
+    pub(crate) serve: Arc<crate::serve::ServeService>,
 }
 
 impl Daemon {
@@ -217,6 +223,15 @@ impl Daemon {
             (changes.opener(), Priority::Bulk),
         );
         let tasks = crate::task::Tasks::new(&paths, changes.git(), vault.clone());
+        let media = crate::media::MediaService::new(
+            crate::paths::home_dir().unwrap_or_else(|| paths.root.clone()),
+            lsp.clone(),
+        );
+        kinds.insert(
+            divider_proto::media::STREAM_MEDIA_PROBE.to_owned(),
+            (media.opener(), Priority::Bulk),
+        );
+        let serve_home = crate::paths::home_dir().unwrap_or_else(|| paths.root.clone());
         let daemon = Arc::new_cyclic(|me: &std::sync::Weak<Daemon>| {
             // Ports (spec 018): attribution asks the daemon for its sessions.
             let weak = me.clone();
@@ -230,6 +245,7 @@ impl Daemon {
                 (ports.opener(), Priority::Bulk),
             );
             status.set_ports(ports.clone());
+            let serve = crate::serve::ServeService::new(serve_home, ports.clone());
             kinds.insert(
                 divider_proto::history::STREAM_HISTORY_SEARCH.to_owned(),
                 (history_opener(me.clone()), Priority::Bulk),
@@ -276,6 +292,8 @@ impl Daemon {
                 ports,
                 history,
                 tasks,
+                media,
+                serve,
             }
         });
         daemon.changes.attach(Arc::downgrade(&daemon));
@@ -302,6 +320,17 @@ impl Daemon {
     #[cfg(any(test, feature = "testkit"))]
     pub fn lsp(&self) -> &Arc<crate::lsp::LspService> {
         &self.lsp
+    }
+
+    /// The media service (tests: the tools' PATH).
+    pub fn media(&self) -> &Arc<crate::media::MediaService> {
+        &self.media
+    }
+
+    /// The static servers (tests: idle time, count).
+    #[cfg(any(test, feature = "testkit"))]
+    pub fn servers(&self) -> &Arc<crate::serve::ServeService> {
+        &self.serve
     }
 
     /// The file service (tests: free-space injection).
@@ -684,6 +713,7 @@ impl Daemon {
         self.files.release_conn(conn.id);
         self.changes.release_conn(conn.id);
         self.ports.unsubscribe(conn.id);
+        self.serve.release_conn(conn.id);
         let closing = *self.phase.borrow() == Phase::Closing;
         for (_, route) in conn.channels.drain() {
             match route {
@@ -1194,6 +1224,16 @@ impl Daemon {
                 self.tasks.request(&conn.out, id, m, params);
                 return None;
             }
+            // The static server for "Open in browser" (spec 022) needs
+            // `ports` and `streams`; never forwarded.
+            m if m.starts_with("serve.")
+                && conn.caps.contains(capability::SERVE)
+                && conn.caps.contains(capability::PORTS)
+                && conn.caps.contains(capability::STREAMS) =>
+            {
+                self.serve_request(conn, id, m, params);
+                return None;
+            }
             m if m.starts_with("fs.") && conn.caps.contains(capability::FILES) => {
                 self.files.request(conn.id, &conn.out, id, m, params);
                 return None;
@@ -1241,6 +1281,26 @@ impl Daemon {
                 )),
             ),
         }
+    }
+
+    /// `serve.*` (spec 022 contracts/protocol.md "Capability `serve`").
+    fn serve_request(&self, conn: &Conn, id: u64, name: &str, params: Value) {
+        let r = match name {
+            method::SERVE_START => rpc::params::<divider_proto::media::ServeParams>(params)
+                .and_then(|p| self.serve.start(conn.id, p))
+                .map(|r| json!(r)),
+            method::SERVE_STOP => {
+                rpc::params::<divider_proto::media::ServeStopParams>(params).map(|p| {
+                    self.serve.stop(conn.id, p.id);
+                    json!({})
+                })
+            }
+            _ => Err(RpcError::new(
+                code::METHOD_NOT_FOUND,
+                format!("unknown method {name}"),
+            )),
+        };
+        answer(&conn.out, id, r);
     }
 
     /// What port attribution needs: live sessions (own and relayed) with
