@@ -358,13 +358,19 @@ pub fn content_type(name: &str) -> &'static str {
 }
 
 /// The file a request names, when it is a regular file inside the folder
-/// (symbolic links leaving it are refused).
+/// (symbolic links leaving it are refused). The rules apply to the resolved
+/// path too: a link or a Windows 8.3 short name (`ENV~1`) that reaches a
+/// hidden file or folder is refused like the hidden name itself.
 fn target(ctx: &Ctx, path: &str) -> Option<(PathBuf, u64)> {
     let segs = segments(&ctx.token, path)?;
     let mut p = ctx.root.clone();
     p.extend(&segs);
     let real = std::fs::canonicalize(&p).ok()?;
-    if !real.starts_with(&ctx.root) {
+    let below = real.strip_prefix(&ctx.root).ok()?;
+    if below
+        .components()
+        .any(|c| c.as_os_str().to_string_lossy().starts_with('.'))
+    {
         return None;
     }
     let m = std::fs::metadata(&real).ok()?;

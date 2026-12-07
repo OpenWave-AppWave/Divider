@@ -386,6 +386,46 @@ The simplified HTML page keeps web images as alt text (the owner named Markdown 
    `fs.read` client path, `keys.rs`/`settings.rs`, terminal links and the port service match the
    assumptions; the dock tab × (ADR-034) closes editor tabs through `Panel::on_removed`, so a
    tab's preview resources (loads, downloads, HTML servers) are released on drop of its document.
+2. **Web pictures on the PC, Markdown only** (R18): fetched with `ureq` by the desktop under the R18
+   caps (URLs with user info refused, `http`/`https`, 10 s, ≤ 5 redirects, ≤ 16 MiB), inside the
+   50-picture budget and the same bounded decoder (SVG badges through the safe `usvg` options). The
+   simplified HTML page keeps web pictures as alt text. Residual risk: a document can make the PC
+   send GET requests to addresses it names (the owner chose "always load").
+3. **`serve` is its own capability**; "Open in browser" falls back to the R5 single-file copy when the
+   host lacks `serve` *or* the window has no port forwarder for it. A second click reuses the tab's
+   server and forward; the forward is a manual one (visible in the Ports view, not saved).
+4. **`media.probe` is not refused per connection**: the stream handler cannot see a connection's
+   negotiated capabilities, and an older client never opens the stream; the client refuses with
+   `MEDIA_UNSUPPORTED` itself.
+5. **HTML attack test without `html5ever`** (T022): the `src`/`href` values a parser would extract
+   are listed by hand in the test, so no new dev-dependency.
+6. **Large text files**: Markdown/HTML/SVG over the editor limits but ≤ 4 MiB keep the view switch
+   with Code = 016's read-only large view (Preview/Page/Image selected by default); Side by side is
+   not offered for them.
+7. **CSV Code side**: 016's editor exists only when the bytes are within `EDIT_MAX_BYTES`; the table
+   always decodes the file's bytes itself. A read-only (lossy) buffer never feeds the table; a
+   change on disk re-reads the bytes for the table, owner edits feed it after the pause.
+8. **Preview-only bodies** (image, PDF, media, CSV over the editor limits) have no `DocModel`: a
+   change on disk reloads the view; "Deleted on disk" and "Could not reload: …" appear in 016's bar
+   style with Reload. A read refused as `FS_CONFLICT` shows "Changed while reading"; 016's failure
+   body gained a Reload button for it.
+9. **Terminal `file://` links**: the session host's names are its host id, its label, the part after
+   `@`, and for "This computer" `COMPUTERNAME`/`HOSTNAME`. A `/X:/…` path loses its first slash on
+   every host (the pane does not know the daemon's platform, and only a Windows drive looks like
+   that).
+10. **Media card**: re-probes on every `fs.changed` and rescan (which also covers "once after a
+    reconnect"); Play shows its progress in the card, the > 500 MB question uses 016's dialog.
+11. **Polling instead of wakers**: the PDF worker's pages and copy progress are read by the UI on a
+    timer (PDF 30 ms while pages are pending, 250 ms idle; copies 200 ms).
+12. **Buttons with symbols** (`−`, `+`, `1:1`) carry accessible names ("Zoom out", …) and the view
+    switch segments "View: Page" etc. (`Button::accessibility_label`).
+13. **Preview cache sweep** at start runs on a plain thread, for normal windows only (not `--demo`
+    or `--bench`).
+14. **T023 size gate — over budget, not switched**: Windows release `divider-desktop.exe` (thin LTO,
+    `codegen-units = 1`, xwin) is 70,900,224 bytes with `hayro` 0.9 + `embed-fonts` and 64,857,600
+    bytes with `hayro` removed (PDF worker stubbed for the measurement only): **+6,042,624 bytes
+    (5.76 MiB)**, over the 4 MiB budget. Per the gate the switch to `pdfium-render` is left to the
+    integrator/owner; `hayro` stays until then.
 
 ## Sources
 

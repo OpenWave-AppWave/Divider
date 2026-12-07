@@ -46,7 +46,7 @@ Prepare:
 
 | # | Do | Expect |
 |---|---|---|
-| 13 | Click `README.md` | Editor on the left, rendered document on the right (headings, table, highlighted code, the local picture `img/diagram.png`); the web badge shows its alt text only. |
+| 13 | Click `README.md` | Editor on the left, rendered document on the right (headings, table, highlighted code, the local picture `img/diagram.png`, the web badge (fetched by your PC) and the small data picture). |
 | 14 | Type a new heading in the editor | The right side shows it about half a second after you stop typing; scrolling the editor moves the preview to the same part. |
 | 15 | Click the link `docs/other.md` in the preview; then the link `https://example.com` | `other.md` opens in Divider; the web link opens in your browser. Hover shows the target first. |
 | 16 | Press Ctrl+K V; open `CHANGELOG.md` | The preview hides; the next Markdown file opens without it. Ctrl+K V brings it back. |
@@ -62,7 +62,7 @@ Prepare:
 |---|---|---|
 | 22 | Click `report.html` | Page view: headings, table, the local image; notice "Simplified page — no styles or scripts…"; the script's text change does not happen; the iframe and remote image are absent. |
 | 23 | Switch to Code, close the tab, open `report.html` again | It opens in Code (choice remembered); switch back to Page. |
-| 24 | Click "Open in browser" (read its tooltip first) | Edge (your default browser) opens the copied file and runs its script there. |
+| 24 | Click "Open in browser" (read its tooltip first) | Edge (your default browser) opens `http://127.0.0.1:<port>/<token>/report.html` served from the VPS through a forwarded port (listed in the Ports view): the script runs there and the local image loads. Closing the tab stops the server and the forward. |
 
 ### PDF (US5)
 

@@ -429,6 +429,7 @@ Runda 13 #7–#8. Właściciel był nieosiągalny przy szczegółach: decyzje po
 - **Odtwórz**: do 4 GiB, powyżej 500 MB (bez kopii w pamięci podręcznej) najpierw pytanie z rozmiarem (decyzja właściciela).
 - **Bez zmian**: TUI (dalej `$EDITOR`), CLI. Poza zakresem: odtwarzanie w aplikacji, HTML ze stylami i skryptami w aplikacji, diff obrazów, AVIF/HEIC/PSD/RAW, dokumenty Office.
 - **Weryfikacja**: logika podglądu w czystych modułach `divider-desktop/src/preview/` testowanych na Linuksie (`--no-default-features`), widoki przez `scripts/xwin.sh clippy`, zachowanie przez właściciela na Windows (`specs/022-file-preview/quickstart.md`).
+- **Stan** (2026-12-07): zaimplementowane na gałęzi `022-file-preview` (host, klient, widoki desktopu); `scripts/xwin.sh clippy` czysty. Bramka T023 przekroczona: `hayro` dodaje 5,76 MiB do `divider-desktop.exe` (budżet 4 MiB) — decyzja o `pdfium-render` czeka. **Czeka na właściciela:** `specs/022-file-preview/quickstart.md` §2 na Windows (próbki: `scripts/preview-samples.sh`).
 
 ---
 

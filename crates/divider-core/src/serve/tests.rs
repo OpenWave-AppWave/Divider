@@ -106,7 +106,13 @@ async fn serves_the_folder_and_nothing_else() {
     std::fs::write(site.join(".git/config"), "x").unwrap();
     std::fs::write(home.join("outside.txt"), "outside").unwrap();
     #[cfg(unix)]
-    std::os::unix::fs::symlink(home.join("outside.txt"), site.join("link.txt")).unwrap();
+    {
+        std::os::unix::fs::symlink(home.join("outside.txt"), site.join("link.txt")).unwrap();
+        // A name that reaches a hidden file another way (a link here; an 8.3 short name
+        // such as `ENV~1` on Windows) is refused like the hidden name itself.
+        std::os::unix::fs::symlink(site.join(".env"), site.join("env.txt")).unwrap();
+        std::os::unix::fs::symlink(site.join(".git"), site.join("repo")).unwrap();
+    }
     let svc = service(&home);
     let r = svc
         .start(
@@ -142,6 +148,8 @@ async fn serves_the_folder_and_nothing_else() {
         format!("/{token}/../outside.txt"),
         format!("/{token}/%2e%2e/outside.txt"),
         format!("/{token}/link.txt"),
+        format!("/{token}/env.txt"),
+        format!("/{token}/repo/config"),
         format!("/{token}/css"),
         format!("/{token}/"),
         "/index.html".to_owned(),
