@@ -210,6 +210,19 @@ Po pierwszym uruchomieniu 225 na Windows 10: nie da się zamknąć panelu ani ka
 
 Doprecyzowanie po dokumentacji 022 (decyzje właściciela): HTML „Strona” = uproszczony widok w Dividerze, a „Otwórz w przeglądarce” uruchamia mały serwer statyczny na hoście (tylko 127.0.0.1, katalog pliku) i przekierowany port ze spec'u 018 — działają CSS, JS i względne ścieżki; obrazki z internetu w podglądzie Markdown wczytują się zawsze; „Odtwórz” do 4 GiB, z pytaniem powyżej 500 MB.
 
+## Odpowiedzi właściciela (runda 14 — GitHub, wydania, aktualizacje; spec 023)
+
+Repozytorium publiczne: `https://github.com/OpenWave-AppWave/Divider` (Apache-2.0, README po angielsku). Zmienia zasadę „repo tylko lokalnie”: `main` jest wypychany na GitHub.
+
+| # | Temat | Decyzja |
+|---|---|---|
+| 1 | Widoczność | Publiczne — aktualizacje i instalacja bez logowania |
+| 2 | Źródło aktualizacji | **GitHub Releases**: każde wydanie = release z zipami, binarkami i podpisanym `manifest.json`; preview = pre-release, stable = release; folder zostaje jako opcja |
+| 3 | Kto buduje | **GitHub Actions** po tagu `v*`: natywne buildy Windows, macOS, Linux; klucz podpisu minisign w GitHub Secrets |
+| 4 | Sprawdzanie | Przy starcie i co 6 h, pobieranie w tle, pytanie o restart (jak w 013) |
+| 5 | Instalacja | Zip w Releases + `irm …/install.ps1 \| iex` (Windows, `%LOCALAPPDATA%\Divider`, skrót w menu Start) + `curl …/install.sh \| sh` (CLI/TUI Linux i macOS); bez winget i MSI |
+| 6 | Daemony | Bez zmian: aplikacja przesyła swoją wersję daemona przez SSH |
+
 ---
 
 ## ADR-001 — Serwer jest właścicielem workspace'u
