@@ -50,7 +50,13 @@ video, PDF, Markdown, HTML, CSV) is spec 022. None of the keys above are reused 
 
 The owner was unreachable; every answer below was **decided by integrator-proxy**, conservatively
 and consistently with round 12. The reasoning and alternatives are in `research.md`
-("Decisions taken while the owner was away").
+("Decisions taken while the owner was away"). After the documents were written the owner
+confirmed or changed six of them (`docs/decisions.md`, round 12, "Doprecyzowanie po dokumentacji
+021"): X closes only its window and the last one quits (Q1 confirmed); tear-off of a single card
+**or** a card with its splits (Q2 changed); the quake window never hides by itself (confirmed);
+Ctrl+` is given up only to VS Code (Q3 narrowed); editor files reopen after a restart with fresh
+content from the host and no unsaved text (Q5 confirmed, ADR-029 changed); Alt+Space opens the
+window's system menu and no longer reaches terminal programs (FR-015 confirmed).
 
 - Q: What does X do when several Divider windows are open? → A: X (and Alt+F4) closes only that
   window when another normal window remains; its sessions keep running and stay in every
@@ -58,15 +64,18 @@ and consistently with round 12. The reasoning and alternatives are in `research.
   remembers every window that was open at that moment. The palette command "Quit Divider"
   closes all windows at once and remembers them all. (decided by integrator-proxy)
 - Q: What is "a tab with its panes" when each title-bar tab is one card (DESIGN.md "Layout")? →
-  A: Every card can be torn off on its own: a terminal card keeps its session and everything it
+  A (owner, round 12 follow-up): either a single card **or** the card together with its splits.
+  Every card can be torn off on its own: a terminal card keeps its session and everything it
   shows; the editor card keeps all its file tabs; diff and explorer cards keep what they show.
-  Tearing off several cards at once (a split group) is out of scope; the owner may ask for it
-  later. (decided by integrator-proxy)
-- Q: How does Ctrl+` coexist with VS Code, which uses it while it has focus? → A: Divider gives
-  the key up while a pass-through program is in the foreground (default: VS Code, `Code.exe` and
-  `Code - Insiders.exe`) and takes it back when that program loses the foreground; the list and
-  the key can be changed in `desktop.json`. If another program already owns the key, Divider says
-  so once and quake stays off. (decided by integrator-proxy)
+  "With its splits" is the card's split group: the smallest split that holds the card, with every
+  card in it and their arrangement (Windows Terminal's tab with its panes); it moves by dragging a
+  card header or title-bar tab with Shift held, or by the palette commands "Move group to new
+  window" / "Move group to window…". A card that is not in a split moves alone.
+- Q: How does Ctrl+` coexist with VS Code, which uses it while it has focus? → A (owner): Divider
+  gives the key up only while VS Code (`Code.exe`) is in the foreground and takes it back when it
+  loses the foreground; there are no other exceptions by default (the list and the key can be
+  changed in `desktop.json`). If another program already owns the key, Divider says so once and
+  quake stays off.
 - Q: What does the quake window contain and where does it appear? → A: A separate Divider window
   of its own kind with the full workspace (sidebar, cards, status line) and its own remembered
   layout; the first summon gives it one new terminal on this computer. It drops down on the
@@ -76,10 +85,10 @@ and consistently with round 12. The reasoning and alternatives are in `research.
 - Q: What does a window remember and reopen at the next start? → A: Its placement (monitor,
   position, size, maximized), focus mode, the sidebar's and explorer's width and collapsed state
   (from the round 13 baseline), explorer host, root and mode, its terminal cards (by session) and
-  editor cards (files, not unsaved text) in their split layout, and the focused card. Not
-  restored: full screen (the window reopens in the state it had before), a zoomed pane (reopens
-  unzoomed), diff and history viewer cards, dialogs, unsaved editor text. (decided by
-  integrator-proxy)
+  editor cards (files, read fresh from the host; never unsaved text) in their split layout, and
+  the focused card. Not restored: full screen (the window reopens in the state it had before), a
+  zoomed pane (reopens unzoomed), diff and history viewer cards, dialogs, unsaved editor text.
+  (decided by integrator-proxy; confirmed by the owner)
 
 ## User Scenarios & Testing *(mandatory)*
 
@@ -418,9 +427,10 @@ pass-through, conflict notice, Windows animation effects on/off.
 **Tear-off (US5)**
 
 - **FR-030**: A card MUST be draggable out of its window by its header (the round 13 header drag)
-  or its title-bar tab.
+  or its title-bar tab; with Shift held at the release, the card's split group (Clarifications Q2)
+  moves instead, keeping its arrangement.
   Released outside every Divider window, it MUST open in a new window whose top-left corner is at
-  the cursor (clamped as FR-004), with the source window's size, holding only that card.
+  the cursor (clamped as FR-004), with the source window's size, holding only what moved.
 - **FR-031**: Released over another Divider window, the card MUST move into it next to its focused
   card and take focus; while the drag is over that window, it MUST show a drop highlight
   (Windows; macOS and X11 where window positions are known; Wayland gets only the new window).
@@ -428,10 +438,12 @@ pass-through, conflict notice, Windows animation effects on/off.
   no output lost or duplicated), screen and scrollback; an editor card every file tab, unsaved
   text and cursor; a diff card the file, scope and view mode; the explorer card its host, root and
   mode (the source window hides its explorer, the target shows it).
-- **FR-033**: The only card of a window MUST NOT be torn off into a new window; it MAY be moved into
-  another window, leaving the source window open with an empty content area.
-- **FR-034**: The palette commands "Move card to new window" and "Move card to window…" MUST move the
-  focused card as the drag does (keyboard path).
+- **FR-033**: Everything a window holds (its only card, or a group that is the whole layout) MUST
+  NOT be torn off into a new window; it MAY be moved into another window, leaving the source
+  window open with an empty content area.
+- **FR-034**: The palette commands "Move card to new window", "Move card to window…", "Move group
+  to new window" and "Move group to window…" MUST move the focused card (or its group) as the drag
+  does (keyboard path).
 
 **Quake (US6)**
 
@@ -447,9 +459,9 @@ pass-through, conflict notice, Windows animation effects on/off.
   height. It does not count as a normal window for FR-027 and closes when Divider quits.
 - **FR-038**: Showing and hiding MUST animate for about 200 ms and MUST be instant when Windows
   animation effects are off.
-- **FR-039**: While a pass-through program is in the foreground (default `Code.exe`,
-  `Code - Insiders.exe`), Ctrl+` MUST reach that program; Divider MUST take the key back when that
-  program leaves the foreground. The key and the list MUST be settable in `desktop.json`.
+- **FR-039**: While a pass-through program is in the foreground (default only VS Code,
+  `Code.exe`), Ctrl+` MUST reach that program; Divider MUST take the key back when that program
+  leaves the foreground. The key and the list MUST be settable in `desktop.json`.
 - **FR-040**: If the key cannot be registered, Divider MUST show one notification per run naming
   the key and the setting and keep everything else working; quake works as soon as the key is free
   again (Divider retries whenever the foreground program changes).

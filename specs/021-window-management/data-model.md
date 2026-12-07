@@ -69,8 +69,8 @@ Resolution (`resolve`, research R6) → `Opening { monitor: index, bounds: Rect 
 
 | Field | Type | Rules |
 |---|---|---|
-| `width` | `u16` (lp) | the baseline's bounds (sidebar default 300; explorer 200–480, default 280); out of range → clamped |
-| `collapsed` | `bool` | default `false` |
+| `width` | `u16` (lp) | the baseline's bounds (sidebar 240–480, default 300; explorer 200–480, default 280); out of range → clamped |
+| `collapsed` | `bool` | default `false`; the baseline stores the inverse (`desktop.json` `sidebar.visible`, `explorer.visible`) |
 
 ## ExplorerRecord (*pure*)
 
@@ -90,6 +90,7 @@ still updated on every change (last used); `recent_roots` stays global.
 ```text
 LayoutNode = Split { axis: "row" | "column", children: [ { size: f32, node: LayoutNode } ] }
            | Card(CardRef)
+           | Tabs { cards: [CardRef], active: u32 }   // cards dropped onto another card's centre
 ```
 
 | Field | Type | Rules |
@@ -98,9 +99,9 @@ LayoutNode = Split { axis: "row" | "column", children: [ { size: f32, node: Layo
 | `Split.children` | `Vec` | ≥ 2 after normalisation; a split with one child is replaced by the child, with none is removed |
 | `Split.children[].size` | `f32` | relative weight > 0; normalised to sum 1 at load; non-finite or ≤ 0 → equal share |
 | depth | — | ≤ 8 levels; deeper subtrees are flattened into their parent at load |
-| leaves | — | ≤ 32 cards per window; extra leaves dropped at load |
+| leaves | — | ≤ 32 cards per window; extra leaves dropped at load (a `Tabs` with one card left becomes a `Card`, with none is removed) |
 
-Built from the dock's `DockArea::dump()` (measured sizes) and each card's `PanelInfo` JSON; rebuilt
+Built from the dock's split tree (`DockArea::layout`, measured sizes from the baseline's `Geometry`) and the workspace's own card lists; rebuilt
 with the `DockLayout` builder. Cards that cannot be restored (session gone, host never listed) are
 removed and the tree re-normalised.
 
@@ -116,7 +117,9 @@ writer).
 
 ## CardTransfer (runtime only)
 
-What moves between windows (research R12); never written to disk.
+What moves between windows (research R12); never written to disk. A move carries one card or a
+card's split group (owner, round 12 follow-up): the group is the smallest `Split` holding the card,
+moved with its arrangement as a `LayoutNode` whose leaves are the live cards below.
 
 | Variant | Carries |
 |---|---|
@@ -127,10 +130,11 @@ What moves between windows (research R12); never written to disk.
 
 ## ItemKey and the item index (runtime only)
 
-`ItemKey = Session { host, id } | Document { host, path }`. `Shell` keeps `ItemKey → WindowId`;
-an item is registered by the window that shows it and removed when its card closes or moves.
-Opening an item already registered elsewhere activates that window and focuses the card
-(spec FR-026).
+`ItemKey = Session { host, id } | Document { host, path }`. The index is not stored: `Shell` answers
+"which window shows this item" by asking each registered window (≤ 17) for its open sessions and
+documents, so it can never go stale when a card closes or moves (implementation decision D3).
+Opening an item that another window shows activates that window and focuses the card (spec
+FR-026).
 
 ## QuakeRecord (*pure*)
 
@@ -144,7 +148,7 @@ Opening an item already registered elsewhere activates that window and focuses t
 | Field | Type | Rules |
 |---|---|---|
 | `hotkey` | `String` | GPUI keystroke syntax, default `"ctrl-\`"`; must have ≥ 1 of ctrl/alt/shift/win and one key; unparsable → default and a log line |
-| `pass_through` | `Vec<String>` | program file names, case-insensitive, default `["Code.exe", "Code - Insiders.exe"]`; ≤ 32 entries; empty entries dropped |
+| `pass_through` | `Vec<String>` | program file names, case-insensitive, default `["Code.exe"]` (owner: VS Code only); ≤ 32 entries; empty entries dropped |
 
 Parsed hotkey: `Hotkey { ctrl, alt, shift, win: bool, key: Key }` with `Key = Char(char) | F(u8 1–24)
 | Named(space, tab, enter, …)`.

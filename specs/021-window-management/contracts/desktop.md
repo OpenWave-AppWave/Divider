@@ -29,6 +29,8 @@ Ctrl+Alt+arrows, Ctrl+Shift+W (round 13), and every key already in `keys.rs`.
 | Toggle focus mode | |
 | Move card to new window | focused card; disabled when it is the window's only card (FR-033) |
 | Move card to window… | second step lists the other windows as "Window n — <focused card label>" (quake: "Quake window") |
+| Move group to new window | the focused card's split group (research D1), arrangement kept; disabled when the group is the whole layout |
+| Move group to window… | as "Move card to window…" for the group |
 | Quit Divider | closes every window, remembers them all (FR-027) |
 | Toggle quake window | Windows only, when the key is registered |
 

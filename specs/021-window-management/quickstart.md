@@ -94,6 +94,11 @@ Known change: programs inside a terminal no longer receive Alt+Space.
    results.
 8. Drag a card and release it over a non-Divider window that covers a Divider window → a new
    window opens (the top window decides).
+9. Split a terminal twice (Alt+Shift+= then Alt+Shift+-), hold Shift and drag one of the split
+   cards' headers onto the desktop → a new window with that card's whole split group, in the same
+   arrangement. Palette "Move group to window…" does the same into another window.
+10. Quit with editor files open, start again → the editor cards are back with the files read
+    fresh from the host (unsaved text is not kept; the quit asks about it first).
 
 ## 7. Quake (US6)
 

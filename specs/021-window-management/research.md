@@ -372,8 +372,8 @@ Decisions:
   message loop, [SetWinEventHook](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setwineventhook));
   on each foreground change it reads the owner's image name (`GetWindowThreadProcessId` →
   `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` → `QueryFullProcessImageNameW`) and
-  `UnregisterHotKey`s while it matches `quake.pass_through` (default `Code.exe`,
-  `Code - Insiders.exe`, case-insensitive file name), re-registering when it no longer matches.
+  `UnregisterHotKey`s while it matches `quake.pass_through` (default `Code.exe` only — owner,
+  round 12 follow-up; case-insensitive file name), re-registering when it no longer matches.
   Rejected: a low-level keyboard hook (`WH_KEYBOARD_LL`) that swallows the key selectively — runs in
   every keystroke's path, subject to `LowLevelHooksTimeout`, flagged by security tools.
 - **Conflicts**: registration failure (`ERROR_HOTKEY_ALREADY_REGISTERED`) at start or at a
@@ -434,8 +434,8 @@ Owner unreachable (integrator only). Each item chooses the conservative option w
    closes all. Alternative "X always quits everything" (literal round 12 #4) rejected: it closes
    windows the owner did not click.
 2. **Tear-off unit** (Q2): one card at a time. Divider's title-bar tab is one card (DESIGN.md
-   "Layout"), unlike Windows Terminal where a tab holds panes. Group tear-off is left for the owner
-   to request.
+   "Layout"), unlike Windows Terminal where a tab holds panes. **Changed by the owner**: a single
+   card or the card with its splits (see "Decisions taken during implementation", D1).
 3. **Ctrl+` and VS Code** (Q3): pass-through list with foreground tracking (R14).
 4. **Quake window** (Q4): its own window kind and layout (like WT's `_quake`), mouse monitor, half
    height, toggle, no auto-hide, hidden on X.
@@ -454,3 +454,46 @@ Owner unreachable (integrator only). Each item chooses the conservative option w
     Ctrl+Alt+arrows, Ctrl+Shift+W).
 11. **Keys**: Ctrl+Shift+N new window, F11 full screen, Shift+F11 focus mode, Ctrl+` quake (all free
     in `keys.rs` and the round 13 list); quit has no key on Windows (Alt+F4 on the last window).
+
+## Owner answers after the documents (round 12 follow-up)
+
+`docs/decisions.md`, round 12, "Doprecyzowanie po dokumentacji 021": X closes only its own window
+and the last one quits (decision 1 confirmed); tear-off of a single card **or** a whole card with
+its splits (decision 2 changed); the quake window does not hide on focus loss (confirmed); Ctrl+`
+is given back only to VS Code, `Code.exe` (the Insiders entry is dropped from the default);
+editor files reopen after a restart with fresh content from the host and no unsaved text
+(decision 5 confirmed; ADR-029 changed); Alt+Space opens the window's system menu and no longer
+reaches terminal programs (R5 confirmed).
+
+## Decisions taken during implementation
+
+The owner is reachable only through the integrator; nothing was asked. Each item picks the
+conservative option.
+
+- **D0 — Baseline re-check (T003)** against merged `main` (specs 009–022, ADR-033/034): the
+  title bar holds the app mark, the sidebar and explorer toggles (round 13), one tab per terminal
+  card and one per editor card (diff and history cards have no title-bar tab), `+`, a spacer,
+  Hosts and glass; all interactive ones need `occlude()`. The card header drag is
+  `ui/dock_chrome.rs::header` (`DragPanel`), not `ui/pane.rs`. Sidebar and explorer store
+  `visible` + `width` in `desktop.json` (`sidebar` 240–480, `explorer` 200–480); `PanelSide.collapsed`
+  is their inverse. spec 013's restart path (`ui/mod.rs`, `Workspace::restart`) is unchanged.
+  The editor card (016) now also holds spec 022's preview views; a restored editor card reopens
+  its files as normal tabs and each view (preview or code) follows its file type. `Document::new`
+  takes the window (its `InputState` binds to it).
+- **D1 — "A card with its splits"**: the card's split group is the smallest split holding it,
+  moved with its arrangement. Shift held at the release of a header or title-bar tab drag moves
+  the group; palette "Move group to new window" / "Move group to window…" are its keyboard path.
+  A card outside any split moves alone; a group that is the whole layout cannot go to a new
+  window (FR-033). Rejected: the whole window content (that is "merge windows", not tear-off) and
+  only the dock's stacked tabs (rarely used; already covered by moving the card that holds them).
+- **D2 — Editor registry stays per window**: each `Document` owns a gpui-kit `InputState` bound to
+  the window it was created in (R12), so documents cannot be shared between windows anyway. Each
+  window keeps its `EditorRegistry`; the daemon already multiplexes language servers (ADR-029), so
+  a second window costs one more `lsp` stream per host and server, not one more server. A document
+  is still shown in only one window (D3). Moving an editor card rebuilds its documents in the
+  target window's registry.
+- **D3 — Item index by lookup**: instead of a stored `ItemKey → window` map, `Shell` asks every
+  registered window for its sessions and documents when something opens (≤ 17 windows, a few
+  cards each). Nothing to keep in sync on close or move.
+- **D4 — One prompter**: SSH, host-key and vault prompts go through one app-wide channel whose
+  receiver shows each request in the most recently active Divider window (FR-029).

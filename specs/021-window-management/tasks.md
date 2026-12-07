@@ -24,10 +24,10 @@ Verification for every checkpoint (VPS): `. scripts/dev-env.sh`, `cargo fmt --ch
 - [ ] T002 [P] Dependencies in `Cargo.toml`: `windows-sys` features `Win32_Graphics_Gdi`,
   `Win32_UI_Input_KeyboardAndMouse`, `Win32_UI_Accessibility`; `raw-window-handle = "0.6"` as an
   optional dependency enabled by the `gui` feature (contracts/platform.md).
-- [ ] T003 [P] Baseline re-check against merged `main`: the round 13 pane fix (header drag code in
-  `src/ui/pane.rs`, sidebar and explorer width/collapsed fields, keys) and spec 020's changes to
-  `src/ui/workspace.rs`; update data-model.md PanelSide, research.md R11–R12 and these tasks for
-  any difference. Blocks T024–T042.
+- [x] T003 [P] Baseline re-check against merged `main`: the round 13 pane fix (header drag code in
+  `src/ui/dock_chrome.rs::header`, sidebar and explorer `visible`/`width` fields, keys) and specs
+  020/022's changes to `src/ui/workspace.rs`; data-model.md PanelSide/LayoutNode, research.md D0–D4
+  and these tasks updated. Owner answers (round 12 follow-up) applied to spec, data model, ADR-029/032.
 
 ## Phase 2: Foundational (blocks every story)
 
@@ -149,13 +149,13 @@ quickstart §5. T020–T022 are behaviour-preserving refactors verified with one
 - [ ] T021 [US4] `Shell` step 2: `Updates` (schedule, state, restore record), `VaultState` (one
   lock state, idle lock) — the Updates panel and Keys dialogs stay per window and read `Shell` —
   `src/ui/shell.rs`, `src/ui/workspace.rs`, `src/ui/updates_view.rs`, `src/ui/vault.rs`.
-- [ ] T022 [US4] `Shell` step 3: `EditorRegistry` app-wide (documents, LSP hubs per host shared);
-  the `explorer` (host, root) field moves to the window rendering the card and is passed to path
-  bars — `src/ui/editor.rs`, `src/ui/editor_lsp.rs`, `src/ui/files.rs`, `src/ui/shell.rs`.
+- [ ] T022 [US4] ~~`EditorRegistry` app-wide~~ — replaced by research D2: the registry stays per
+  window (documents bind their `InputState` to it); the explorer (host, root) stays per window;
+  only "one window per document" (T024) is app-wide — `src/ui/workspace.rs`.
 - [ ] T023 [US4] Prompter routing: SSH, host-key and vault prompts open in the active Divider window
   (most recently active when in background), FR-029 — `src/ui/shell.rs`, `src/ui/prompt.rs`.
-- [ ] T024 [US4] Window registry and item index in `Shell`: `WindowId → {Entity<Workspace>, kind,
-  hwnd}`; data-model.md ItemKey index with "focus where it is" applied in `open_row`,
+- [ ] T024 [US4] Window registry in `Shell`: `WindowId → {Entity<Workspace>, kind}`; the item
+  lookup of research D3 (ask every window) with "focus where it is" applied in `open_row`,
   `add_attached`, `open_document`, palette jump, port links and history "open in pane"
   (FR-026) — `src/ui/shell.rs`, `src/ui/workspace.rs`.
 - [ ] T025 [P] [US4] `placement::cascade` (research R6 step 6: +25 px, clamped, wraps to the work
@@ -189,10 +189,11 @@ quickstart §5. T020–T022 are behaviour-preserving refactors verified with one
 
 **Goal**: move cards between windows by drag or palette. **Independent test**: quickstart §6.
 
-- [ ] T031 [P] [US5] `tearoff::classify_drop` and torn-off bounds (data-model.md `TearOff.source`,
-  `TearOff.card`, `TearOff.hover` and the decision rules; research R6 step 7) —
-  `src/windowing/tearoff.rs`. Tests: inside viewport, over another window, over nothing with 1
-  and 2 cards, cursor near a work-area edge, cursor on a monitor with a negative origin.
+- [ ] T031 [P] [US5] `tearoff::classify_drop`, torn-off bounds and `layout::group_of` (the card's
+  split group, research D1) (data-model.md `TearOff.source`, `TearOff.card`, `TearOff.hover` and
+  the decision rules; research R6 step 7) — `src/windowing/tearoff.rs`, `src/windowing/layout.rs`.
+  Tests: inside viewport, over another window, over nothing with 1 and 2 cards, a group that is
+  the whole layout, cursor near a work-area edge, cursor on a monitor with a negative origin.
 - [ ] T032 [P] [US5] Window helpers `hwnd`, `cursor_screen`, `top_window_at`,
   `monitor_work_area_at` with non-Windows fallbacks (contracts/platform.md) — `src/ui/platform.rs`.
 - [ ] T033 [US5] `rebind(window, cx)` on `TerminalPane` and `TerminalState`: re-create
@@ -223,9 +224,10 @@ quickstart §5. T020–T022 are behaviour-preserving refactors verified with one
   monitor with only the transferred card; last-card rule (FR-033); the empty content area line
   "Drag a card here or press +" for a window left without cards — `src/ui/tearoff.rs`,
   `src/ui/window.rs`, `src/ui/workspace.rs`.
-- [ ] T040 [US5] Palette commands "Move card to new window" (disabled for the only card) and "Move
-  card to window…" (second step lists "Window n — <focused card>", "Quake window") using the same
-  transfers (FR-034) — `src/palette.rs`, `src/ui/palette_view.rs`, `src/ui/tearoff.rs`.
+- [ ] T040 [US5] Palette commands "Move card to new window" (disabled for the only card), "Move
+  card to window…" (second step lists "Window n — <focused card>", "Quake window") and the same
+  two for "group" (research D1), using the same transfers (FR-034) — `src/palette.rs`,
+  `src/ui/palette_view.rs`, `src/ui/tearoff.rs`.
 
 **Checkpoint**: verification green; owner quickstart §6.
 
@@ -234,8 +236,8 @@ quickstart §5. T020–T022 are behaviour-preserving refactors verified with one
 **Goal**: system-wide drop-down workspace on Windows. **Independent test**: quickstart §7.
 
 - [ ] T041 [P] [US6] `QuakeSettings` in `desktop.json` (data-model.md `QuakeSettings.hotkey`,
-  `QuakeSettings.pass_through`) with serde defaults — `src/settings.rs` (+ tests: defaults,
-  empty entries dropped, > 32 cut).
+  `QuakeSettings.pass_through`, default `["Code.exe"]` only) with serde defaults —
+  `src/settings.rs` (+ tests: defaults, empty entries dropped, > 32 cut).
 - [ ] T042 [P] [US6] Pure quake logic: `Hotkey` parse (data-model.md QuakeSettings "Parsed hotkey"),
   `passes_through(image_name, list)` (case-insensitive file name), `quake_frame` (data-model.md
   `QuakeRecord.height` clamp 0.2–0.9), `reveal_height`, `QuakeState::toggle` with reversal during

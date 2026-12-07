@@ -71,7 +71,7 @@ by the OS when the process exits. Never deleted.
 ## `desktop.json` additions
 
 ```json
-{ "quake": { "hotkey": "ctrl-`", "pass_through": ["Code.exe", "Code - Insiders.exe"] } }
+{ "quake": { "hotkey": "ctrl-`", "pass_through": ["Code.exe"] } }
 ```
 
 `#[serde(default)]` like every other section; read once at start (a change applies after a
