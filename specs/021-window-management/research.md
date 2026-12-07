@@ -497,3 +497,20 @@ conservative option.
   cards each). Nothing to keep in sync on close or move.
 - **D4 — One prompter**: SSH, host-key and vault prompts go through one app-wide channel whose
   receiver shows each request in the most recently active Divider window (FR-029).
+- **D5 — Restore builds the layout as cards arrive**: a restored window rebuilds its dock from
+  the remembered tree each time a host lists (terminal cards, matched by spec 013's
+  `match_pane`) or connects (editor cards, files read fresh; owner answer). Once the owner changes
+  the layout meanwhile, late cards are added beside the focused card instead. One notice per
+  window for what did not come back (60 s wait).
+- **D6 — Editor cards move by their files**: a moved editor card reopens its files in the target
+  window and each document takes over the unsaved text of the source (it stays modified); the
+  cursor position and undo history are not carried. Diff cards are reopened from their target;
+  history viewer cards do not move. The explorer moves only by the palette while it has focus.
+- **D7 — Records never read the window being updated**: closing, quitting and restarting hand
+  the shell the asking window's own record (GPUI cannot read an entity during its update).
+- **D8 — Title-bar tooltips**: gpui-kit's window buttons keep their own (no tooltips); adding
+  "Minimize / Maximize / Restore / Close" needs a gpui-kit change and is left out.
+- **D9 — Quake height** is taken from the window's frame against the work area of the monitor
+  under the cursor when its bottom edge is dragged; other changes are undone at the next summon.
+- **D10 — macOS check not run**: `cargo check --target aarch64-apple-darwin` was not attempted
+  (request budget); the Win32 code is `cfg(windows)` with stubs elsewhere.
