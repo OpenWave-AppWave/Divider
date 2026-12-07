@@ -148,6 +148,7 @@ pub fn key_bindings(demo: bool, cx: &App) -> Vec<KeyBinding> {
     ];
     bindings.extend(files_ui::key_bindings());
     bindings.extend(editor_ui::key_bindings());
+    bindings.extend(crate::ui::preview::key_bindings());
     bindings.extend(changes_ui::key_bindings());
     bindings.extend(history_ui::key_bindings());
     if demo {
@@ -1106,6 +1107,125 @@ impl Workspace {
         cx.notify();
     }
 
+    /// HTML "Open in browser" (spec 022 research R17): the host serves the file's folder on its
+    /// 127.0.0.1 and a forward brings it to this PC; the tab keeps both until it closes. Hosts
+    /// without `serve` (or without a forwarder) get the single-file copy.
+    fn open_in_browser(
+        &mut self,
+        doc: WeakEntity<crate::ui::editor::Document>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(d) = doc.upgrade() else { return };
+        let (host, path, client, served) = {
+            let d = d.read(cx);
+            (
+                d.host.clone(),
+                d.path.clone(),
+                d.client.clone(),
+                d.served.as_ref().map(|s| (s.local, s.url_path.clone())),
+            )
+        };
+        if let Some((local, url_path)) = served {
+            cx.open_url(&format!("http://127.0.0.1:{local}{url_path}"));
+            return;
+        }
+        let serving = client.clone().filter(divider_client::Client::has_serve);
+        let (Some(client), Some(forwarder)) = (serving, self.forwarders.get(&host).cloned()) else {
+            crate::ui::preview::open_with_system_app(&host, &path, client, window, cx);
+            return;
+        };
+        let task = crate::remote::runtime().spawn(async move {
+            let s = client.serve_start(&path).await?;
+            match forwarder
+                .forward(s.port, divider_client::ports::local::LocalPort::Same)
+                .await
+            {
+                Ok(f) => Ok((s, f.local_port(), forwarder, client)),
+                Err(e) => {
+                    let _ = client.serve_stop(s.id).await;
+                    Err(e)
+                }
+            }
+        });
+        cx.spawn_in(window, async move |_, cx| {
+            let Ok(result) = task.await else { return };
+            let _ = cx.update(|window, cx| match result {
+                Ok((s, local, forwarder, client)) => {
+                    let url = format!("http://127.0.0.1:{local}{}", s.url_path);
+                    match doc.upgrade() {
+                        Some(d) => d.update(cx, |d, _| {
+                            d.served = Some(crate::ui::editor::Served {
+                                id: s.id,
+                                remote: s.port,
+                                local,
+                                url_path: s.url_path.clone(),
+                                forwarder,
+                            });
+                        }),
+                        // The tab closed meanwhile: nothing keeps the server.
+                        None => {
+                            forwarder.stop(s.port);
+                            let id = s.id;
+                            crate::ui::files::run(async move { client.serve_stop(id).await });
+                            return;
+                        }
+                    }
+                    cx.open_url(&url);
+                }
+                Err(e) => window.push_notification(
+                    format!(
+                        "Not opened in the browser: {}",
+                        crate::ports::error_text(&e)
+                    ),
+                    cx,
+                ),
+            });
+        })
+        .detach();
+    }
+
+    /// Ctrl+click on a terminal's `file://` link (contracts/desktop.md "Terminal `file://`
+    /// links"): a path on the session's host opens in a preview tab; another machine's link
+    /// only says so.
+    fn open_file_link(
+        &mut self,
+        host: &str,
+        url: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut names: Vec<String> = vec![host.to_owned(), host_label(host)];
+        if let Some((_, h)) = host.rsplit_once('@') {
+            names.push(h.to_owned());
+        }
+        if host == "local" {
+            for var in ["COMPUTERNAME", "HOSTNAME"] {
+                if let Ok(n) = std::env::var(var) {
+                    names.push(n);
+                }
+            }
+        }
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        // A `/C:/…` path only ever names a Windows drive, so every host strips its slash.
+        match crate::terminal::file_link(url, &names, true) {
+            crate::terminal::FileLink::Host(path) => {
+                let request = OpenRequest {
+                    host: host.to_owned(),
+                    path,
+                    client: crate::remote::connected_client(host),
+                    goto: None,
+                    mode: OpenMode::Preview,
+                    origin: None,
+                };
+                self.open_document(request, window, cx);
+            }
+            crate::terminal::FileLink::OtherMachine(name) => window
+                .push_notification(format!("This link points to another machine ({name})."), cx),
+            crate::terminal::FileLink::NotFile => {}
+        }
+    }
+
     /// A new editor card split right of the focused card.
     fn new_editor_card(
         &mut self,
@@ -1141,6 +1261,7 @@ impl Workspace {
                     let (host, cwd, command) = (host.clone(), cwd.clone(), command.clone());
                     this.add_project_session(&host, &cwd, command, Vec::new(), window, cx);
                 }
+                CardEvent::OpenInBrowser(doc) => this.open_in_browser(doc.clone(), window, cx),
             },
         ));
         let first =
@@ -1996,15 +2117,26 @@ impl Workspace {
         self.opened.insert(pane.entity_id(), now_ms());
         let id = pane.entity_id();
         let terminal = pane.read(cx).terminal().clone();
+        let weak_pane = pane.downgrade();
         self._pane_subscriptions.push(cx.subscribe_in(
             &terminal,
             window,
-            move |this, _, event: &TerminalEvent, _, cx| {
-                if matches!(event, TerminalEvent::Focused) && this.selected != Some(id) {
+            move |this, _, event: &TerminalEvent, window, cx| match event {
+                TerminalEvent::Focused if this.selected != Some(id) => {
                     this.selected = Some(id);
                     this.active_panel = Some(PanelId::from(id));
                     this.sync(cx);
                 }
+                TerminalEvent::OpenFile(url) => {
+                    let host = weak_pane.upgrade().and_then(|p| match p.read(cx).kind() {
+                        SourceKind::Remote(host) => Some(host.clone()),
+                        _ => None,
+                    });
+                    if let Some(host) = host {
+                        this.open_file_link(&host, url, window, cx);
+                    }
+                }
+                _ => {}
             },
         ));
         if let SourceKind::Remote(host) = pane.read(cx).kind()

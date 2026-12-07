@@ -58,6 +58,8 @@ pub enum TerminalEvent {
     PasteUpload(ClipboardContent),
     /// Esc while the host shows a paste's progress.
     PasteCancel,
+    /// Ctrl+click on a `file://` link (spec 022 FR-031): the host opens it in Divider.
+    OpenFile(String),
 }
 
 /// Colors and appearance a terminal starts with.
@@ -1030,7 +1032,11 @@ impl TerminalState {
             self.hover_link(event.position, true, cx);
             if let Some((_, link)) = self.hovered_link.clone() {
                 self.selection = None;
-                cx.open_url(&link.url);
+                if link.url.starts_with("file://") {
+                    cx.emit(TerminalEvent::OpenFile(link.url.clone()));
+                } else {
+                    cx.open_url(&link.url);
+                }
                 cx.stop_propagation();
                 return;
             }

@@ -13,6 +13,10 @@ pub mod palette_view;
 pub mod pane;
 pub mod platform;
 pub mod ports_view;
+pub mod preview;
+pub mod preview_pdf;
+pub mod preview_table;
+pub mod preview_text;
 pub mod prompt;
 pub mod sidebar;
 pub mod task;
@@ -32,9 +36,10 @@ use crate::settings::Settings;
 use crate::ui::theme::Look;
 use crate::ui::workspace::{Kind, Workspace};
 
-gpui_kit::assets::icon_assets!(ExtraIcons, [Key, Pin, PinOff]);
+gpui_kit::assets::icon_assets!(ExtraIcons, [Film, Key, Music, Pin, PinOff]);
 
-/// The component icon bundle plus the icons spec 011 adds (sign-in key, pin toggle).
+/// The component icon bundle plus the icons spec 011 adds (sign-in key, pin toggle) and the
+/// media card's glyphs (spec 022).
 struct AppAssets;
 
 impl AssetSource for AppAssets {
@@ -96,6 +101,10 @@ pub fn run(options: Options) {
             if kind == Kind::Live {
                 crate::paste::set_image_paste_keys(Settings::load().image_paste_keys);
                 crate::ports::set_auto_forward(Settings::load().ports_auto_forward);
+                // Preview cache sweep (spec 022 research R10): age, then size, off the UI thread.
+                std::thread::spawn(|| {
+                    crate::preview::cache::sweep_now(&crate::preview::cache::root(), &[]);
+                });
             }
             let level = match kind {
                 Kind::Live => Settings::load().terminal_level(),
