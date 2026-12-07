@@ -18,10 +18,12 @@ the install location before every check passed.
 
 Test-only variables (both scripts): `DIVIDER_INSTALL_BASE` (a `file://` directory) replaces GitHub:
 the stable lookup reads `<base>/latest` (a tag, or empty for "no stable release"), the preview lookup
-reads `<base>/releases.json` (API shape), downloads read `<base>/download/<tag>/<asset>`, and file URLs
-in the list must start with `<base>/download/<tag>/`. `DIVIDER_INSTALL_MINISIGN` (a local program
+reads `<base>/releases.json` (API shape), and every download whose URL starts with
+`https://github.com/<repo>/releases/download/<tag>/` is read from `<base>/download/<tag>/<asset>`
+instead — so real release lists (as `release.sh github` writes them) work offline unchanged, and the
+URL-prefix check of step 8 is the same in both modes. `DIVIDER_INSTALL_MINISIGN` (a local program
 with minisign's `-V -P -m -x` interface) replaces the minisign download, honoured only together with
-`DIVIDER_INSTALL_BASE`.
+`DIVIDER_INSTALL_BASE`; without it the pinned download is used.
 
 ## Common algorithm
 
@@ -115,11 +117,12 @@ POSIX `sh` (`set -eu`), no bashisms; the body is a `main` function called on the
 
 ## Tests
 
-- `scripts/install-test.sh` (VPS, no cargo, no network): builds a fake release tree under
-  `$TMPDIR` in the `DIVIDER_INSTALL_BASE` layout, signs its manifest with a temporary rsign key whose
-  public key is substituted into a temporary copy of `install.sh`, passes a small wrapper that maps
+- `scripts/install-test.sh` (VPS, no cargo, no network): makes a release with `release.sh github` from
+  the fake dist tree of `release-test.sh` (host files are shell stubs printing the version), signed by
+  a temporary rsign key whose public key is substituted into a temporary copy of `install.sh`; lays it
+  out under `$TMPDIR` as `DIVIDER_INSTALL_BASE`; passes a small wrapper that maps
   `minisign -V -P K -m F -x S` to `rsign verify -P K -x S F` (same output lines) as
-  `DIVIDER_INSTALL_MINISIGN`, and runs the copy with `HOME` set to a temp dir:
+  `DIVIDER_INSTALL_MINISIGN`; and runs the copy with `HOME` set to a temp dir:
   - fresh install → `~/.divider/bin/<id>/divider` (a shell stub printing the version) and both links;
   - second run → reuse, links unchanged;
   - foreign `~/.local/bin/divider` file → left alone with the message;

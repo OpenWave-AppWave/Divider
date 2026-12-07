@@ -120,6 +120,7 @@ irm https://raw.githubusercontent.com/OpenWave-AppWave/Divider/main/scripts/inst
 | 5 | `$env:DIVIDER_CHANNEL='stable'` (no stable release yet) | `divider install: No stable release on GitHub yet`, nothing installed |
 | 6 | A folder `%LOCALAPPDATA%\Divider` with an unrelated file | stops, folder untouched |
 | 7 | Uninstall per README | folder and shortcut gone |
+| 8 | Tamper test (SC-007): `gh release download v<V> -D C:\t\download\v<V>`, `Set-Content C:\t\latest v<V>`, change one byte of `C:\t\download\v<V>\host-windows-x86_64-conpty.dll`, then `$env:DIVIDER_INSTALL_BASE='file:///C:/t'` and run the line again on a machine without Divider | `divider install: conpty.dll does not match its fingerprint`; `%LOCALAPPDATA%\Divider` does not exist |
 
 ## §5 Updates from GitHub (after US2 + US5)
 

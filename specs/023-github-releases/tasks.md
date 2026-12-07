@@ -69,7 +69,8 @@ shape equal to the 288 feed).
   signing step and removed `if: always()` per data-model.md "Workflow secrets and settings"
   (`Environment`, `Secret`, `Key file in CI`, `Token`), `gh release create --draft` → `edit
   --draft=false` with `--prerelease`/`--latest` per data-model.md `GitHubRelease.prerelease`,
-  `GitHubRelease.make_latest`, `GitHubRelease.draft`, `GitHubRelease.name`, public check, draft cleanup
+  `GitHubRelease.make_latest`, `GitHubRelease.draft`, `GitHubRelease.name`, `GitHubRelease.tag_name`,
+  `GitHubRelease.body` (`NOTES.md` from T005), `GitHubRelease.assets` (exactly `out/assets/*`), public check, draft cleanup
   on failure) and the non-blocking `macos-desktop` job (artifact only) — `.github/workflows/release.yml`.
 - [ ] T009 [US1] **GATE — first tag run on GitHub, verified from the VPS**: integrator applies
   quickstart §1 (environment `release` with tag rule `v*`, `gh secret set DIVIDER_RELEASE_KEY --env
@@ -151,7 +152,7 @@ tag check and channel rule. **Independent test**: quickstart §5 rows 1, 4–6; 
   install", "Foreign folder", "Staging", "Layout written", "Shortcut"; test-only variables honoured
   only together) and a `pwsh` parse check in `scripts/install-test.sh` when `pwsh` exists —
   `scripts/install.ps1`, `scripts/install-test.sh`.
-- [ ] T021 [US3] Owner validation quickstart §4 rows 1–7 on Windows 11 (and Windows PowerShell 5.1);
+- [ ] T021 [US3] Owner validation quickstart §4 rows 1–8 (row 8 = tamper test, SC-007) on Windows 11 (and Windows PowerShell 5.1);
   record results here — `specs/023-github-releases/tasks.md`.
 
 ## Phase 6: User Story 4 — Install the CLI and TUI on Linux or macOS with one command (P2)
