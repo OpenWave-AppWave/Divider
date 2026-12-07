@@ -207,15 +207,17 @@ impl ExplorerSettings {
     }
 }
 
-/// `updates` (spec 013): no source by default, so nothing is checked.
+/// `updates` (spec 013; spec 023: an absent or empty source is GitHub, the
+/// channel defaults to the build's).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateSettings {
-    /// A folder, `file://` or `http(s)://` address of the release folder.
+    /// A folder, `file://` or `http(s)://` address of the release folder;
+    /// absent = GitHub (saved that way so older versions read "no source").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
-    #[serde(default)]
+    #[serde(default = "divider_client::version::default_channel")]
     pub channel: divider_client::update::Channel,
-    /// Check at start and every 6 hours (when a source is set).
+    /// Check at start and every 6 hours.
     #[serde(default = "default_true")]
     pub auto_check: bool,
 }
@@ -224,7 +226,7 @@ impl Default for UpdateSettings {
     fn default() -> Self {
         Self {
             source: None,
-            channel: divider_client::update::Channel::Stable,
+            channel: divider_client::version::default_channel(),
             auto_check: true,
         }
     }
@@ -555,6 +557,21 @@ mod tests {
         let text = std::fs::read_to_string(&file).unwrap();
         assert!(text.contains("\"preview\""), "{text}");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn update_channel_defaults_to_the_build() {
+        let d = Settings::parse(r#"{"updates": {"auto_check": true}}"#);
+        assert_eq!(
+            d.updates.channel,
+            divider_client::version::default_channel()
+        );
+        let s = Settings::parse(r#"{"updates": {"channel": "stable", "source": ""}}"#);
+        assert_eq!(s.updates.channel, divider_client::update::Channel::Stable);
+        assert_eq!(
+            divider_client::update::source_or_github(s.updates.source.as_deref()),
+            Ok(divider_client::update::UpdateSource::GitHub)
+        );
     }
 
     #[test]

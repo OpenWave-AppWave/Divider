@@ -527,10 +527,11 @@ fn windows_host_install_holds_the_bundle_under_its_bundle_id() {
 #[test]
 fn curl_arguments_follow_the_contract() {
     let out = Path::new("/s/x.part");
-    let small: Vec<String> = super::fetch::curl_args("https://u/m", out, 4096, Some(60), false)
-        .into_iter()
-        .map(|a| a.into_string().unwrap())
-        .collect();
+    let small: Vec<String> =
+        super::fetch::curl_args("https://u/m", out, 4096, Some(60), false, false)
+            .into_iter()
+            .map(|a| a.into_string().unwrap())
+            .collect();
     assert_eq!(
         small.join(" "),
         "--fail --silent --show-error --location --proto =http,https --proto-redir =http,https \
@@ -678,4 +679,346 @@ fn release_script_feed_verifies() {
         ));
         assert!(h.id.is_some());
     }
+}
+
+// ----- GitHub (spec 023 contracts/client-github.md "Tests") --------------------------------------
+
+#[cfg(unix)]
+const RELEASES: &str = "https://github.com/OpenWave-AppWave/Divider/releases";
+
+/// A stub `curl` playing github.com and api.github.com: `latest` holds the
+/// `releases/latest` write-out, `api.{code,headers,body}` the release list,
+/// `download/<tag>/<asset>` the release files.
+#[cfg(unix)]
+struct GitHubStub {
+    root: PathBuf,
+}
+
+#[cfg(unix)]
+impl GitHubStub {
+    fn new(name: &str) -> GitHubStub {
+        let root = temp(name);
+        std::fs::create_dir_all(root.join("download")).unwrap();
+        let stub = format!(
+            r#"#!/bin/sh
+echo "$*" >> '{root}/argv.log'
+out=""; url=""; max=""; headers=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --output) out="$2"; shift ;;
+    --max-filesize) max="$2"; shift ;;
+    --dump-header) headers="$2"; shift ;;
+    --) url="$2"; shift ;;
+  esac
+  shift
+done
+too_big() {{ [ "$(wc -c < "$1")" -gt "$max" ] && {{ echo "curl: (63) Maximum file size exceeded" >&2; exit 63; }}; return 0; }}
+case "$url" in
+  {releases}/latest) cat '{root}/latest'; exit 0 ;;
+  https://api.github.com/*)
+    cat '{root}/api.headers' > "$headers" 2>/dev/null || : > "$headers"
+    too_big '{root}/api.body'
+    cat '{root}/api.body' > "$out"; cat '{root}/api.code'; exit 0 ;;
+  {releases}/download/*)
+    src='{root}/download/'"${{url#{releases}/download/}}"
+    [ -f "$src" ] || {{ echo "curl: (22) The requested URL returned error: 404" >&2; exit 22; }}
+    too_big "$src"
+    cat "$src" > "$out"; exit 0 ;;
+esac
+echo "curl: (6) Could not resolve host" >&2; exit 6
+"#,
+            root = root.display(),
+            releases = RELEASES,
+        );
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        crate::write_script(&bin.join("curl"), &stub);
+        super::fetch::TEST_CURL.with(|c| *c.borrow_mut() = Some(bin.join("curl")));
+        GitHubStub { root }
+    }
+
+    fn latest(&self, write_out: &str) {
+        std::fs::write(self.root.join("latest"), write_out).unwrap();
+    }
+
+    fn api(&self, code: u16, headers: &str, body: &[u8]) {
+        std::fs::write(self.root.join("api.code"), code.to_string()).unwrap();
+        std::fs::write(self.root.join("api.headers"), headers).unwrap();
+        std::fs::write(self.root.join("api.body"), body).unwrap();
+    }
+
+    /// Serves the fixture release `dir` (testdata/github/<dir>) as `tag`.
+    fn release(&self, tag: &str, dir: &str) {
+        copy_dir(
+            &testdata::dir().join("github").join(dir),
+            &self.root.join("download").join(tag),
+        );
+    }
+
+    fn argv(&self) -> String {
+        std::fs::read_to_string(self.root.join("argv.log")).unwrap_or_default()
+    }
+}
+
+#[cfg(unix)]
+fn github_key() -> Vec<String> {
+    vec![testdata::key_file(
+        &testdata::dir().join("github").join("key.pub"),
+    )]
+}
+
+#[cfg(unix)]
+fn listed(tag: &str, draft: bool, assets: &[&str]) -> serde_json::Value {
+    let assets: Vec<_> = assets
+        .iter()
+        .map(|n| serde_json::json!({"name": n, "browser_download_url": "x"}))
+        .collect();
+    serde_json::json!({"tag_name": tag, "draft": draft, "prerelease": tag.contains('-'),
+                       "assets": assets, "body": "ignored"})
+}
+
+#[cfg(unix)]
+const SIGNED: &[&str] = &["manifest.json", "manifest.json.minisig"];
+
+#[cfg(unix)]
+#[test]
+fn github_stable_tag_from_the_latest_redirect() {
+    let gh = GitHubStub::new("gh-stable");
+    gh.latest(&format!("302 {RELEASES}/tag/v1.2.3"));
+    assert_eq!(super::github::locate(Channel::Stable).unwrap(), "v1.2.3");
+    gh.latest(&format!("302 {RELEASES}/tag/v1.2.3%2Bbuild"));
+    assert_eq!(
+        super::github::locate(Channel::Stable).unwrap(),
+        "v1.2.3+build"
+    );
+    gh.latest(&format!("302 {RELEASES}"));
+    assert_eq!(
+        super::github::locate(Channel::Stable),
+        Err(UpdateError::NoRelease {
+            channel: Channel::Stable
+        })
+    );
+    gh.latest("302 https://evil.example/OpenWave-AppWave/Divider/releases/tag/v1.2.3");
+    assert!(matches!(
+        super::github::locate(Channel::Stable),
+        Err(UpdateError::Unreachable(_))
+    ));
+    gh.latest(&format!("302 {RELEASES}/tag/latest-build"));
+    assert!(matches!(
+        super::github::locate(Channel::Stable),
+        Err(UpdateError::Untrusted(UntrustedReason::BadManifest(m))) if m.contains("latest-build")
+    ));
+    gh.latest("429 ");
+    assert_eq!(
+        super::github::locate(Channel::Stable),
+        Err(UpdateError::RateLimited { reset_epoch: None })
+    );
+    gh.latest("200 ");
+    assert!(matches!(
+        super::github::locate(Channel::Stable),
+        Err(UpdateError::Unreachable(m)) if m.contains("200")
+    ));
+    let argv = gh.argv();
+    let probe = argv.lines().next().unwrap();
+    assert!(
+        probe.contains("--proto =https")
+            && probe.contains("--write-out %{http_code} %{redirect_url}")
+            && !probe.contains("--location")
+            && !probe.contains("--fail"),
+        "{probe}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn github_preview_takes_the_highest_signed_release() {
+    let gh = GitHubStub::new("gh-preview");
+    let list = serde_json::json!([
+        listed("v9.0.0", true, SIGNED),
+        listed("v1.5.0-preview.1", false, &["manifest.json"]),
+        listed("nightly", false, SIGNED),
+        listed("v1.3.0", false, SIGNED),
+        listed("v1.3.0-preview.9", false, SIGNED),
+        listed("v1.4.0-preview.2", false, SIGNED),
+    ]);
+    gh.api(200, "", list.to_string().as_bytes());
+    assert_eq!(
+        super::github::locate(Channel::Preview).unwrap(),
+        "v1.4.0-preview.2"
+    );
+    let list = serde_json::json!([
+        listed("v1.3.0-preview.9", false, SIGNED),
+        listed("v1.3.0", false, SIGNED)
+    ]);
+    gh.api(200, "", list.to_string().as_bytes());
+    assert_eq!(super::github::locate(Channel::Preview).unwrap(), "v1.3.0");
+    gh.api(200, "", b"[]");
+    assert_eq!(
+        super::github::locate(Channel::Preview),
+        Err(UpdateError::NoRelease {
+            channel: Channel::Preview
+        })
+    );
+    gh.api(
+        403,
+        "HTTP/2 403\r\nX-RateLimit-Remaining: 0\r\nx-ratelimit-reset: 1800000000\r\n\r\n",
+        b"{}",
+    );
+    assert_eq!(
+        super::github::locate(Channel::Preview),
+        Err(UpdateError::RateLimited {
+            reset_epoch: Some(1_800_000_000)
+        })
+    );
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    gh.api(429, "HTTP/2 429\r\nretry-after: 30\r\n\r\n", b"{}");
+    match super::github::locate(Channel::Preview) {
+        Err(UpdateError::RateLimited {
+            reset_epoch: Some(t),
+        }) => {
+            assert!((now + 30..now + 40).contains(&t), "{t} vs {now}")
+        }
+        other => panic!("{other:?}"),
+    }
+    gh.api(403, "HTTP/2 403\r\n\r\n", b"{}");
+    assert_eq!(
+        super::github::locate(Channel::Preview),
+        Err(UpdateError::RateLimited { reset_epoch: None })
+    );
+    gh.api(200, "", &vec![b' '; 4 * 1024 * 1024 + 1]);
+    assert_eq!(
+        super::github::locate(Channel::Preview),
+        Err(UpdateError::Untrusted(UntrustedReason::TooLarge))
+    );
+    gh.api(200, "", b"<html>busy</html>");
+    assert!(matches!(
+        super::github::locate(Channel::Preview),
+        Err(UpdateError::Unreachable(m)) if m.contains("unexpected release list")
+    ));
+    gh.api(200, "", b"{\"message\": \"not a list\"}");
+    assert!(matches!(
+        super::github::locate(Channel::Preview),
+        Err(UpdateError::Unreachable(_))
+    ));
+    gh.api(500, "", b"{}");
+    assert!(matches!(
+        super::github::locate(Channel::Preview),
+        Err(UpdateError::Unreachable(m)) if m.contains("500")
+    ));
+    let argv = gh.argv();
+    let api = argv.lines().next().unwrap();
+    for part in [
+        "--proto =https --proto-redir =https --location",
+        "--max-filesize 4194304 --dump-header",
+        "--write-out %{http_code}",
+        "Accept: application/vnd.github+json",
+        "X-GitHub-Api-Version: 2022-11-28",
+        "releases?per_page=10",
+    ] {
+        assert!(api.contains(part), "{part}: {api}");
+    }
+    assert!(!api.contains("--fail"), "{api}");
+}
+
+#[cfg(unix)]
+#[test]
+fn github_checks_verify_the_list_of_the_tag() {
+    let gh = GitHubStub::new("gh-check");
+    gh.release("v0.0.1", "v0.0.1");
+    gh.release("v0.0.1-preview.7", "v0.0.1-preview.7");
+    let list = serde_json::json!([
+        listed("v0.0.1-preview.7", false, SIGNED),
+        listed("v0.0.1", false, SIGNED)
+    ]);
+    gh.api(200, "", list.to_string().as_bytes());
+    let check = |channel, kind, platform: &str| {
+        check_at(
+            &UpdateSource::GitHub,
+            channel,
+            kind,
+            platform,
+            "0.0.0",
+            &[],
+            &github_key(),
+        )
+    };
+    // Preview reads the newer stable release's list (comment `divider stable …`).
+    let r = available(check(Channel::Preview, Kind::Host, "linux-x86_64"));
+    assert_eq!(r.version(), "0.0.1");
+    assert_eq!(r.manifest.channel, Channel::Stable);
+    assert!(r.https_only);
+    let staging = gh.root.join("staging");
+    download(&r, &staging, &mut |_, _| {}).unwrap();
+    assert_eq!(
+        std::fs::read(staging.join("divider")).unwrap(),
+        std::fs::read(testdata::dir().join("github/v0.0.1/host-linux-x86_64-divider")).unwrap()
+    );
+    let d = available(check(Channel::Preview, Kind::Desktop, "windows-x86_64"));
+    assert!(
+        d.package
+            .file("divider-hosts/windows-aarch64/divider.exe")
+            .is_some()
+    );
+    for line in gh
+        .argv()
+        .lines()
+        .filter(|l| l.contains("/releases/download/"))
+    {
+        assert!(
+            line.contains("--proto =https --proto-redir =https"),
+            "{line}"
+        );
+    }
+    // Stable never takes a preview list.
+    gh.latest(&format!("302 {RELEASES}/tag/v0.0.1-preview.7"));
+    assert!(matches!(
+        check(Channel::Stable, Kind::Host, "linux-x86_64"),
+        Err(UpdateError::Untrusted(UntrustedReason::WrongChannel { .. }))
+    ));
+    gh.latest(&format!("302 {RELEASES}/tag/v0.0.1"));
+    assert_eq!(
+        available(check(Channel::Stable, Kind::Host, "linux-x86_64")).version(),
+        "0.0.1"
+    );
+    // A release whose signed list names another version.
+    gh.release("v9.9.9", "v0.0.1");
+    gh.latest(&format!("302 {RELEASES}/tag/v9.9.9"));
+    assert!(matches!(
+        check(Channel::Stable, Kind::Host, "linux-x86_64"),
+        Err(UpdateError::Untrusted(UntrustedReason::BadManifest(m)))
+            if m == "release v9.9.9 carries the list of 0.0.1"
+    ));
+    // An http:// file URL in a GitHub list.
+    let http = GitHubStub::new("gh-http");
+    http.release("v0.0.1", "http");
+    http.latest(&format!("302 {RELEASES}/tag/v0.0.1"));
+    assert!(matches!(
+        check(Channel::Stable, Kind::Host, "linux-x86_64"),
+        Err(UpdateError::Untrusted(UntrustedReason::BadManifest(m))) if m.contains("is not https")
+    ));
+}
+
+#[test]
+fn github_curl_arguments_are_https_only() {
+    let args = |v: Vec<std::ffi::OsString>| {
+        v.into_iter()
+            .map(|a| a.into_string().unwrap())
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let file = args(super::fetch::curl_args(
+        "https://github.com/x",
+        Path::new("/s/x.part"),
+        10,
+        None,
+        true,
+        true,
+    ));
+    assert!(
+        file.contains("--proto =https --proto-redir =https"),
+        "{file}"
+    );
 }

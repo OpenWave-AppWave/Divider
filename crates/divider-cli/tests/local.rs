@@ -319,7 +319,25 @@ printf '%s\n' "$1"
             hosts,
             wsl,
         });
+        no_updates(&env().home);
         super::vault_suite::setup(&env().base);
+    }
+
+    /// The TUI checks for updates when it starts; a missing folder as the
+    /// source keeps the tests off GitHub (spec 023). Vault tests delete the
+    /// folder, so every `reset_home` writes it again.
+    fn no_updates(home: &Path) {
+        let cfg = home.join(".config/divider");
+        let file = cfg.join("settings.toml");
+        if file.exists() {
+            return;
+        }
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::write(
+            file,
+            format!("[update]\nsource = {:?}\n", home.join("no-update-feed")),
+        )
+        .unwrap();
     }
 
     fn homes() -> Vec<PathBuf> {
@@ -358,6 +376,7 @@ printf '%s\n' "$1"
             kill_tree(pid);
         }
         let _ = std::fs::remove_dir_all(home.join(".divider"));
+        no_updates(home);
     }
 
     fn installed(home: &Path) -> Vec<String> {

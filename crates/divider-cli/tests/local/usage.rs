@@ -295,13 +295,14 @@ pub async fn statusline_switch(ctx: Ctx) {
     assert!(settings_of("sl-on").await.contains("statusLine"));
     let dir = ctx.home.join(".config/divider");
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(
-        dir.join("settings.toml"),
-        "[usage]\nclaude_statusline = false\n",
-    )
-    .unwrap();
+    let file = dir.join("settings.toml");
+    let before = std::fs::read_to_string(&file).ok();
+    std::fs::write(&file, "[usage]\nclaude_statusline = false\n").unwrap();
     let off = settings_of("sl-off").await;
-    std::fs::remove_file(dir.join("settings.toml")).unwrap();
+    match before {
+        Some(text) => std::fs::write(&file, text).unwrap(),
+        None => std::fs::remove_file(&file).unwrap(),
+    }
     assert!(!off.contains("statusLine"), "{off}");
     assert!(off.contains("hooks"), "{off}");
 }

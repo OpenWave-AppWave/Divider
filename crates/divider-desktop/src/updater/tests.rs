@@ -77,7 +77,14 @@ fn managed_install_test() {
 fn state_lines_follow_the_contract() {
     let clock = |_: u64| "14:02".to_owned();
     let line = |s: State| s.line(&clock);
-    assert_eq!(line(State::NoSource), "Set an update source to get updates");
+    assert_eq!(
+        line(Outcome::NoRelease(Channel::Stable).state(1)),
+        "No stable release on GitHub yet · checked 14:02"
+    );
+    assert_eq!(
+        line(Outcome::NoRelease(Channel::Preview).state(1)),
+        "No release on GitHub yet · checked 14:02"
+    );
     assert_eq!(
         line(Outcome::UpToDate.state(1)),
         "Up to date · checked 14:02"
@@ -116,7 +123,18 @@ fn state_lines_follow_the_contract() {
         })
         .ends_with("install from C:\\feed\\Divider-0.3.0-windows-x86_64.zip")
     );
-    assert!(State::Checking.busy() && !State::NoSource.busy());
+    let zip = UpdateSource::GitHub.zip("0.3.0", "windows-x86_64");
+    assert_eq!(
+        line(State::Unmanaged {
+            latest: "0.3.0".into(),
+            notes: String::new(),
+            zip,
+        }),
+        "0.3.0 is available. This copy isn't installed with the Divider launcher; install it with \
+         the command in the README or from \
+         https://github.com/OpenWave-AppWave/Divider/releases/download/v0.3.0/Divider-0.3.0-windows-x86_64.zip"
+    );
+    assert!(State::Checking.busy() && !State::Idle { last: None }.busy());
     assert_eq!(
         ready_notification("0.3.0"),
         "Divider 0.3.0 is ready. Agents keep running while Divider restarts."
@@ -130,20 +148,33 @@ fn state_lines_follow_the_contract() {
 #[test]
 fn schedule_first_check_then_every_six_hours() {
     let mut s = Schedule::default();
-    assert!(!s.due(1_000_000, true, true), "before the first frame");
+    assert!(!s.due(1_000_000, true), "before the first frame");
     s.first_frame(1_000_000);
-    assert!(!s.due(1_009_999, true, true));
-    assert!(s.due(1_010_000, true, true));
-    assert!(!s.due(1_010_000, false, true), "auto check off");
-    assert!(!s.due(1_010_000, true, false), "no source");
+    assert!(!s.due(1_009_999, true));
+    assert!(s.due(1_010_000, true));
+    assert!(!s.due(1_010_000, false), "auto check off");
     s.started(1_010_000);
     let six = CHECK_EVERY.as_millis() as u64;
-    assert!(!s.due(1_010_000 + six - 1, true, true));
-    assert!(s.due(1_010_000 + six, true, true));
+    assert!(!s.due(1_010_000 + six - 1, true));
+    assert!(s.due(1_010_000 + six, true));
     // Check now restarts the interval.
     s.started(2_000_000);
-    assert!(!s.due(1_010_000 + six, true, true));
+    assert!(!s.due(1_010_000 + six, true));
     assert_eq!(s.wait_ms(2_000_000), six);
+}
+
+#[test]
+fn source_choice_follows_the_saved_text() {
+    assert_eq!(kind_of(None), SourceKind::GitHub);
+    assert_eq!(kind_of(Some("")), SourceKind::GitHub);
+    assert_eq!(kind_of(Some(" github ")), SourceKind::GitHub);
+    assert_eq!(kind_of(Some("C:\\divider-feed")), SourceKind::Folder);
+    assert_eq!(kind_of(Some("https://u.example/feed")), SourceKind::Folder);
+    assert_eq!(kind_of(Some("not a source")), SourceKind::Folder);
+    assert_eq!(
+        github_source_line(),
+        "Releases from github.com/OpenWave-AppWave/Divider"
+    );
 }
 
 #[test]

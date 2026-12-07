@@ -2598,9 +2598,7 @@ impl Workspace {
         let mut updates = vec![("Updates…", PaletteCommand::Updates)];
         if self.kind == Kind::Live {
             let u = self.updates(cx);
-            if u.settings.source.is_some() {
-                updates.push(("Check for updates", PaletteCommand::CheckUpdates));
-            }
+            updates.push(("Check for updates", PaletteCommand::CheckUpdates));
             if matches!(u.state, UpdateState::Ready { .. }) {
                 updates.push(("Restart to update", PaletteCommand::RestartToUpdate));
             }
@@ -2833,22 +2831,23 @@ impl Workspace {
         cx.notify();
     }
 
-    /// The panel's source field was committed.
+    /// The panel chose GitHub (`""` or `github`, saved as an absent source) or committed a
+    /// folder/address; a changed source starts a check.
     pub fn set_update_source(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let source = (!text.is_empty()).then(|| text.to_owned());
-        let changed = source != self.update_settings(cx).source;
-        let saved = source.clone();
-        self.save_update_settings(|s| s.source = saved, window, cx);
-        match source {
-            None => self.shell.update(cx, |s, cx| {
-                if !s.updates.state.busy() && !matches!(s.updates.state, UpdateState::Ready { .. })
-                {
-                    s.updates.state = UpdateState::NoSource;
-                    cx.notify();
-                }
-            }),
-            Some(_) if changed => self.check_for_updates(window, cx),
-            Some(_) => {}
+        let saved_form = |t: &str| {
+            let t = t.trim();
+            (!t.is_empty() && !t.eq_ignore_ascii_case("github")).then(|| t.to_owned())
+        };
+        let source = saved_form(text);
+        let changed = source
+            != self
+                .update_settings(cx)
+                .source
+                .as_deref()
+                .and_then(saved_form);
+        self.save_update_settings(|s| s.source = source, window, cx);
+        if changed {
+            self.check_for_updates(window, cx);
         }
         cx.notify();
     }
@@ -2863,9 +2862,7 @@ impl Workspace {
             return;
         }
         self.save_update_settings(|s| s.channel = channel, window, cx);
-        if self.update_settings(cx).source.is_some() {
-            self.check_for_updates(window, cx);
-        }
+        self.check_for_updates(window, cx);
     }
 
     pub fn set_auto_check(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {

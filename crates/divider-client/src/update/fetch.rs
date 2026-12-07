@@ -18,8 +18,9 @@ const CURL_MISSING: &str = "curl not found; use a folder source or install curl"
 const CURL_TOO_LARGE: i32 = 63;
 const POLL: Duration = Duration::from_millis(250);
 
-/// Reads a small feed file (manifest, signature) of at most `limit` bytes.
-pub fn small(loc: &Location, limit: u64) -> Result<Vec<u8>, UpdateError> {
+/// Reads a small feed file (manifest, signature) of at most `limit` bytes;
+/// `https_only` for GitHub sources (no `http://`, also after redirects).
+pub fn small(loc: &Location, limit: u64, https_only: bool) -> Result<Vec<u8>, UpdateError> {
     match loc {
         Location::Path(p) => {
             let unreachable =
@@ -40,7 +41,7 @@ pub fn small(loc: &Location, limit: u64) -> Result<Vec<u8>, UpdateError> {
         }
         Location::Http(url) => {
             let tmp = temp_name();
-            let result = curl_to(url, &tmp, limit, Some(60), false, &mut |_| {});
+            let result = curl_to(url, &tmp, limit, Some(60), false, https_only, &mut |_| {});
             let bytes = std::fs::read(&tmp);
             let _ = std::fs::remove_file(&tmp);
             match result {
@@ -85,12 +86,15 @@ pub fn file(
     from: &Location,
     part: &Path,
     size: u64,
+    https_only: bool,
     progress: &mut dyn FnMut(u64),
 ) -> io::Result<Fetched> {
     match from {
         Location::Path(src) => copy_hashing(src, part, size, progress),
         Location::Http(url) => {
-            match curl_to(url, part, size, None, true, &mut |n| progress(n)) {
+            match curl_to(url, part, size, None, true, https_only, &mut |n| {
+                progress(n)
+            }) {
                 Ok(()) => {}
                 Err(CurlError::TooLarge) => return Ok(Fetched::TooLarge),
                 Err(CurlError::Failed(m)) => {
@@ -179,23 +183,26 @@ enum CurlError {
 }
 
 /// The curl arguments (contracts/feed.md): `max_time` for small files,
-/// stall detection and resume for downloads.
+/// stall detection and resume for downloads; `https_only` refuses `http://`
+/// (also on redirects) for GitHub sources.
 pub(crate) fn curl_args(
     url: &str,
     out: &Path,
     limit: u64,
     max_time: Option<u64>,
     resume: bool,
+    https_only: bool,
 ) -> Vec<OsString> {
+    let proto = if https_only { "=https" } else { "=http,https" };
     let mut args: Vec<OsString> = [
         "--fail",
         "--silent",
         "--show-error",
         "--location",
         "--proto",
-        "=http,https",
+        proto,
         "--proto-redir",
-        "=http,https",
+        proto,
         "--connect-timeout",
         "15",
     ]
@@ -218,6 +225,144 @@ pub(crate) fn curl_args(
     args.extend(["--output".into(), out.as_os_str().to_owned()]);
     args.extend(["--".into(), url.into()]);
     args
+}
+
+fn null_device() -> &'static str {
+    if cfg!(windows) { "NUL" } else { "/dev/null" }
+}
+
+/// The `redirect_probe` arguments: no `--location`, no `--fail`; curl prints
+/// the status and the redirect target.
+pub(crate) fn probe_args(url: &str) -> Vec<OsString> {
+    [
+        "--silent",
+        "--show-error",
+        "--proto",
+        "=https",
+        "--connect-timeout",
+        "15",
+        "--max-time",
+        "60",
+        "--max-filesize",
+        "1048576",
+        "--output",
+        null_device(),
+        "--write-out",
+        "%{http_code} %{redirect_url}",
+        "--",
+        url,
+    ]
+    .iter()
+    .map(OsString::from)
+    .collect()
+}
+
+/// Asks `url` (https only) without following a redirect: `(status, redirect
+/// target or "")`.
+pub fn redirect_probe(url: &str) -> Result<(u16, String), UpdateError> {
+    let out =
+        run_curl(probe_args(url)).map_err(|m| UpdateError::Unreachable(format!("{url}: {m}")))?;
+    let (code, redirect) = out.trim().split_once(' ').unwrap_or((out.trim(), ""));
+    let code = code
+        .parse()
+        .map_err(|_| UpdateError::Unreachable(format!("{url}: curl printed {code:?}")))?;
+    Ok((code, redirect.trim().to_owned()))
+}
+
+/// The `api_get` arguments (GitHub REST v2022-11-28).
+pub(crate) fn api_args(url: &str, headers: &Path, out: &Path, limit: u64) -> Vec<OsString> {
+    let mut args: Vec<OsString> = [
+        "--silent",
+        "--show-error",
+        "--proto",
+        "=https",
+        "--proto-redir",
+        "=https",
+        "--location",
+        "--connect-timeout",
+        "15",
+        "--max-time",
+        "60",
+        "--max-filesize",
+    ]
+    .iter()
+    .map(OsString::from)
+    .collect();
+    args.push(limit.to_string().into());
+    args.extend(["--dump-header".into(), headers.as_os_str().to_owned()]);
+    args.extend(["--output".into(), out.as_os_str().to_owned()]);
+    args.extend(
+        [
+            "--write-out",
+            "%{http_code}",
+            "-H",
+            "Accept: application/vnd.github+json",
+            "-H",
+            "X-GitHub-Api-Version: 2022-11-28",
+            "--",
+            url,
+        ]
+        .iter()
+        .map(OsString::from),
+    );
+    args
+}
+
+/// A GET of at most `limit` bytes without `--fail`: `(status, response
+/// headers, body)`. The temp files are always removed.
+pub fn api_get(url: &str, limit: u64) -> Result<(u16, String, Vec<u8>), UpdateError> {
+    let (headers, body) = (temp_name(), temp_name());
+    let result = run_curl(api_args(url, &headers, &body, limit));
+    let header_text = std::fs::read(&headers);
+    let bytes = std::fs::read(&body);
+    let _ = std::fs::remove_file(&headers);
+    let _ = std::fs::remove_file(&body);
+    let unreachable = |m: String| UpdateError::Unreachable(format!("{url}: {m}"));
+    let code = match result {
+        Err(m) if m == TOO_LARGE => return Err(UpdateError::Untrusted(UntrustedReason::TooLarge)),
+        Err(m) => return Err(unreachable(m)),
+        Ok(out) => out
+            .trim()
+            .parse::<u16>()
+            .map_err(|_| unreachable(format!("curl printed {:?}", out.trim())))?,
+    };
+    let bytes = bytes.unwrap_or_default();
+    if bytes.len() as u64 > limit {
+        return Err(UpdateError::Untrusted(UntrustedReason::TooLarge));
+    }
+    let headers = String::from_utf8_lossy(&header_text.unwrap_or_default()).into_owned();
+    Ok((code, headers, bytes))
+}
+
+const TOO_LARGE: &str = "too large";
+
+/// Runs curl to the end: its stdout, or the reason it failed
+/// ([`TOO_LARGE`] for `--max-filesize`).
+fn run_curl(args: Vec<OsString>) -> Result<String, String> {
+    let out = curl_command()
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| {
+            if e.kind() == io::ErrorKind::NotFound {
+                CURL_MISSING.to_owned()
+            } else {
+                format!("curl: {e}")
+            }
+        })?;
+    if out.status.success() {
+        return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
+    }
+    if out.status.code() == Some(CURL_TOO_LARGE) {
+        return Err(TOO_LARGE.to_owned());
+    }
+    let message = String::from_utf8_lossy(&out.stderr);
+    let message = message.trim();
+    Err(if message.is_empty() {
+        format!("curl exited with {}", out.status)
+    } else {
+        message.lines().last().unwrap_or(message).to_owned()
+    })
 }
 
 #[cfg(test)]
@@ -251,10 +396,11 @@ fn curl_to(
     limit: u64,
     max_time: Option<u64>,
     resume: bool,
+    https_only: bool,
     progress: &mut dyn FnMut(u64),
 ) -> Result<(), CurlError> {
     let mut child = curl_command()
-        .args(curl_args(url, out, limit, max_time, resume))
+        .args(curl_args(url, out, limit, max_time, resume, https_only))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())

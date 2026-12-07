@@ -1,7 +1,6 @@
-//! The Updates panel and the update confirms (spec 013 contracts/desktop-ui.md), drawn from
-//! [`crate::updater`], where the states, texts and decisions live and are tested.
-
-use std::cell::Cell;
+//! The Updates panel and the update confirms (spec 013 contracts/desktop-ui.md, spec 023
+//! contracts/desktop-ui.md), drawn from [`crate::updater`], where the states, texts and
+//! decisions live and are tested.
 
 use gpui_kit::base::{h_flex, v_flex};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -16,22 +15,14 @@ use divider_client::update::{Channel, UpdateSource};
 
 use crate::ui::theme::{Look, TEXT_BODY, TEXT_SMALL, overlay_dialog};
 use crate::ui::workspace::Workspace;
-use crate::updater::{self, State};
+use crate::updater::{self, SourceKind, State};
 
 const HINT: &str = "Folder, file:// or https:// address of the release folder";
 
 /// Opens the Updates panel over `workspace`.
 pub fn open(workspace: Entity<Workspace>, window: &mut Window, cx: &mut App) {
     let view = cx.new(|cx| UpdatesView::new(workspace, window, cx));
-    let first = Cell::new(true);
-    window.open_dialog(cx, move |dialog, window, cx| {
-        if first.replace(false) {
-            let no_source = matches!(view.read(cx).state(cx), State::NoSource);
-            if no_source {
-                let focus = view.read(cx).source.focus_handle(cx);
-                focus.focus(window, cx);
-            }
-        }
+    window.open_dialog(cx, move |dialog, _, cx| {
         overlay_dialog(dialog, cx)
             .title("Updates")
             .w(px(480.))
@@ -87,8 +78,10 @@ pub fn confirm(
 
 pub struct UpdatesView {
     workspace: Entity<Workspace>,
+    /// The panel's Source choice; the field shows only for Folder.
+    kind: SourceKind,
     source: Entity<InputState>,
-    /// The source as last saved.
+    /// The folder text as last saved (empty while GitHub is saved).
     committed: String,
     _subscriptions: Vec<Subscription>,
 }
@@ -97,13 +90,17 @@ impl UpdatesView {
     fn new(workspace: Entity<Workspace>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         // Through the shell: the panel opens from inside the workspace's update, so the
         // workspace itself cannot be read here.
-        let committed = crate::ui::shell::shell(cx)
+        let saved = crate::ui::shell::shell(cx)
             .read(cx)
             .updates
             .settings
             .source
-            .clone()
-            .unwrap_or_default();
+            .clone();
+        let kind = updater::kind_of(saved.as_deref());
+        let committed = match kind {
+            SourceKind::Folder => saved.unwrap_or_default(),
+            SourceKind::GitHub => String::new(),
+        };
         let initial = committed.clone();
         let source = cx.new(|cx| {
             InputState::new(window, cx)
@@ -124,20 +121,45 @@ impl UpdatesView {
         ];
         Self {
             workspace,
+            kind,
             source,
             committed,
             _subscriptions: subscriptions,
         }
     }
 
-    fn state<'a>(&self, cx: &'a App) -> &'a State {
-        &self.workspace.read(cx).updates(cx).state
+    /// The Source radio: GitHub saves an absent source (a check starts when it changed);
+    /// Folder shows the field with this panel's last text and saves nothing yet.
+    fn select(&mut self, kind: SourceKind, window: &mut Window, cx: &mut Context<Self>) {
+        if kind == self.kind {
+            return;
+        }
+        self.kind = kind;
+        match kind {
+            SourceKind::GitHub => {
+                self.committed.clear();
+                self.workspace
+                    .update(cx, |ws, cx| ws.set_update_source("", window, cx));
+            }
+            SourceKind::Folder => self.source.focus_handle(cx).focus(window, cx),
+        }
+        cx.notify();
     }
 
-    /// Enter or blur saves the source; a changed, non-empty one starts a check.
+    /// Enter or blur with Folder chosen saves the text; empty saves nothing, a changed one
+    /// starts a check, `github` switches to GitHub.
     fn commit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.kind != SourceKind::Folder {
+            return;
+        }
         let text = self.source.read(cx).value().trim().to_owned();
-        if text == self.committed {
+        if text.is_empty() || text == self.committed {
+            return;
+        }
+        if updater::kind_of(Some(&text)) == SourceKind::GitHub {
+            self.source
+                .update(cx, |input, cx| input.set_value("", window, cx));
+            self.select(SourceKind::GitHub, window, cx);
             return;
         }
         self.committed = text.clone();
@@ -234,25 +256,57 @@ impl Render for UpdatesView {
             .child(
                 v_flex()
                     .gap(px(6.))
-                    .child(div().text_size(px(TEXT_BODY)).child("Update source"))
                     .child(
                         h_flex()
-                            .gap(px(8.))
-                            .child(div().flex_1().child(Input::new(&self.source)))
+                            .gap(px(16.))
+                            .text_size(px(TEXT_BODY))
+                            .child("Source")
                             .child(
-                                Button::new("update-choose")
-                                    .label("Choose folder…")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.choose_folder(window, cx)
+                                RadioGroup::horizontal("update-source")
+                                    .child(Radio::new("update-github").label("GitHub"))
+                                    .child(Radio::new("update-folder").label("Folder"))
+                                    .selected_index(Some(match self.kind {
+                                        SourceKind::GitHub => 0,
+                                        SourceKind::Folder => 1,
+                                    }))
+                                    .on_change(cx.listener(|this, index: &usize, window, cx| {
+                                        let kind = if *index == 0 {
+                                            SourceKind::GitHub
+                                        } else {
+                                            SourceKind::Folder
+                                        };
+                                        this.select(kind, window, cx);
                                     })),
                             ),
                     )
-                    .child(
-                        div()
-                            .text_size(px(TEXT_SMALL))
-                            .text_color(look.muted)
-                            .child(bad.unwrap_or_else(|| HINT.to_owned())),
-                    ),
+                    .when(self.kind == SourceKind::GitHub, |s| {
+                        s.child(
+                            div()
+                                .text_size(px(TEXT_SMALL))
+                                .text_color(look.muted)
+                                .child(updater::github_source_line()),
+                        )
+                    })
+                    .when(self.kind == SourceKind::Folder, |s| {
+                        s.child(
+                            h_flex()
+                                .gap(px(8.))
+                                .child(div().flex_1().child(Input::new(&self.source)))
+                                .child(
+                                    Button::new("update-choose")
+                                        .label("Choose folder…")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.choose_folder(window, cx)
+                                        })),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(TEXT_SMALL))
+                                .text_color(look.muted)
+                                .child(bad.unwrap_or_else(|| HINT.to_owned())),
+                        )
+                    }),
             )
             .child(
                 h_flex()

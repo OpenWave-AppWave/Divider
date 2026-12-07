@@ -22,6 +22,20 @@ impl Channel {
             Channel::Preview => "preview",
         }
     }
+
+    /// The channel a version belongs to (spec 023): `Preview` for a SemVer
+    /// pre-release, else `Stable` (also for unparsable text).
+    pub fn of(version: &str) -> Channel {
+        match semver::Version::parse(version) {
+            Ok(v) if !v.pre.is_empty() => Channel::Preview,
+            _ => Channel::Stable,
+        }
+    }
+}
+
+/// The channel used when nothing is saved: the one this build belongs to.
+pub fn default_channel() -> Channel {
+    Channel::of(VERSION)
 }
 
 impl std::str::FromStr for Channel {
@@ -116,5 +130,13 @@ mod tests {
             "0.3.0-preview.4"
         );
         assert_eq!(of_instance("0.0.1-dev"), "0.0.1");
+    }
+
+    #[test]
+    fn channel_of_a_version() {
+        assert_eq!(Channel::of("0.0.1-preview.300"), Channel::Preview);
+        assert_eq!(Channel::of("1.0.0-rc.1"), Channel::Preview);
+        assert_eq!(Channel::of("0.1.0"), Channel::Stable);
+        assert_eq!(Channel::of("garbage"), Channel::Stable);
     }
 }

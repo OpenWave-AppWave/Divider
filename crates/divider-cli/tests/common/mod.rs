@@ -123,6 +123,16 @@ pub struct TuiPty {
 
 impl TuiPty {
     pub fn spawn(args: &[&std::ffi::OsStr], cols: u16, rows: u16) -> TuiPty {
+        Self::spawn_env(args, cols, rows, &[])
+    }
+
+    /// [`TuiPty::spawn`] with extra environment variables.
+    pub fn spawn_env(
+        args: &[&std::ffi::OsStr],
+        cols: u16,
+        rows: u16,
+        env: &[(&str, &std::ffi::OsStr)],
+    ) -> TuiPty {
         use portable_pty::{CommandBuilder, PtySize, native_pty_system};
         use std::io::Read;
         let pty = native_pty_system()
@@ -140,6 +150,9 @@ impl TuiPty {
         cmd.args(args);
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
         let child = pty.slave.spawn_command(cmd).unwrap();
         drop(pty.slave);
         let mut reader = pty.master.try_clone_reader().unwrap();
