@@ -424,8 +424,8 @@ The simplified HTML page keeps web images as alt text (the owner named Markdown 
 14. **T023 size gate — over budget, not switched**: Windows release `divider-desktop.exe` (thin LTO,
     `codegen-units = 1`, xwin) is 70,900,224 bytes with `hayro` 0.9 + `embed-fonts` and 64,857,600
     bytes with `hayro` removed (PDF worker stubbed for the measurement only): **+6,042,624 bytes
-    (5.76 MiB)**, over the 4 MiB budget. Per the gate the switch to `pdfium-render` is left to the
-    integrator/owner; `hayro` stays until then.
+    (5.76 MiB)**, over the 4 MiB budget. Owner decision (2026-12-07): keep `hayro` — `pdfium` needs
+    a DLL of similar size and an extra shipped file.
 
 ## Sources
 
