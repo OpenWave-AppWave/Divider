@@ -2545,7 +2545,8 @@ impl Workspace {
             PaletteCommand::Quit => self.quit_all(window, cx),
             PaletteCommand::Move { group, to } => self.move_focused(group, to, window, cx),
             PaletteCommand::MoveTo { group } => self.pick_move_target(group, window, cx),
-            PaletteCommand::Quake => crate::ui::quake::toggle(cx),
+            // Deferred: the quake window's opening reads every window, this one included.
+            PaletteCommand::Quake => cx.defer(crate::ui::quake::toggle),
         }
     }
 

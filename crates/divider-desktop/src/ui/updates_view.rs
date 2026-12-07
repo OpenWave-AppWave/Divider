@@ -95,9 +95,12 @@ pub struct UpdatesView {
 
 impl UpdatesView {
     fn new(workspace: Entity<Workspace>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let committed = workspace
+        // Through the shell: the panel opens from inside the workspace's update, so the
+        // workspace itself cannot be read here.
+        let committed = crate::ui::shell::shell(cx)
             .read(cx)
-            .update_settings(cx)
+            .updates
+            .settings
             .source
             .clone()
             .unwrap_or_default();

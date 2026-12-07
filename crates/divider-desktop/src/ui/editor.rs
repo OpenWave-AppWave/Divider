@@ -1699,6 +1699,11 @@ impl EditorCard {
     /// keeps the card.
     pub fn close_card(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let names = self.modified_names(cx);
+        // Nothing unsaved: close now (the dialog path below runs later, outside this update).
+        if names.is_empty() {
+            self.close_all(cx);
+            return;
+        }
         let card = cx.entity().downgrade();
         let (c1, c2) = (card.clone(), card);
         let save_all = Rc::new(move |window: &mut Window, cx: &mut App| {

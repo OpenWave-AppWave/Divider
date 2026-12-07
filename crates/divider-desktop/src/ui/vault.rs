@@ -313,7 +313,8 @@ pub(crate) fn with_unlocked(
         }
     };
     if state.read(cx).is_unlocked() {
-        then(window, cx);
+        // Deferred: callers run inside their own view's update, and `then` updates that view.
+        window.defer(cx, then);
         return;
     }
     let view = cx.new(|cx| GateView::new(state, path, Box::new(then), window, cx));
