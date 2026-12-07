@@ -10,6 +10,7 @@ use gpui_kit::component::dock::DragPanel;
 
 use super::persist::dock_layout;
 use super::*;
+use crate::ui::editor::Unsaved;
 use crate::ui::shell::Registered;
 use crate::ui::window::{self as window_ui, Place};
 use crate::windowing::layout::{Axis as LayoutAxis, Child, Node};
@@ -25,7 +26,7 @@ pub(crate) enum Carried {
     Editor {
         host: String,
         client: Option<divider_client::Client>,
-        files: Vec<(String, Option<String>)>,
+        files: Vec<(String, Option<Unsaved>)>,
         active: usize,
     },
     /// A diff card's descriptor (it is read again from the host).
@@ -486,7 +487,7 @@ impl Workspace {
                     let client = client.or_else(|| crate::remote::connected_client(&host));
                     let card = self.editor_card(window, cx);
                     let mut docs = Vec::new();
-                    for (path, text) in files {
+                    for (path, unsaved) in files {
                         let request = OpenRequest {
                             host: host.clone(),
                             path,
@@ -501,8 +502,8 @@ impl Workspace {
                         let registry = self.registry.downgrade();
                         let doc = cx.new(|cx| {
                             let mut d = Document::new(&request, hub, registry, window, cx);
-                            if let Some(text) = text {
-                                d.carry_text(text);
+                            if let Some(unsaved) = unsaved {
+                                d.carry(unsaved);
                             }
                             d
                         });

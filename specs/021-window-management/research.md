@@ -512,5 +512,10 @@ conservative option.
   "Minimize / Maximize / Restore / Close" needs a gpui-kit change and is left out.
 - **D9 — Quake height** is taken from the window's frame against the work area of the monitor
   under the cursor when its bottom edge is dragged; other changes are undone at the next summon.
-- **D10 — macOS check not run**: `cargo check --target aarch64-apple-darwin` was not attempted
-  (request budget); the Win32 code is `cfg(windows)` with stubs elsewhere.
+- **D10 — macOS check not run**: the desktop (GPUI with Metal) has no cross-build from this Linux
+  VPS — `scripts/macos-sdk-stubs.sh` stubs only the daemon's frameworks; the Win32 code is
+  `cfg(windows)` with stubs elsewhere. The first Mac build is the check.
+- **D11 — A moved editor keeps its base version** (integrator, data-loss review): the carried
+  unsaved text travels with the file version (etag) it was based on, and the new document saves
+  against that version, so a change on disk between load and move is a save conflict (the 016
+  conflict bar), never a silent overwrite.
