@@ -1,0 +1,211 @@
+{
+  "format": 1,
+  "product": "divider",
+  "channel": "preview",
+  "version": "0.0.1-preview.7",
+  "commit": "f29a20b8456166ee4f74afe0b77ddc6d9949bc42",
+  "published": "2026-12-07T21:16:30Z",
+  "protocol": 2,
+  "min_protocol": 1,
+  "notes": "docs(023): analysis and resolved findings\ndocs(023): tasks and ADR-035 draft\ndocs(023): plan, research, data model, contracts and quickstart\ndocs(023): spec and clarifications for GitHub releases and updates\nfix(desktop): four more re-entrant entity updates that aborted the app\ndocs: owner round 14 \u2014 GitHub releases and updates (spec 023)\ndocs: English README and third-party skill licences\nfix(021): a click no longer aborts the app (re-entrant workspace read on mouse up)\ndocs: M2 status for preview 288\nMerge branch '021-window-management'\nfix(021): a moved editor saves against its base version, never a silent overwrite\ndocs(021): implementation status, decisions D5-D10, tasks\nfeat(021): window management \u2014 restore, title bar, full screen, windows, tear-off, quake\ndocs(021): align with merged main and the owner's follow-up answers\nMerge branch 'main' into 021-window-management\nMerge branch '022-file-preview'\ndocs(022): owner keeps hayro; gates green\nfix(022): refuse hidden serve targets reached by links or short names; samples script, T023 result, docs\nfeat(022): preview views in the editor card\nfix(022): bind Ctrl+K V in the editor; clippy fixes in preview rules\ntest(022): password-protected PDF fixture\nfeat(022): media probe, static server and preview rules\ndocs(022): align with merged main and the owner's follow-up answers\nMerge branch 'main' into 022-file-preview\ndocs: M2 status for preview 265\ndocs: record the 020 release gate long runs\ntest: long runs for 017 T035, 018 T031, 019 SC-001/SC-009 and 020 T040\nfix(ports): list Linux listeners through sock_diag netlink\ntest(core): fork-safe gh scripts and indexer election\nfix(test): keep test daemons out of the repo and stop in-flight bootstraps\nfix(task): settle on the agent's status once the prompt is delivered\nMerge branch 'panes-management'\ndocs: pane management is ADR-034 (021 and 022 hold 032 and 033)\nfeat(desktop): pane management \u2014 close, resize, zoom, move, side card widths\nMerge branch '020-issue-tasks'",
+  "packages": [
+    {
+      "kind": "desktop",
+      "platform": "windows-x86_64",
+      "files": [
+        {
+          "path": "Divider.exe",
+          "url": "https://github.com/OpenWave-AppWave/Divider/releases/download/v0.0.1-preview.7/desktop-windows-x86_64-Divider.exe",
+          "size": 30,
+          "sha256": "bd0f9b0da5f34b1d83e11e32b216866d65650d3733b08a57d9e2764f0005b4ec"
+        },
+        {
+          "path": "divider-desktop.exe",
+          "url": "https://github.com/OpenWave-AppWave/Divider/releases/download/v0.0.1-preview.7/desktop-windows-x86_64-divider-desktop.exe",
+          "size": 29,
+          "sha256": "77e1b3aa1fc93964e8f1126036dd28f5c42b52f0cfe30ee5f054a133901f0c22"
+        },
+        {
+          "path": "divider.exe",
+          "url": "https://github.com/OpenWave-AppWave/Divider/releases/download/v0.0.1-preview.7/host-windows-x86_64-divider.exe",
+          "size": 33,
+          "sha256": "663391bd2a327973cad6dd81f1309fde11fb34ae50a726a3f01b0bc0d3ab1699"
+        },
+        {
+          "path": "conpty.dll",
+          "url": "https://github.com/OpenWave-AppWave/Divider/releases/download/v0.0.1-preview.7/host-windows-x86_64-conpty.dll",
+          "size": 32,
+          "sha256": "bef2a3d29d008a51c6d0db6d1c88fa07581723b5c4cee411af6bf159154881da"
+        },
+        {
+          "path": "OpenConsole.exe",
+          "url": "https://github.com/OpenWave-AppWave/Divider/releases/download/v0.0.1-preview.7/host-windows-x86_64-OpenConsole.exe",
+          "size": 37,
+          "sha256": "8d46b66083b5feb77452cfebcda142312a7cbbba14cd81bcd0f1856a88ddc95f"
+        },
+        {
+          "path": "CONPTY-LICENSE.txt",
+          "url": "https://github.com/OpenWave-AppWave/Divider/releases/download/v0.0.1-preview.7/host-windows-x86_64-CONPTY-LICENSE.txt",
+          "size": 40,
+          "sha256": "f0f59b173d522367cccab379e5d141df51bf90ee6bb610f2733769e37b17f0e1"
+        },
+        {
+          "path": "divider-hosts/linux-aarch64/divider",
+          "url": "https://github.com/OpenWave-AppWave/Divider/releases/download/v0.0.1-preview.7/host-linux-aarch64-divider",
+          "size": 43,
+          "sha256": "a336d2935bd4512d04ac68e5706ce76373ecacd80a8d92e9db4693c5a9d8e74a"
+        },
+        {
+          "path": "divider-hosts/linux-x86_64/divider",
+          "url": "https://github.com/OpenWave-AppWave/Divider/releases/download/v0.0.1-preview.7/host-linux-x86_64-divider",
+          "size": 42,
+          "sha256": "2c6d355d417fd802623c47185d1e26b539a9c5b1953d0555a40271a9fe7cdc00"
+        },
+        {
+          "path": "divider-hosts/macos-aarch64/divider",
+          "url": "https://github.com/OpenWave-AppWave/Divider/releases/download/v0.0.1-preview.7/host-macos-aarch64-divider",
+          "size": 43,
+          "sha256": "608a513997deeff8e1e1a5813b594338d2cc0d66a72aae0c99be30e8e191db5f"
+        },
+        {
+          "path": "divider-hosts/macos-x86_64/divider",
+          "url": "https://github.com/OpenWave-AppWave/Divider/releases/download/v0.0.1-preview.7/host-macos-x86_64-divider",
+          "size": 42,
+          "sha256": "c9e36f0a7485625222546472a42d30f1b2670e9636bd118ae4454d0f91e47d1c"
+        },
+        {
+          "path": "divider-hosts/windows-aarch64/CONPTY-LICENSE.txt",
+          "url": "https://github.com/OpenWave-AppWave/Divider/releases/download/v0.0.1-preview.7/host-windows-aarch64-CONPTY-LICENSE.txt",
+          "size": 46,
+          "sha256": "825159455a9424852f8d360db4225e95946692a98aefb2aa1d09d6e98a17f2f9"
+        },
+        {
+          "path": "divider-hosts/windows-aarch64/OpenConsole.exe",
+          "url": "https://github.com/OpenWave-AppWave/Divider/releases/download/v0.0.1-preview.7/host-windows-aarch64-OpenConsole.exe",
+          "size": 43,
+          "sha256": "f34dbdcc9fb2df293ead2a3cc855b9b02a8a2e3982920b1a648e72535c921ef5"
+        },
+        {
+          "path": "divider-hosts/windows-aarch64/conpty.dll",
+          "url": "https://github.com/OpenWave-AppWave/Divider/releases/download/v0.0.1-preview.7/host-windows-aarch64-conpty.dll",
+          "size": 38,
+          "sha256": "54442e2fc164dc95c0b5d4c0a501281f0fe2f7838233796c1efdd3f9df359eb7"
+        },
+        {
+          "path": "divider-hosts/windows-aarch64/divider.exe",
+          "url": "https://github.com/OpenWave-AppWave/Divider/releases/download/v0.0.1-preview.7/host-windows-aarch64-divider.exe",
+          "size": 39,
+          "sha256": "e9b918faef9c5e9042f270319cfb79f62c653199d423aec639b8b3e2d2f5617e"
+        }
+      ]
+    },
+    {
+      "kind": "host",
+      "platform": "linux-aarch64",
+      "files": [
+        {
+          "path": "divider",
+          "url": "https://github.com/OpenWave-AppWave/Divider/releases/download/v0.0.1-preview.7/host-linux-aarch64-divider",
+          "size": 43,
+          "sha256": "a336d2935bd4512d04ac68e5706ce76373ecacd80a8d92e9db4693c5a9d8e74a"
+        }
+      ]
+    },
+    {
+      "kind": "host",
+      "platform": "linux-x86_64",
+      "files": [
+        {
+          "path": "divider",
+          "url": "https://github.com/OpenWave-AppWave/Divider/releases/download/v0.0.1-preview.7/host-linux-x86_64-divider",
+          "size": 42,
+          "sha256": "2c6d355d417fd802623c47185d1e26b539a9c5b1953d0555a40271a9fe7cdc00"
+        }
+      ]
+    },
+    {
+      "kind": "host",
+      "platform": "macos-aarch64",
+      "files": [
+        {
+          "path": "divider",
+          "url": "https://github.com/OpenWave-AppWave/Divider/releases/download/v0.0.1-preview.7/host-macos-aarch64-divider",
+          "size": 43,
+          "sha256": "608a513997deeff8e1e1a5813b594338d2cc0d66a72aae0c99be30e8e191db5f"
+        }
+      ]
+    },
+    {
+      "kind": "host",
+      "platform": "macos-x86_64",
+      "files": [
+        {
+          "path": "divider",
+          "url": "https://github.com/OpenWave-AppWave/Divider/releases/download/v0.0.1-preview.7/host-macos-x86_64-divider",
+          "size": 42,
+          "sha256": "c9e36f0a7485625222546472a42d30f1b2670e9636bd118ae4454d0f91e47d1c"
+        }
+      ]
+    },
+    {
+      "kind": "host",
+      "platform": "windows-aarch64",
+      "files": [
+        {
+          "path": "CONPTY-LICENSE.txt",
+          "url": "https://github.com/OpenWave-AppWave/Divider/releases/download/v0.0.1-preview.7/host-windows-aarch64-CONPTY-LICENSE.txt",
+          "size": 46,
+          "sha256": "825159455a9424852f8d360db4225e95946692a98aefb2aa1d09d6e98a17f2f9"
+        },
+        {
+          "path": "OpenConsole.exe",
+          "url": "https://github.com/OpenWave-AppWave/Divider/releases/download/v0.0.1-preview.7/host-windows-aarch64-OpenConsole.exe",
+          "size": 43,
+          "sha256": "f34dbdcc9fb2df293ead2a3cc855b9b02a8a2e3982920b1a648e72535c921ef5"
+        },
+        {
+          "path": "conpty.dll",
+          "url": "https://github.com/OpenWave-AppWave/Divider/releases/download/v0.0.1-preview.7/host-windows-aarch64-conpty.dll",
+          "size": 38,
+          "sha256": "54442e2fc164dc95c0b5d4c0a501281f0fe2f7838233796c1efdd3f9df359eb7"
+        },
+        {
+          "path": "divider.exe",
+          "url": "https://github.com/OpenWave-AppWave/Divider/releases/download/v0.0.1-preview.7/host-windows-aarch64-divider.exe",
+          "size": 39,
+          "sha256": "e9b918faef9c5e9042f270319cfb79f62c653199d423aec639b8b3e2d2f5617e"
+        }
+      ]
+    },
+    {
+      "kind": "host",
+      "platform": "windows-x86_64",
+      "files": [
+        {
+          "path": "CONPTY-LICENSE.txt",
+          "url": "https://github.com/OpenWave-AppWave/Divider/releases/download/v0.0.1-preview.7/host-windows-x86_64-CONPTY-LICENSE.txt",
+          "size": 40,
+          "sha256": "f0f59b173d522367cccab379e5d141df51bf90ee6bb610f2733769e37b17f0e1"
+        },
+        {
+          "path": "OpenConsole.exe",
+          "url": "https://github.com/OpenWave-AppWave/Divider/releases/download/v0.0.1-preview.7/host-windows-x86_64-OpenConsole.exe",
+          "size": 37,
+          "sha256": "8d46b66083b5feb77452cfebcda142312a7cbbba14cd81bcd0f1856a88ddc95f"
+        },
+        {
+          "path": "conpty.dll",
+          "url": "https://github.com/OpenWave-AppWave/Divider/releases/download/v0.0.1-preview.7/host-windows-x86_64-conpty.dll",
+          "size": 32,
+          "sha256": "bef2a3d29d008a51c6d0db6d1c88fa07581723b5c4cee411af6bf159154881da"
+        },
+        {
+          "path": "divider.exe",
+          "url": "https://github.com/OpenWave-AppWave/Divider/releases/download/v0.0.1-preview.7/host-windows-x86_64-divider.exe",
+          "size": 33,
+          "sha256": "663391bd2a327973cad6dd81f1309fde11fb34ae50a726a3f01b0bc0d3ab1699"
+        }
+      ]
+    }
+  ]
+}

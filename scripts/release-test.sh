@@ -129,11 +129,137 @@ for name in sys.stdin.buffer.read().decode().split("\0"):
 [ -z "$secret" ] || fail "secret key material is tracked: $secret"
 ok "no tracked file holds a secret key"
 
+# ---------------------------------------------------------------- tag-version (spec 023)
+tv="$work/tv"
+git init -q -b main "$tv"
+printf '[workspace.package]\nversion = "0.0.1"\n' >"$tv/Cargo.toml"
+git -C "$tv" add Cargo.toml
+for i in 1 2 3; do git -C "$tv" -c user.email=t@t -c user.name=t commit -q --allow-empty -m "c$i"; done
+git -C "$tv" update-ref refs/remotes/origin/main HEAD
+head3="$(git -C "$tv" rev-parse HEAD)"
+git -C "$tv" checkout -q -b side
+git -C "$tv" -c user.email=t@t -c user.name=t commit -q --allow-empty -m c4
+git -C "$tv" tag v0.0.1-preview.4
+git -C "$tv" checkout -q main
+for t in v0.0.1-preview.3 v0.0.1 v0.0.2-preview.3 v0.0.1-preview.2 v0.0.1-rc.1 v01.0.0; do
+  git -C "$tv" tag "$t"
+done
+tagv() { DIVIDER_RELEASE_REPO="$tv" "$release" tag-version "$@"; }
+refused() { # expected-text args…
+  local want="$1"; shift
+  if tagv "$@" >"$work/out" 2>"$work/err"; then fail "tag-version $* was accepted"; fi
+  grep -qF "$want" "$work/err" || fail "tag-version $*: $(cat "$work/err")"
+}
+[ "$(tagv v0.0.1-preview.3)" = "$(printf 'version=0.0.1-preview.3\nchannel=preview\nprerelease=true\ncommit=%s' "$head3")" ] ||
+  fail "preview tag: $(tagv v0.0.1-preview.3)"
+[ "$(tagv v0.0.1)" = "$(printf 'version=0.0.1\nchannel=stable\nprerelease=false\ncommit=%s' "$head3")" ] ||
+  fail "stable tag: $(tagv v0.0.1)"
+refused "is not v<x.y.z> or v<x.y.z>-preview.<n>" v0.0.1-rc.1
+refused "is not v<x.y.z> or v<x.y.z>-preview.<n>" v01.0.0
+refused "Cargo.toml says 0.0.1; expected v0.0.1-preview.3" v0.0.2-preview.3
+refused "commit count is 3; expected v0.0.1-preview.3" v0.0.1-preview.2
+refused "is not on main" v0.0.1-preview.4
+printf 'v0.0.1-preview.3 true\n' >"$work/pub"
+refused "0.0.1-preview.3 is not newer than v0.0.1-preview.3 already published" v0.0.1-preview.3 --published "$work/pub"
+printf 'nightly true\nv0.0.1 false\n' >"$work/pub"
+refused "is not newer than v0.0.1 already published" v0.0.1-preview.3 --published "$work/pub"
+printf 'v0.0.2-preview.9 true\nv0.0.1-preview.2 true\n' >"$work/pub"
+tagv v0.0.1 --published "$work/pub" >/dev/null || fail "a stable tag was compared with pre-releases"
+printf 'v0.0.0 false\n' >"$work/pub"
+tagv v0.0.1-preview.3 --published "$work/pub" >/dev/null || fail "a newer preview was refused"
+[ "$(tagv --head | head -1)" = "version=0.0.1-preview.3" ] || fail "--head: $(tagv --head)"
+ok "tag-version accepts valid tags and refuses malformed, wrong base/count, off-main and old ones"
+
+# ---------------------------------------------------------------- github (spec 023)
+gh_dist() { # dir version channel
+  fake_dist "$1" "$2"
+  mkdir -p "$1/host-windows-aarch64"
+  for p in divider.exe conpty.dll OpenConsole.exe CONPTY-LICENSE.txt; do
+    printf 'fake arm64 %s %s\n' "$p" "$2" >"$1/host-windows-aarch64/$p"
+  done
+  printf 'version=%s\ncommit=%s\nchannel=%s\n' "$2" "$commit" "$3" >"$1/BUILD"
+}
+ghrepo=OpenWave-AppWave/Divider
+gh_dist "$work/dist-g" 0.0.1-preview.7 preview
+gh_dist "$work/dist-s" 0.0.1 stable
+printf 'v0.0.1-preview.5 true\nv0.0.0 false\n' >"$work/pub"
+"$release" github --dist "$work/dist-g" --out "$work/gh" --repo "$ghrepo" --tag v0.0.1-preview.7 \
+  --published "$work/pub" --keys "$keys" >/dev/null
+"$release" github --dist "$work/dist-s" --out "$work/gh-s" --repo "$ghrepo" --tag v0.0.1 \
+  --keys "$keys" >/dev/null
+"$release" publish --channel preview --feed "$work/feed-g" --keys "$keys" --dist "$work/dist-g" >/dev/null
+for d in gh gh-s; do
+  rsign verify -q -P "$pub" -x "$work/$d/assets/manifest.json.minisig" "$work/$d/assets/manifest.json" ||
+    fail "$d manifest does not verify"
+done
+python3 - "$work" "$ghrepo" <<'PY' || fail "github release contents"
+import hashlib, json, os, sys, zipfile
+work, repo = sys.argv[1:]
+assets = os.path.join(work, "gh", "assets")
+v = "0.0.1-preview.7"
+want = {"manifest.json", "manifest.json.minisig", f"Divider-{v}-windows-x86_64.zip",
+        "desktop-windows-x86_64-Divider.exe", "desktop-windows-x86_64-divider-desktop.exe"}
+want |= {f"host-windows-{a}-{n}" for a in ("x86_64", "aarch64")
+         for n in ("divider.exe", "conpty.dll", "OpenConsole.exe", "CONPTY-LICENSE.txt")}
+want |= {f"host-{p}-divider" for p in ("linux-x86_64", "linux-aarch64", "macos-aarch64", "macos-x86_64")}
+got = set(os.listdir(assets))
+assert got == want and len(got) == 17, sorted(got ^ want)
+m = json.load(open(os.path.join(assets, "manifest.json")))
+assert m["version"] == v and m["channel"] == "preview", (m["version"], m["channel"])
+base = f"https://github.com/{repo}/releases/download/v{v}/"
+for p in m["packages"]:
+    for f in p["files"]:
+        assert f["url"].startswith(base), f["url"]
+        b = open(os.path.join(assets, f["url"][len(base):]), "rb").read()
+        assert len(b) == f["size"] and hashlib.sha256(b).hexdigest() == f["sha256"], f["url"]
+old = json.load(open(os.path.join(work, "feed-g", "preview", "manifest.json")))
+shape = lambda m: sorted((p["kind"], p["platform"], tuple(sorted(f["path"] for f in p["files"]))) for p in m["packages"])
+assert shape(m) == shape(old), "packages/paths differ from publish"
+names = zipfile.ZipFile(os.path.join(assets, f"Divider-{v}-windows-x86_64.zip")).namelist()
+assert "current" in names and any(n.endswith("/.complete") for n in names), names
+s = json.load(open(os.path.join(work, "gh-s", "assets", "manifest.json")))
+assert s["channel"] == "stable" and s["version"] == "0.0.1"
+notes = open(os.path.join(work, "gh", "NOTES.md")).read()
+assert "manifest.json.minisig" in notes, notes
+PY
+ok "github: 17 assets, absolute URLs with matching sizes and hashes, packages equal publish, zip layout"
+
+gh_refused() { # expected-text args…
+  local want="$1"; shift
+  if "$release" github "$@" --keys "$keys" >/dev/null 2>"$work/err"; then fail "github $* was accepted"; fi
+  grep -qF "$want" "$work/err" || fail "github $*: $(cat "$work/err")"
+}
+gh_refused "is not v0.0.1-preview.7" --dist "$work/dist-g" --out "$work/gh2" --repo "$ghrepo" --tag v0.0.1-preview.8
+gh_dist "$work/dist-n" 0.0.1-preview.7 preview
+rm "$work/dist-n/host-windows-aarch64/conpty.dll"
+gh_refused "host-windows-aarch64/conpty.dll is missing" --dist "$work/dist-n" --out "$work/gh2" --repo "$ghrepo" --tag v0.0.1-preview.7
+fr="$work/fake-repo"
+mkdir -p "$fr/scripts" "$fr/crates/divider-client/src/update" "$fr/crates/divider-proto/src"
+cp "$repo/crates/divider-client/src/update/keys.rs" "$fr/crates/divider-client/src/update/"
+cp "$repo/crates/divider-proto/src/rpc.rs" "$fr/crates/divider-proto/src/"
+printf 'echo no keys here\n' >"$fr/scripts/install.sh"
+DIVIDER_RELEASE_REPO="$fr" gh_refused "scripts/install.sh does not carry the keys of keys.rs" \
+  --dist "$work/dist-g" --out "$work/gh2" --repo "$ghrepo" --tag v0.0.1-preview.7
+ok "github refuses a tag that is not the version, a missing arm64 file and install scripts without the keys"
+
 if [ "$fixtures" = 1 ]; then
   out="$repo/crates/divider-client/src/update/testdata/release-feed"
   rm -rf "$out"
   mkdir -p "$out/feed"
   cp -r "$feed/stable" "$feed/preview" "$feed/files" "$out/feed/"
+  cp "$keys/primary.pub" "$out/key.pub"
+  ok "fixtures written to $out"
+  out="$repo/crates/divider-client/src/update/testdata/github"
+  rm -rf "$out"
+  mkdir -p "$out/v0.0.1" "$out/v0.0.1-preview.7" "$out/http"
+  cp "$work/gh-s/assets/"* "$out/v0.0.1/"
+  rm "$out/v0.0.1/Divider-0.0.1-windows-x86_64.zip"
+  cp "$work/gh/assets/manifest.json"* "$out/v0.0.1-preview.7/"
+  # The stable list with one http:// file URL (refused for GitHub sources).
+  sed '0,/"url": "https:/s//"url": "http:/' "$work/gh-s/assets/manifest.json" >"$out/http/manifest.json"
+  published="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["published"])' "$out/http/manifest.json")"
+  rsign sign -W -s "$keys/primary.key" -t "divider stable 0.0.1 $published" \
+    -x "$out/http/manifest.json.minisig" "$out/http/manifest.json" >/dev/null
   cp "$keys/primary.pub" "$out/key.pub"
   ok "fixtures written to $out"
 fi
