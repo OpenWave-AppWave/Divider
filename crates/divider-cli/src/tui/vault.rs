@@ -232,7 +232,14 @@ impl App {
     fn unlocked(&mut self, r: Result<Vault, VaultError>) {
         self.unlocking = false;
         let waiting = match std::mem::replace(&mut self.mode, Mode::Normal) {
-            Mode::Prompt(p) if matches!(p.kind, PromptKind::VaultPassword(_)) => Some(p),
+            Mode::Prompt(p)
+                if matches!(
+                    p.kind,
+                    PromptKind::VaultPassword(_) | PromptKind::TaskVault(_)
+                ) =>
+            {
+                Some(p)
+            }
             other => {
                 self.mode = other;
                 None
@@ -248,12 +255,10 @@ impl App {
                     vault,
                     used: Instant::now(),
                 });
-                if let Some(PromptLine {
-                    kind: PromptKind::VaultPassword(resolved),
-                    ..
-                }) = waiting
-                {
-                    self.pick_keys(&resolved);
+                match waiting.map(|p| p.kind) {
+                    Some(PromptKind::VaultPassword(resolved)) => self.pick_keys(&resolved),
+                    Some(PromptKind::TaskVault(r)) => self.resume_task(*r, true),
+                    _ => {}
                 }
             }
             Err(VaultError::WrongPassword) => {
@@ -266,7 +271,12 @@ impl App {
                     self.mode = Mode::Prompt(p);
                 }
             }
-            Err(e) => self.note(e.to_string()),
+            Err(e) => {
+                if let Some(PromptKind::TaskVault(r)) = waiting.map(|p| p.kind) {
+                    self.resume_task(*r, false);
+                }
+                self.note(e.to_string());
+            }
         }
     }
 

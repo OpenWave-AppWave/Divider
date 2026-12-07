@@ -191,7 +191,9 @@ impl Sshd {
 
 impl Drop for Sshd {
     fn drop(&mut self) {
-        let _ = self.child.kill();
+        // The listener and every connection it forked (an in-flight
+        // bootstrap would start a new daemon once the old one is killed).
+        kill_tree(self.child.id() as i32);
         let _ = self.child.wait();
         for home in &self.homes {
             for pid in daemon_pids(home) {

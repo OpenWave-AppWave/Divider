@@ -1,0 +1,28 @@
+---
+source: crates/divider-cli/src/tui/view/tests.rs
+expression: term.backend()
+---
+" ≡ vps · divider  ◆ web  +                           ◆ 1  ✓ 1  2/2  connecting… "
+"╭ ◔ web · codex · Working · 4m ────────────────────────────────────────────────╮"
+"│$ npm run dev                                                                 │"
+"│ready on :3000                                                                │"
+"│$                                                                             │"
+"│                                                                              │"
+"│                                                                              │"
+"│                                                                              │"
+"│                                                                              │"
+"│   ╭ New task · account ──────────────────────────────────────────────────╮   │"
+"│   │› acme            Jira    acme.atlassian.net · token from vault       │   │"
+"│   │  github          GitHub  GitHub CLI on the host                      │   │"
+"│   │                                                                      │   │"
+"│   │                                                                      │   │"
+"│   ╰──────────────────────────────────────────────────────────────────────╯   │"
+"│                                                                              │"
+"│                                                                              │"
+"│                                                                              │"
+"│                                                                              │"
+"│                                                                              │"
+"│                                                                              │"
+"│                                                                              │"
+"╰──────────────────────────────────────────────────────────────────────────────╯"
+" ↑↓ move   enter choose                                               esc close "

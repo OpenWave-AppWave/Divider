@@ -8,6 +8,7 @@
 mod askpass;
 pub mod bootstrap;
 pub mod changes;
+pub mod draft;
 mod error;
 mod files;
 pub mod history;
@@ -15,12 +16,15 @@ mod hosts;
 mod link;
 mod local;
 pub mod lsp;
+mod media;
 mod paste;
 pub mod ports;
 mod problem;
 mod ssh;
 pub mod sshconfig;
 mod stream;
+pub mod tasks;
+pub mod trackers;
 pub mod update;
 pub mod usage;
 pub mod vault;
@@ -51,6 +55,7 @@ pub use askpass::askpass_main;
 pub use bootstrap::ConnectReport;
 pub use divider_proto::RpcError;
 pub use divider_proto::fs::LIST_PAGE_MAX;
+pub use divider_proto::media::{AudioStream, MediaInfo, PosterPlan, ServeResult, VideoStream};
 pub use divider_proto::rpc::{
     AccountUsage, Billing, CostSource, LimitWindow, Merge, SessionUsage, Tokens, UsageChanged,
     UsageSnapshot, UsageSource,
@@ -65,7 +70,11 @@ pub use divider_proto::rpc::{
     short_duration,
 };
 pub use divider_proto::skill;
+/// Task wire types (spec 020).
+pub use divider_proto::task;
 pub use divider_proto::version;
+/// Tracker references, slug, prompt helpers (spec 020).
+pub use divider_tracker as tracker;
 pub use error::Error;
 pub use files::{
     CaseMode, Conflict, CreateKind, Downloaded, Entry, EntryKind, FileContent, FindItem,
@@ -78,6 +87,7 @@ pub use hosts::{HostAddress, HostEntry, elevated, hosts, resolve, ssh_config_use
 pub use link::{BoxRead, BoxWrite};
 use link::{Link, Sink};
 pub use lsp::{LspConn, LspError, LspEvent, StopTarget};
+pub use media::MediaProbe;
 pub use paste::{PasteUpload, Pasted, over_limit, paste_limit, sniff_mime};
 pub use problem::problem;
 pub use stream::Stream;
@@ -1461,6 +1471,9 @@ impl Shared {
             capability::CHANGES,
             capability::PORTS,
             capability::HISTORY,
+            capability::TASKS,
+            capability::MEDIA,
+            capability::SERVE,
         ];
         let first = hello(PROTOCOL_VERSION, caps.map(String::from).to_vec());
         match link.call(method::HELLO, first).await {
@@ -2312,6 +2325,23 @@ mod retry_tests {
             }
         });
         (ours, end)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn task_calls_need_the_tasks_capability() {
+        // Not negotiated: refused here, nothing sent.
+        let client = Client::connect_with(|| async { Ok(fake_daemon(&["streams"]).0) })
+            .await
+            .unwrap();
+        let e = client.task_list(false).await.unwrap_err();
+        assert!(crate::tasks::is_unsupported(&e), "{e}");
+        // Negotiated, but the daemon does not know the method: the same.
+        let client = Client::connect_with(|| async { Ok(fake_daemon(&["tasks"]).0) })
+            .await
+            .unwrap();
+        assert!(client.has_tasks());
+        let e = client.task_show("x").await.unwrap_err();
+        assert!(crate::tasks::is_unsupported(&e), "{e}");
     }
 
     #[tokio::test(flavor = "multi_thread")]

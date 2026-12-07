@@ -35,6 +35,8 @@ const REFRESH_EVERY: Duration = Duration::from_secs(2);
 /// Status events within this time cause one list refresh.
 const REFRESH_DEBOUNCE: Duration = Duration::from_millis(100);
 const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
+/// Task mutations may run git (worktree removal): spec 020.
+const TASK_TIMEOUT: Duration = Duration::from_secs(90);
 /// `client_version` prefix of a daemon's host link (spec 011 data-model).
 pub const LINK_CLIENT: &str = "divider-link/";
 /// An older relayed daemon empty this long is asked to retire, and asked
@@ -131,6 +133,8 @@ pub struct Relay {
     /// The other daemon offers `vault` (spec 010): its grants are listed and
     /// revoked through this one.
     vault: AtomicBool,
+    /// The other daemon serves tasks (spec 020).
+    tasks_cap: AtomicBool,
     /// The other daemon offers `paste` and `streams` (spec 012).
     paste: AtomicBool,
     /// Streams this relay opened on the other daemon (spec 012 piping).
@@ -186,6 +190,7 @@ impl Relay {
             refresh_due: AtomicBool::new(false),
             tasks: Mutex::new(Vec::new()),
             vault: AtomicBool::new(false),
+            tasks_cap: AtomicBool::new(false),
             paste: AtomicBool::new(false),
             far_streams: Mutex::new(HashMap::new()),
             next_stream: AtomicU32::new(1),
@@ -252,6 +257,9 @@ impl Relay {
         relay
             .vault
             .store(hello.has(capability::VAULT), Ordering::Release);
+        relay
+            .tasks_cap
+            .store(hello.has(capability::TASKS), Ordering::Release);
         relay.paste.store(
             hello.has(capability::PASTE) && hello.has(capability::STREAMS),
             Ordering::Release,
@@ -333,6 +341,7 @@ impl Relay {
                         capability::RETIRE,
                         capability::USAGE,
                         capability::HISTORY,
+                        capability::TASKS,
                     ]
                     .map(String::from)
                     .to_vec(),
@@ -384,6 +393,39 @@ impl Relay {
 
     pub fn has_vault(&self) -> bool {
         self.vault.load(Ordering::Acquire)
+    }
+
+    /// The other daemon serves tasks (spec 020).
+    pub fn has_tasks(&self) -> bool {
+        self.tasks_cap.load(Ordering::Acquire)
+    }
+
+    /// A task mutation for the other daemon (spec 020 contracts/rpc.md
+    /// "Relay"): task ids are global; the answer's session id is mapped.
+    pub(crate) async fn task_call(&self, name: &str, params: Value) -> Result<Value, RpcError> {
+        let (tx, rx) = oneshot::channel();
+        self.request(name, params, Pending::Own(tx));
+        let mut v = tokio::time::timeout(TASK_TIMEOUT, rx)
+            .await
+            .map_err(|_| {
+                RpcError::new(
+                    code::INTERNAL,
+                    format!("daemon {} did not answer", self.instance),
+                )
+            })?
+            .map_err(|_| {
+                RpcError::new(code::INTERNAL, format!("daemon {} is gone", self.instance))
+            })??;
+        if let Some(s) = v["task"]["session"].as_u64() {
+            v["task"]["session"] = json!(self.local_session(s));
+        }
+        Ok(v)
+    }
+
+    /// This daemon's id for the other daemon's session `foreign`.
+    pub(crate) fn local_session(&self, foreign: u64) -> u64 {
+        let mut st = self.state.lock().expect("relay");
+        self.local_id(&mut st, foreign)
     }
 
     /// The other daemon can receive pastes (spec 012).

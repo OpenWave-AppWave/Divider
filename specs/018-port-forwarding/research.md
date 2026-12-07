@@ -28,6 +28,12 @@ by the T012 bench]. Polling only for watchers keeps an idle daemon idle (princip
 (not possible on procfs without root); the `listeners` crate on Linux (walks every `/proc/*/fd`
 on every call — the expensive part we avoid).
 
+**Changed at the 020 release gate (2026-12-06)**: the T031 bench measured the `/proc` read at
+7.6 ms of kernel time per scan with 200 listeners and 1,000 local connections (1.18 % of a core,
+over SC-003's 1 %). Scans now use netlink `sock_diag` with the LISTEN state filter (the kernel
+walks only its listening table): 0.22 % of a core. `/proc/net/tcp{,6}` is the fallback when the
+netlink socket fails (logged once).
+
 ## R2 — From listener to session
 
 **Decision** (Linux; one module `ports/attribution`):

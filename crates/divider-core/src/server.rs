@@ -63,6 +63,9 @@ pub const CAPABILITIES: &[&str] = &[
     capability::CHANGES,
     capability::PORTS,
     capability::HISTORY,
+    capability::TASKS,
+    capability::MEDIA,
+    capability::SERVE,
 ];
 
 /// What connections and accept loops do (a handover pauses, then closes).
@@ -137,6 +140,12 @@ pub struct Daemon {
     pub(crate) ports: Arc<crate::ports::Ports>,
     /// Session history (spec 019).
     pub(crate) history: Arc<crate::history::Store>,
+    /// Tasks from tracker issues (spec 020).
+    pub(crate) tasks: Arc<crate::task::Tasks>,
+    /// Video and audio details (spec 022).
+    pub(crate) media: Arc<crate::media::MediaService>,
+    /// Static servers for "Open in browser" (spec 022).
+    pub(crate) serve: Arc<crate::serve::ServeService>,
 }
 
 impl Daemon {
@@ -213,6 +222,16 @@ impl Daemon {
             divider_proto::changes::STREAM_CHANGES_DIFF.to_owned(),
             (changes.opener(), Priority::Bulk),
         );
+        let tasks = crate::task::Tasks::new(&paths, changes.git(), vault.clone());
+        let media = crate::media::MediaService::new(
+            crate::paths::home_dir().unwrap_or_else(|| paths.root.clone()),
+            lsp.clone(),
+        );
+        kinds.insert(
+            divider_proto::media::STREAM_MEDIA_PROBE.to_owned(),
+            (media.opener(), Priority::Bulk),
+        );
+        let serve_home = crate::paths::home_dir().unwrap_or_else(|| paths.root.clone());
         let daemon = Arc::new_cyclic(|me: &std::sync::Weak<Daemon>| {
             // Ports (spec 018): attribution asks the daemon for its sessions.
             let weak = me.clone();
@@ -226,6 +245,7 @@ impl Daemon {
                 (ports.opener(), Priority::Bulk),
             );
             status.set_ports(ports.clone());
+            let serve = crate::serve::ServeService::new(serve_home, ports.clone());
             kinds.insert(
                 divider_proto::history::STREAM_HISTORY_SEARCH.to_owned(),
                 (history_opener(me.clone()), Priority::Bulk),
@@ -271,9 +291,13 @@ impl Daemon {
                 changes,
                 ports,
                 history,
+                tasks,
+                media,
+                serve,
             }
         });
         daemon.changes.attach(Arc::downgrade(&daemon));
+        daemon.tasks.attach(Arc::downgrade(&daemon));
         daemon
     }
 
@@ -298,6 +322,17 @@ impl Daemon {
         &self.lsp
     }
 
+    /// The media service (tests: the tools' PATH).
+    pub fn media(&self) -> &Arc<crate::media::MediaService> {
+        &self.media
+    }
+
+    /// The static servers (tests: idle time, count).
+    #[cfg(any(test, feature = "testkit"))]
+    pub fn servers(&self) -> &Arc<crate::serve::ServeService> {
+        &self.serve
+    }
+
     /// The file service (tests: free-space injection).
     #[cfg(any(test, feature = "testkit"))]
     pub fn files(&self) -> &Arc<crate::fs::FsService> {
@@ -314,6 +349,23 @@ impl Daemon {
     #[cfg(any(test, feature = "testkit"))]
     pub fn set_port_source(&self, source: Box<dyn crate::ports::scan::Source>) {
         self.ports.set_source(source);
+    }
+
+    /// Tracker calls go to these names with these roots (tests: a fake
+    /// tracker over local HTTPS).
+    #[cfg(any(test, feature = "testkit"))]
+    pub fn set_tracker_network(
+        &self,
+        roots: rustls::RootCertStore,
+        resolve: HashMap<String, std::net::SocketAddr>,
+    ) {
+        self.vault.set_test_network(roots, resolve);
+    }
+
+    /// The task service (tests).
+    #[cfg(any(test, feature = "testkit"))]
+    pub fn tasks(&self) -> &Arc<crate::task::Tasks> {
+        &self.tasks
     }
 
     /// Offers stream kind `kind` (tests; production kinds are added in `build`).
@@ -335,6 +387,13 @@ impl Daemon {
             let daemon = self.clone();
             tokio::spawn(async move {
                 while let Some(id) = rx.recv().await {
+                    let code = daemon
+                        .sessions
+                        .lock()
+                        .expect("sessions")
+                        .get(&id)
+                        .and_then(|s| s.info().exit_code);
+                    daemon.tasks.session_ended(id, code);
                     daemon.vault.session_ended(id, true);
                     daemon.paste.mark_ended(id);
                     daemon.end_helpers(id);
@@ -348,6 +407,7 @@ impl Daemon {
         self.usage.start();
         self.files.start();
         self.changes.start(&self.status);
+        self.tasks.start(&self);
         let mut accepts = tokio::task::JoinSet::new();
         for (instance, listener) in listeners {
             #[cfg(unix)]
@@ -653,6 +713,7 @@ impl Daemon {
         self.files.release_conn(conn.id);
         self.changes.release_conn(conn.id);
         self.ports.unsubscribe(conn.id);
+        self.serve.release_conn(conn.id);
         let closing = *self.phase.borrow() == Phase::Closing;
         for (_, route) in conn.channels.drain() {
             match route {
@@ -1155,6 +1216,24 @@ impl Daemon {
                 self.history_request(conn, id, m, params);
                 return None;
             }
+            // Tasks (spec 020): with `tasks`; mutations of another running
+            // daemon's tasks go there through its relay.
+            m if (m.starts_with("task.") || m.starts_with("tracker."))
+                && conn.caps.contains(capability::TASKS) =>
+            {
+                self.tasks.request(&conn.out, id, m, params);
+                return None;
+            }
+            // The static server for "Open in browser" (spec 022) needs
+            // `ports` and `streams`; never forwarded.
+            m if m.starts_with("serve.")
+                && conn.caps.contains(capability::SERVE)
+                && conn.caps.contains(capability::PORTS)
+                && conn.caps.contains(capability::STREAMS) =>
+            {
+                self.serve_request(conn, id, m, params);
+                return None;
+            }
             m if m.starts_with("fs.") && conn.caps.contains(capability::FILES) => {
                 self.files.request(conn.id, &conn.out, id, m, params);
                 return None;
@@ -1202,6 +1281,26 @@ impl Daemon {
                 )),
             ),
         }
+    }
+
+    /// `serve.*` (spec 022 contracts/protocol.md "Capability `serve`").
+    fn serve_request(&self, conn: &Conn, id: u64, name: &str, params: Value) {
+        let r = match name {
+            method::SERVE_START => rpc::params::<divider_proto::media::ServeParams>(params)
+                .and_then(|p| self.serve.start(conn.id, p))
+                .map(|r| json!(r)),
+            method::SERVE_STOP => {
+                rpc::params::<divider_proto::media::ServeStopParams>(params).map(|p| {
+                    self.serve.stop(conn.id, p.id);
+                    json!({})
+                })
+            }
+            _ => Err(RpcError::new(
+                code::METHOD_NOT_FOUND,
+                format!("unknown method {name}"),
+            )),
+        };
+        answer(&conn.out, id, r);
     }
 
     /// What port attribution needs: live sessions (own and relayed) with
@@ -1680,6 +1779,7 @@ impl Daemon {
             origin: None,
             last_input_ms: 0,
             record,
+            task: None,
         };
         Some((
             store.clone(),

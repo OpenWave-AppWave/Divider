@@ -1,6 +1,7 @@
 //! Desktop settings file (research R15): the glass opacity slider, persisted across runs, the
-//! key vault's idle lock (spec 010 contracts/ui.md), image paste on Ctrl+V / Alt+V (spec 012)
-//! and automatic updates (spec 013 data-model.md "Desktop").
+//! key vault's idle lock (spec 010 contracts/ui.md), image paste on Ctrl+V / Alt+V (spec 012),
+//! automatic updates (spec 013 data-model.md "Desktop") and the sidebar card's width and
+//! visibility.
 //!
 //! `%APPDATA%\Divider\desktop.json` on Windows, `$XDG_CONFIG_HOME/divider/desktop.json` (else
 //! `~/.config/divider/desktop.json`) elsewhere. A missing or unreadable file means the defaults.
@@ -26,6 +27,9 @@ pub struct Settings {
     /// Where and how the app looks for updates.
     #[serde(default)]
     pub updates: UpdateSettings,
+    /// The sidebar card: width and visibility.
+    #[serde(default)]
+    pub sidebar: SidebarSettings,
     /// The explorer card (spec 015).
     #[serde(default)]
     pub explorer: ExplorerSettings,
@@ -38,6 +42,36 @@ pub struct Settings {
     /// Forward ports that sessions open or print automatically (spec 018).
     #[serde(default = "default_true")]
     pub ports_auto_forward: bool,
+    /// File previews (spec 022).
+    #[serde(default)]
+    pub preview: PreviewSettings,
+}
+
+/// `sidebar`: the card's width (dragged) and whether it shows.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SidebarSettings {
+    #[serde(default = "default_true")]
+    pub visible: bool,
+    /// Card width in pixels (240–480).
+    #[serde(default = "default_sidebar_width")]
+    pub width: u16,
+}
+
+pub const SIDEBAR_WIDTH_MIN: u16 = 240;
+pub const SIDEBAR_WIDTH_MAX: u16 = 480;
+
+/// The approved mock's width.
+fn default_sidebar_width() -> u16 {
+    300
+}
+
+impl Default for SidebarSettings {
+    fn default() -> Self {
+        Self {
+            visible: true,
+            width: default_sidebar_width(),
+        }
+    }
 }
 
 /// `changes` (spec 017 data-model.md "Settings").
@@ -55,6 +89,35 @@ pub enum DiffMode {
     #[default]
     Unified,
     Split,
+}
+
+/// `preview` (spec 022 data-model.md "Settings").
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreviewSettings {
+    /// Markdown opens with its preview beside the editor (Ctrl+K V).
+    #[serde(default = "default_true")]
+    pub markdown_side: bool,
+    /// The view HTML files open in.
+    #[serde(default)]
+    pub html_view: HtmlView,
+}
+
+impl Default for PreviewSettings {
+    fn default() -> Self {
+        Self {
+            markdown_side: true,
+            html_view: HtmlView::Page,
+        }
+    }
+}
+
+/// `preview.html_view`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HtmlView {
+    #[default]
+    Page,
+    Code,
 }
 
 /// `editor` (spec 016 data-model.md "Settings").
@@ -158,10 +221,12 @@ impl Default for Settings {
             vault_idle_lock_minutes: default_idle_lock(),
             image_paste_keys: true,
             updates: UpdateSettings::default(),
+            sidebar: SidebarSettings::default(),
             explorer: ExplorerSettings::default(),
             editor: EditorSettings::default(),
             changes: ChangesSettings::default(),
             ports_auto_forward: true,
+            preview: PreviewSettings::default(),
         }
     }
 }
@@ -179,6 +244,10 @@ impl Settings {
             .explorer
             .width
             .clamp(EXPLORER_WIDTH_MIN, EXPLORER_WIDTH_MAX);
+        settings.sidebar.width = settings
+            .sidebar
+            .width
+            .clamp(SIDEBAR_WIDTH_MIN, SIDEBAR_WIDTH_MAX);
         settings
     }
 
@@ -250,6 +319,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn preview_defaults_and_round_trip() {
+        let s = Settings::parse(r#"{"terminal_opacity": 80}"#);
+        assert!(s.preview.markdown_side);
+        assert_eq!(s.preview.html_view, HtmlView::Page);
+        let s = Settings::parse(r#"{"preview": {"html_view": "code"}}"#);
+        assert!(s.preview.markdown_side);
+        assert_eq!(s.preview.html_view, HtmlView::Code);
+        let mut t = Settings::default();
+        t.preview.markdown_side = false;
+        let back = Settings::parse(&serde_json::to_string(&t).unwrap());
+        assert_eq!(back.preview, t.preview);
+    }
+
+    #[test]
     fn editor_settings_default_and_round_trip() {
         let old = Settings::parse(r#"{"terminal_opacity": 80, "explorer": {"visible": false}}"#);
         assert_eq!(old.editor, EditorSettings::default());
@@ -272,6 +355,27 @@ mod tests {
         let back = Settings::parse(&text);
         assert_eq!(back, s);
         assert!(back.editor.soft_wrap, "other fields kept");
+    }
+
+    #[test]
+    fn sidebar_settings_default_clamp_and_round_trip() {
+        let old = Settings::parse(r#"{"explorer": {"width": 320}}"#);
+        assert_eq!(old.sidebar, SidebarSettings::default());
+        assert!(old.sidebar.visible && old.sidebar.width == 300);
+        assert_eq!(
+            Settings::parse(r#"{"sidebar": {"width": 9}}"#)
+                .sidebar
+                .width,
+            SIDEBAR_WIDTH_MIN
+        );
+        let mut s = old.clone();
+        s.sidebar = SidebarSettings {
+            visible: false,
+            width: 360,
+        };
+        let back = Settings::parse(&serde_json::to_string(&s).unwrap());
+        assert_eq!(back, s);
+        assert_eq!(back.explorer.width, 320, "other fields kept");
     }
 
     #[test]

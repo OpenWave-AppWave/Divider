@@ -262,6 +262,9 @@ pub fn install(look: Look, window: &mut Window, cx: &mut App) {
         theme.accent = look.hover;
         theme.accent_foreground = text;
         theme.list_hover = look.hover;
+        // A dragged card's drop zone and tab target: a quiet text tint, no accent hue.
+        theme.drop_target = text.opacity(0.10);
+        theme.drag_border = text;
         theme.list_active = text.opacity(0.10);
         theme.list_active_border = clear;
         theme.primary = text;

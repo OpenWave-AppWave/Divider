@@ -17,3 +17,7 @@ export TMPDIR="$DIVIDER_ROOT/.dev/tmp"
 export DIVIDER_ARTIFACTS="$DIVIDER_ROOT/artifacts"
 export PATH="$DIVIDER_ROOT/.dev/tools/zig:$CARGO_HOME/bin:$HOME/.cargo/bin:$PATH"
 mkdir -p "$TMPDIR"
+# An empty bare repository ends git's discovery at TMPDIR: test daemons whose sessions run in
+# temp folders find no work tree (no git children, no checkpoint refs written into this
+# repository), while git commands that need no work tree (ls-remote, init, clone) still work.
+[ -d "$TMPDIR/.git" ] || { rm -f "$TMPDIR/.git"; git init -q --bare "$TMPDIR/.git"; }

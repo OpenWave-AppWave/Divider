@@ -128,7 +128,16 @@ async fn handover_keeps_sessions_programs_and_streams() {
     .await;
     let before = old.list_sessions().await.unwrap();
     let programs = common::children_of(daemon);
-    assert_eq!(programs.len(), before.len(), "one program per session");
+    assert_eq!(
+        programs.len(),
+        before.len(),
+        "one program per session: {:?} vs {:?}",
+        programs
+            .iter()
+            .map(|p| common::exe_of(*p))
+            .collect::<Vec<_>>(),
+        before.iter().map(|s| &s.name).collect::<Vec<_>>()
+    );
     let screens_before: Vec<String> = {
         let mut v = Vec::new();
         for name in ["agent", "trap"] {
@@ -298,7 +307,13 @@ async fn handover_of_ten_busy_sessions_is_quick_and_complete() {
     let new = connect_build(&sshd, &home, "b2").await;
     assert_eq!(new.info().pid, daemon);
     assert_eq!(new.list_sessions().await.unwrap().len(), 10);
-    assert_eq!(common::children_of(daemon), programs);
+    let now = common::children_of(daemon);
+    assert_eq!(
+        now,
+        programs,
+        "program pids unchanged: {:?}",
+        now.iter().map(|p| common::exe_of(*p)).collect::<Vec<_>>()
+    );
     let log = |id: &str| {
         std::fs::read_to_string(home.dir.join(format!(".divider/log/daemon-{id}.log")))
             .unwrap_or_default()

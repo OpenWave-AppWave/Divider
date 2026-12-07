@@ -16,6 +16,8 @@ mod keys;
 mod layout;
 mod pane;
 mod ports;
+mod task_picker;
+mod tasks_view;
 mod theme;
 mod vault;
 mod view;
@@ -25,6 +27,7 @@ use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crossterm::event::{
@@ -49,6 +52,8 @@ const TYPING: Duration = Duration::from_millis(100);
 /// Messages handled between two frames at most (a flooding pane cannot
 /// starve the screen).
 const BATCH: usize = 512;
+/// How often the stdin reader checks whether it is paused.
+const READER_POLL: Duration = Duration::from_millis(30);
 
 pub struct Options {
     pub target: Target,
@@ -97,10 +102,25 @@ pub async fn run(opts: Options) -> Result<ExitCode, Error> {
 
     let (tx, mut rx) = mpsc::unbounded_channel::<Msg>();
     let screen = Screen::enter().map_err(Error::Io)?;
+    // Set while `$EDITOR` owns the terminal: the reader stops reading.
+    let paused = Arc::new(AtomicBool::new(false));
     {
         let tx = tx.clone();
+        let paused = paused.clone();
         std::thread::spawn(move || {
-            while let Ok(ev) = crossterm::event::read() {
+            loop {
+                if paused.load(Ordering::Acquire) {
+                    std::thread::sleep(READER_POLL);
+                    continue;
+                }
+                match crossterm::event::poll(READER_POLL) {
+                    Ok(false) => continue,
+                    Ok(true) => {}
+                    Err(_) => return,
+                }
+                let Ok(ev) = crossterm::event::read() else {
+                    return;
+                };
                 if tx.send(Msg::Term(ev)).is_err() {
                     return;
                 }
@@ -151,6 +171,23 @@ pub async fn run(opts: Options) -> Result<ExitCode, Error> {
             }
         }
         app.tick();
+        if let Some(text) = app.edit_request.take() {
+            // contracts/tui.md: leave the alternate screen for the editor,
+            // then come back to a full redraw.
+            paused.store(true, Ordering::Release);
+            tokio::time::sleep(READER_POLL * 2).await;
+            restore(screen.keyboard);
+            let edited = tokio::task::spawn_blocking(move || crate::task::edit(&text))
+                .await
+                .unwrap_or_else(|e| Err((1, e.to_string())))
+                .map_err(|(_, m)| m);
+            if let Err(e) = screen.resume() {
+                break Err(Error::Io(e));
+            }
+            paused.store(false, Ordering::Release);
+            let _ = terminal.clear();
+            app.handle(Msg::Task(task_picker::TaskMsg::Edited(edited)));
+        }
         if let Some(e) = app.failed.take() {
             break Err(e);
         }
@@ -232,6 +269,20 @@ impl Screen {
             crossterm::terminal::supports_keyboard_enhancement(),
             Ok(true)
         );
+        let screen = Screen { keyboard };
+        screen.resume()?;
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            restore(keyboard);
+            previous(info);
+        }));
+        Ok(screen)
+    }
+
+    /// Raw mode, the alternate screen, mouse, paste, focus and keyboard
+    /// reports (again after `$EDITOR`).
+    fn resume(&self) -> std::io::Result<()> {
+        crossterm::terminal::enable_raw_mode()?;
         let mut out = std::io::stdout();
         crossterm::execute!(
             out,
@@ -240,18 +291,13 @@ impl Screen {
             EnableBracketedPaste,
             EnableFocusChange
         )?;
-        if keyboard {
+        if self.keyboard {
             crossterm::execute!(
                 out,
                 PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
             )?;
         }
-        let previous = std::panic::take_hook();
-        std::panic::set_hook(Box::new(move |info| {
-            restore(keyboard);
-            previous(info);
-        }));
-        Ok(Screen { keyboard })
+        Ok(())
     }
 }
 

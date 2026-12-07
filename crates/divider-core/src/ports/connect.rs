@@ -123,16 +123,21 @@ impl Ports {
             ports: self.clone(),
             conn,
         };
-        self.refresh(FRESH).await;
-        let (mut others, mut own) = self.listeners_of(p.port);
-        if others.is_empty() && own.is_empty() {
-            // Unknown to the table: it may be new (or Divider's own).
-            self.refresh(Duration::ZERO).await;
-            (others, own) = self.listeners_of(p.port);
-        }
-        let targets = match targets(p.port, address, &others, &own) {
-            Ok(t) => t,
-            Err(m) => return io.refuse(&m),
+        let targets = if self.is_served(p.port) {
+            // A static server of this daemon (spec 022): loopback only.
+            vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]
+        } else {
+            self.refresh(FRESH).await;
+            let (mut others, mut own) = self.listeners_of(p.port);
+            if others.is_empty() && own.is_empty() {
+                // Unknown to the table: it may be new (or Divider's own).
+                self.refresh(Duration::ZERO).await;
+                (others, own) = self.listeners_of(p.port);
+            }
+            match targets(p.port, address, &others, &own) {
+                Ok(t) => t,
+                Err(m) => return io.refuse(&m),
+            }
         };
         let deadline = Instant::now() + CONNECT_BUDGET;
         let mut socket = None;
