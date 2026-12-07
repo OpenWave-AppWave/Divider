@@ -560,17 +560,9 @@ pub struct PaneRef {
     pub focused: bool,
 }
 
-/// `restart.json` next to `desktop.json`.
+/// `restart.json` next to `desktop.json`: written by builds before spec 021, read once.
 pub fn restart_path() -> Option<PathBuf> {
     crate::settings::path().and_then(|p| p.parent().map(|d| d.join("restart.json")))
-}
-
-pub fn write_restart(path: &Path, record: &RestartRecord) -> std::io::Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let text = serde_json::to_string(record).map_err(std::io::Error::other)?;
-    write_atomic(path, &text)
 }
 
 /// Reads and deletes the record; `None` when absent, unreadable or older than 10 minutes.
@@ -636,21 +628,32 @@ pub fn match_pane(pane: &PaneRef, view: &HostView) -> Option<u64> {
         .map(|s| s.id)
 }
 
-/// Pane restore after a restart (desktop-install.md "Restoring panes"): panes wait for their
-/// host's first list (or 60 s), then open in record order.
+/// Pane restore after a restart or at start (desktop-install.md "Restoring panes", spec 021
+/// per window): panes wait for their host's first list (or 60 s), then open in record order.
 #[derive(Clone, Debug, Default)]
 pub struct Restore {
-    pending: Vec<PaneRef>,
+    /// Waiting panes with their index in the record.
+    pending: Vec<(usize, PaneRef)>,
     /// Resolved panes in record order: `Some(session id)` or `None` (unmatched).
     resolved: Vec<(PaneRef, Option<u64>)>,
     ended: usize,
     unreachable: Vec<String>,
+    /// Other cards (editor cards) whose host never connected.
+    other_missing: usize,
 }
+
+/// A pane to open: its index in the record, host, session id and whether it had focus.
+pub type Reopen = (usize, String, u64, bool);
 
 impl Restore {
     pub fn new(record: RestartRecord) -> Restore {
+        Self::of(record.panes)
+    }
+
+    /// A restore of `panes` (a window record's terminal cards in leaf order).
+    pub fn of(panes: Vec<PaneRef>) -> Restore {
         Restore {
-            pending: record.panes,
+            pending: panes.into_iter().enumerate().collect(),
             ..Restore::default()
         }
     }
@@ -658,7 +661,7 @@ impl Restore {
     /// Hosts with panes waiting.
     pub fn hosts(&self) -> Vec<String> {
         let mut hosts: Vec<String> = Vec::new();
-        for p in &self.pending {
+        for (_, p) in &self.pending {
             if !hosts.contains(&p.host) {
                 hosts.push(p.host.clone());
             }
@@ -672,15 +675,15 @@ impl Restore {
 
     /// `host`'s first list arrived: its panes are matched. Returns the sessions to open, in
     /// record order, with the focused flag.
-    pub fn listed(&mut self, host: &str, view: &HostView) -> Vec<(String, u64, bool)> {
-        let (mine, rest): (Vec<PaneRef>, Vec<PaneRef>) =
-            self.pending.drain(..).partition(|p| p.host == host);
+    pub fn listed(&mut self, host: &str, view: &HostView) -> Vec<Reopen> {
+        let (mine, rest): (Vec<_>, Vec<_>) =
+            self.pending.drain(..).partition(|(_, p)| p.host == host);
         self.pending = rest;
         let mut open = Vec::new();
-        for p in mine {
+        for (index, p) in mine {
             match match_pane(&p, view) {
                 Some(id) => {
-                    open.push((p.host.clone(), id, p.focused));
+                    open.push((index, p.host.clone(), id, p.focused));
                     self.resolved.push((p, Some(id)));
                 }
                 None => {
@@ -692,9 +695,17 @@ impl Restore {
         open
     }
 
+    /// A card that is not a terminal could not open because `host` never connected.
+    pub fn missed(&mut self, host: &str) {
+        self.other_missing += 1;
+        if !self.unreachable.iter().any(|h| h == host) {
+            self.unreachable.push(host.to_owned());
+        }
+    }
+
     /// The wait ended: panes of hosts that never listed count as unreachable.
     pub fn give_up(&mut self) {
-        for p in self.pending.drain(..) {
+        for (_, p) in self.pending.drain(..) {
             if !self.unreachable.contains(&p.host) {
                 self.unreachable.push(p.host.clone());
             }
@@ -704,7 +715,8 @@ impl Restore {
 
     /// The one notice for unmatched panes, once everything resolved.
     pub fn notice(&self, label: &dyn Fn(&str) -> String) -> Option<String> {
-        let missing = self.resolved.iter().filter(|(_, id)| id.is_none()).count();
+        let missing =
+            self.resolved.iter().filter(|(_, id)| id.is_none()).count() + self.other_missing;
         if missing == 0 || !self.pending.is_empty() {
             return None;
         }

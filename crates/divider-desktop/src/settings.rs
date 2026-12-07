@@ -45,6 +45,9 @@ pub struct Settings {
     /// File previews (spec 022).
     #[serde(default)]
     pub preview: PreviewSettings,
+    /// The quake window's key and the programs that keep it (spec 021).
+    #[serde(default)]
+    pub quake: QuakeSettings,
 }
 
 /// `sidebar`: the card's width (dragged) and whether it shows.
@@ -70,6 +73,38 @@ impl Default for SidebarSettings {
         Self {
             visible: true,
             width: default_sidebar_width(),
+        }
+    }
+}
+
+/// `quake` (spec 021 data-model.md QuakeSettings): read once at start.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuakeSettings {
+    /// GPUI keystroke syntax.
+    #[serde(default = "default_quake_hotkey")]
+    pub hotkey: String,
+    /// Program file names that keep the key while in the foreground (case-insensitive).
+    #[serde(default = "default_pass_through")]
+    pub pass_through: Vec<String>,
+}
+
+/// Entries kept in `quake.pass_through`.
+pub const PASS_THROUGH_MAX: usize = 32;
+
+fn default_quake_hotkey() -> String {
+    crate::windowing::quake::DEFAULT_HOTKEY.to_owned()
+}
+
+/// Only VS Code (owner, spec 021 round 12 follow-up).
+fn default_pass_through() -> Vec<String> {
+    vec!["Code.exe".to_owned()]
+}
+
+impl Default for QuakeSettings {
+    fn default() -> Self {
+        Self {
+            hotkey: default_quake_hotkey(),
+            pass_through: default_pass_through(),
         }
     }
 }
@@ -227,6 +262,7 @@ impl Default for Settings {
             changes: ChangesSettings::default(),
             ports_auto_forward: true,
             preview: PreviewSettings::default(),
+            quake: QuakeSettings::default(),
         }
     }
 }
@@ -248,6 +284,10 @@ impl Settings {
             .sidebar
             .width
             .clamp(SIDEBAR_WIDTH_MIN, SIDEBAR_WIDTH_MAX);
+        let pass = &mut settings.quake.pass_through;
+        pass.iter_mut().for_each(|p| *p = p.trim().to_owned());
+        pass.retain(|p| !p.is_empty());
+        pass.truncate(PASS_THROUGH_MAX);
         settings
     }
 
@@ -317,6 +357,22 @@ pub fn path() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quake_defaults_and_limits() {
+        let s = Settings::parse("{}");
+        assert_eq!(s.quake.hotkey, "ctrl-`");
+        assert_eq!(s.quake.pass_through, vec!["Code.exe".to_owned()]);
+        let many: Vec<String> = (0..40).map(|i| format!("\"p{i}.exe\"")).collect();
+        let text = format!(
+            r#"{{"quake": {{"hotkey": "win-`", "pass_through": ["", "  ", {}]}}}}"#,
+            many.join(",")
+        );
+        let s = Settings::parse(&text);
+        assert_eq!(s.quake.hotkey, "win-`");
+        assert_eq!(s.quake.pass_through.len(), PASS_THROUGH_MAX);
+        assert_eq!(s.quake.pass_through[0], "p0.exe");
+    }
 
     #[test]
     fn preview_defaults_and_round_trip() {

@@ -343,6 +343,52 @@ impl ExplorerView {
         self.client.clone()
     }
 
+    /// What a window remembers (spec 021 ExplorerRecord): the pinned root with its host
+    /// (`None` while it follows the focused session) and the view.
+    #[must_use]
+    pub fn remembered(
+        &self,
+    ) -> (
+        Option<(String, String)>,
+        crate::windowing::state::ExplorerMode,
+    ) {
+        use crate::windowing::state::ExplorerMode;
+        let pinned = match &self.model.root {
+            Some(Root::Pinned { path }) => Some((self.model.host.clone(), path.clone())),
+            _ => None,
+        };
+        let mode = match self.mode {
+            Mode::Files | Mode::Search => ExplorerMode::Files,
+            Mode::Problems => ExplorerMode::Problems,
+            Mode::Changes => ExplorerMode::Changes,
+        };
+        (pinned, mode)
+    }
+
+    /// A remembered explorer comes back: `pinned` (host, root) is pinned again; `mode` shows.
+    pub fn restore_state(
+        &mut self,
+        pinned: Option<(&str, String)>,
+        mode: crate::windowing::state::ExplorerMode,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::windowing::state::ExplorerMode;
+        if let Some((host, root)) = pinned {
+            if host != self.model.host {
+                self.switch_host(host, cx);
+            }
+            self.model.pin(root);
+            self.reload_all(cx);
+        }
+        self.mode = match mode {
+            ExplorerMode::Files => Mode::Files,
+            ExplorerMode::Problems => Mode::Problems,
+            ExplorerMode::Changes => Mode::Changes,
+        };
+        self.sync_changes(cx);
+        cx.notify();
+    }
+
     // ----- host, root and focus -------------------------------------------------------------
 
     /// The focused pane: a session on `host` (row key, project, cwd), or something else

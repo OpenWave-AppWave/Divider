@@ -78,6 +78,25 @@ pub enum PaletteCommand {
     NewTask,
     /// "Tracker accounts…" (spec 020).
     TrackerAccounts,
+    /// A new window with a terminal on this computer (spec 021).
+    NewWindow,
+    /// This window's full screen, or back.
+    FullScreen,
+    /// This window's focus mode.
+    FocusMode,
+    /// Close every window and remember them all.
+    Quit,
+    /// Move the focused card (or its split group) to window `to`, or a new window.
+    Move {
+        group: bool,
+        to: Option<u64>,
+    },
+    /// Pick the window the focused card (or its group) moves to.
+    MoveTo {
+        group: bool,
+    },
+    /// Show or hide the quake window (Windows, when its key is registered).
+    Quake,
 }
 
 const COMMANDS: [(&str, PaletteCommand); 30] = [
@@ -124,6 +143,7 @@ enum Section {
     Commands,
     Editor,
     Updates,
+    Windows,
     NewOn,
     KeyHosts,
     TaskHosts,
@@ -216,6 +236,7 @@ pub fn open(
     key_hosts: Vec<(String, String)>,
     task_hosts: Vec<(String, String, bool)>,
     updates: Vec<(&'static str, PaletteCommand)>,
+    windows: Vec<(&'static str, PaletteCommand)>,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -273,6 +294,12 @@ pub fn open(
                 .map(|(label, _)| CommandItem::new().label(*label)),
         );
         let update_commands: Vec<PaletteCommand> = updates.iter().map(|(_, c)| *c).collect();
+        let window_group = CommandGroup::new().label("Windows").items(
+            windows
+                .iter()
+                .map(|(label, _)| CommandItem::new().label(*label)),
+        );
+        let window_commands: Vec<PaletteCommand> = windows.iter().map(|(_, c)| *c).collect();
         let new_on = CommandGroup::new().label("New terminal").items(
             hosts
                 .iter()
@@ -322,6 +349,10 @@ pub fn open(
         if !update_commands.is_empty() {
             command = command.group(update_group);
             sections.push(Section::Updates);
+        }
+        if !window_commands.is_empty() {
+            command = command.group(window_group);
+            sections.push(Section::Windows);
         }
         if !hosts.is_empty() {
             command = command.group(new_on);
@@ -374,6 +405,11 @@ pub fn open(
                             }
                             Some(Section::Updates) => {
                                 if let Some(command) = update_commands.get(path.row) {
+                                    ws.run_command(*command, window, cx);
+                                }
+                            }
+                            Some(Section::Windows) => {
+                                if let Some(command) = window_commands.get(path.row) {
                                     ws.run_command(*command, window, cx);
                                 }
                             }

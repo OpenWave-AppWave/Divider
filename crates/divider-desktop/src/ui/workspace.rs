@@ -1,7 +1,11 @@
 //! The window's root view (contract "Window layout"): glass title bar with the tab strip, the
 //! sidebar card, the dock's split tree of pane cards, the status line, the command palette, the
 //! Hosts view and attach picker (spec 011), the glass dialog, the empty state and the demo
-//! toggles.
+//! toggles. What windows share (roster, hosts, forwards, updates, vault) lives in the
+//! [`Shell`]; each window has its own workspace (spec 021).
+
+mod persist;
+pub(crate) mod transfer;
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -11,8 +15,8 @@ use gpui_kit::base::{Placement, resize_handle};
 use gpui_kit::base::{h_flex, v_flex};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dock::{
-    DockArea, DockLayout, DockPlacement, DockSkin, InsertTarget, NodeId, PaneNode, PaneRef,
-    PaneTree, Panel, PanelId, panel_handle,
+    DockArea, DockEvent, DockLayout, DockPlacement, DockSkin, InsertTarget, NodeId, PaneNode,
+    PaneRef, PaneTree, Panel, PanelId, panel_handle,
 };
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
@@ -26,12 +30,11 @@ use divider_client::{Grant, PromptPolicy, Prompter};
 use crate::changes::diff_card::DiffTarget;
 use crate::editor::model::{OpenMode, Target};
 use crate::glass::{Glass, Surface};
-use crate::hostprefs::{self, PrefsFile};
 use crate::hosts_flow::{self, OpenTarget, OwnerStep};
 use crate::palette::Mode;
 use crate::panes::{self, Dir};
-use crate::remote::{HostCommand, HostEvent, RemoteSource, host_label};
-use crate::roster::{HostState, Mark, Roster, Row, RowKey};
+use crate::remote::{HostCommand, RemoteSource, host_label};
+use crate::roster::{Mark, Roster, Row, RowKey};
 use crate::settings::{
     EXPLORER_WIDTH_MAX, EXPLORER_WIDTH_MIN, SIDEBAR_WIDTH_MAX, SIDEBAR_WIDTH_MIN, Settings,
     UpdateSettings,
@@ -49,7 +52,9 @@ use crate::ui::hosts_view;
 use crate::ui::marks::status_mark;
 use crate::ui::palette_view::{self, PaletteCommand};
 use crate::ui::pane::{PaneEvent, SourceKind, TerminalPane};
+use crate::ui::platform;
 use crate::ui::ports_view;
+use crate::ui::shell::{Close, Shell, ShellEvent, Updates, WindowKind};
 use crate::ui::sidebar::{RosterState, Sidebar, SidebarEvent, now_ms};
 use crate::ui::task as task_ui;
 use crate::ui::theme::{
@@ -57,17 +62,11 @@ use crate::ui::theme::{
 };
 use crate::ui::updates_view;
 use crate::ui::vault::{self as vault_ui, VaultState};
-use crate::ui::{platform, prompt};
-use crate::updater::{
-    self, HostRisk, HostView, Install, Outcome, Restore, Schedule, State as UpdateState,
-};
-use crate::vault_flow::DEFAULT_IDLE_LOCK_MINUTES;
+use crate::updater::{self, HostRisk, Restore, State as UpdateState};
+use crate::windowing::placement::{self, Placement as SavedPlacement, Snapshot};
 
-/// Unsaved `hosts.json` changes are written this often (and at exit).
-const PREFS_EVERY: std::time::Duration = std::time::Duration::from_millis(hostprefs::SAVE_EVERY_MS);
-
-/// The id kind of port notifications (one per host and port), so a gone port dismisses its own.
-struct PortNote;
+/// The title bar's height (DESIGN.md "Layout").
+const TITLE_HEIGHT: f32 = 44.;
 
 gpui_kit::actions!(
     divider,
@@ -114,6 +113,12 @@ gpui_kit::actions!(
         SwapDown,
         /// Show or hide the sidebar card.
         ToggleSidebar,
+        /// A new window with a terminal on this computer (spec 021).
+        NewWindow,
+        /// This window's full screen, or back.
+        ToggleFullScreen,
+        /// This window's focus mode: no sidebar card, no status line.
+        ToggleFocusMode,
     ]
 );
 
@@ -145,6 +150,9 @@ pub fn key_bindings(demo: bool, cx: &App) -> Vec<KeyBinding> {
         bind(keys::SWAP_UP, Box::new(SwapUp)),
         bind(keys::SWAP_DOWN, Box::new(SwapDown)),
         bind(keys::SIDEBAR, Box::new(ToggleSidebar)),
+        bind(keys::NEW_WINDOW, Box::new(NewWindow)),
+        bind(keys::FULL_SCREEN, Box::new(ToggleFullScreen)),
+        bind(keys::FOCUS_MODE, Box::new(ToggleFocusMode)),
     ];
     bindings.extend(files_ui::key_bindings());
     bindings.extend(editor_ui::key_bindings());
@@ -172,6 +180,23 @@ pub enum Kind {
 
 pub struct Workspace {
     kind: Kind,
+    /// What every window shares (spec 021).
+    shell: Entity<Shell>,
+    /// This window's record id and kind.
+    id: u64,
+    window_kind: WindowKind,
+    /// Where the window was last (normal windows), as `windows.json` remembers it.
+    placement: Option<SavedPlacement>,
+    /// Focus mode (FR-021): no sidebar card, no status line.
+    focus_mode: bool,
+    /// The window is the active one (the sidebar's selection follows it).
+    active: bool,
+    /// The last known reference of each terminal card's session, kept while its host is away.
+    pane_refs: HashMap<EntityId, updater::PaneRef>,
+    /// This window's remembered cards still arriving (restore at start).
+    pending: Option<persist::Pending>,
+    /// A card dragged in another window hovers over this one (tear-off target highlight).
+    drop_target: bool,
     dock: Entity<DockArea>,
     _skin: Rc<DockSkin>,
     /// Where the dock last laid out its splits and cards (keyboard resize and swap).
@@ -182,8 +207,8 @@ pub struct Workspace {
     /// When each local/replay pane opened (its roster row's age).
     opened: HashMap<EntityId, u64>,
     selected: Option<EntityId>,
-    /// Focus-tracking subscriptions of the panes.
-    _pane_subscriptions: Vec<Subscription>,
+    /// Each card's subscriptions (focus tracking, its requests), dropped when it leaves.
+    card_subscriptions: HashMap<EntityId, Vec<Subscription>>,
     roster: Entity<RosterState>,
     sidebar: Entity<Sidebar>,
     force_opaque: bool,
@@ -194,30 +219,15 @@ pub struct Workspace {
     stashed: Option<Roster>,
     glass_level: f32,
     opacity: Entity<SliderState>,
-    /// Watched hosts and the command channel of each one's watcher.
-    watchers: HashMap<String, smol::channel::Sender<HostCommand>>,
-    host_events: smol::channel::Sender<HostEvent>,
-    /// Each watched host's port forwarder, once it connected (spec 018).
-    forwarders: HashMap<String, divider_client::ports::forward::Forwarder>,
-    /// Port notifications waiting in their grouping window.
-    port_notes: crate::ports::Notes,
     /// Last window title set (the badge).
     title: String,
     /// Holds keyboard focus when no terminal shows (empty state), so the actions still reach
     /// the workspace.
     focus: FocusHandle,
-    /// Answers SSH prompts of every remote pane through dialogs in this window.
+    /// The shell's prompter: SSH prompts open in the active window.
     prompter: Prompter,
-    /// The window's key vault (locked or unlocked) and its idle lock (spec 010).
+    /// The key vault (one for every window, spec 010).
     vault: Entity<VaultState>,
-    /// Write-back states already notified (spec 020).
-    write_back: crate::tasks_flow::WriteBackWatch,
-    /// The vault was open at the last look: unlocking arms waiting tasks (spec 020).
-    vault_open: bool,
-    /// `hosts.json`: pins, last use, cached session lists (spec 011).
-    prefs: PrefsFile,
-    /// Automatic updates (spec 013).
-    updates: Updates,
     /// The explorer card and whether it shows (spec 015).
     explorer: Entity<ExplorerView>,
     explorer_visible: bool,
@@ -239,39 +249,32 @@ pub struct Workspace {
     history_off: HashSet<String>,
     /// The window's documents, language hubs and opens from servers (spec 016).
     registry: Entity<EditorRegistry>,
+    /// Panes of a pre-021 restart record waiting for their hosts (spec 013, read once).
+    restore: Option<Restore>,
     /// The owner chose "Don't save" (or saved everything) for this close.
     closing: bool,
     _tasks: Vec<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
-/// The window's update state (spec 013): what the Updates panel and the status line show.
-pub struct Updates {
-    pub state: UpdateState,
-    /// `desktop.json` `updates`, as last saved.
-    settings: UpdateSettings,
-    schedule: Schedule,
-    /// The launcher's install this process runs from (`None`: not managed).
-    pub install: Option<Install>,
-    /// The version whose ready prompt was shown this run.
-    notified: Option<String>,
-    /// The serving daemon of each connected host.
-    hosts: HashMap<String, HostView>,
-    /// Panes of the previous run waiting for their hosts.
-    restore: Option<Restore>,
-    /// Started by the launcher after a rollback from this version.
-    rolled_back: Option<String>,
-    job: Option<Task<()>>,
+/// Whose unsaved documents a question covers.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    /// This window's (closing it).
+    Window,
+    /// Every window's (quit, restart to update).
+    App,
 }
 
-/// How often the update schedule is looked at.
-const UPDATE_TICK: std::time::Duration = std::time::Duration::from_secs(5);
-
 impl Workspace {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         kind: Kind,
         force_opaque: bool,
         glass_level: f32,
+        shell: Entity<Shell>,
+        window_kind: WindowKind,
+        id: u64,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -285,14 +288,10 @@ impl Workspace {
         } else {
             crate::settings::SidebarSettings::default()
         };
-        let roster = cx.new(|_| RosterState {
-            roster: if kind == Kind::Demo {
-                Roster::from_rows(crate::demo::rows(now_ms()))
-            } else {
-                Roster::default()
-            },
-            selected: None,
-        });
+        let (roster, vault, prompter) = {
+            let s = shell.read(cx);
+            (s.roster.clone(), s.vault.clone(), s.prompter())
+        };
         let sidebar_width = f32::from(sidebar_settings.width);
         let sidebar = cx.new(|cx| Sidebar::new(roster.clone(), sidebar_width, cx));
         let opacity = cx.new(|_| {
@@ -302,7 +301,7 @@ impl Workspace {
                 .step(1.)
                 .default_value(glass_level * 100.)
         });
-        let subscriptions = vec![
+        let mut subscriptions = vec![
             // FR-006 / FR-004: follow the OS mode and transparency setting live.
             cx.observe_window_appearance(window, |this, window, cx| this.refresh_look(window, cx)),
             cx.observe_window_activation(window, |this, window, cx| {
@@ -310,8 +309,33 @@ impl Workspace {
                 for pane in &this.panes {
                     pane.read(cx).report_focus(window, cx);
                 }
+                this.active = window.is_window_active();
+                if this.active {
+                    let id = this.id;
+                    this.shell.update(cx, |s, _| s.activated(id));
+                    this.sync(cx);
+                }
             }),
-            cx.observe(&roster, |this, _, cx| this.sync(cx)),
+            cx.subscribe_in(
+                &shell,
+                window,
+                |this, _, event: &ShellEvent, window, cx| match event {
+                    ShellEvent::Changed => this.sync(cx),
+                    ShellEvent::Listed(host) => {
+                        let host = host.clone();
+                        this.restore_listed(&host, window, cx);
+                        this.pending_listed(&host, window, cx);
+                    }
+                },
+            ),
+            cx.observe(&shell, |_, _, cx| cx.notify()),
+            // The window's place and its cards' layout are remembered (spec 021 FR-001).
+            cx.observe_window_bounds(window, |this, window, cx| this.bounds_changed(window, cx)),
+            cx.subscribe(&dock, |this, _, event: &DockEvent, cx| {
+                if matches!(event, DockEvent::LayoutChanged) {
+                    this.remember(cx);
+                }
+            }),
             cx.subscribe_in(&sidebar, window, |this, _, event, window, cx| match event {
                 SidebarEvent::Open(key) => this.open_row(key, window, cx),
                 SidebarEvent::Palette => this.toggle_palette(window, cx),
@@ -337,19 +361,13 @@ impl Workspace {
                     }
                 },
             ),
-            cx.on_app_quit(|this, _| {
-                this.save_prefs(true);
-                // Every forward's listener closes with the app.
-                let forwarders: Vec<_> = this.forwarders.values().cloned().collect();
-                async move {
-                    for forwarder in forwarders {
-                        forwarder.close().await;
-                    }
+            // A window that goes without passing through `should_close` leaves the registry.
+            cx.on_release(move |_, cx| {
+                if let Some(shell) = crate::ui::shell::try_shell(cx) {
+                    shell.update(cx, |s, cx| s.forget(id, cx));
                 }
             }),
-            cx.on_release(|this, _| this.save_prefs(true)),
         ];
-        let (prompter, requests) = prompt::channel();
         let explorer_settings = if kind == Kind::Live {
             Settings::load().explorer
         } else {
@@ -360,7 +378,6 @@ impl Workspace {
             let width = f32::from(explorer_settings.width);
             cx.new(|cx| ExplorerView::new(prompter, width, window, cx))
         };
-        let mut subscriptions = subscriptions;
         subscriptions.push(cx.subscribe_in(
             &explorer,
             window,
@@ -404,82 +421,17 @@ impl Workspace {
                     .unwrap_or(true)
             });
         }
-        let idle = if kind == Kind::Live {
-            Settings::load().vault_idle_lock_minutes
-        } else {
-            DEFAULT_IDLE_LOCK_MINUTES
-        };
-        let vault = cx.new(|cx| VaultState::new(idle, cx));
-        // Spec 020: every unlock re-arms tasks that wait for a tracker credential.
-        subscriptions.push(cx.observe(&vault, |this, vault, cx| {
-            let open = vault.read(cx).is_unlocked();
-            if open && !this.vault_open {
-                for host in crate::remote::connected_hosts() {
-                    this.arm_host(&host, cx);
-                }
-            }
-            this.vault_open = open;
-        }));
-        let prompts = cx.spawn_in(window, async move |_, cx| {
-            while let Ok(request) = requests.recv().await {
-                if cx
-                    .update(|window, cx| prompt::show(request, window, cx))
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        });
-        let (host_events, events) = smol::channel::unbounded();
-        let hosts = cx.spawn_in(window, async move |this, cx| {
-            while let Ok(event) = events.recv().await {
-                if this
-                    .update_in(cx, |ws, window, cx| ws.apply_host_event(event, window, cx))
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        });
-        let saver = cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(PREFS_EVERY).await;
-                if this.update(cx, |ws, _| ws.save_prefs(false)).is_err() {
-                    break;
-                }
-            }
-        });
-        let prefs = PrefsFile::open(if kind == Kind::Live {
-            hostprefs::path()
-        } else {
-            None
-        });
-        let update_settings = if kind == Kind::Live {
-            Settings::load().updates
-        } else {
-            UpdateSettings::default()
-        };
-        let updates = Updates {
-            state: if update_settings.source.is_some() {
-                UpdateState::Idle { last: None }
-            } else {
-                UpdateState::NoSource
-            },
-            settings: update_settings,
-            schedule: Schedule::default(),
-            install: if kind == Kind::Live {
-                Install::current()
-            } else {
-                None
-            },
-            notified: None,
-            hosts: HashMap::new(),
-            restore: None,
-            rolled_back: None,
-            job: None,
-        };
         let mut workspace = Self {
             kind,
+            shell,
+            id,
+            window_kind,
+            placement: None,
+            focus_mode: false,
+            active: window.is_window_active(),
+            pane_refs: HashMap::new(),
+            pending: None,
+            drop_target: false,
             dock,
             _skin: skin,
             geometry,
@@ -487,7 +439,7 @@ impl Workspace {
             panes: Vec::new(),
             opened: HashMap::new(),
             selected: None,
-            _pane_subscriptions: Vec::new(),
+            card_subscriptions: HashMap::new(),
             roster,
             sidebar,
             force_opaque,
@@ -496,16 +448,10 @@ impl Workspace {
             stashed: None,
             glass_level,
             opacity,
-            watchers: HashMap::new(),
-            host_events,
-            forwarders: HashMap::new(),
-            port_notes: crate::ports::Notes::default(),
             title: String::new(),
             focus: cx.focus_handle(),
             prompter,
             vault,
-            prefs,
-            updates,
             explorer,
             explorer_visible: explorer_settings.visible && kind != Kind::Bench,
             explorer_width: explorer_settings.width,
@@ -519,10 +465,9 @@ impl Workspace {
             viewer_cards: Vec::new(),
             history_off: HashSet::new(),
             registry,
+            restore: None,
             closing: false,
-            write_back: crate::tasks_flow::WriteBackWatch::default(),
-            vault_open: false,
-            _tasks: vec![prompts, hosts, saver],
+            _tasks: Vec::new(),
             _subscriptions: subscriptions,
         };
         let shown = workspace.explorer_visible;
@@ -530,24 +475,10 @@ impl Workspace {
             .explorer
             .update(cx, |e, cx| e.set_shown(shown, cx));
         if kind == Kind::Live {
-            // Spec 020: write-back problems become notifications (once per state).
-            let watch = cx.spawn_in(window, async move |this, cx| {
-                loop {
-                    cx.background_executor()
-                        .timer(crate::tasks_flow::WATCH_EVERY)
-                        .await;
-                    if this
-                        .update_in(cx, |ws, window, cx| ws.poll_tasks(window, cx))
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
+            cx.on_next_frame(window, |ws, _, cx| {
+                let shell = ws.shell.clone();
+                shell.update(cx, |s, cx| s.first_frame(cx));
             });
-            workspace._tasks.push(watch);
-        }
-        if kind == Kind::Live {
-            cx.on_next_frame(window, |ws, window, cx| ws.first_frame(window, cx));
         }
         if kind == Kind::Demo {
             let first = workspace
@@ -561,7 +492,57 @@ impl Workspace {
                 workspace.open_row(&key, window, cx);
             }
         }
+        workspace.bounds_changed(window, cx);
         workspace
+    }
+
+    /// This window's record id.
+    #[must_use]
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// The shell this window reads and calls through.
+    #[must_use]
+    pub fn shell_entity(&self) -> Entity<Shell> {
+        self.shell.clone()
+    }
+
+    #[must_use]
+    pub fn window_kind(&self) -> WindowKind {
+        self.window_kind
+    }
+
+    /// Something this window remembers changed: `windows.json` is written shortly.
+    fn remember(&mut self, cx: &mut Context<Self>) {
+        self.shell.update(cx, |s, cx| s.changed(cx));
+    }
+
+    /// The window moved, was resized, maximized or restored: its place is remembered
+    /// (data-model.md Placement "Capture"; a minimized window keeps the last place).
+    fn bounds_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.window_kind == WindowKind::Quake {
+            crate::ui::quake::bounds_changed(self, window, cx);
+            return;
+        }
+        let snapshot = if platform::is_minimized(window) {
+            Snapshot::Minimized
+        } else {
+            match window.window_bounds() {
+                WindowBounds::Windowed(b) => Snapshot::Windowed(crate::ui::window::rect(b)),
+                WindowBounds::Maximized(b) => Snapshot::Maximized(crate::ui::window::rect(b)),
+                WindowBounds::Fullscreen(b) => Snapshot::Fullscreen(crate::ui::window::rect(b)),
+            }
+        };
+        if let Some(monitor) = crate::ui::window::monitor_of(window, cx)
+            && let Some(place) = placement::capture(snapshot, &monitor, self.placement.as_ref())
+            && self.placement.as_ref() != Some(&place)
+        {
+            self.placement = Some(place);
+            self.remember(cx);
+        }
+        // The title bar has a full-screen variant.
+        cx.notify();
     }
 
     /// The prompter remote sources of this window use.
@@ -574,8 +555,8 @@ impl Workspace {
     }
 
     /// `hosts.json` as it is now (the Hosts view reads pins and recency).
-    pub fn prefs(&self) -> &crate::hostprefs::HostPrefs {
-        &self.prefs.prefs
+    pub fn prefs<'a>(&self, cx: &'a App) -> &'a crate::hostprefs::HostPrefs {
+        &self.shell.read(cx).prefs.prefs
     }
 
     /// Roster keys of the sessions this window's panes show.
@@ -585,29 +566,9 @@ impl Workspace {
 
     // ----- hosts and the roster -------------------------------------------------------------
 
-    /// Starts watching `host`'s sessions for the sidebar (research R9); the first connection
-    /// attempt uses `policy` (`Never` unless the owner just asked for this host). A pinned or
-    /// recent host shows its cached sessions until it connects.
+    /// Starts watching `host`'s sessions for the sidebar (shared by every window).
     fn watch(&mut self, host: &str, policy: PromptPolicy, cx: &mut Context<Self>) {
-        if self.kind != Kind::Live || self.watchers.contains_key(host) {
-            return;
-        }
-        let (commands, received) = smol::channel::unbounded();
-        self.watchers.insert(host.to_owned(), commands);
-        let label = host_label(host);
-        let cached = self.prefs.prefs.cached(host).to_vec();
-        self.roster.update(cx, |state, cx| {
-            state.roster.watch(host, &label);
-            state.roster.apply_cached(host, &cached);
-            cx.notify();
-        });
-        crate::remote::runtime().spawn(crate::remote::watch_host(
-            host.to_owned(),
-            policy,
-            self.prompter(),
-            received,
-            self.host_events.clone(),
-        ));
+        self.shell.update(cx, |s, cx| s.watch(host, policy, cx));
     }
 
     /// Starts watching this computer's daemon host.
@@ -615,133 +576,32 @@ impl Workspace {
         self.watch("local", PromptPolicy::Initial, cx);
     }
 
-    /// The startup policy (contracts/hosts.md): pinned hosts, then recently used ones, watched
-    /// without prompts; no pane opens for them. The host list is read off the UI thread.
-    pub fn start_hosts(&mut self, cx: &mut Context<Self>) {
-        if self.kind != Kind::Live {
-            return;
-        }
-        let listed = cx.background_spawn(async {
-            divider_client::hosts()
-                .into_iter()
-                .map(|e| e.address.to_string())
-                .collect::<Vec<_>>()
-        });
-        cx.spawn(async move |this, cx| {
-            let listed = listed.await;
-            let _ = this.update(cx, |ws, cx| {
-                for host in hosts_flow::startup_hosts(&ws.prefs.prefs, &listed, now_ms()) {
-                    ws.watch(&host, hosts_flow::STARTUP_POLICY, cx);
-                }
-            });
-        })
-        .detach();
-    }
-
     /// "Sign in" / "Retry now" on `host`: one attempt now through its watcher (a host that is
     /// not watched yet starts with that policy).
     pub fn host_command(&mut self, host: &str, command: HostCommand, cx: &mut Context<Self>) {
-        match self.watchers.get(host) {
-            Some(watcher) => {
-                let _ = watcher.try_send(command);
-            }
-            None => self.watch(host, command.policy(), cx),
-        }
-    }
-
-    /// Writes `hosts.json` when due (`now`: at once, e.g. a pin toggle or exit).
-    fn save_prefs(&mut self, now: bool) {
-        let result = if now {
-            self.prefs.flush(now_ms())
-        } else {
-            self.prefs.save_if_due(now_ms())
-        };
-        if let Err(error) = result {
-            eprintln!("divider: hosts.json not saved: {error}");
-        }
+        self.shell
+            .update(cx, |s, cx| s.host_command(host, command, cx));
     }
 
     /// The owner used `host` (created, attached or opened a session on it).
-    fn touch(&mut self, host: &str) {
-        if self.kind == Kind::Live {
-            self.prefs.prefs.touch(host, now_ms());
-            self.prefs.changed();
-        }
+    fn touch(&mut self, host: &str, cx: &mut Context<Self>) {
+        self.shell.update(cx, |s, _| s.touch(host));
     }
 
     /// The Hosts view's pin toggle: written at once; a running watch is left alone.
     pub fn toggle_pin(&mut self, host: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let pinned = self.prefs.prefs.is_pinned(host);
-        self.prefs.prefs.set_pinned(host, !pinned);
-        self.prefs.changed();
-        if let Err(error) = self.prefs.flush(now_ms()) {
-            window.push_notification(format!("Pin not saved: {error}"), cx);
+        if let Err(error) = self.shell.update(cx, |s, cx| s.toggle_pin(host, cx)) {
+            window.push_notification(error, cx);
         }
         cx.notify();
     }
 
     /// "Forget": drops what `hosts.json` remembers of `host`.
     pub fn forget_host(&mut self, host: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.prefs.prefs.forget(host);
-        self.roster
-            .update(cx, |state, _| state.roster.forget_usage(host));
-        self.prefs.changed();
-        if let Err(error) = self.prefs.flush(now_ms()) {
-            window.push_notification(format!("hosts.json not saved: {error}"), cx);
+        if let Err(error) = self.shell.update(cx, |s, cx| s.forget_host(host, cx)) {
+            window.push_notification(error, cx);
         }
         cx.notify();
-    }
-
-    fn apply_host_event(&mut self, event: HostEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let event = match event {
-            HostEvent::Ports { host, forwarder } => {
-                self.forwarders.insert(host, forwarder.0);
-                self.sync(cx);
-                return;
-            }
-            HostEvent::Port { host, event } => {
-                self.port_event(&host, &event, window, cx);
-                return;
-            }
-            HostEvent::PortRestoreFailed { host, port, reason } => {
-                let text = crate::ports::restore_failed_text(port, &host_label(&host), &reason);
-                window.push_notification(text, cx);
-                return;
-            }
-            other => other,
-        };
-        self.note_daemon(&event);
-        // Spec 020: a (re)connected host gets this machine's credentials for waiting tasks.
-        if let HostEvent::Lineage { host, .. } = &event {
-            self.arm_host(host, cx);
-        }
-        if let HostEvent::Sessions { host, sessions } = &event
-            && self.prefs.prefs.record_sessions(host, sessions, now_ms())
-        {
-            self.prefs.changed();
-        }
-        self.roster.update(cx, |state, cx| {
-            let before = state.roster.clone();
-            match &event {
-                HostEvent::State { host, state: s } => state.roster.set_state(host, s.clone()),
-                HostEvent::Lineage { host, lineage, .. } => state.roster.set_lineage(host, lineage),
-                HostEvent::Sessions { host, sessions } => {
-                    state.roster.apply_sessions(host, sessions);
-                }
-                HostEvent::Status { host, event } => state.roster.apply_status(host, event),
-                HostEvent::Ports { .. }
-                | HostEvent::Port { .. }
-                | HostEvent::PortRestoreFailed { .. } => {}
-            }
-            if state.roster != before {
-                cx.notify();
-            }
-        });
-        // A pane's session id may have become known since the last change.
-        self.sync(cx);
-        if let HostEvent::Sessions { host, .. } = &event {
-            self.restore_listed(host, window, cx);
-        }
     }
 
     // ----- ports (spec 018) ---------------------------------------------------------------------
@@ -753,124 +613,12 @@ impl Workspace {
 
     /// What the Ports view shows of every host with a forwarder, in sidebar order.
     pub fn host_ports(&self, cx: &App) -> Vec<crate::ports::HostPorts> {
-        self.roster
-            .read(cx)
-            .roster
-            .hosts()
-            .into_iter()
-            .filter_map(|(host, label, _)| {
-                let f = self.forwarders.get(&host)?;
-                let ports = f.ports();
-                let stopped = ports
-                    .iter()
-                    .filter(|p| f.stopped(p))
-                    .map(|p| p.port)
-                    .collect();
-                Some(crate::ports::HostPorts {
-                    kind: f.kind(),
-                    connected: crate::remote::is_connected(&host),
-                    unsupported: f.unsupported(),
-                    scan_error: f.scan_error(),
-                    forwards: f.forwards(),
-                    ports,
-                    stopped,
-                    host,
-                    label,
-                })
-            })
-            .collect()
+        self.shell.read(cx).host_ports(cx)
     }
 
     /// Forwards across hosts (the status line count).
-    fn port_count(&self) -> usize {
-        self.forwarders.values().map(|f| f.forwards().len()).sum()
-    }
-
-    /// One forwarder event: notifications (grouped per host within 1 s), panes and views redraw.
-    fn port_event(
-        &mut self,
-        host: &str,
-        event: &divider_client::ports::forward::ForwardEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let label = host_label(host);
-        let step = {
-            let roster = &self.roster.read(cx).roster;
-            let name = |id: u64| {
-                roster
-                    .get(&RowKey::Session {
-                        host: host.to_owned(),
-                        id,
-                    })
-                    .map(Row::display_name)
-            };
-            self.port_notes.event(host, &label, event, &name, now_ms())
-        };
-        match step {
-            crate::ports::NoteStep::Show(note) => self.show_port_note(note, window, cx),
-            crate::ports::NoteStep::Wait => {
-                cx.spawn_in(window, async move |this, cx| {
-                    let wait = crate::ports::GROUP_MS + 50;
-                    cx.background_executor()
-                        .timer(std::time::Duration::from_millis(wait))
-                        .await;
-                    let _ = this.update_in(cx, |ws, window, cx| ws.flush_port_notes(window, cx));
-                })
-                .detach();
-            }
-            crate::ports::NoteStep::Dismiss(key) => {
-                window.remove_notification1::<PortNote>(SharedString::from(key), cx);
-            }
-            crate::ports::NoteStep::Nothing => {}
-        }
-        self.sync(cx);
-    }
-
-    fn flush_port_notes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let host = |h: &str| {
-            (
-                host_label(h),
-                divider_client::ports::forward::HostKind::of(h),
-            )
-        };
-        for note in self.port_notes.due(now_ms(), &host) {
-            self.show_port_note(note, window, cx);
-        }
-    }
-
-    /// An in-app notification; "Open" opens the URL then dismisses it, "Show ports" opens the
-    /// Ports view. Nothing opens without a click.
-    fn show_port_note(
-        &mut self,
-        note: crate::ports::Note,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let key = SharedString::from(note.key());
-        let mut shown = Notification::new()
-            .id1::<PortNote>(key.clone())
-            .title(note.title.clone())
-            .message(note.message.clone());
-        if let Some(label) = note.action.label() {
-            let workspace = cx.entity().downgrade();
-            shown = shown
-                .action(move |_, _, _| {
-                    let (workspace, note, key) = (workspace.clone(), note.clone(), key.clone());
-                    Button::new("port-note-action")
-                        .label(label)
-                        .on_click(move |_, window, cx| {
-                            let show = note.activate(&mut |url| cx.open_url(url));
-                            window.remove_notification1::<PortNote>(key.clone(), cx);
-                            if show {
-                                let _ = workspace
-                                    .update(cx, |ws, cx| ws.open_ports_view(None, window, cx));
-                            }
-                        })
-                })
-                .autohide(true);
-        }
-        window.push_notification(shown, cx);
+    fn port_count(&self, cx: &App) -> usize {
+        self.shell.read(cx).port_count()
     }
 
     /// The Ports view, optionally filtered (a pane's `+n`).
@@ -892,12 +640,13 @@ impl Workspace {
         host: &str,
         remote: u16,
         local: divider_client::ports::local::LocalPort,
+        cx: &App,
     ) -> Option<
         tokio::task::JoinHandle<
             Result<divider_client::ports::forward::Forward, divider_client::Error>,
         >,
     > {
-        let forwarder = self.forwarders.get(host)?.clone();
+        let forwarder = self.shell.read(cx).forwarders.get(host)?.clone();
         Some(
             crate::remote::runtime().spawn(crate::remote::forward_manual(
                 host.to_owned(),
@@ -916,9 +665,12 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(task) =
-            self.forward_task(host, port, divider_client::ports::local::LocalPort::Same)
-        else {
+        let Some(task) = self.forward_task(
+            host,
+            port,
+            divider_client::ports::local::LocalPort::Same,
+            cx,
+        ) else {
             return;
         };
         let label = host_label(host);
@@ -942,7 +694,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(forwarder) = self.forwarders.get(host).cloned() else {
+        let Some(forwarder) = self.shell.read(cx).forwarders.get(host).cloned() else {
             return;
         };
         let task = crate::remote::runtime().spawn(crate::remote::stop_forward(
@@ -968,19 +720,8 @@ impl Workspace {
 
     /// The automatic forwarding switch: every forwarder at once (existing forwards stay), saved.
     pub fn set_ports_auto(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
-        crate::ports::set_auto_forward(on);
-        for forwarder in self.forwarders.values() {
-            let forwarder = forwarder.clone();
-            crate::remote::runtime().spawn(async move { forwarder.set_auto(on).await });
-        }
-        if self.kind == Kind::Live {
-            let settings = Settings {
-                ports_auto_forward: on,
-                ..Settings::load()
-            };
-            if let Err(error) = settings.save() {
-                window.push_notification(format!("Setting not saved: {error}"), cx);
-            }
+        if let Err(error) = self.shell.update(cx, |s, cx| s.set_ports_auto(on, cx)) {
+            window.push_notification(error, cx);
         }
         cx.notify();
     }
@@ -1000,11 +741,12 @@ impl Workspace {
             crate::roster::HostState,
             (Vec<crate::ports::PaneLink>, usize),
         );
-        let hosts = if self.forwarders.is_empty() {
+        let hosts = if self.shell.read(cx).forwarders.is_empty() {
             Vec::new()
         } else {
             self.host_ports(cx)
         };
+        self.refresh_pane_refs(cx);
         let rows: Vec<PaneUpdate> = {
             let roster = &self.roster.read(cx).roster;
             self.panes
@@ -1056,12 +798,15 @@ impl Workspace {
             );
             self.registry.update(cx, |r, _| r.explorer = explorer);
         }
-        self.roster.update(cx, |state, cx| {
-            if state.selected != selected {
-                state.selected = selected;
-                cx.notify();
-            }
-        });
+        // The sidebar shows the active window's selection.
+        if self.active || self.shell.read(cx).windows().len() <= 1 {
+            self.roster.update(cx, |state, cx| {
+                if state.selected != selected {
+                    state.selected = selected;
+                    cx.notify();
+                }
+            });
+        }
         cx.notify();
     }
 
@@ -1082,6 +827,21 @@ impl Workspace {
                 doc.update(cx, |d, cx| d.go(request.goto, window, cx));
                 return;
             }
+        }
+        // One window per document (FR-026): a file open in another window is focused there.
+        if let Some(w) =
+            self.shell
+                .read(cx)
+                .window_editing(&request.host, &request.path, self.id, cx)
+        {
+            let (handle, ws) = (w.handle, w.workspace);
+            cx.defer(move |cx| {
+                let _ = handle.update(cx, |_, window, cx| {
+                    window.activate_window();
+                    let _ = ws.update(cx, |ws, cx| ws.open_document(request, window, cx));
+                });
+            });
+            return;
         }
         let open: Vec<EntityId> = self.editor_cards.iter().map(|c| c.entity_id()).collect();
         let card = match crate::editor::model::target_card(request.mode, &self.card_focus, &open) {
@@ -1131,7 +891,8 @@ impl Workspace {
             return;
         }
         let serving = client.clone().filter(divider_client::Client::has_serve);
-        let (Some(client), Some(forwarder)) = (serving, self.forwarders.get(&host).cloned()) else {
+        let forwarder = self.shell.read(cx).forwarders.get(&host).cloned();
+        let (Some(client), Some(forwarder)) = (serving, forwarder) else {
             crate::ui::preview::open_with_system_app(&host, &path, client, window, cx);
             return;
         };
@@ -1232,41 +993,51 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<EditorCard> {
+        let first =
+            self.panes.is_empty() && self.editor_cards.is_empty() && self.diff_cards.is_empty();
+        let card = self.editor_card(window, cx);
+        self.place_card(&card, first, window, cx);
+        card
+    }
+
+    /// An editor card the workspace knows (focus order, its requests), not docked yet.
+    fn editor_card(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<EditorCard> {
         let registry = self.registry.downgrade();
         let card = cx.new(|cx| EditorCard::new(registry, cx));
         let id = card.entity_id();
-        self._pane_subscriptions.push(cx.subscribe_in(
-            &card,
-            window,
-            move |this, card, event: &CardEvent, window, cx| match event {
-                CardEvent::Focused => {
-                    this.card_focus.retain(|c| *c != id);
-                    this.card_focus.push(id);
-                    this.active_panel = Some(PanelId::from(id));
-                }
-                CardEvent::Empty => {
-                    this.editor_cards.retain(|c| c.entity_id() != id);
-                    this.card_focus.retain(|c| *c != id);
-                    let card = card.clone();
-                    this.dock
-                        .update(cx, |dock, cx| dock.remove_panel(card, window, cx));
-                    cx.notify();
-                }
-                CardEvent::DownloadTo(path) => {
-                    let path = path.clone();
-                    this.explorer
-                        .update(cx, |e, cx| e.download_to(path, window, cx));
-                }
-                CardEvent::Terminal { host, cwd, command } => {
-                    let (host, cwd, command) = (host.clone(), cwd.clone(), command.clone());
-                    this.add_project_session(&host, &cwd, command, Vec::new(), window, cx);
-                }
-                CardEvent::OpenInBrowser(doc) => this.open_in_browser(doc.clone(), window, cx),
-            },
-        ));
-        let first =
-            self.panes.is_empty() && self.editor_cards.is_empty() && self.diff_cards.is_empty();
-        self.place_card(&card, first, window, cx);
+        self.card_subscriptions
+            .entry(id)
+            .or_default()
+            .push(cx.subscribe_in(
+                &card,
+                window,
+                move |this, card, event: &CardEvent, window, cx| match event {
+                    CardEvent::Focused => {
+                        this.card_focus.retain(|c| *c != id);
+                        this.card_focus.push(id);
+                        this.active_panel = Some(PanelId::from(id));
+                        this.remember(cx);
+                    }
+                    CardEvent::Empty => {
+                        this.editor_cards.retain(|c| c.entity_id() != id);
+                        this.card_focus.retain(|c| *c != id);
+                        let card = card.clone();
+                        this.dock
+                            .update(cx, |dock, cx| dock.remove_panel(card, window, cx));
+                        cx.notify();
+                    }
+                    CardEvent::DownloadTo(path) => {
+                        let path = path.clone();
+                        this.explorer
+                            .update(cx, |e, cx| e.download_to(path, window, cx));
+                    }
+                    CardEvent::Terminal { host, cwd, command } => {
+                        let (host, cwd, command) = (host.clone(), cwd.clone(), command.clone());
+                        this.add_project_session(&host, &cwd, command, Vec::new(), window, cx);
+                    }
+                    CardEvent::OpenInBrowser(doc) => this.open_in_browser(doc.clone(), window, cx),
+                },
+            ));
         self.editor_cards.push(card.clone());
         self.card_focus.push(id);
         card
@@ -1333,41 +1104,44 @@ impl Workspace {
         }
         let card = cx.new(|cx| DiffCard::new(target, client, cx));
         let id = card.entity_id();
-        self._pane_subscriptions.push(cx.subscribe_in(
-            &card,
-            window,
-            move |this, card, event: &DiffCardEvent, window, cx| match event {
-                DiffCardEvent::Focused => {
-                    this.diff_focus.retain(|c| *c != id);
-                    this.diff_focus.push(id);
-                    this.active_panel = Some(PanelId::from(id));
-                }
-                DiffCardEvent::Closed => {
-                    this.diff_cards.retain(|c| c.entity_id() != id);
-                    this.diff_focus.retain(|c| *c != id);
-                    let card = card.clone();
-                    this.dock
-                        .update(cx, |dock, cx| dock.remove_panel(card, window, cx));
-                    cx.notify();
-                }
-                DiffCardEvent::OpenFile {
-                    host,
-                    abs,
-                    line,
-                    client,
-                } => {
-                    let request = OpenRequest {
-                        host: host.clone(),
-                        path: abs.clone(),
-                        client: client.clone(),
-                        goto: line.map(Goto::line),
-                        mode: OpenMode::Pinned,
-                        origin: None,
-                    };
-                    this.open_document(request, window, cx);
-                }
-            },
-        ));
+        self.card_subscriptions
+            .entry(id)
+            .or_default()
+            .push(cx.subscribe_in(
+                &card,
+                window,
+                move |this, card, event: &DiffCardEvent, window, cx| match event {
+                    DiffCardEvent::Focused => {
+                        this.diff_focus.retain(|c| *c != id);
+                        this.diff_focus.push(id);
+                        this.active_panel = Some(PanelId::from(id));
+                    }
+                    DiffCardEvent::Closed => {
+                        this.diff_cards.retain(|c| c.entity_id() != id);
+                        this.diff_focus.retain(|c| *c != id);
+                        let card = card.clone();
+                        this.dock
+                            .update(cx, |dock, cx| dock.remove_panel(card, window, cx));
+                        cx.notify();
+                    }
+                    DiffCardEvent::OpenFile {
+                        host,
+                        abs,
+                        line,
+                        client,
+                    } => {
+                        let request = OpenRequest {
+                            host: host.clone(),
+                            path: abs.clone(),
+                            client: client.clone(),
+                            goto: line.map(Goto::line),
+                            mode: OpenMode::Pinned,
+                            origin: None,
+                        };
+                        this.open_document(request, window, cx);
+                    }
+                },
+            ));
         let first =
             self.panes.is_empty() && self.editor_cards.is_empty() && self.diff_cards.is_empty();
         self.place_card(&card, first, window, cx);
@@ -1377,58 +1151,138 @@ impl Workspace {
     }
 
     /// Modified documents of every card.
-    fn modified_names(&self, cx: &App) -> Vec<String> {
+    pub fn modified_names(&self, cx: &App) -> Vec<String> {
         self.editor_cards
             .iter()
             .flat_map(|c| c.read(cx).modified_names(cx))
             .collect()
     }
 
-    /// Window close: "Save changes to N files?" while documents are modified.
-    fn should_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let names = self.modified_names(cx);
-        if self.closing || names.is_empty() {
-            return true;
-        }
-        self.confirm_unsaved(
-            names,
-            Rc::new(|window, _| window.remove_window()),
-            window,
-            cx,
-        );
-        false
+    /// `host`:`path` is open in one of this window's editor cards.
+    #[must_use]
+    pub fn has_document(&self, host: &str, path: &str, cx: &App) -> bool {
+        self.editor_cards
+            .iter()
+            .any(|c| c.read(cx).find(host, path, cx).is_some())
     }
 
-    /// Asks about modified documents, then runs `then` ("Don't save", or after every save
-    /// landed; a failing save cancels).
+    /// Window close (FR-027): unsaved documents first; then this window goes, or Divider quits
+    /// after the last normal window. The quake window only hides (FR-037).
+    fn should_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.window_kind == WindowKind::Quake {
+            crate::ui::quake::hide(window, cx);
+            return false;
+        }
+        let names = self.modified_names(cx);
+        if !self.closing && !names.is_empty() {
+            let ws = cx.entity().downgrade();
+            self.confirm_unsaved(
+                names,
+                Scope::Window,
+                Rc::new(move |window, cx| {
+                    let _ = ws.update(cx, |w, cx| w.finish_close(window, cx));
+                }),
+                window,
+                cx,
+            );
+            return false;
+        }
+        let (id, own) = (self.id, self.record(cx));
+        if self.shell.update(cx, |s, cx| s.closing(id, own, cx)) == Close::Quit {
+            cx.defer(|cx| cx.quit());
+        }
+        true
+    }
+
+    /// The unsaved-documents question was answered: the window goes (or Divider quits).
+    fn finish_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (id, own) = (self.id, self.record(cx));
+        match self.shell.update(cx, |s, cx| s.closing(id, own, cx)) {
+            Close::Quit => cx.quit(),
+            Close::Window => window.remove_window(),
+        }
+    }
+
+    /// "Quit Divider" (FR-027): every window's unsaved documents first, then all windows are
+    /// remembered and the app quits.
+    pub fn quit_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut names = self.modified_names(cx);
+        names.extend(self.shell.read(cx).modified_everywhere(Some(self.id), cx));
+        if !names.is_empty() && !self.closing {
+            let shell = self.shell.clone();
+            self.confirm_unsaved(
+                names,
+                Scope::App,
+                Rc::new(move |_, cx| shell.update(cx, |s, cx| s.quit_now(None, cx))),
+                window,
+                cx,
+            );
+            return;
+        }
+        let own = self.record(cx);
+        self.shell.update(cx, |s, cx| s.quit_now(Some(own), cx));
+    }
+
+    /// Asks about modified documents (this window's, or every window's), then runs `then`
+    /// ("Don't save", or after every save landed; a failing save cancels).
     fn confirm_unsaved(
         &mut self,
         names: Vec<String>,
+        scope: Scope,
         then: editor_ui::Act,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let ws = cx.entity().downgrade();
-        let (ws_save, then_save) = (ws.clone(), then.clone());
+        let shell = self.shell.downgrade();
+        let (ws_save, then_save, shell_save) = (ws.clone(), then.clone(), shell.clone());
         let save_all = Rc::new(move |window: &mut Window, cx: &mut App| {
             let Some(w) = ws_save.upgrade() else { return };
-            let cards = w.read(cx).editor_cards.clone();
-            for c in &cards {
-                c.update(cx, |c, cx| c.save_all(window, cx));
+            let me = window.window_handle();
+            let targets: Vec<(AnyWindowHandle, Entity<Workspace>)> = match scope {
+                Scope::Window => vec![(me, w.clone())],
+                Scope::App => shell_save
+                    .upgrade()
+                    .map(|s| {
+                        s.read(cx)
+                            .windows()
+                            .iter()
+                            .filter_map(|r| Some((r.handle, r.workspace.upgrade()?)))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            };
+            for (handle, target) in targets {
+                let cards = target.read(cx).editor_cards.clone();
+                if handle == me {
+                    for c in &cards {
+                        c.update(cx, |c, cx| c.save_all(window, cx));
+                    }
+                } else {
+                    let _ = handle.update(cx, |_, window, cx| {
+                        for c in &cards {
+                            c.update(cx, |c, cx| c.save_all(window, cx));
+                        }
+                    });
+                }
             }
-            let (ws, then) = (ws_save.clone(), then_save.clone());
-            let handle = window.window_handle();
+            let (ws, then, shell) = (ws_save.clone(), then_save.clone(), shell_save.clone());
             cx.spawn(async move |cx| {
                 // Saves land within seconds; a failing one leaves its document modified.
                 for _ in 0..300 {
                     cx.background_executor()
                         .timer(std::time::Duration::from_millis(100))
                         .await;
-                    let done = ws
-                        .read_with(cx, |w, cx| w.modified_names(cx).is_empty())
-                        .unwrap_or(true);
+                    let done = match scope {
+                        Scope::Window => ws
+                            .read_with(cx, |w, cx| w.modified_names(cx).is_empty())
+                            .unwrap_or(true),
+                        Scope::App => shell
+                            .read_with(cx, |s, cx| s.modified_everywhere(None, cx).is_empty())
+                            .unwrap_or(true),
+                    };
                     if done {
-                        let _ = handle.update(cx, |_, window, cx| {
+                        let _ = me.update(cx, |_, window, cx| {
                             let _ = ws.update(cx, |w, _| w.closing = true);
                             then(window, cx);
                         });
@@ -1695,34 +1549,37 @@ impl Workspace {
         let query = crate::ui::history::last_query();
         let card = cx.new(|cx| ViewerCard::new(host, source, target, query, window, cx));
         let id = card.entity_id();
-        self._pane_subscriptions.push(cx.subscribe_in(
-            &card,
-            window,
-            move |this, card, event: &ViewerEvent, window, cx| match event {
-                ViewerEvent::Focused => this.active_panel = Some(PanelId::from(id)),
-                ViewerEvent::Closed => {
-                    this.viewer_cards.retain(|c| c.entity_id() != id);
-                    let card = card.clone();
-                    this.dock
-                        .update(cx, |dock, cx| dock.remove_panel(card, window, cx));
-                    cx.notify();
-                }
-                ViewerEvent::Resume { host, resume } => {
-                    this.resume_history(host.clone(), resume.clone(), window, cx);
-                }
-                ViewerEvent::OpenSession { host, session } => {
-                    let key = RowKey::Session {
-                        host: host.clone(),
-                        id: *session,
-                    };
-                    this.open_row(&key, window, cx);
-                }
-                ViewerEvent::Forget { host, source, name } => {
-                    let target = divider_client::history::ForgetTarget::Source(source.clone());
-                    this.forget_history(host.clone(), target, name.clone(), window, cx);
-                }
-            },
-        ));
+        self.card_subscriptions
+            .entry(id)
+            .or_default()
+            .push(cx.subscribe_in(
+                &card,
+                window,
+                move |this, card, event: &ViewerEvent, window, cx| match event {
+                    ViewerEvent::Focused => this.active_panel = Some(PanelId::from(id)),
+                    ViewerEvent::Closed => {
+                        this.viewer_cards.retain(|c| c.entity_id() != id);
+                        let card = card.clone();
+                        this.dock
+                            .update(cx, |dock, cx| dock.remove_panel(card, window, cx));
+                        cx.notify();
+                    }
+                    ViewerEvent::Resume { host, resume } => {
+                        this.resume_history(host.clone(), resume.clone(), window, cx);
+                    }
+                    ViewerEvent::OpenSession { host, session } => {
+                        let key = RowKey::Session {
+                            host: host.clone(),
+                            id: *session,
+                        };
+                        this.open_row(&key, window, cx);
+                    }
+                    ViewerEvent::Forget { host, source, name } => {
+                        let target = divider_client::history::ForgetTarget::Source(source.clone());
+                        this.forget_history(host.clone(), target, name.clone(), window, cx);
+                    }
+                },
+            ));
         let first = self.panes.is_empty()
             && self.editor_cards.is_empty()
             && self.diff_cards.is_empty()
@@ -1903,9 +1760,10 @@ impl Workspace {
                 let pane = self.panes[index].clone();
                 self.focus_pane(&pane, window, cx);
                 if let RowKey::Session { host, .. } = key {
-                    self.touch(host);
+                    self.touch(host, cx);
                 }
             }
+            _ if self.focus_elsewhere(key, cx) => {}
             _ if self.kind == Kind::Demo => {
                 let row = self.roster.read(cx).roster.get(key).cloned();
                 if let Some(row) = row {
@@ -1948,7 +1806,8 @@ impl Workspace {
     ) {
         if self.kind == Kind::Live {
             let state = self.roster.read(cx).roster.host_state(host);
-            match hosts_flow::owner_step(&state, self.watchers.contains_key(host)) {
+            let watching = self.shell.read(cx).watching(host);
+            match hosts_flow::owner_step(&state, watching) {
                 OwnerStep::Watch(policy) => self.watch(host, policy, cx),
                 OwnerStep::Command(command) => self.host_command(host, command, cx),
                 OwnerStep::Nothing => {}
@@ -2003,10 +1862,25 @@ impl Workspace {
         let pane = cx.new(|cx| TerminalPane::remote(&host, source, statuses, window, cx));
         self.add_pane(pane, window, cx);
         self.watch(&host, PromptPolicy::Never, cx);
-        self.touch(&host);
+        self.touch(&host, cx);
     }
 
-    /// Adds a pane attached to the existing `session` on `host`.
+    /// One place per session (FR-026): a session another window shows is focused there.
+    fn focus_elsewhere(&mut self, key: &RowKey, cx: &mut Context<Self>) -> bool {
+        let Some(w) = self.shell.read(cx).window_showing(key, self.id, cx) else {
+            return false;
+        };
+        let (handle, ws, key) = (w.handle, w.workspace, key.clone());
+        cx.defer(move |cx| {
+            let _ = handle.update(cx, |_, window, cx| {
+                window.activate_window();
+                let _ = ws.update(cx, |ws, cx| ws.open_row(&key, window, cx));
+            });
+        });
+        true
+    }
+
+    /// Adds a pane attached to the existing `session` on `host` (focused where it already is).
     pub fn add_attached(
         &mut self,
         host: &str,
@@ -2014,12 +1888,38 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Ok(id) = session.parse::<u64>() {
+            let key = RowKey::Session {
+                host: host.to_owned(),
+                id,
+            };
+            if let Some(index) = self.shown_keys(cx).iter().position(|k| *k == key) {
+                let pane = self.panes[index].clone();
+                self.focus_pane(&pane, window, cx);
+                return;
+            }
+            if self.focus_elsewhere(&key, cx) {
+                return;
+            }
+        }
+        let pane = self.attached_pane(host, session, window, cx);
+        self.add_pane(pane, window, cx);
+    }
+
+    /// A pane attached to `session` on `host`, not placed in the dock yet.
+    fn attached_pane(
+        &mut self,
+        host: &str,
+        session: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<TerminalPane> {
         let (status, statuses) = smol::channel::unbounded();
         let source = RemoteSource::new(host, self.prompter(), status).attach_to(session);
         let pane = cx.new(|cx| TerminalPane::remote(host, source, statuses, window, cx));
-        self.add_pane(pane, window, cx);
         self.watch(host, PromptPolicy::Never, cx);
-        self.touch(host);
+        self.touch(host, cx);
+        pane
     }
 
     /// At start: a pane for every session on `host` that no client is attached to (spec 006
@@ -2118,79 +2018,93 @@ impl Workspace {
         let id = pane.entity_id();
         let terminal = pane.read(cx).terminal().clone();
         let weak_pane = pane.downgrade();
-        self._pane_subscriptions.push(cx.subscribe_in(
-            &terminal,
-            window,
-            move |this, _, event: &TerminalEvent, window, cx| match event {
-                TerminalEvent::Focused if this.selected != Some(id) => {
-                    this.selected = Some(id);
-                    this.active_panel = Some(PanelId::from(id));
-                    this.sync(cx);
-                }
-                TerminalEvent::OpenFile(url) => {
-                    let host = weak_pane.upgrade().and_then(|p| match p.read(cx).kind() {
-                        SourceKind::Remote(host) => Some(host.clone()),
-                        _ => None,
-                    });
-                    if let Some(host) = host {
-                        this.open_file_link(&host, url, window, cx);
+        self.card_subscriptions
+            .entry(id)
+            .or_default()
+            .push(cx.subscribe_in(
+                &terminal,
+                window,
+                move |this, _, event: &TerminalEvent, window, cx| match event {
+                    TerminalEvent::Focused if this.selected != Some(id) => {
+                        this.selected = Some(id);
+                        this.active_panel = Some(PanelId::from(id));
+                        this.sync(cx);
                     }
-                }
-                _ => {}
-            },
-        ));
+                    TerminalEvent::OpenFile(url) => {
+                        let host = weak_pane.upgrade().and_then(|p| match p.read(cx).kind() {
+                            SourceKind::Remote(host) => Some(host.clone()),
+                            _ => None,
+                        });
+                        if let Some(host) = host {
+                            this.open_file_link(&host, url, window, cx);
+                        }
+                    }
+                    _ => {}
+                },
+            ));
         if let SourceKind::Remote(host) = pane.read(cx).kind()
             && self.history_off.contains(host)
         {
             pane.update(cx, |p, cx| p.set_history_off(true, cx));
         }
-        self._pane_subscriptions.push(cx.subscribe_in(
-            pane,
-            window,
-            |this, pane, event: &PaneEvent, window, cx| match event {
-                PaneEvent::Close => this.close_pane(pane.entity_id(), window, cx),
-                PaneEvent::SignIn(host) => this.host_command(host, HostCommand::SignIn, cx),
-                PaneEvent::ShowPorts(name) => {
-                    this.open_ports_view(Some(name.clone()), window, cx);
-                }
-                PaneEvent::SearchHistory | PaneEvent::Record(_) | PaneEvent::ForgetHistory => {
-                    let Some(RowKey::Session { host, id }) = pane.read(cx).session_key() else {
-                        return;
-                    };
-                    let name = this
-                        .roster
-                        .read(cx)
-                        .roster
-                        .get(&RowKey::Session {
-                            host: host.clone(),
-                            id,
-                        })
-                        .map_or_else(|| pane.read(cx).label(cx).to_string(), Row::display_name);
+        self.card_subscriptions
+            .entry(id)
+            .or_default()
+            .push(
+                cx.subscribe_in(pane, window, |this, pane, event: &PaneEvent, window, cx| {
                     match event {
-                        PaneEvent::SearchHistory => {
-                            let Some(client) = crate::remote::connected_client(&host) else {
+                        PaneEvent::Close => this.close_pane(pane.entity_id(), window, cx),
+                        PaneEvent::SignIn(host) => this.host_command(host, HostCommand::SignIn, cx),
+                        PaneEvent::ShowPorts(name) => {
+                            this.open_ports_view(Some(name.clone()), window, cx);
+                        }
+                        PaneEvent::SearchHistory
+                        | PaneEvent::Record(_)
+                        | PaneEvent::ForgetHistory => {
+                            let Some(RowKey::Session { host, id }) = pane.read(cx).session_key()
+                            else {
                                 return;
                             };
-                            let only = crate::history::OnlySource {
-                                source: divider_client::history::SourceId::session(
-                                    &client.lineage(),
+                            let name = this
+                                .roster
+                                .read(cx)
+                                .roster
+                                .get(&RowKey::Session {
+                                    host: host.clone(),
                                     id,
-                                ),
-                                host,
-                                name,
-                            };
-                            this.search_history(Some(only), window, cx);
-                        }
-                        PaneEvent::Record(on) => this.set_record(host, id, *on, window, cx),
-                        _ => {
-                            let target =
-                                divider_client::history::ForgetTarget::Session(id.to_string());
-                            this.forget_history(host, target, name, window, cx);
+                                })
+                                .map_or_else(
+                                    || pane.read(cx).label(cx).to_string(),
+                                    Row::display_name,
+                                );
+                            match event {
+                                PaneEvent::SearchHistory => {
+                                    let Some(client) = crate::remote::connected_client(&host)
+                                    else {
+                                        return;
+                                    };
+                                    let only = crate::history::OnlySource {
+                                        source: divider_client::history::SourceId::session(
+                                            &client.lineage(),
+                                            id,
+                                        ),
+                                        host,
+                                        name,
+                                    };
+                                    this.search_history(Some(only), window, cx);
+                                }
+                                PaneEvent::Record(on) => this.set_record(host, id, *on, window, cx),
+                                _ => {
+                                    let target = divider_client::history::ForgetTarget::Session(
+                                        id.to_string(),
+                                    );
+                                    this.forget_history(host, target, name, window, cx);
+                                }
+                            }
                         }
                     }
-                }
-            },
-        ));
+                }),
+            );
     }
 
     /// Closes the pane `id`: its session keeps running on the host (constitution I).
@@ -2242,14 +2156,14 @@ impl Workspace {
             Some(SourceKind::Remote(host)) => {
                 let (status, statuses) = smol::channel::unbounded();
                 let source = RemoteSource::new(host.clone(), self.prompter(), status);
-                self.touch(&host);
+                self.touch(&host, cx);
                 cx.new(|cx| TerminalPane::remote(&host, source, statuses, window, cx))
             }
             _ => {
                 let (status, statuses) = smol::channel::unbounded();
                 let source = RemoteSource::new("local", self.prompter(), status);
                 self.watch("local", PromptPolicy::Initial, cx);
-                self.touch("local");
+                self.touch("local", cx);
                 cx.new(|cx| TerminalPane::remote("local", source, statuses, window, cx))
             }
         };
@@ -2395,6 +2309,13 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Shift+F11: this window's focus mode (FR-021), remembered with the window.
+    fn toggle_focus_mode(&mut self, cx: &mut Context<Self>) {
+        self.focus_mode = !self.focus_mode;
+        self.remember(cx);
+        cx.notify();
+    }
+
     /// A side card's edge dragged to window x `x`: its width follows (clamped).
     fn drag_side(&mut self, side: Side, x: f32, window: &mut Window, cx: &mut Context<Self>) {
         match side {
@@ -2439,7 +2360,8 @@ impl Workspace {
     }
 
     /// The side cards' visibility and widths into `desktop.json` (normal use only).
-    fn save_sides(&self, window: &mut Window, cx: &mut Context<Self>) {
+    fn save_sides(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.remember(cx);
         if self.kind != Kind::Live {
             return;
         }
@@ -2468,7 +2390,7 @@ impl Workspace {
             });
         }
         self.opened.clear();
-        self._pane_subscriptions.clear();
+        self.card_subscriptions.clear();
         for pane in &panes {
             self.track(pane, window, cx);
         }
@@ -2617,6 +2539,13 @@ impl Workspace {
                     task_ui::accounts::open(self.vault.clone(), self.prompter(), window, cx);
                 }
             }
+            PaletteCommand::NewWindow => self.new_window(cx),
+            PaletteCommand::FullScreen => window.toggle_fullscreen(),
+            PaletteCommand::FocusMode => self.toggle_focus_mode(cx),
+            PaletteCommand::Quit => self.quit_all(window, cx),
+            PaletteCommand::Move { group, to } => self.move_focused(group, to, window, cx),
+            PaletteCommand::MoveTo { group } => self.pick_move_target(group, window, cx),
+            PaletteCommand::Quake => crate::ui::quake::toggle(cx),
         }
     }
 
@@ -2667,13 +2596,15 @@ impl Workspace {
         };
         let mut updates = vec![("Updates…", PaletteCommand::Updates)];
         if self.kind == Kind::Live {
-            if self.updates.settings.source.is_some() {
+            let u = self.updates(cx);
+            if u.settings.source.is_some() {
                 updates.push(("Check for updates", PaletteCommand::CheckUpdates));
             }
-            if matches!(self.updates.state, UpdateState::Ready { .. }) {
+            if matches!(u.state, UpdateState::Ready { .. }) {
                 updates.push(("Restart to update", PaletteCommand::RestartToUpdate));
             }
         }
+        let windows = self.window_commands(cx);
         palette_view::open(
             cx.entity().downgrade(),
             rows,
@@ -2681,6 +2612,7 @@ impl Workspace {
             key_hosts,
             task_hosts,
             updates,
+            windows,
             window,
             cx,
         );
@@ -2742,82 +2674,10 @@ impl Workspace {
         &mut self,
         host: &str,
         tasks: &[divider_client::task::TaskInfo],
+        cx: &mut Context<Self>,
     ) -> Vec<crate::tasks_flow::WriteBackNote> {
-        self.write_back.changes(host, tasks)
-    }
-
-    /// `task.list` of every connected host with tasks, for the write-back notifications.
-    fn poll_tasks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        for host in task_ui::task_hosts().0 {
-            let (h, prompter) = (host.clone(), self.prompter());
-            let rx = vault_ui::on_runtime(async move {
-                crate::remote::client_for(&h, PromptPolicy::Never, prompter)
-                    .await?
-                    .task_list(false)
-                    .await
-            });
-            cx.spawn_in(window, async move |this, cx| {
-                let Ok(Ok(tasks)) = rx.recv().await else {
-                    return;
-                };
-                let _ = this.update_in(cx, |ws, window, cx| {
-                    let notes = ws.watch_write_back(&host, &tasks);
-                    task_ui::notify_write_back(cx.entity().downgrade(), notes, window, cx);
-                });
-            })
-            .detach();
-        }
-    }
-
-    /// `task.arm` with this machine's vault tokens for the accounts whose tasks on `host` wait
-    /// for a credential (after connecting and after every unlock; contracts/desktop.md).
-    fn arm_host(&mut self, host: &str, cx: &mut Context<Self>) {
-        if self.kind != Kind::Live || !self.vault.read(cx).is_unlocked() {
-            return;
-        }
-        if !crate::remote::connected_client(host).is_some_and(|c| c.has_tasks()) {
-            return;
-        }
-        let (h, prompter) = (host.to_owned(), self.prompter());
-        let rx = vault_ui::on_runtime(async move {
-            crate::remote::client_for(&h, PromptPolicy::Never, prompter)
-                .await?
-                .task_list(false)
-                .await
-        });
-        let host = host.to_owned();
-        cx.spawn(async move |this, cx| {
-            let Ok(Ok(tasks)) = rx.recv().await else {
-                return;
-            };
-            let ids = divider_client::trackers::needs_arming(&tasks);
-            if ids.is_empty() {
-                return;
-            }
-            let Ok(trackers) = divider_client::trackers::Trackers::load() else {
-                return;
-            };
-            let _ = this.update(cx, |ws, cx| {
-                let auths = vault_ui::use_vault(&ws.vault, cx, |v| {
-                    divider_client::trackers::arm_auths(&trackers, v, &host, &ids)
-                })
-                .unwrap_or_default();
-                if auths.is_empty() {
-                    return;
-                }
-                let (h, prompter) = (host.clone(), ws.prompter());
-                crate::remote::runtime().spawn(async move {
-                    if let Ok(c) =
-                        crate::remote::client_for(&h, PromptPolicy::Never, prompter).await
-                    {
-                        for auth in auths {
-                            let _ = c.task_arm(auth, None).await;
-                        }
-                    }
-                });
-            });
-        })
-        .detach();
+        self.shell
+            .update(cx, |s, _| s.watch_write_back(host, tasks))
     }
 
     // ----- key vault (spec 010) ---------------------------------------------------------------
@@ -2898,7 +2758,7 @@ impl Workspace {
         let pane = cx.new(|cx| TerminalPane::remote(host, source, statuses, window, cx));
         self.add_pane(pane, window, cx);
         self.watch(host, PromptPolicy::Never, cx);
-        self.touch(host);
+        self.touch(host, cx);
     }
 
     /// Glass opacity (contract "Settings"): the terminal layer 70–100 %, chrome follows.
@@ -2943,64 +2803,12 @@ impl Workspace {
 
     // ----- updates (spec 013) -------------------------------------------------------------------
 
-    pub fn updates(&self) -> &Updates {
-        &self.updates
+    pub fn updates<'a>(&self, cx: &'a App) -> &'a Updates {
+        &self.shell.read(cx).updates
     }
 
-    pub fn update_settings(&self) -> &UpdateSettings {
-        &self.updates.settings
-    }
-
-    /// Started by the launcher after it rolled back from `version`.
-    pub fn set_rolled_back(&mut self, version: Option<String>) {
-        self.updates.rolled_back = version;
-    }
-
-    /// After the main window's first frame: confirm this start to the launcher, clean up old
-    /// versions in the background, report a rollback, start the update schedule.
-    fn first_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.updates.schedule.first_frame(now_ms());
-        if let Some(install) = self.updates.install.clone() {
-            updater::confirm(&install);
-            cx.background_spawn(async move { updater::cleanup(&install) })
-                .detach();
-        }
-        if let Some(failed) = self.updates.rolled_back.take() {
-            let workspace = cx.entity().downgrade();
-            let note = Notification::new()
-                .message(updater::rolled_back_notification(
-                    &failed,
-                    divider_client::version::VERSION,
-                ))
-                .action(move |_, _, _| {
-                    let workspace = workspace.clone();
-                    Button::new("update-rolled-back")
-                        .label("Updates…")
-                        .on_click(move |_, window, cx| {
-                            let _ = workspace.update(cx, |ws, cx| ws.open_updates(window, cx));
-                        })
-                });
-            window.push_notification(note, cx);
-        }
-        let tick = cx.spawn_in(window, async move |this, cx| {
-            loop {
-                cx.background_executor().timer(UPDATE_TICK).await;
-                let alive = this.update_in(cx, |ws, window, cx| {
-                    let s = &ws.updates.settings;
-                    if ws
-                        .updates
-                        .schedule
-                        .due(now_ms(), s.auto_check, s.source.is_some())
-                    {
-                        ws.check_for_updates(window, cx);
-                    }
-                });
-                if alive.is_err() {
-                    break;
-                }
-            }
-        });
-        self._tasks.push(tick);
+    pub fn update_settings<'a>(&self, cx: &'a App) -> &'a UpdateSettings {
+        &self.shell.read(cx).updates.settings
     }
 
     /// The Updates panel.
@@ -3015,15 +2823,11 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        change(&mut self.updates.settings);
-        if self.kind == Kind::Live {
-            let settings = Settings {
-                updates: self.updates.settings.clone(),
-                ..Settings::load()
-            };
-            if let Err(error) = settings.save() {
-                window.push_notification(format!("Update setting not saved: {error}"), cx);
-            }
+        if let Err(error) = self
+            .shell
+            .update(cx, |s, cx| s.save_update_settings(change, cx))
+        {
+            window.push_notification(error, cx);
         }
         cx.notify();
     }
@@ -3031,17 +2835,17 @@ impl Workspace {
     /// The panel's source field was committed.
     pub fn set_update_source(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         let source = (!text.is_empty()).then(|| text.to_owned());
-        let changed = source != self.updates.settings.source;
+        let changed = source != self.update_settings(cx).source;
         let saved = source.clone();
         self.save_update_settings(|s| s.source = saved, window, cx);
         match source {
-            None => {
-                if !self.updates.state.busy()
-                    && !matches!(self.updates.state, UpdateState::Ready { .. })
+            None => self.shell.update(cx, |s, cx| {
+                if !s.updates.state.busy() && !matches!(s.updates.state, UpdateState::Ready { .. })
                 {
-                    self.updates.state = UpdateState::NoSource;
+                    s.updates.state = UpdateState::NoSource;
+                    cx.notify();
                 }
-            }
+            }),
             Some(_) if changed => self.check_for_updates(window, cx),
             Some(_) => {}
         }
@@ -3054,11 +2858,11 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if channel == self.updates.settings.channel {
+        if channel == self.update_settings(cx).channel {
             return;
         }
         self.save_update_settings(|s| s.channel = channel, window, cx);
-        if self.updates.settings.source.is_some() {
+        if self.update_settings(cx).source.is_some() {
             self.check_for_updates(window, cx);
         }
     }
@@ -3067,176 +2871,40 @@ impl Workspace {
         self.save_update_settings(|s| s.auto_check = on, window, cx);
     }
 
-    /// One check (and on a managed install download and apply) on a background thread;
-    /// "Check now", the schedule and source or channel changes start it.
-    pub fn check_for_updates(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.kind != Kind::Live || self.updates.state.busy() {
-            return;
-        }
-        let settings = self.updates.settings.clone();
-        let Some(text) = settings.source.clone() else {
-            self.updates.state = UpdateState::NoSource;
-            cx.notify();
-            return;
-        };
-        self.updates.schedule.started(now_ms());
-        let previous = self.updates.state.clone();
-        let source = match text.parse::<divider_client::update::UpdateSource>() {
-            Ok(source) => source,
-            Err(error) => {
-                self.finish_check(Outcome::Failed(error.to_string()), previous, window, cx);
-                return;
-            }
-        };
-        let Some(platform) = divider_client::bootstrap::local_platform() else {
-            return;
-        };
-        let ready = match &previous {
-            UpdateState::Ready { id, .. } => Some(id.clone()),
-            _ => None,
-        };
-        let job = updater::Job {
-            source,
-            channel: settings.channel,
-            platform: platform.to_owned(),
-            running: divider_client::version::running(),
-            install: self.updates.install.clone(),
-            ready,
-            keys: divider_client::update::trusted_keys(),
-        };
-        self.updates.state = UpdateState::Checking;
-        cx.notify();
-        let (tx, rx) = smol::channel::unbounded::<(String, u64, u64)>();
-        let work = cx.background_spawn(async move {
-            updater::run(&job, &mut |version, done, total| {
-                let _ = tx.try_send((version.to_owned(), done, total));
-            })
-        });
-        let progress = cx.spawn(async move |this, cx| {
-            while let Ok((version, done, total)) = rx.recv().await {
-                let alive = this.update(cx, |ws, cx| {
-                    if ws.updates.state.busy() {
-                        ws.updates.state = UpdateState::Downloading {
-                            version,
-                            done,
-                            total,
-                        };
-                        cx.notify();
-                    }
-                });
-                if alive.is_err() {
-                    break;
-                }
-            }
-        });
-        self.updates.job = Some(cx.spawn_in(window, async move |this, cx| {
-            let outcome = work.await;
-            drop(progress);
-            let _ = this.update_in(cx, |ws, window, cx| {
-                ws.finish_check(outcome, previous, window, cx);
-            });
-        }));
-    }
-
-    /// A check ended: the new state; a ready release is announced once per version per run.
-    /// A release already applied stays ready whatever a later check says.
-    fn finish_check(
-        &mut self,
-        outcome: Outcome,
-        previous: UpdateState,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let next = outcome.state(now_ms());
-        self.updates.state = match (&previous, &next) {
-            (UpdateState::Ready { .. }, n) if !matches!(n, UpdateState::Ready { .. }) => previous,
-            _ => next,
-        };
-        if let UpdateState::Ready { version, .. } = &self.updates.state
-            && self.updates.notified.as_ref() != Some(version)
-        {
-            self.updates.notified = Some(version.clone());
-            let workspace = cx.entity().downgrade();
-            let note = Notification::new()
-                .message(updater::ready_notification(version))
-                .action(move |_, _, _| {
-                    let workspace = workspace.clone();
-                    Button::new("update-ready-restart")
-                        .primary()
-                        .label("Restart")
-                        .on_click(move |_, window, cx| {
-                            let _ = workspace.update(cx, |ws, cx| ws.restart_to_update(window, cx));
-                        })
-                });
-            window.push_notification(note, cx);
-        }
-        cx.notify();
-    }
-
-    /// Remembers the serving daemon and the last session list of every connected host.
-    fn note_daemon(&mut self, event: &HostEvent) {
-        match event {
-            HostEvent::Lineage {
-                host,
-                lineage,
-                instance,
-                daemon_version,
-                handover,
-            } => {
-                let view = self.updates.hosts.entry(host.clone()).or_default();
-                view.lineage.clone_from(lineage);
-                view.instance.clone_from(instance);
-                view.daemon_version.clone_from(daemon_version);
-                view.handover = *handover;
-            }
-            HostEvent::Sessions { host, sessions } => {
-                if let Some(view) = self.updates.hosts.get_mut(host) {
-                    view.sessions.clone_from(sessions);
-                }
-            }
-            HostEvent::State { host, state } => {
-                if !matches!(state, HostState::Connected) {
-                    self.updates.hosts.remove(host);
-                }
-            }
-            HostEvent::Status { .. }
-            | HostEvent::Ports { .. }
-            | HostEvent::Port { .. }
-            | HostEvent::PortRestoreFailed { .. } => {}
-        }
+    /// One check (shared by every window): "Check now", the schedule, a source or channel
+    /// change.
+    pub fn check_for_updates(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.shell.update(cx, |s, cx| s.check_for_updates(cx));
     }
 
     /// The Hosts view's build suffix of a connected `host` (empty otherwise).
-    pub fn build_suffix(&self, host: &str) -> String {
-        self.updates
-            .hosts
-            .get(host)
-            .map(|v| updater::build_suffix(&v.daemon_version, &v.sessions))
-            .unwrap_or_default()
+    pub fn build_suffix(&self, host: &str, cx: &App) -> String {
+        self.shell.read(cx).build_suffix(host)
     }
 
     /// "Restart to update": the confirm when the vault is open or the new version cannot show
     /// some running sessions, then the restart.
     pub fn restart_to_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let names = self.modified_names(cx);
+        let mut names = self.modified_names(cx);
+        names.extend(self.shell.read(cx).modified_everywhere(Some(self.id), cx));
         if !names.is_empty() && !self.closing {
             let ws = cx.entity().downgrade();
             let again = Rc::new(move |window: &mut Window, cx: &mut App| {
                 let _ = ws.update(cx, |w, cx| w.restart_to_update(window, cx));
             });
-            self.confirm_unsaved(names, again, window, cx);
+            self.confirm_unsaved(names, Scope::App, again, window, cx);
             return;
         }
         let UpdateState::Ready {
             version,
             min_protocol,
             ..
-        } = self.updates.state.clone()
+        } = self.updates(cx).state.clone()
         else {
             return;
         };
         let risks: Vec<HostRisk> = self
-            .updates
+            .updates(cx)
             .hosts
             .iter()
             .map(|(host, v)| HostRisk {
@@ -3277,7 +2945,7 @@ impl Workspace {
 
     /// "Use previous version": confirm, switch the install back, restart.
     pub fn use_previous_version(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(install) = self.updates.install.clone() else {
+        let Some(install) = self.updates(cx).install.clone() else {
             return;
         };
         let Some(previous) = install.previous() else {
@@ -3302,43 +2970,26 @@ impl Workspace {
         );
     }
 
-    /// Writes `restart.json` with the open panes, starts the launcher detached and quits;
-    /// sessions and agents keep running in their daemons.
+    /// Writes every window's state, starts the launcher detached and quits; the next start
+    /// reopens the windows from `windows.json` (spec 021 replaces 013's `restart.json`).
+    /// Sessions and agents keep running in their daemons.
     pub fn restart(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(install) = self.updates.install.clone() else {
+        let Some(install) = self.updates(cx).install.clone() else {
             return;
         };
-        let panes: Vec<updater::PaneRef> = self
-            .panes
-            .iter()
-            .filter_map(|pane| {
-                let RowKey::Session { host, id } = pane.read(cx).session_key()? else {
-                    return None;
-                };
-                let view = self.updates.hosts.get(&host)?;
-                updater::pane_ref(&host, view, id, self.selected == Some(pane.entity_id()))
-            })
-            .collect();
-        let record = updater::RestartRecord {
-            written_ms: now_ms(),
-            from_version: divider_client::version::VERSION.to_owned(),
-            panes,
-        };
-        if let Some(path) = updater::restart_path()
-            && let Err(error) = updater::write_restart(&path, &record)
-        {
-            window.push_notification(format!("Panes will not reopen: {error}"), cx);
-        }
         match updater::spawn_launcher(&install.root) {
-            Ok(()) => cx.quit(),
+            Ok(()) => {
+                let own = self.record(cx);
+                self.shell.update(cx, |s, cx| s.quit_now(Some(own), cx));
+            }
             Err(error) => {
                 window.push_notification(format!("Divider could not restart: {error}"), cx);
             }
         }
     }
 
-    /// After a restart: the previous run's panes reopen as their hosts list their sessions
-    /// (hosts outside the startup policy connect as an owner action).
+    /// After an update from a build before spec 021: the previous run's panes (its
+    /// `restart.json`) reopen as their hosts list their sessions.
     pub fn restore(
         &mut self,
         record: updater::RestartRecord,
@@ -3349,11 +3000,11 @@ impl Workspace {
         for host in restore.hosts() {
             self.watch(&host, PromptPolicy::Initial, cx);
         }
-        self.updates.restore = Some(restore);
+        self.restore = Some(restore);
         cx.spawn_in(window, async move |this, cx| {
             cx.background_executor().timer(updater::RESTORE_WAIT).await;
             let _ = this.update_in(cx, |ws, window, cx| {
-                if let Some(mut restore) = ws.updates.restore.take() {
+                if let Some(mut restore) = ws.restore.take() {
                     restore.give_up();
                     ws.restore_done(&restore, window, cx);
                 }
@@ -3364,15 +3015,16 @@ impl Workspace {
 
     /// `host`'s session list arrived: its waiting panes open (record order, focus kept).
     fn restore_listed(&mut self, host: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(mut restore) = self.updates.restore.take() else {
+        let Some(mut restore) = self.restore.take() else {
             return;
         };
-        let open = match self.updates.hosts.get(host) {
-            Some(view) if restore.hosts().iter().any(|h| h == host) => restore.listed(host, view),
+        let view = self.updates(cx).hosts.get(host).cloned();
+        let open = match view {
+            Some(view) if restore.hosts().iter().any(|h| h == host) => restore.listed(host, &view),
             _ => Vec::new(),
         };
         let mut focused = None;
-        for (host, id, focus) in open {
+        for (_, host, id, focus) in open {
             self.add_attached(&host, &id.to_string(), window, cx);
             if focus {
                 focused = self.panes.last().cloned();
@@ -3384,7 +3036,7 @@ impl Workspace {
         if restore.done() {
             self.restore_done(&restore, window, cx);
         } else {
-            self.updates.restore = Some(restore);
+            self.restore = Some(restore);
         }
     }
 
@@ -3477,12 +3129,15 @@ impl Workspace {
 
     /// The empty state shows: nothing open and nothing on any host, or the demo's F4.
     fn empty(&self, cx: &App) -> bool {
-        self.stashed.is_some()
-            || (self.panes.is_empty()
-                && self.editor_cards.is_empty()
-                && self.diff_cards.is_empty()
-                && self.viewer_cards.is_empty()
-                && self.roster.read(cx).roster.is_empty())
+        self.stashed.is_some() || (self.no_cards() && self.roster.read(cx).roster.is_empty())
+    }
+
+    /// This window shows no card (its empty content area, spec 021).
+    fn no_cards(&self) -> bool {
+        self.panes.is_empty()
+            && self.editor_cards.is_empty()
+            && self.diff_cards.is_empty()
+            && self.viewer_cards.is_empty()
     }
 
     fn title_bar(&self, look: &Look, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -3531,100 +3186,137 @@ impl Workspace {
             } else {
                 look.muted
             }));
-        TitleBar::new().bg(look.fill(Surface::Title)).child(
-            h_flex()
-                .flex_1()
-                .min_w_0()
-                .h_full()
-                .gap(px(6.))
-                .items_center()
-                .font_family(UI_FAMILY)
-                .text_size(px(TEXT_BODY))
-                .child(app_mark)
-                .child(
-                    Button::new("toggle-sidebar")
+        // Interactive children occlude, so only the empty parts of the bar are the Windows
+        // caption (drag with snapping, double-click, system menu; research R3).
+        let occluded = |child: AnyElement| div().flex_none().occlude().child(child);
+        let row = h_flex()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .gap(px(6.))
+            .items_center()
+            .font_family(UI_FAMILY)
+            .text_size(px(TEXT_BODY))
+            .child(app_mark)
+            .child(occluded(
+                Button::new("toggle-sidebar")
+                    .ghost()
+                    .small()
+                    .icon(if self.sidebar_visible {
+                        IconName::PanelLeftClose
+                    } else {
+                        IconName::PanelLeftOpen
+                    })
+                    .tooltip_with_action(
+                        if self.sidebar_visible {
+                            "Hide sidebar"
+                        } else {
+                            "Show sidebar"
+                        },
+                        &ToggleSidebar,
+                        None,
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_sidebar(window, cx);
+                    }))
+                    .into_any_element(),
+            ))
+            .when(self.kind != Kind::Bench, |s| {
+                s.child(occluded(
+                    Button::new("toggle-files")
                         .ghost()
                         .small()
-                        .icon(if self.sidebar_visible {
-                            IconName::PanelLeftClose
+                        .icon(if self.explorer_visible {
+                            IconName::FolderOpen
                         } else {
-                            IconName::PanelLeftOpen
+                            IconName::Folder
                         })
                         .tooltip_with_action(
-                            if self.sidebar_visible {
-                                "Hide sidebar"
+                            if self.explorer_visible {
+                                "Hide files"
                             } else {
-                                "Show sidebar"
+                                "Show files"
                             },
-                            &ToggleSidebar,
+                            &files_ui::ToggleExplorer,
                             None,
                         )
                         .on_click(cx.listener(|this, _, window, cx| {
-                            this.toggle_sidebar(window, cx);
-                        })),
-                )
-                .when(self.kind != Kind::Bench, |s| {
-                    s.child(
-                        Button::new("toggle-files")
-                            .ghost()
-                            .small()
-                            .icon(if self.explorer_visible {
-                                IconName::FolderOpen
-                            } else {
-                                IconName::Folder
-                            })
-                            .tooltip_with_action(
-                                if self.explorer_visible {
-                                    "Hide files"
-                                } else {
-                                    "Show files"
-                                },
-                                &files_ui::ToggleExplorer,
-                                None,
-                            )
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.toggle_explorer(window, cx);
-                            })),
-                    )
-                })
-                .child(
-                    h_flex()
-                        .id("tabs")
-                        .min_w_0()
-                        .gap(px(4.))
-                        .overflow_x_scroll()
-                        .children(tabs),
-                )
-                .child(
-                    Button::new("new-shell")
+                            this.toggle_explorer(window, cx);
+                        }))
+                        .into_any_element(),
+                ))
+            })
+            .child(
+                h_flex()
+                    .id("tabs")
+                    .min_w_0()
+                    .gap(px(4.))
+                    .overflow_x_scroll()
+                    .children(tabs),
+            )
+            .child(occluded(
+                Button::new("new-shell")
+                    .ghost()
+                    .small()
+                    .icon(IconName::Plus)
+                    .tooltip("New terminal on this computer")
+                    .on_click(cx.listener(|this, _, window, cx| this.new_shell(window, cx)))
+                    .into_any_element(),
+            ))
+            .child(div().flex_1())
+            .child(occluded(
+                Button::new("hosts")
+                    .ghost()
+                    .small()
+                    .icon(IconName::Network)
+                    .tooltip("Hosts…")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_hosts_view(window, cx);
+                    }))
+                    .into_any_element(),
+            ))
+            .child(occluded(
+                Button::new("glass")
+                    .ghost()
+                    .small()
+                    .icon(IconName::Settings)
+                    .tooltip("Glass opacity…")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_glass_dialog(window, cx);
+                    }))
+                    .into_any_element(),
+            ));
+        let fullscreen = window.is_fullscreen();
+        if self.window_kind == WindowKind::Normal && !fullscreen {
+            return TitleBar::new()
+                .h(px(TITLE_HEIGHT))
+                .bg(look.fill(Surface::Title))
+                .child(row)
+                .into_any_element();
+        }
+        // Full screen has no caption and no window buttons, only a way out (contracts/desktop.md
+        // "Title bar"); the quake window has neither.
+        h_flex()
+            .flex_none()
+            .h(px(TITLE_HEIGHT))
+            .pl(px(12.))
+            .pr(px(6.))
+            .gap(px(6.))
+            .items_center()
+            .bg(look.fill(Surface::Title))
+            .child(row)
+            .when(fullscreen, |s| {
+                s.child(occluded(
+                    Button::new("exit-full-screen")
                         .ghost()
                         .small()
-                        .icon(IconName::Plus)
-                        .tooltip("New terminal on this computer")
-                        .on_click(cx.listener(|this, _, window, cx| this.new_shell(window, cx))),
-                )
-                .child(div().flex_1())
-                .child(
-                    Button::new("hosts")
-                        .ghost()
-                        .small()
-                        .icon(IconName::Network)
-                        .tooltip("Hosts…")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.open_hosts_view(window, cx);
-                        })),
-                )
-                .child(
-                    Button::new("glass")
-                        .ghost()
-                        .small()
-                        .icon(IconName::Settings)
-                        .tooltip("Glass opacity…")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.open_glass_dialog(window, cx);
-                        })),
-                ),
-        )
+                        .icon(IconName::Minimize)
+                        .tooltip_with_action("Exit full screen", &ToggleFullScreen, None)
+                        .on_click(|_, window, _| window.toggle_fullscreen())
+                        .into_any_element(),
+                ))
+            })
+            .into_any_element()
     }
 
     fn status_line(&self, look: &Look, cx: &mut Context<Self>) -> impl IntoElement {
@@ -3636,7 +3328,7 @@ impl Workspace {
             roster.host_summary()
         };
         let sessions = roster.session_summary();
-        let ports = crate::ports::status_text(self.port_count());
+        let ports = crate::ports::status_text(self.port_count(cx));
         let hover = look.text;
         let summary = h_flex()
             .gap(px(4.))
@@ -3671,7 +3363,8 @@ impl Workspace {
                     .child(format!("{n} {label}"))
             })
         };
-        let update = match &self.updates.state {
+        let update_state = self.updates(cx).state.clone();
+        let update = match &update_state {
             UpdateState::Ready { version, .. } => {
                 let tip = format!("Divider {version} is ready");
                 Some(
@@ -3786,7 +3479,13 @@ fn tab(
     let group: SharedString = format!("tab-{}", id.as_u64()).into();
     let muted = look.muted;
     h_flex()
+        .occlude()
         .id(ElementId::Name(group.clone()))
+        // Dragged out of the window, the tab's card tears off (spec 021).
+        .on_drag(
+            transfer::TabDrag::new(PanelId::from(id), label.clone()),
+            |drag, _, window, cx| drag.started(window, cx),
+        )
         .group(group.clone())
         .flex_none()
         .max_w(px(200.))
@@ -3860,9 +3559,14 @@ fn editor_tab(
     let id = card.entity_id();
     let card = card.downgrade();
     h_flex()
+        .occlude()
         .id(ElementId::Name(
             format!("editor-title-{}", id.as_u64()).into(),
         ))
+        .on_drag(
+            transfer::TabDrag::new(PanelId::from(id), label.clone().into()),
+            |drag, _, window, cx| drag.started(window, cx),
+        )
         .flex_none()
         .max_w(px(200.))
         .h(px(28.))
@@ -4049,6 +3753,18 @@ impl Render for Workspace {
         let empty = self.empty(cx);
         let center = if empty {
             self.empty_state(&look, cx).into_any_element()
+        } else if self.no_cards() {
+            // A window whose cards all went elsewhere (tear-off): its own empty content area.
+            look.card(Surface::Content)
+                .flex_1()
+                .h_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(TEXT_BODY))
+                .text_color(look.muted)
+                .child("Drag a card here or press +")
+                .into_any_element()
         } else {
             // Cards pad themselves by half the gap; pull the dock out by the same amount so
             // the outer cards line up with the sidebar.
@@ -4060,6 +3776,7 @@ impl Render for Workspace {
                 .child(self.dock.clone())
                 .into_any_element()
         };
+        let focus_mode = self.focus_mode;
         v_flex()
             .size_full()
             .track_focus(&self.focus)
@@ -4160,30 +3877,51 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &ToggleSidebar, window, cx| {
                 this.toggle_sidebar(window, cx);
             }))
+            .on_action(cx.listener(|this, _: &NewWindow, _, cx| this.new_window(cx)))
+            .on_action(cx.listener(|_, _: &ToggleFullScreen, window, _| {
+                window.toggle_fullscreen();
+            }))
+            .on_action(cx.listener(|this, _: &ToggleFocusMode, _, cx| {
+                this.toggle_focus_mode(cx);
+            }))
             .on_drag_move(
                 cx.listener(|this, event: &DragMoveEvent<SideEdge>, window, cx| {
                     let side = event.drag(cx).0;
                     this.drag_side(side, f32::from(event.event.position.x), window, cx);
                 }),
             )
+            .map(|root| self.tear_listeners(root, cx))
             .font_family(UI_FAMILY)
             .text_color(look.text)
             .child(self.title_bar(&look, window, cx))
             .child(
                 h_flex()
+                    .relative()
                     .flex_1()
                     .min_h_0()
                     .px(px(GAP))
                     .pt(px(4.))
+                    .when(focus_mode, |s| s.pb(px(GAP)))
                     .gap(px(GAP))
-                    .when(self.sidebar_visible, |s| {
+                    .when(self.sidebar_visible && !focus_mode, |s| {
                         s.child(side_card(self.sidebar.clone(), Side::Sidebar))
                     })
                     .when(self.explorer_visible && self.kind != Kind::Bench, |s| {
                         s.child(side_card(self.explorer.clone(), Side::Explorer))
                     })
-                    .child(center),
+                    .child(center)
+                    // A card dragged in another window would land here (tear-off target).
+                    .when(self.drop_target, |s| {
+                        s.child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .border_2()
+                                .border_color(look.text.opacity(0.4))
+                                .rounded(px(RADIUS_SM)),
+                        )
+                    }),
             )
-            .child(self.status_line(&look, cx))
+            .when(!focus_mode, |s| s.child(self.status_line(&look, cx)))
     }
 }

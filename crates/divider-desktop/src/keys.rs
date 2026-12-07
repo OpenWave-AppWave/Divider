@@ -64,9 +64,15 @@ pub const SWAP_UP: &str = pick("cmd-alt-shift-up", "ctrl-alt-up");
 pub const SWAP_DOWN: &str = pick("cmd-alt-shift-down", "ctrl-alt-down");
 /// Show / hide the sidebar card.
 pub const SIDEBAR: &str = pick("cmd-b", "ctrl-shift-b");
+/// A new window (spec 021).
+pub const NEW_WINDOW: &str = pick("cmd-shift-n", "ctrl-shift-n");
+/// This window's full screen.
+pub const FULL_SCREEN: &str = pick("ctrl-cmd-f", "f11");
+/// This window's focus mode (no sidebar card, no status line).
+pub const FOCUS_MODE: &str = pick("cmd-shift-f11", "shift-f11");
 
 /// Every global workspace key.
-pub const WORKSPACE: [&str; 24] = [
+pub const WORKSPACE: [&str; 27] = [
     PALETTE,
     SPLIT_RIGHT,
     SPLIT_DOWN,
@@ -91,7 +97,21 @@ pub const WORKSPACE: [&str; 24] = [
     SWAP_UP,
     SWAP_DOWN,
     SIDEBAR,
+    NEW_WINDOW,
+    FULL_SCREEN,
+    FOCUS_MODE,
 ];
+
+/// A key the focused terminal leaves to the system (spec 021 FR-015): on Windows Alt+Space opens
+/// the window's system menu, so programs inside a terminal no longer receive it.
+#[must_use]
+pub fn leaves_to_system(key: &str, ctrl: bool, alt: bool, shift: bool, platform: bool) -> bool {
+    cfg!(windows) && is_alt_space(key, ctrl, alt, shift, platform)
+}
+
+fn is_alt_space(key: &str, ctrl: bool, alt: bool, shift: bool, platform: bool) -> bool {
+    key == "space" && alt && !ctrl && !shift && !platform
+}
 
 /// The editor's key context (spec 016 contracts/desktop.md "Keys"): bound only
 /// while an editor or large view has focus, so terminals get every key.
@@ -210,6 +230,48 @@ pub const EDITOR_EXCEPTIONS: &[&str] = if MAC {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_keys_are_new_and_unique() {
+        for (i, a) in WORKSPACE.iter().enumerate() {
+            assert!(!WORKSPACE[i + 1..].contains(a), "{a} twice");
+        }
+        if !MAC {
+            assert_eq!(
+                (NEW_WINDOW, FULL_SCREEN, FOCUS_MODE),
+                ("ctrl-shift-n", "f11", "shift-f11")
+            );
+        }
+        // Round 13 keys keep their meaning (Ctrl+Shift+W only as close pane).
+        for key in [NEW_WINDOW, FULL_SCREEN, FOCUS_MODE] {
+            for taken in [
+                "ctrl-shift-enter",
+                "alt-shift-left",
+                "alt-shift-right",
+                "alt-shift-up",
+                "alt-shift-down",
+                "ctrl-alt-left",
+                "ctrl-alt-right",
+                "ctrl-alt-up",
+                "ctrl-alt-down",
+                "ctrl-shift-w",
+            ] {
+                assert_ne!(key, taken);
+            }
+        }
+    }
+
+    #[test]
+    fn alt_space_goes_to_the_system_only_on_windows() {
+        assert!(is_alt_space("space", false, true, false, false));
+        assert!(!is_alt_space("space", true, true, false, false));
+        assert!(!is_alt_space("space", false, false, false, false));
+        assert!(!is_alt_space("enter", false, true, false, false));
+        assert_eq!(
+            leaves_to_system("space", false, true, false, false),
+            cfg!(windows)
+        );
+    }
 
     #[test]
     fn preview_keys_never_shadow_global_keys() {

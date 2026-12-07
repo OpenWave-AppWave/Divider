@@ -238,7 +238,12 @@ impl HostsView {
         let Some(workspace) = self.workspace.upgrade() else {
             return Vec::new();
         };
-        hosts_flow::sections(&self.listed, workspace.read(cx).prefs(), now_ms(), &filter)
+        hosts_flow::sections(
+            &self.listed,
+            workspace.read(cx).prefs(cx),
+            now_ms(),
+            &filter,
+        )
     }
 
     fn selected_row(&self, cx: &App) -> Option<HostRow> {
@@ -316,7 +321,7 @@ impl HostsView {
         let suffix = self
             .workspace
             .upgrade()
-            .map(|ws| ws.read(cx).build_suffix(&row.address))
+            .map(|ws| ws.read(cx).build_suffix(&row.address, cx))
             .unwrap_or_default();
         let first = self
             .targets

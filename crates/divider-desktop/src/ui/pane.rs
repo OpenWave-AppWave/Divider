@@ -93,6 +93,8 @@ pub struct TerminalPane {
     ports: (Vec<crate::ports::PaneLink>, usize),
     /// The host refused `session.record` with `HISTORY_OFF`: the menu item is disabled.
     history_off: bool,
+    /// The pane is moving to another window: the dock's removal is not a close (spec 021).
+    moving: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -207,11 +209,39 @@ impl TerminalPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let subscriptions = Self::hooks(&terminal, window, cx);
+        Self {
+            terminal,
+            kind,
+            remote_status: None,
+            link: None,
+            row: None,
+            slot: Slot::default(),
+            bounds: Rc::default(),
+            host_state: HostState::Idle,
+            _status_task: None,
+            _tick: None,
+            pastes: paste::Queue::default(),
+            paste_job: None,
+            drop_files: None,
+            ports: (Vec::new(), 0),
+            history_off: false,
+            moving: false,
+            _subscriptions: subscriptions,
+        }
+    }
+
+    /// The pane's window-bound hooks: terminal events and focus reporting.
+    fn hooks(
+        terminal: &Entity<TerminalState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<Subscription> {
         let focus = terminal.read(cx).focus_handle().clone();
-        let subscriptions = vec![
-            cx.observe(&terminal, |_, _, cx| cx.notify()),
+        vec![
+            cx.observe(terminal, |_, _, cx| cx.notify()),
             cx.subscribe_in(
-                &terminal,
+                terminal,
                 window,
                 |pane, _, event: &TerminalEvent, window, cx| match event {
                     TerminalEvent::TitleChanged | TerminalEvent::Focused => cx.notify(),
@@ -232,25 +262,21 @@ impl TerminalPane {
                 pane.report_focus(window, cx);
                 cx.notify();
             }),
-        ];
-        Self {
-            terminal,
-            kind,
-            remote_status: None,
-            link: None,
-            row: None,
-            slot: Slot::default(),
-            bounds: Rc::default(),
-            host_state: HostState::Idle,
-            _status_task: None,
-            _tick: None,
-            pastes: paste::Queue::default(),
-            paste_job: None,
-            drop_files: None,
-            ports: (Vec::new(), 0),
-            history_off: false,
-            _subscriptions: subscriptions,
-        }
+        ]
+    }
+
+    /// The pane leaves its window's dock for another window (spec 021 tear-off): the removal
+    /// that follows is not a close.
+    pub fn set_moving(&mut self) {
+        self.moving = true;
+    }
+
+    /// Re-creates the window-bound hooks in the window the pane moved to (research R12): the
+    /// attachment, the emulator and the status pump keep running, so nothing is lost or repeated.
+    pub fn rebind(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.moving = false;
+        self._subscriptions = Self::hooks(&self.terminal, window, cx);
+        self.terminal.update(cx, |t, cx| t.rebind(window, cx));
     }
 
     /// The pane's host label, for messages.
@@ -726,7 +752,9 @@ impl BasePanel for TerminalPane {
 
     /// A tab's close in the dock removes the pane without the workspace: tell it.
     fn on_removed(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        cx.emit(PaneEvent::Close);
+        if !self.moving {
+            cx.emit(PaneEvent::Close);
+        }
     }
 }
 

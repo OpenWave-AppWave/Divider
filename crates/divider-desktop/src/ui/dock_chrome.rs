@@ -379,13 +379,18 @@ pub fn header(
     header
         .cursor_grab()
         .when_some(slot.node(cx), |s, node| {
-            s.on_drag(DragPanel::new(panel, node), move |drag, offset, _, cx| {
-                cx.stop_propagation();
-                drag.set_drag_offset(offset);
-                drag.set_preview_size(size(px(180.), px(30.)));
-                let label = label.clone();
-                cx.new(|_| DragPreview { label })
-            })
+            s.on_drag(
+                DragPanel::new(panel, node),
+                move |drag, offset, window, cx| {
+                    cx.stop_propagation();
+                    // Released outside the window, the card tears off (spec 021).
+                    crate::ui::workspace::transfer::drag_started(panel, window, cx);
+                    drag.set_drag_offset(offset);
+                    drag.set_preview_size(size(px(180.), px(30.)));
+                    let label = label.clone();
+                    cx.new(|_| DragPreview { label })
+                },
+            )
         })
         .on_click(move |event, window, cx| {
             if event.click_count() == 2 {

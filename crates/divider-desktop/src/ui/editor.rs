@@ -430,6 +430,18 @@ pub struct Document {
     disk_note: Option<String>,
     _load: Option<crate::ui::preview::Job>,
     _preview_subs: Vec<Subscription>,
+    /// Unsaved text of the same file in the window it moved from (spec 021 tear-off): it
+    /// replaces the loaded text, which stays the saved baseline; saving checks against the
+    /// version that text was based on, so a change on disk meanwhile is a conflict.
+    carry: Option<Unsaved>,
+}
+
+/// Unsaved editor text moving with its card to another window, and the file version it
+/// is based on.
+#[derive(Clone)]
+pub struct Unsaved {
+    pub text: String,
+    pub base_etag: Option<String>,
 }
 
 impl EventEmitter<DocEvent> for Document {}
@@ -473,6 +485,7 @@ impl Document {
             disk_note: None,
             _load: None,
             _preview_subs: Vec::new(),
+            carry: None,
         };
         let me = cx.weak_entity();
         let _ = registry.update(cx, |r, _| r.register(me));
@@ -494,6 +507,24 @@ impl Document {
 
     pub fn is_modified(&self, _: &App) -> bool {
         self.modified
+    }
+
+    /// The editor's unsaved text and the file version it is based on (what a card move
+    /// carries along).
+    #[must_use]
+    pub fn unsaved_text(&self, cx: &App) -> Option<Unsaved> {
+        match &self.body {
+            Body::Editor(e) if self.modified => Some(Unsaved {
+                text: e.read(cx).text().to_string(),
+                base_etag: self.model.as_ref().and_then(|m| m.base_etag.clone()),
+            }),
+            _ => None,
+        }
+    }
+
+    /// Sets the unsaved text this document takes over once it loaded (a card move).
+    pub fn carry(&mut self, unsaved: Unsaved) {
+        self.carry = Some(unsaved);
     }
 
     pub fn read_only(&self) -> bool {
@@ -658,8 +689,15 @@ impl Document {
             }
             e
         });
+        let carried = self.carry.take();
         editor.update(cx, |e, cx| {
-            e.set_value(decoded.clone(), window, cx);
+            e.set_value(
+                carried
+                    .as_ref()
+                    .map_or_else(|| decoded.clone(), |u| u.text.clone()),
+                window,
+                cx,
+            );
             if lossy {
                 e.set_readonly(true, cx);
             }
@@ -671,9 +709,13 @@ impl Document {
                 .push(cx.observe(&editor, |d, e, cx| d.sync_scroll(&e, cx)));
         }
         self.attach_text_preview(&decoded, false, window, cx);
-        self.model = Some(DocModel::new(decoded, format, c.etag, lossy));
+        let base = carried
+            .as_ref()
+            .and_then(|u| u.base_etag.clone())
+            .unwrap_or(c.etag);
+        self.model = Some(DocModel::new(decoded, format, base, lossy));
         self.body = Body::Editor(editor);
-        self.modified = false;
+        self.modified = carried.is_some();
         self.apply_goto(window, cx);
         cx.emit(DocEvent::Loaded);
         if !lossy && self.language.is_some() {
