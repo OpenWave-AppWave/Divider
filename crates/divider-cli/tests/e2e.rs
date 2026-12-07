@@ -1137,7 +1137,16 @@ async fn tui_over_ssh() {
         "--host".as_ref(),
         home.alias.as_ref(),
     ];
-    let mut t = common::TuiPty::spawn(&args, 120, 30);
+    // The TUI checks for updates when it starts: a missing folder keeps it off
+    // GitHub (spec 023).
+    let cfg = sshd.dir.join("client-config");
+    std::fs::create_dir_all(cfg.join("divider")).unwrap();
+    std::fs::write(
+        cfg.join("divider/settings.toml"),
+        format!("[update]\nsource = {:?}\n", cfg.join("no-update-feed")),
+    )
+    .unwrap();
+    let mut t = common::TuiPty::spawn_env(&args, 120, 30, &[("XDG_CONFIG_HOME", cfg.as_os_str())]);
     t.wait_text("No sessions yet");
     t.send(b"\x02C");
     t.wait_text("Run command");

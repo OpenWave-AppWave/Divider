@@ -186,13 +186,23 @@ impl Default for UsageSettings {
     }
 }
 
-/// `[update]`: where `divider update` reads releases (spec 013 cli.md).
-#[derive(Debug, Default, Deserialize, PartialEq, Eq)]
+/// `[update]`: where `divider update` reads releases (spec 013 cli.md,
+/// spec 023: absent `source` = GitHub, `channel` defaults to the build's).
+#[derive(Debug, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct UpdateSettings {
-    /// A folder, `file://` or `http(s)://` address; none by default.
+    /// `github`, a folder, `file://` or `http(s)://` address; absent = GitHub.
     pub source: Option<String>,
     pub channel: divider_proto::version::Channel,
+}
+
+impl Default for UpdateSettings {
+    fn default() -> Self {
+        Self {
+            source: None,
+            channel: divider_proto::version::default_channel(),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
@@ -331,7 +341,15 @@ mod tests {
     fn update_table() {
         use divider_proto::version::Channel;
         let d = parse("").unwrap();
-        assert_eq!((d.update.source, d.update.channel), (None, Channel::Stable));
+        let build = divider_proto::version::default_channel();
+        assert_eq!((d.update.source, d.update.channel), (None, build));
+        let d = parse("[update]\nsource = \"github\"\n").unwrap();
+        assert_eq!(
+            (d.update.source.as_deref(), d.update.channel),
+            (Some("github"), build)
+        );
+        let d = parse("[update]\nchannel = \"stable\"\n").unwrap();
+        assert_eq!(d.update.channel, Channel::Stable);
         let s =
             parse("[update]\nsource = \"/srv/feed\"\nchannel = \"preview\"\nother = 1\n").unwrap();
         assert_eq!(s.update.source.as_deref(), Some("/srv/feed"));

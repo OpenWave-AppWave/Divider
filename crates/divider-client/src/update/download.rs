@@ -60,7 +60,8 @@ pub fn download(
                 progress((before + n).min(total), total);
             }
         };
-        let outcome = fetch::file(&from, &part, f.size, &mut report).map_err(io_err)?;
+        let outcome =
+            fetch::file(&from, &part, f.size, release.https_only, &mut report).map_err(io_err)?;
         match outcome {
             Fetched::Done(sha) if sha == f.sha256 => {
                 std::fs::rename(&part, &dest).map_err(io_err)?;

@@ -74,6 +74,8 @@ pub fn folder_version(folder: &str) -> String {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CheckResult {
     UpToDate,
+    /// GitHub has no release of this channel yet (spec 023).
+    NoRelease(Channel),
     Failed(String),
 }
 
@@ -83,10 +85,9 @@ pub struct Check {
     pub result: CheckResult,
 }
 
-/// data-model.md "Desktop update state".
+/// data-model.md "Desktop update state" (spec 023: a source always exists).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum State {
-    NoSource,
     Idle {
         last: Option<Check>,
     },
@@ -120,7 +121,6 @@ impl State {
     /// The panel's state line; `clock` formats an epoch-ms time as `HH:MM`.
     pub fn line(&self, clock: &dyn Fn(u64) -> String) -> String {
         match self {
-            State::NoSource => "Set an update source to get updates".into(),
             State::Idle { last: None } => "Not checked yet".into(),
             State::Idle {
                 last:
@@ -129,6 +129,17 @@ impl State {
                         result: CheckResult::UpToDate,
                     }),
             } => format!("Up to date · checked {}", clock(*at_ms)),
+            State::Idle {
+                last:
+                    Some(Check {
+                        at_ms,
+                        result: CheckResult::NoRelease(channel),
+                    }),
+            } => format!(
+                "{} · checked {}",
+                UpdateError::NoRelease { channel: *channel },
+                clock(*at_ms)
+            ),
             State::Idle {
                 last:
                     Some(Check {
@@ -150,6 +161,12 @@ impl State {
                 )
             }
             State::Ready { version, .. } => format!("{version} is ready · Restart to update"),
+            State::Unmanaged { latest, zip, .. } if zip.starts_with("https://github.com/") => {
+                format!(
+                    "{latest} is available. This copy isn't installed with the Divider launcher; \
+                     install it with the command in the README or from {zip}"
+                )
+            }
             State::Unmanaged { latest, zip, .. } => format!(
                 "{latest} is available. This copy isn't installed with the Divider launcher; \
                  install from {zip}"
@@ -210,8 +227,8 @@ impl Schedule {
     }
 
     /// An automatic check is due.
-    pub fn due(&self, now_ms: u64, auto_check: bool, source_set: bool) -> bool {
-        if !auto_check || !source_set {
+    pub fn due(&self, now_ms: u64, auto_check: bool) -> bool {
+        if !auto_check {
             return false;
         }
         let Some(frame) = self.first_frame_ms else {
@@ -234,6 +251,29 @@ impl Schedule {
     }
 }
 
+// ----- source choice (spec 023 contracts/desktop-ui.md) ---------------------------------------
+
+/// The Updates panel's "Source" choice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SourceKind {
+    GitHub,
+    Folder,
+}
+
+/// GitHub when the saved text (absent, empty or `github`) means GitHub,
+/// else Folder (also for invalid text, which the field then shows).
+pub fn kind_of(saved: Option<&str>) -> SourceKind {
+    match update::source_or_github(saved) {
+        Ok(UpdateSource::GitHub) => SourceKind::GitHub,
+        _ => SourceKind::Folder,
+    }
+}
+
+/// The muted line under the GitHub choice.
+pub fn github_source_line() -> String {
+    format!("Releases from {}", UpdateSource::GitHub)
+}
+
 // ----- jobs -------------------------------------------------------------------------------------
 
 /// One background job: check, and on a managed install download and apply.
@@ -254,6 +294,8 @@ pub struct Job {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {
     UpToDate,
+    /// GitHub has no release of this channel yet.
+    NoRelease(Channel),
     Ready {
         version: String,
         notes: String,
@@ -291,6 +333,7 @@ pub fn run(job: &Job, progress: &mut dyn FnMut(&str, u64, u64)) -> Outcome {
             return Outcome::UpToDate;
         }
         Ok(CheckOutcome::Available(r)) => *r,
+        Err(UpdateError::NoRelease { channel }) => return Outcome::NoRelease(channel),
         Err(e) => return Outcome::Failed(e.to_string()),
     };
     let notes = release.manifest.notes_shown();
@@ -336,6 +379,12 @@ impl Outcome {
                 last: Some(Check {
                     at_ms: now_ms,
                     result: CheckResult::UpToDate,
+                }),
+            },
+            Outcome::NoRelease(channel) => State::Idle {
+                last: Some(Check {
+                    at_ms: now_ms,
+                    result: CheckResult::NoRelease(channel),
                 }),
             },
             Outcome::Failed(reason) => State::Idle {

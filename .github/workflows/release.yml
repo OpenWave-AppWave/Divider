@@ -46,6 +46,7 @@ jobs:
           cat version.txt >> "$GITHUB_OUTPUT"
 
   linux:
+    name: linux (${{ matrix.arch }})
     needs: version
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
@@ -319,8 +320,9 @@ jobs:
           if-no-files-found: error
 
   macos-desktop:
-    # Experimental: never a release asset, never blocks a release (research R9).
-    needs: version
+    # Experimental: never a release asset, never blocks a release (research R9). Runs after
+    # `macos` so the two do not wait for macOS arm64 runners at the same time.
+    needs: [version, macos]
     runs-on: macos-15
     timeout-minutes: 60
     continue-on-error: true

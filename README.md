@@ -39,6 +39,42 @@ daemon on each machine, so agents keep working when your laptop sleeps or the co
 Nothing listens on the network. Everything goes through your system OpenSSH (`~/.ssh/config`,
 agents, ProxyJump and 2FA all work), and forwarded ports bind to localhost only.
 
+## Install
+
+**Windows** (desktop app; Windows 10/11, no admin rights), in PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/OpenWave-AppWave/Divider/main/scripts/install.ps1 | iex
+```
+
+It installs into `%LOCALAPPDATA%\Divider` and adds Divider to the Start menu. The app updates
+itself from GitHub Releases (Updates… in the app).
+
+**Linux and macOS** (CLI, daemon and TUI):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/OpenWave-AppWave/Divider/main/scripts/install.sh | sh
+```
+
+It installs into `~/.divider/bin` and links `~/.local/bin/divider` (and `dv`); `divider update`
+keeps it current. Set `DIVIDER_CHANNEL=stable` or `preview` to pick a channel: by default the
+newest stable release, or the newest preview while there is no stable one.
+
+Or download `Divider-<version>-windows-x86_64.zip` from
+[Releases](https://github.com/OpenWave-AppWave/Divider/releases) and unpack it into
+`%LOCALAPPDATA%\Divider`. Windows SmartScreen asks once for files downloaded with a browser
+(the binaries are not code-signed); the PowerShell line above does not trigger it.
+
+**How releases are verified.** Every release has a `manifest.json` that lists each file with its
+size and SHA-256, signed with the Divider release key (`manifest.json.minisig`, minisign). The
+app, `divider update` and both install scripts check that signature against the public keys built
+into them, then every file against the list; anything that does not match is not installed.
+
+**Uninstall.** Windows: close Divider, delete `%LOCALAPPDATA%\Divider` and the Start menu
+shortcut (settings stay in `%APPDATA%\Divider`). Linux/macOS:
+`rm -rf ~/.divider/bin ~/.local/bin/divider ~/.local/bin/dv` (session state in `~/.divider` stays
+unless you remove it).
+
 ## Quick start (CLI)
 
 ```sh
@@ -67,7 +103,9 @@ cargo test -p divider-proto -p divider-core -p divider-client -p divider-cli
 - **Windows desktop from Linux:** `scripts/xwin.sh build --release -p divider-desktop`. It needs
   Zig 0.17 and `cargo-xwin`; see `CLAUDE.md` › Toolchain.
 - **Static Linux host binaries:** `cargo zigbuild --target {aarch64,x86_64}-unknown-linux-musl`.
-- **All targets plus a signed update feed:** `scripts/release.sh`.
+- **Releases** are built by `.github/workflows/release.yml` when a `v*` tag is pushed (version
+  `v<x.y.z>` or `v<x.y.z>-preview.<commit count>`, checked by `scripts/release.sh tag-version`).
+- **All targets plus a signed folder feed on one machine:** `scripts/release.sh`.
 
 ## Layout
 

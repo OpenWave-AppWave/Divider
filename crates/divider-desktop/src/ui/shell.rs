@@ -270,11 +270,7 @@ impl Shell {
             port_notes: crate::ports::Notes::default(),
             prefs: PrefsFile::open(if live { hostprefs::path() } else { None }),
             updates: Updates {
-                state: if update_settings.source.is_some() {
-                    UpdateState::Idle { last: None }
-                } else {
-                    UpdateState::NoSource
-                },
+                state: UpdateState::Idle { last: None },
                 settings: update_settings,
                 schedule: Schedule::default(),
                 install: if live { Install::current() } else { None },
@@ -985,12 +981,10 @@ impl Shell {
             loop {
                 cx.background_executor().timer(UPDATE_TICK).await;
                 let alive = this.update(cx, |s, cx| {
-                    let settings = &s.updates.settings;
-                    if s.updates.schedule.due(
-                        now_ms(),
-                        settings.auto_check,
-                        settings.source.is_some(),
-                    ) {
+                    if s.updates
+                        .schedule
+                        .due(now_ms(), s.updates.settings.auto_check)
+                    {
                         s.check_for_updates(cx);
                     }
                 });
@@ -1028,14 +1022,9 @@ impl Shell {
             return;
         }
         let settings = self.updates.settings.clone();
-        let Some(text) = settings.source.clone() else {
-            self.updates.state = UpdateState::NoSource;
-            cx.notify();
-            return;
-        };
         self.updates.schedule.started(now_ms());
         let previous = self.updates.state.clone();
-        let source = match text.parse::<divider_client::update::UpdateSource>() {
+        let source = match divider_client::update::source_or_github(settings.source.as_deref()) {
             Ok(source) => source,
             Err(error) => {
                 self.finish_check(Outcome::Failed(error.to_string()), previous, cx);

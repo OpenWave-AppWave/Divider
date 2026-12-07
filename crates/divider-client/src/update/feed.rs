@@ -133,13 +133,18 @@ pub fn parse(bytes: &[u8], channel: Channel) -> Result<Manifest, UntrustedReason
     if obj.get("product").and_then(Value::as_str) != Some("divider") {
         return Err(UntrustedReason::WrongProduct);
     }
+    // Preview carries every newer stable (spec 023 "Verification additions" step 4).
     let got = obj.get("channel").and_then(Value::as_str).unwrap_or("");
-    if got != channel.as_str() {
-        return Err(UntrustedReason::WrongChannel {
-            got: got.chars().take(32).collect(),
-            want: channel,
-        });
-    }
+    let list_channel = match (got, channel) {
+        ("stable", _) => Channel::Stable,
+        ("preview", Channel::Preview) => Channel::Preview,
+        _ => {
+            return Err(UntrustedReason::WrongChannel {
+                got: got.chars().take(32).collect(),
+                want: channel,
+            });
+        }
+    };
     let raw: RawManifest = serde_json::from_value(value).map_err(|e| bad(e.to_string()))?;
     if semver_ok(&raw.version).is_none() {
         return Err(bad(format!(
@@ -190,7 +195,7 @@ pub fn parse(bytes: &[u8], channel: Channel) -> Result<Manifest, UntrustedReason
         packages.push(package);
     }
     Ok(Manifest {
-        channel,
+        channel: list_channel,
         version: raw.version,
         commit: raw.commit,
         published: raw.published,
@@ -553,6 +558,27 @@ mod tests {
                 .path,
             "divider"
         );
+    }
+
+    #[test]
+    fn preview_accepts_stable_lists_and_keeps_their_channel() {
+        let stable = manifest(serde_json::json!([host("linux-x86_64", &["divider"])]));
+        let bytes = serde_json::to_vec(&stable).unwrap();
+        assert_eq!(
+            parse(&bytes, Channel::Preview).unwrap().channel,
+            Channel::Stable
+        );
+        let mut preview = stable.clone();
+        preview["channel"] = "preview".into();
+        let bytes = serde_json::to_vec(&preview).unwrap();
+        assert_eq!(
+            parse(&bytes, Channel::Preview).unwrap().channel,
+            Channel::Preview
+        );
+        assert!(matches!(
+            parse(&bytes, Channel::Stable),
+            Err(UntrustedReason::WrongChannel { .. })
+        ));
     }
 
     #[test]

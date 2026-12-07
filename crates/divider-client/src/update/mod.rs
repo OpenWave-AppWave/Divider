@@ -6,6 +6,7 @@
 mod download;
 pub mod feed;
 mod fetch;
+mod github;
 mod keys;
 mod verify;
 
@@ -18,6 +19,7 @@ use std::path::{Path, PathBuf};
 
 pub use download::{download, install_host};
 pub use feed::{FileEntry, Location, Manifest, Package};
+pub use github::GITHUB_REPO;
 
 pub use divider_proto::version::Channel;
 
@@ -37,9 +39,11 @@ impl Kind {
     }
 }
 
-/// Where releases come from (data-model.md "Source").
+/// Where releases come from (data-model.md "Source"; spec 023 adds GitHub).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpdateSource {
+    /// The releases of [`GITHUB_REPO`] (the default).
+    GitHub,
     Folder(PathBuf),
     FileUrl(PathBuf),
     /// Without a trailing `/`.
@@ -47,7 +51,15 @@ pub enum UpdateSource {
 }
 
 pub const SOURCE_FORMS: &str =
-    "use an absolute folder path, a file:/// address, or an http:// or https:// address";
+    "use github, an absolute folder path, a file:/// address, or an http:// or https:// address";
+
+/// The saved source text: absent or empty means GitHub.
+pub fn source_or_github(saved: Option<&str>) -> Result<UpdateSource, UpdateError> {
+    match saved.map(str::trim) {
+        None | Some("") => Ok(UpdateSource::GitHub),
+        Some(s) => s.parse(),
+    }
+}
 
 impl std::str::FromStr for UpdateSource {
     type Err = UpdateError;
@@ -59,6 +71,9 @@ impl std::str::FromStr for UpdateSource {
                 s.chars().take(80).collect::<String>()
             ))
         };
+        if s.eq_ignore_ascii_case("github") {
+            return Ok(UpdateSource::GitHub);
+        }
         if s.is_empty() || s.contains('\0') {
             return Err(bad());
         }
@@ -100,6 +115,16 @@ impl std::str::FromStr for UpdateSource {
     }
 }
 
+impl std::fmt::Display for UpdateSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            UpdateSource::GitHub => write!(f, "github.com/{GITHUB_REPO}"),
+            UpdateSource::Folder(p) | UpdateSource::FileUrl(p) => write!(f, "{}", p.display()),
+            UpdateSource::Http(u) => f.write_str(u),
+        }
+    }
+}
+
 fn home() -> Option<PathBuf> {
     let name = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
     std::env::var_os(name)
@@ -108,22 +133,32 @@ fn home() -> Option<PathBuf> {
 }
 
 impl UpdateSource {
-    /// `<source>/<channel>/manifest.json`.
-    pub fn manifest(&self, channel: Channel) -> Location {
-        match self {
-            UpdateSource::Folder(p) | UpdateSource::FileUrl(p) => {
-                Location::Path(p.join(channel.as_str()).join("manifest.json"))
+    /// Where the release list of `channel` is, plus the release tag for
+    /// GitHub (contracts/client-github.md "Locate"; asks GitHub).
+    fn locate(&self, channel: Channel) -> Result<(Location, Option<String>), UpdateError> {
+        Ok(match self {
+            UpdateSource::GitHub => {
+                let tag = github::locate(channel)?;
+                (github::manifest(&tag), Some(tag))
             }
-            UpdateSource::Http(u) => {
-                Location::Http(format!("{u}/{}/manifest.json", channel.as_str()))
-            }
-        }
+            UpdateSource::Folder(p) | UpdateSource::FileUrl(p) => (
+                Location::Path(p.join(channel.as_str()).join("manifest.json")),
+                None,
+            ),
+            UpdateSource::Http(u) => (
+                Location::Http(format!("{u}/{}/manifest.json", channel.as_str())),
+                None,
+            ),
+        })
     }
 
     /// The first-install zip of `version` (shown to unmanaged copies).
     pub fn zip(&self, version: &str, platform: &str) -> String {
         let name = format!("Divider-{version}-{platform}.zip");
         match self {
+            UpdateSource::GitHub => {
+                format!("{}{name}", github::download_base(&format!("v{version}")))
+            }
             UpdateSource::Folder(p) | UpdateSource::FileUrl(p) => {
                 p.join(name).display().to_string()
             }
@@ -162,6 +197,8 @@ pub struct Release {
     pub id: Option<String>,
     /// The manifest's location; file URLs resolve against it.
     pub base: Location,
+    /// Files are fetched over `https://` only (GitHub sources).
+    pub https_only: bool,
 }
 
 impl Release {
@@ -235,6 +272,14 @@ pub enum UpdateError {
         needs_mb: u64,
     },
     Io(String),
+    /// GitHub has no release of this channel yet.
+    NoRelease {
+        channel: Channel,
+    },
+    /// GitHub's anonymous request limit; `reset_epoch` (Unix seconds) when known.
+    RateLimited {
+        reset_epoch: Option<u64>,
+    },
 }
 
 impl std::fmt::Display for UpdateError {
@@ -251,8 +296,31 @@ impl std::fmt::Display for UpdateError {
                 "Not enough disk space for the update (needs {needs_mb} MB)"
             ),
             UpdateError::Io(m) => f.write_str(m),
+            UpdateError::NoRelease {
+                channel: Channel::Stable,
+            } => f.write_str("No stable release on GitHub yet"),
+            UpdateError::NoRelease {
+                channel: Channel::Preview,
+            } => f.write_str("No release on GitHub yet"),
+            UpdateError::RateLimited { reset_epoch } => {
+                f.write_str(
+                    "GitHub's limit for anonymous update checks from this network is reached; try again ",
+                )?;
+                match reset_epoch {
+                    Some(t) => write!(f, "after {}", local_clock(*t)),
+                    None => f.write_str("later"),
+                }
+            }
         }
     }
+}
+
+/// `HH:MM` of Unix time `secs` in this machine's time zone.
+fn local_clock(secs: u64) -> String {
+    let offset = i64::from(crate::usage::usage_fmt::local_offset_minutes());
+    let minutes = (secs / 60) as i64 + offset;
+    let m = minutes.rem_euclid(24 * 60);
+    format!("{:02}:{:02}", m / 60, m % 60)
 }
 
 impl std::error::Error for UpdateError {}
@@ -277,13 +345,21 @@ pub fn trusted_keys() -> Vec<String> {
 
 /// [`check`] with the given trusted keys (base64 minisign public keys).
 pub fn check_with(req: &CheckRequest, keys: &[String]) -> Result<CheckOutcome, UpdateError> {
-    let location = req.source.manifest(req.channel);
-    let sig = fetch::small(&location.with_suffix(".minisig"), feed::MAX_SIGNATURE)?;
-    let bytes = fetch::small(&location, feed::MAX_MANIFEST)?;
+    let (location, tag) = req.source.locate(req.channel)?;
+    let https_only = tag.is_some();
+    let sig = fetch::small(
+        &location.with_suffix(".minisig"),
+        feed::MAX_SIGNATURE,
+        https_only,
+    )?;
+    let bytes = fetch::small(&location, feed::MAX_MANIFEST, https_only)?;
     let comment = verify::signature(&sig, &bytes, keys).map_err(UpdateError::Untrusted)?;
     let manifest = feed::parse(&bytes, req.channel).map_err(UpdateError::Untrusted)?;
     if comment != verify::expected_comment(&manifest) {
         return Err(UpdateError::Untrusted(UntrustedReason::CommentMismatch));
+    }
+    if let Some(tag) = &tag {
+        github_rules(&manifest, tag, &location)?;
     }
     if !divider_proto::version::newer(&manifest.version, req.running) {
         return Ok(CheckOutcome::UpToDate {
@@ -307,7 +383,29 @@ pub fn check_with(req: &CheckRequest, keys: &[String]) -> Result<CheckOutcome, U
         package,
         id,
         base: location,
+        https_only,
     })))
+}
+
+/// A GitHub list names its own tag's version, and every file is `https://`
+/// (spec 023 "Verification additions" 5b and URLs).
+fn github_rules(manifest: &Manifest, tag: &str, base: &Location) -> Result<(), UpdateError> {
+    let bad = |m: String| UpdateError::Untrusted(UntrustedReason::BadManifest(m));
+    if tag.strip_prefix('v') != Some(manifest.version.as_str()) {
+        return Err(bad(format!(
+            "release {tag} carries the list of {}",
+            manifest.version
+        )));
+    }
+    for f in manifest.packages.iter().flat_map(|p| &p.files) {
+        match feed::resolve(base, &f.url).map_err(UpdateError::Untrusted)? {
+            Location::Http(u)
+                if u.get(..8)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("https://")) => {}
+            _ => return Err(bad(format!("url {:?} is not https", f.url))),
+        }
+    }
+    Ok(())
 }
 
 fn release_id(version: &str, package: &Package) -> Option<String> {
@@ -424,17 +522,77 @@ mod source_tests {
     fn manifest_locations() {
         let f = UpdateSource::Folder("/srv/feed".into());
         assert_eq!(
-            f.manifest(Channel::Preview),
-            Location::Path("/srv/feed/preview/manifest.json".into())
+            f.locate(Channel::Preview).unwrap(),
+            (
+                Location::Path("/srv/feed/preview/manifest.json".into()),
+                None
+            )
         );
         let h = UpdateSource::Http("https://u.example/d".into());
         assert_eq!(
-            h.manifest(Channel::Stable),
-            Location::Http("https://u.example/d/stable/manifest.json".into())
+            h.locate(Channel::Stable).unwrap(),
+            (
+                Location::Http("https://u.example/d/stable/manifest.json".into()),
+                None
+            )
         );
         assert_eq!(
             h.zip("1.0.0", "windows-x86_64"),
             "https://u.example/d/Divider-1.0.0-windows-x86_64.zip"
         );
+        assert_eq!(
+            UpdateSource::GitHub.zip("0.0.1-preview.301", "windows-x86_64"),
+            "https://github.com/OpenWave-AppWave/Divider/releases/download/v0.0.1-preview.301/Divider-0.0.1-preview.301-windows-x86_64.zip"
+        );
+    }
+
+    #[test]
+    fn github_sources_parse() {
+        for s in ["github", " GitHub ", "GITHUB"] {
+            assert_eq!(s.parse::<UpdateSource>().unwrap(), UpdateSource::GitHub);
+        }
+        assert_eq!(source_or_github(None).unwrap(), UpdateSource::GitHub);
+        assert_eq!(source_or_github(Some(" ")).unwrap(), UpdateSource::GitHub);
+        assert_eq!(
+            source_or_github(Some("/srv/feed")).unwrap(),
+            UpdateSource::Folder("/srv/feed".into())
+        );
+        assert!(source_or_github(Some("feed")).is_err());
+        assert_eq!(
+            UpdateSource::GitHub.to_string(),
+            "github.com/OpenWave-AppWave/Divider"
+        );
+    }
+
+    #[test]
+    fn github_error_texts() {
+        assert_eq!(
+            UpdateError::NoRelease {
+                channel: Channel::Stable
+            }
+            .to_string(),
+            "No stable release on GitHub yet"
+        );
+        assert_eq!(
+            UpdateError::NoRelease {
+                channel: Channel::Preview
+            }
+            .to_string(),
+            "No release on GitHub yet"
+        );
+        let later = UpdateError::RateLimited { reset_epoch: None };
+        assert!(later.to_string().ends_with("; try again later"), "{later}");
+        assert!(!later.untrusted());
+        let at = UpdateError::RateLimited {
+            reset_epoch: Some(1_800_000_000),
+        }
+        .to_string();
+        assert!(
+            at.starts_with(
+                "GitHub's limit for anonymous update checks from this network is reached; try again after "
+            ),
+            "{at}"
+        );
+        assert_eq!(at.rsplit(' ').next().unwrap(), local_clock(1_800_000_000));
     }
 }

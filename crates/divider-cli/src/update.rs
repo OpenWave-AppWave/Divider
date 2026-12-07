@@ -9,7 +9,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use divider_client::update::{
-    self, Channel, CheckOutcome, CheckRequest, Kind, Release, UpdateError, UpdateSource,
+    self, Channel, CheckOutcome, CheckRequest, Kind, Release, UpdateError, source_or_github,
 };
 use divider_client::version;
 use serde::{Deserialize, Serialize};
@@ -22,10 +22,10 @@ pub struct UpdateArgs {
     /// Only report whether a newer release exists; install nothing
     #[arg(long)]
     pub check: bool,
-    /// Release channel (default: `[update] channel` in settings.toml, else stable)
+    /// Release channel (default: `[update] channel` in settings.toml, else this build's)
     #[arg(long, value_name = "stable|preview")]
     pub channel: Option<Channel>,
-    /// Release folder, file:// or http(s):// address (default: `[update] source`)
+    /// Release source: github, a folder, file:// or http(s):// address (default: `[update] source`, else github)
     #[arg(long, value_name = "SOURCE")]
     pub from: Option<String>,
     /// JSON output on a terminal too
@@ -54,6 +54,8 @@ struct Report {
     current: String,
     latest: String,
     channel: Channel,
+    /// Where the release came from (`UpdateSource` display).
+    source: String,
     available: bool,
     notes: String,
     installed: Option<Installed>,
@@ -117,14 +119,8 @@ async fn update(args: &UpdateArgs) -> Result<Report, Failure> {
         ));
     }
     let settings = divider_core::settings::load_checked().map_err(fail)?;
-    let Some(text) = args.from.clone().or(settings.update.source) else {
-        let at = divider_core::settings::path()
-            .map_or_else(|| "settings.toml".into(), |p| p.display().to_string());
-        return Err(fail(format!(
-            "no update source: pass --from DIR|URL or set [update] source in {at}"
-        )));
-    };
-    let source: UpdateSource = text.parse().map_err(|e| Failure::of("", &e))?;
+    let text = args.from.as_deref().or(settings.update.source.as_deref());
+    let source = source_or_github(text).map_err(|e| Failure::of("", &e))?;
     let channel = args.channel.unwrap_or(settings.update.channel);
     let platform = divider_client::bootstrap::local_platform()
         .ok_or_else(|| fail("this platform cannot run a Divider host".into()))?;
@@ -148,6 +144,7 @@ async fn update(args: &UpdateArgs) -> Result<Report, Failure> {
     let mut report = Report {
         current: running.clone(),
         channel,
+        source: source.to_string(),
         ..Report::default()
     };
     let release = match outcome {
@@ -310,6 +307,7 @@ fn to_json(r: &Report) -> serde_json::Value {
         "current": r.current,
         "latest": r.latest,
         "channel": r.channel,
+        "source": r.source,
         "available": r.available,
     });
     if let Some(i) = &r.installed {
@@ -371,6 +369,11 @@ fn human(r: &Report, notes: bool) -> String {
             }
         }
     }
+    if let Some(end) = s.find('\n')
+        && !r.source.is_empty()
+    {
+        s.insert_str(end + 1, &format!("from {}\n", r.source));
+    }
     if notes && r.available && !r.notes.trim().is_empty() {
         for line in r.notes.lines().take(8) {
             s += &format!("  {line}\n");
@@ -430,12 +433,12 @@ pub fn notice(cache: Option<&Cache>) -> Option<String> {
 }
 
 /// The TUI's background check (`--check` semantics, signature verified, no
-/// download) when a source is set and the cache is missing or older than
+/// download) when the cache is missing or older than
 /// six hours; failures are silent (the TUI owns the terminal). Returns the
 /// fresh cache.
 pub fn refresh_cache_if_stale() -> Option<Cache> {
     let settings = divider_core::settings::load_checked().ok()?;
-    let source: UpdateSource = settings.update.source?.parse().ok()?;
+    let source = source_or_github(settings.update.source.as_deref()).ok()?;
     let fresh = read_cache().is_some_and(|c| {
         c.channel == settings.update.channel
             && divider_core::now_ms().saturating_sub(c.checked_ms)
@@ -470,6 +473,7 @@ mod tests {
             current: "0.2.1".into(),
             latest: "0.3.0".into(),
             channel: Channel::Stable,
+            source: "github.com/OpenWave-AppWave/Divider".into(),
             available: true,
             notes: "feat: a\nfix: b".into(),
             installed: None,
@@ -485,13 +489,14 @@ mod tests {
             ..Report::default()
         };
         assert_eq!(human(&up, true), "divider 0.3.0 is up to date (preview)\n");
+        let from = |s: &str| s.replacen('\n', "\nfrom github.com/OpenWave-AppWave/Divider\n", 1);
         assert_eq!(
             human(&report(), false),
-            "divider 0.3.0 is available (you have 0.2.1, stable)\n"
+            from("divider 0.3.0 is available (you have 0.2.1, stable)\n")
         );
         assert_eq!(
             human(&report(), true),
-            "divider 0.3.0 is available (you have 0.2.1, stable)\n  feat: a\n  fix: b\n"
+            from("divider 0.3.0 is available (you have 0.2.1, stable)\n  feat: a\n  fix: b\n")
         );
         let mut done = report();
         done.installed = Some(Installed {
@@ -503,7 +508,9 @@ mod tests {
         });
         assert_eq!(
             human(&done, false),
-            "divider 0.3.0 installed (was 0.2.1, stable)\nlocal: 5 sessions now run on 0.3.0\nremoved 2 old builds (38 MB)\n"
+            from(
+                "divider 0.3.0 installed (was 0.2.1, stable)\nlocal: 5 sessions now run on 0.3.0\nremoved 2 old builds (38 MB)\n"
+            )
         );
         done.installed = Some(Installed {
             older: 2,
@@ -512,7 +519,9 @@ mod tests {
         });
         assert_eq!(
             human(&done, false),
-            "divider 0.3.0 installed (was 0.2.1, stable)\nlocal: 0.3.0 started; 2 sessions keep running on 0.2.1 until they end\n"
+            from(
+                "divider 0.3.0 installed (was 0.2.1, stable)\nlocal: 0.3.0 started; 2 sessions keep running on 0.2.1 until they end\n"
+            )
         );
     }
 
@@ -521,7 +530,8 @@ mod tests {
         let v = to_json(&report());
         assert_eq!(
             v,
-            json!({"current": "0.2.1", "latest": "0.3.0", "channel": "stable", "available": true})
+            json!({"current": "0.2.1", "latest": "0.3.0", "channel": "stable",
+                   "source": "github.com/OpenWave-AppWave/Divider", "available": true})
         );
         let mut done = report();
         done.installed = Some(Installed {
@@ -578,5 +588,10 @@ mod tests {
         assert!(t.a.check && t.a.channel == Some(Channel::Preview));
         assert_eq!(t.a.from.as_deref(), Some("/srv/feed"));
         assert!(T::try_parse_from(["x", "--channel", "nightly"]).is_err());
+        let t = T::try_parse_from(["x", "--from", "github"]).unwrap();
+        assert_eq!(
+            source_or_github(t.a.from.as_deref()).unwrap(),
+            update::UpdateSource::GitHub
+        );
     }
 }
