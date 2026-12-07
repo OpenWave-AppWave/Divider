@@ -9,7 +9,10 @@ fn main() {
         std::process::exit(code);
     }
     match cli::parse(std::env::args().skip(1)) {
-        Ok(Command::Run(options)) => divider_desktop::ui::run(options),
+        Ok(Command::Run(options)) => {
+            log_panics();
+            divider_desktop::ui::run(options);
+        }
         Ok(Command::Help) => message(cli::USAGE, false),
         Ok(Command::Version) => message(
             &format!("divider-desktop {}", divider_client::version::VERSION),
@@ -20,6 +23,34 @@ fn main() {
             std::process::exit(2);
         }
     }
+}
+
+/// Panics also go to `crash.log` beside `desktop.json`: a GUI program on Windows has no
+/// stderr, so a crash would otherwise leave nothing to report.
+fn log_panics() {
+    let Some(path) = divider_desktop::settings::path().map(|p| p.with_file_name("crash.log"))
+    else {
+        return;
+    };
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        use std::io::Write as _;
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
+            let secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let _ = writeln!(
+                file,
+                "[{secs}] divider-desktop {}: {info}",
+                divider_client::version::VERSION
+            );
+        }
+        default(info);
+    }));
 }
 
 /// Shows `text`: a message box on Windows (there is no console), stderr elsewhere.

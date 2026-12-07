@@ -688,7 +688,7 @@ impl Workspace {
         } else {
             self.window_under(position, window, cx)
         };
-        set_hover(&self.shell, hit.map(|w| w.id), cx);
+        self.set_hover(hit.map(|w| w.id), cx);
     }
 
     /// The mouse went up after a card drag (data-model.md TearOff `classify_drop`).
@@ -699,7 +699,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let tear = self.shell.update(cx, |s, _| s.tear.take());
-        set_hover(&self.shell, None, cx);
+        self.set_hover(None, cx);
         let Some((source, panel)) = tear else {
             return;
         };
@@ -779,25 +779,32 @@ impl Workspace {
                     .is_some_and(|(id, _)| id == this.id)
                 {
                     this.shell.update(cx, |s, _| s.tear = None);
-                    set_hover(&this.shell, None, cx);
+                    this.set_hover(None, cx);
                 }
             }),
         )
     }
-}
 
-/// The drop highlight goes to window `hover` (and off everywhere else).
-fn set_hover(shell: &Entity<Shell>, hover: Option<u64>, cx: &mut App) {
-    let windows: Vec<Registered> = shell.read(cx).windows().to_vec();
-    for w in windows {
-        let on = Some(w.id) == hover;
-        if let Some(ws) = w.workspace.upgrade()
-            && ws.read(cx).drop_target != on
-        {
-            ws.update(cx, |ws, cx| {
-                ws.drop_target = on;
-                cx.notify();
-            });
+    /// The drop highlight goes to window `hover` (and off everywhere else). This window is
+    /// set directly: it is being updated, so reading it through its entity would panic.
+    fn set_hover(&mut self, hover: Option<u64>, cx: &mut Context<Self>) {
+        let on = hover == Some(self.id);
+        if self.drop_target != on {
+            self.drop_target = on;
+            cx.notify();
+        }
+        let me = self.id;
+        let windows: Vec<Registered> = self.shell.read(cx).windows().to_vec();
+        for w in windows.into_iter().filter(|w| w.id != me) {
+            let on = Some(w.id) == hover;
+            if let Some(ws) = w.workspace.upgrade()
+                && ws.read(cx).drop_target != on
+            {
+                ws.update(cx, |ws, cx| {
+                    ws.drop_target = on;
+                    cx.notify();
+                });
+            }
         }
     }
 }
