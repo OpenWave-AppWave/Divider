@@ -148,4 +148,30 @@ at most 12 rows (scrolling the highlight into view is not needed at the limit); 
 
 ## Decisions taken during implementation
 
-(Filled in while implementing.)
+- **Switcher rows** show the file name and, for colliding names only, the muted distinguishing
+  suffix (FR-005) instead of the folder: the suffix is what tells two rows apart, a folder for every
+  row was noise.
+- **Agent counter in the palette**: "Open agent's changed files" is an extra row of the palette's
+  Editor group, offered only while the counter shows (`PaletteCommand::OpenAgentFiles`).
+- **Set key source**: the focused session's project folder (spec 005, the repository root), else its
+  current folder, goes to `task.repo`; no per-run cache map — the last asked (host, folder) is kept
+  and asked again whenever a terminal gains focus (a refocus after "Back" or a checkout switches
+  again); other refreshes of the window (roster updates) do not re-ask the same folder.
+- **"Back"** needs no window-level "previous key": every card switches together, so the set stashed
+  last *is* the previous one (`Sets::previous`). It survives a restart with the stashes.
+- **Switch plan**: `Sets::switch(key, tabs, keep)` stashes the shown set (all its files, unsaved ones
+  included, so "Back" restores the order) and returns the tab indices to close (saved ones) and the
+  stash to open. A stash is pushed even when empty, so "Back" works from an empty set. Tabs on
+  another host than the set's stay open and are not stashed.
+- **Applying a resolution** happens from the `task.repo` task through the window handle
+  (`update_window` → `Workspace::update`), outside any entity's update: a switch updates every
+  editor card and reads the other windows (one window per document).
+- **Empty cards**: a card stays open while it has stashed sets, whether a switch or closing its last
+  tab emptied it ("No files on <branch>", "Back to <previous>"); "Close card" and the dock's × drop
+  the stashes and close it.
+- **New cards** join the window's current set; after a restart the window has no set until the
+  focused session resolves, and restored cards keep their remembered sets until then.
+- **Restore and switches** open files with one code path (`Workspace::open_stash`): files open in
+  another card of the window or in another window are skipped; pins, recency and the active tab are
+  matched by path. `windows.json` now writes an editor card's files in strip order (spec 021 wrote
+  them in opening order). A stash of the shown set in a record is dropped at load.

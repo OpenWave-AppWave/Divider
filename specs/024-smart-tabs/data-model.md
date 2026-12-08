@@ -51,8 +51,9 @@ when all groups share one repo.
 
 `SetKey { host, root, branch: Option<String> }` (serde). `TabStash { key, files: Vec<String>, pinned:
 Vec<u32>, recent: Vec<u32>, active: u32 }` (serde). `Sets` per card: `current: Option<SetKey>`,
-`stashes: Vec<TabStash>` (≤ 8, least recently stashed dropped). `switch_plan(current docs, modified,
-new key)` → `{ stash: Option<TabStash>, close: Vec<path>, open: Option<TabStash> }`.
+`stashes: Vec<TabStash>` (≤ 8, least recently stashed dropped). `switch(new key, tabs, keep)` stashes
+the shown set and returns `SwitchPlan { close: Vec<tab index>, open: Option<TabStash> }`; `previous()`
+= the set stashed last ("Back").
 Label: branch, else the root's last folder.
 
 ## Agent turn (`editor::tabs::AgentTurn`, `newest_turn`)

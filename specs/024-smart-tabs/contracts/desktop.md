@@ -22,7 +22,7 @@ tab"), plus workspace "Open agent's changed files" when the counter is shown.
 ## Switcher overlay
 
 Raised overlay (Surface::Overlay, overlay shadow), anchored at the top centre of the card, 420 px wide,
-≤ 12 rows of 28 px: file icon, name + muted suffix, muted folder; highlight = 7 % text fill; heading
+≤ 12 rows of 28 px: file icon, name, then the muted `· suffix` for colliding names; highlight = 7 % text fill; heading
 "Recently used". Drawn 150 ms after opening.
 
 ## Tab strip
@@ -31,7 +31,8 @@ Raised overlay (Surface::Overlay, overlay shadow), anchored at the top centre of
 muted, SemiBold), chevron; collapsed: `label (N)`. Tabs: icon, name (italic when preview), muted
 `· suffix` for colliding names, then pin icon (pinned), modified dot (modified), or × (otherwise).
 Right-click on a tab: Pin tab / Unpin tab, Close. Right of the tabs: set chip `⎇ branch` (tooltip:
-root on host) and, when a previous set exists, a ghost button "Back to <previous>".
+root on host) and, when a previous set exists, a ghost button "Back to <previous>". A card whose set
+has no files shows "No files on <branch>" (16 px SemiBold), one muted sentence and the same Back.
 
 ## Status line
 

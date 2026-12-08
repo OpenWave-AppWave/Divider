@@ -2097,10 +2097,17 @@ impl Workspace {
                 &terminal,
                 window,
                 move |this, _, event: &TerminalEvent, window, cx| match event {
-                    TerminalEvent::Focused if this.selected != Some(id) => {
-                        this.selected = Some(id);
-                        this.active_panel = Some(PanelId::from(id));
-                        this.sync(cx);
+                    TerminalEvent::Focused => {
+                        // A session focused again asks for its worktree again (spec 024: after
+                        // "Back to <previous>" or a checkout meanwhile).
+                        this.tab_set_probe = None;
+                        if this.selected == Some(id) {
+                            this.probe_tab_set(cx);
+                        } else {
+                            this.selected = Some(id);
+                            this.active_panel = Some(PanelId::from(id));
+                            this.sync(cx);
+                        }
                     }
                     TerminalEvent::OpenFile(url) => {
                         let host = weak_pane.upgrade().and_then(|p| match p.read(cx).kind() {
