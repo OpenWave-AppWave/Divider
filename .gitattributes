@@ -1,0 +1,5 @@
+# Checked out with LF everywhere: the bootstrap script and other embedded shell text are sent
+# to remote `sh` as they are, and a Windows checkout (CI) would otherwise give them CRLF.
+* text=auto eol=lf
+# Captured ssh output: CRLF is part of the fixture.
+crates/divider-client/src/problem/fixtures/** -text

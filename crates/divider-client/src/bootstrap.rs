@@ -12,6 +12,16 @@ use crate::{BoxFuture, Error};
 
 /// The POSIX shell script piped into `ssh host sh -s`.
 pub const SCRIPT: &str = include_str!("bootstrap.sh");
+// A CRLF checkout (Windows, no `.gitattributes`) would make the remote `sh` read `set -u\r`
+// and stop with "set: Illegal option": fail the build instead.
+const _: () = {
+    let b = SCRIPT.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        assert!(b[i] != b'\r', "bootstrap.sh must have LF line endings");
+        i += 1;
+    }
+};
 /// The Windows bootstrap, passed to `powershell -EncodedCommand`.
 const WINDOWS_SCRIPT: &str = include_str!("bootstrap.ps1");
 /// A Windows host binary's files, in payload order: the binary and the
