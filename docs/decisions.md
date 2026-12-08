@@ -223,6 +223,20 @@ Repozytorium publiczne: `https://github.com/OpenWave-AppWave/Divider` (Apache-2.
 | 5 | Instalacja | Zip w Releases + `irm …/install.ps1 \| iex` (Windows, `%LOCALAPPDATA%\Divider`, skrót w menu Start) + `curl …/install.sh \| sh` (CLI/TUI Linux i macOS); bez winget i MSI |
 | 6 | Daemony | Bez zmian: aplikacja przesyła swoją wersję daemona przez SSH |
 
+## Odpowiedzi właściciela (runda 15 — inteligentne karty plików; spec 024)
+
+Stan przed: pliki jako karty w karcie edytora, pojedynczy klik = karta podglądu, Ctrl+Tab kolejno po pasku, bez limitu, grup, wyszukiwania ani zestawów.
+
+| # | Temat | Decyzja |
+|---|---|---|
+| 1 | Zakres | Wszystkie 8: MRU Ctrl+Tab, wyszukiwanie kart, auto-zamykanie, pliki agenta, zestawy kart, grupowanie, rozróżnianie takich samych nazw, Ctrl+klik ścieżki z terminala/agenta → istniejąca karta + linia |
+| 2 | Ctrl+Tab | MRU z listą widoczną, póki trzymasz Ctrl; szybkie Ctrl+Tab = poprzedni plik; Ctrl+PgDn/PgUp dalej kolejno po pasku |
+| 3 | Auto-zamykanie | Limit 12 kart na kartę edytora (ustawialny); przypięte i niezapisane nigdy |
+| 4 | Pliki agenta | Nie otwierają się same: licznik „Agent zmienił N plików” → kliknięcie otwiera grupę kart z diffem tury |
+| 5 | Zestawy kart | Automatycznie per worktree / gałąź git (też zadania z 020); powrót jednym kliknięciem |
+| 6 | Grupowanie | Automatycznie według repo, a w repo według folderu najwyższego poziomu; etykieta, delikatny kolor, zwijanie |
+| 7 | Zasięg | Tylko pliki w edytorze i podglądy (022); terminale i diffy bez zmian |
+
 ---
 
 ## ADR-001 — Serwer jest właścicielem workspace'u
