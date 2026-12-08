@@ -335,24 +335,107 @@ fn depth_nine_is_flattened_and_forty_leaves_are_cut_to_32() {
     assert_eq!(wide.load_rules().expect("kept").leaf_count(), MAX_LEAVES);
 }
 
+fn editor(files: Vec<String>, active: u32) -> CardRef {
+    CardRef::Editor {
+        host: "vps".into(),
+        files,
+        active,
+        pinned: vec![],
+        recent: vec![],
+        set: None,
+        sets: vec![],
+    }
+}
+
 #[test]
 fn editor_cards_keep_64_files_and_a_valid_active_tab() {
-    let card = CardRef::Editor {
-        host: "vps".into(),
-        files: (0..70).map(|i| format!("/f{i}")).collect(),
-        active: 99,
-    };
+    let card = editor((0..70).map(|i| format!("/f{i}")).collect(), 99);
     let Some(Node::Card(CardRef::Editor { files, active, .. })) = Node::Card(card).load_rules()
     else {
         panic!("kept")
     };
     assert_eq!((files.len(), active), (64, 0));
-    let empty = CardRef::Editor {
+    assert_eq!(Node::Card(editor(vec![], 0)).load_rules(), None);
+}
+
+#[test]
+fn an_editor_record_from_before_spec_024_still_loads() {
+    let old = r#"{"editor":{"host":"vps","files":["/r/a.rs","/r/b.rs"],"active":1}}"#;
+    let card: CardRef = serde_json::from_str(old).expect("loads");
+    assert_eq!(
+        card,
+        editor(vec!["/r/a.rs".into(), "/r/b.rs".into()], 1),
+        "no pins, recency or sets"
+    );
+    let text = serde_json::to_string(&card).expect("serialises");
+    assert_eq!(text, old, "empty spec 024 fields are not written");
+}
+
+#[test]
+fn editor_tab_state_round_trips_and_dangling_indices_go() {
+    use crate::editor::tabs::{SetKey, TabStash};
+    let key = |root: &str, branch: &str| SetKey {
+        host: "vps".into(),
+        root: root.into(),
+        branch: Some(branch.into()),
+    };
+    let card = CardRef::Editor {
+        host: "vps".into(),
+        files: vec!["/r/a.rs".into(), String::new(), "/r/b.rs".into()],
+        active: 2,
+        pinned: vec![0, 7, 0],
+        recent: vec![2, 1, 0, 9],
+        set: Some(key("/r", "main")),
+        sets: vec![
+            TabStash {
+                key: key("/r", "main"),
+                files: vec!["/r/stale.rs".into()],
+                pinned: vec![],
+                recent: vec![],
+                active: 0,
+            },
+            TabStash {
+                key: key("/r.worktrees/x", "x"),
+                files: vec!["/r.worktrees/x/c.rs".into()],
+                pinned: vec![3],
+                recent: vec![0],
+                active: 5,
+            },
+        ],
+    };
+    let text = serde_json::to_string(&card).expect("serialises");
+    let back: CardRef = serde_json::from_str(&text).expect("loads");
+    assert_eq!(back, card, "round trip");
+    let Some(Node::Card(CardRef::Editor {
+        files,
+        active,
+        pinned,
+        recent,
+        sets,
+        ..
+    })) = Node::Card(back).load_rules()
+    else {
+        panic!("kept")
+    };
+    assert_eq!(files, vec!["/r/a.rs".to_owned(), "/r/b.rs".to_owned()]);
+    assert_eq!(active, 1, "follows /r/b.rs past the dropped empty path");
+    assert_eq!(pinned, vec![0], "out of range and repeated pins go");
+    assert_eq!(recent, vec![1, 0]);
+    assert_eq!(sets.len(), 1, "a stash of the shown set goes");
+    assert_eq!((sets[0].pinned.clone(), sets[0].active), (vec![], 0));
+    let only_stashes = CardRef::Editor {
         host: "vps".into(),
         files: vec![],
         active: 0,
+        pinned: vec![],
+        recent: vec![],
+        set: Some(key("/r", "main")),
+        sets,
     };
-    assert_eq!(Node::Card(empty).load_rules(), None);
+    assert!(
+        Node::Card(only_stashes).load_rules().is_some(),
+        "a card with only stashed sets is kept"
+    );
 }
 
 #[test]

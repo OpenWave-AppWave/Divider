@@ -26,20 +26,179 @@ pub fn is_openable(url: &str) -> bool {
             .any(|scheme| url.len() > scheme.len() && url.starts_with(scheme))
 }
 
-/// A URL in one row, with the columns it covers.
+/// A URL (or a path, spec 024) in one row, with the columns it covers.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Link {
-    /// The URL.
+    /// The URL, or the path text as printed.
     pub url: String,
     /// The columns the link covers.
     pub columns: Range<u16>,
+    /// A path in the output (never handed to the system opener).
+    pub path: Option<PathRef>,
+}
+
+/// A file path with an optional 1-based line and column (spec 024 FR-008).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PathRef {
+    pub path: String,
+    pub line: Option<u32>,
+    pub col: Option<u32>,
+}
+
+impl PathRef {
+    #[must_use]
+    pub fn new(path: impl Into<String>) -> PathRef {
+        PathRef {
+            path: path.into(),
+            line: None,
+            col: None,
+        }
+    }
+
+    /// Whether the path is absolute on its host (`/…`, `C:\…`, `C:/…`, `\\server\…`).
+    #[must_use]
+    pub fn is_absolute(&self) -> bool {
+        is_absolute(&self.path)
+    }
+
+    /// The path on its host: as is when absolute, else joined to `cwd` (the session's starting
+    /// folder) with that folder's separator; `None` for a relative path without a folder.
+    #[must_use]
+    pub fn resolve(&self, cwd: &str) -> Option<String> {
+        if self.is_absolute() {
+            return Some(self.path.clone());
+        }
+        if cwd.is_empty() {
+            return None;
+        }
+        let sep = if cwd.contains('\\') && !cwd.contains('/') {
+            '\\'
+        } else {
+            '/'
+        };
+        let rel = self
+            .path
+            .strip_prefix("./")
+            .or_else(|| self.path.strip_prefix(".\\"))
+            .unwrap_or(&self.path);
+        Some(format!("{}{sep}{rel}", cwd.trim_end_matches(['/', '\\'])))
+    }
+}
+
+fn is_absolute(path: &str) -> bool {
+    let b = path.as_bytes();
+    b.first() == Some(&b'/')
+        || path.starts_with("\\\\")
+        || (b.len() > 2
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && matches!(b[2], b'/' | b'\\'))
 }
 
 /// The link covering `column`, if any. An OSC 8 hyperlink wins; only a cell
-/// without one has the row text scanned for a bare URL.
+/// without one has the row text scanned for a bare URL, then for a path.
 #[must_use]
 pub fn at(row: &TerminalRow, column: u16) -> Option<Link> {
-    explicit(row, column).or_else(|| detected(row, column))
+    explicit(row, column)
+        .or_else(|| detected(row, column))
+        .or_else(|| detected_path(row, column))
+}
+
+/// A path token under `column`: absolute, relative with a folder separator, or a bare
+/// `name.ext` with a line; each with an optional `:line[:col]` or `(line[,col])`.
+fn detected_path(row: &TerminalRow, column: u16) -> Option<Link> {
+    let text = row.text.as_ref();
+    let mut start = 0;
+    for token in text.split(|c: char| !is_url_byte(u8::try_from(c).ok().or(Some(b'a')))) {
+        let begin = start;
+        start += token.len() + 1;
+        if token.is_empty() || token.len() > MAX_URL {
+            continue;
+        }
+        let lead = token.len() - token.trim_start_matches(['(', '[', '{']).len();
+        let Some((found, len)) = parse_path(&token[lead..]) else {
+            continue;
+        };
+        let range = begin + lead..begin + lead + len;
+        if let Some(columns) = columns_for(row, range.clone())
+            && columns.contains(&column)
+        {
+            return Some(Link {
+                url: text[range].to_owned(),
+                columns,
+                path: Some(found),
+            });
+        }
+    }
+    None
+}
+
+/// `token` (no whitespace or quotes) as a path reference and the length it covers, after
+/// trailing punctuation; `None` for URLs, options, versions and prose like `and/or`.
+#[must_use]
+pub fn parse_path(token: &str) -> Option<(PathRef, usize)> {
+    let balanced = token.contains('(');
+    let token = token.trim_end_matches(|c: char| {
+        matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | ']' | '}') || (c == ')' && !balanced)
+    });
+    if token.contains("://") || token.starts_with(['-', '~']) {
+        return None;
+    }
+    let (path, line, col) = split_position(token);
+    let name = path.rsplit(['/', '\\']).next().unwrap_or("");
+    if path.is_empty() || !name.chars().any(char::is_alphabetic) || path.contains(['(', ')']) {
+        return None;
+    }
+    let has_ext = name
+        .rsplit_once('.')
+        .is_some_and(|(stem, ext)| !stem.is_empty() && ext.chars().any(char::is_alphabetic));
+    let separated = path.contains(['/', '\\']);
+    let ok = if is_absolute(path) {
+        path.len() > 2
+    } else if separated {
+        has_ext || line.is_some()
+    } else {
+        has_ext && line.is_some()
+    };
+    ok.then(|| {
+        (
+            PathRef {
+                path: path.to_owned(),
+                line,
+                col,
+            },
+            token.len(),
+        )
+    })
+}
+
+/// `path:12:3`, `path:12`, `path(12,3)`, `path(12)` → the path and the position.
+fn split_position(token: &str) -> (&str, Option<u32>, Option<u32>) {
+    let number = |s: &str| {
+        (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| s.parse::<u32>().ok())
+            .flatten()
+            .filter(|n| *n > 0)
+    };
+    if let Some(inner) = token.strip_suffix(')')
+        && let Some((path, pos)) = inner.rsplit_once('(')
+    {
+        let (l, c) = pos.split_once(',').unwrap_or((pos, ""));
+        if let Some(line) = number(l) {
+            return (path, Some(line), number(c));
+        }
+    }
+    if let Some((rest, last)) = token.rsplit_once(':')
+        && let Some(n) = number(last)
+    {
+        if let Some((path, line)) = rest.rsplit_once(':')
+            && let Some(line) = number(line)
+        {
+            return (path, Some(line), Some(n));
+        }
+        return (rest, Some(n), None);
+    }
+    (token, None, None)
 }
 
 fn explicit(row: &TerminalRow, column: u16) -> Option<Link> {
@@ -61,6 +220,7 @@ fn explicit(row: &TerminalRow, column: u16) -> Option<Link> {
         columns.end = columns.end.max(end);
     }
     Some(Link {
+        path: None,
         url: uri.to_string(),
         columns,
     })
@@ -83,6 +243,7 @@ fn detected(row: &TerminalRow, column: u16) -> Option<Link> {
                 let url = trim_trailing(&text[start..end]);
                 if columns.contains(&column) && is_openable(url) {
                     return Some(Link {
+                        path: None,
                         url: url.to_string(),
                         columns,
                     });
@@ -140,8 +301,9 @@ fn columns_for(row: &TerminalRow, text: Range<usize>) -> Option<Range<u16>> {
 /// Where a `file://` link points (spec 022 research R13).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FileLink {
-    /// A path on the session's host.
-    Host(String),
+    /// A path on the session's host, with the line of a `:12[:3]` or `#L12[C3]` suffix
+    /// (spec 024).
+    Host(PathRef),
     /// A link naming another machine.
     OtherMachine(String),
     NotFile,
@@ -165,6 +327,7 @@ pub fn file_link(url: &str, host_names: &[&str], windows_host: bool) -> FileLink
     if !mine {
         return FileLink::OtherMachine(authority.to_owned());
     }
+    let fragment = rest.split_once('#').map(|(_, f)| f);
     let raw = rest[slash..].split(['?', '#']).next().unwrap_or("");
     let Some(path) = crate::preview::links::percent_decode(raw)
         .and_then(|b| String::from_utf8(b).ok())
@@ -172,10 +335,28 @@ pub fn file_link(url: &str, host_names: &[&str], windows_host: bool) -> FileLink
     else {
         return FileLink::NotFile;
     };
-    if windows_host && path.as_bytes().get(2) == Some(&b':') {
-        return FileLink::Host(path[1..].to_owned());
+    let (path, mut line, mut col) = split_position(&path);
+    if let Some((l, c)) = fragment.and_then(github_line) {
+        (line, col) = (Some(l), c);
     }
-    FileLink::Host(path)
+    let path = if windows_host && path.as_bytes().get(2) == Some(&b':') {
+        &path[1..]
+    } else {
+        path
+    };
+    FileLink::Host(PathRef {
+        path: path.to_owned(),
+        line,
+        col,
+    })
+}
+
+/// A `L12` or `L12C3` fragment.
+fn github_line(fragment: &str) -> Option<(u32, Option<u32>)> {
+    let rest = fragment.strip_prefix('L')?;
+    let (l, c) = rest.split_once('C').unwrap_or((rest, ""));
+    let line = l.parse::<u32>().ok().filter(|n| *n > 0)?;
+    Some((line, c.parse::<u32>().ok().filter(|n| *n > 0)))
 }
 
 #[cfg(test)]
@@ -190,19 +371,19 @@ mod tests {
         let names = ["vps-1", "vps.example.com"];
         assert_eq!(
             file_link("file:///home/u/shot.png", &names, false),
-            FileLink::Host("/home/u/shot.png".into())
+            FileLink::Host(PathRef::new("/home/u/shot.png"))
         );
         assert_eq!(
             file_link("file://localhost/home/u/a%20b.pdf", &names, false),
-            FileLink::Host("/home/u/a b.pdf".into())
+            FileLink::Host(PathRef::new("/home/u/a b.pdf"))
         );
         assert_eq!(
             file_link("file://VPS-1/tmp/x", &names, false),
-            FileLink::Host("/tmp/x".into())
+            FileLink::Host(PathRef::new("/tmp/x"))
         );
         assert_eq!(
             file_link("file:///C:/Users/u/r.html", &names, true),
-            FileLink::Host("C:/Users/u/r.html".into())
+            FileLink::Host(PathRef::new("C:/Users/u/r.html"))
         );
         assert_eq!(
             file_link("file://laptop/home/x", &names, false),
@@ -211,6 +392,92 @@ mod tests {
         assert_eq!(file_link("https://x.dev", &names, false), FileLink::NotFile);
         assert_eq!(file_link("file://host", &names, false), FileLink::NotFile);
         assert_eq!(file_link("file:///a%00b", &names, false), FileLink::NotFile);
+        // Lines (spec 024): `:l[:c]` and GitHub-style fragments.
+        let at = |path: &str, line, col| {
+            FileLink::Host(PathRef {
+                path: path.into(),
+                line,
+                col,
+            })
+        };
+        assert_eq!(
+            file_link("file:///r/src/a.rs:12:3", &names, false),
+            at("/r/src/a.rs", Some(12), Some(3))
+        );
+        assert_eq!(
+            file_link("file:///r/a.rs#L7", &names, false),
+            at("/r/a.rs", Some(7), None)
+        );
+        assert_eq!(
+            file_link("file:///C:/r/a.rs:9", &names, true),
+            at("C:/r/a.rs", Some(9), None)
+        );
+    }
+
+    #[test]
+    fn paths_with_lines_are_parsed() {
+        let p = |t: &str| parse_path(t).map(|(r, _)| (r.path, r.line, r.col));
+        let some = |path: &str, line, col| Some((path.to_owned(), line, col));
+        assert_eq!(p("src/main.rs:3:5"), some("src/main.rs", Some(3), Some(5)));
+        assert_eq!(
+            p("/abs/Cargo.toml:2"),
+            some("/abs/Cargo.toml", Some(2), None)
+        );
+        assert_eq!(p("/etc/hosts"), some("/etc/hosts", None, None));
+        assert_eq!(p("src/a.ts(12,5):"), some("src/a.ts", Some(12), Some(5)));
+        assert_eq!(p("lib.rs:42:"), some("lib.rs", Some(42), None));
+        assert_eq!(p(r"C:\p\x.rs:12:3"), some(r"C:\p\x.rs", Some(12), Some(3)));
+        assert_eq!(
+            p("crates/core/src/lib.rs."),
+            some("crates/core/src/lib.rs", None, None)
+        );
+        // Not paths: prose, versions, options, URLs, bare names without a line, home paths.
+        for t in [
+            "and/or",
+            "1.2.3",
+            "12/05/2026",
+            "--out=a/b.rs",
+            "https://x.dev/a.rs",
+            "lib.rs",
+            "~/x.rs",
+            "e.g.",
+        ] {
+            assert_eq!(p(t), None, "{t}");
+        }
+    }
+
+    #[test]
+    fn path_links_in_rows_cover_their_columns() {
+        let r = row("error --> crates/x/src/lib.rs:42:7 here");
+        let link = at(&r, 15).expect("path link");
+        assert_eq!(link.url, "crates/x/src/lib.rs:42:7");
+        assert_eq!(link.columns, 10..34);
+        let path = link.path.expect("a path");
+        assert_eq!((path.line, path.col), (Some(42), Some(7)));
+        assert!(at(&r, 2).is_none(), "plain words are not links");
+        // A URL is never taken for a path.
+        let url = at(&row("see https://x.dev/a.rs:3 now"), 8).expect("url");
+        assert!(url.path.is_none());
+        // Quotes delimit paths (Python tracebacks).
+        let q = at(&row(r#"  File "/srv/app/main.py", line 3"#), 10).expect("quoted");
+        assert_eq!(q.path.map(|p| p.path), Some("/srv/app/main.py".to_owned()));
+    }
+
+    #[test]
+    fn relative_paths_resolve_against_the_session_folder() {
+        assert_eq!(
+            PathRef::new("./src/a.rs").resolve("/home/u/repo/"),
+            Some("/home/u/repo/src/a.rs".to_owned())
+        );
+        assert_eq!(
+            PathRef::new(r"src\a.rs").resolve(r"C:\work\repo"),
+            Some(r"C:\work\repo\src\a.rs".to_owned())
+        );
+        assert_eq!(
+            PathRef::new("/abs/a.rs").resolve(""),
+            Some("/abs/a.rs".to_owned())
+        );
+        assert_eq!(PathRef::new("src/a.rs").resolve(""), None);
     }
 
     fn row(text: &str) -> TerminalRow {

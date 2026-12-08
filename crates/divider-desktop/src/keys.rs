@@ -125,6 +125,9 @@ pub enum EditorKey {
     CloseTab,
     NextTab,
     PreviousTab,
+    /// Ctrl+Tab: the recency switcher (spec 024).
+    SwitchNext,
+    SwitchPrevious,
     Replace,
     GoToLine,
     AddNextMatch,
@@ -144,6 +147,10 @@ pub enum EditorKey {
     AddCursorBelow,
     /// Markdown: the preview beside the editor on/off (spec 022).
     TogglePreview,
+    /// Search the card's open tabs (spec 024).
+    SearchTabs,
+    /// Pin / unpin the active tab (spec 024).
+    TogglePin,
 }
 
 /// The editor key table (Windows/Linux keys; macOS uses Cmd and the noted
@@ -153,8 +160,8 @@ pub const EDITOR: &[(&str, EditorKey)] = &[
     (pick("cmd-k s", "ctrl-k s"), EditorKey::SaveAll),
     (pick("cmd-w", "ctrl-w"), EditorKey::CloseTab),
     (pick("cmd-f4", "ctrl-f4"), EditorKey::CloseTab),
-    ("ctrl-tab", EditorKey::NextTab),
-    ("ctrl-shift-tab", EditorKey::PreviousTab),
+    ("ctrl-tab", EditorKey::SwitchNext),
+    ("ctrl-shift-tab", EditorKey::SwitchPrevious),
     (pick("cmd-alt-right", "ctrl-pagedown"), EditorKey::NextTab),
     (pick("cmd-alt-left", "ctrl-pageup"), EditorKey::PreviousTab),
     // gpui-kit's macOS replace key is Cmd+Shift+F (project search here).
@@ -179,6 +186,21 @@ pub const EDITOR: &[(&str, EditorKey)] = &[
         EditorKey::AddCursorBelow,
     ),
     (pick("cmd-k v", "ctrl-k v"), EditorKey::TogglePreview),
+    // Ctrl+E only in the editor: terminals keep readline's end of line (spec 024 R3).
+    (pick("cmd-e", "ctrl-e"), EditorKey::SearchTabs),
+    (
+        pick("cmd-k shift-enter", "ctrl-k shift-enter"),
+        EditorKey::TogglePin,
+    ),
+];
+
+/// Keys spec 024 adds to the editor table (tested against the other tables).
+#[cfg(test)]
+const SMART_TAB_KEYS: [EditorKey; 4] = [
+    EditorKey::SwitchNext,
+    EditorKey::SwitchPrevious,
+    EditorKey::SearchTabs,
+    EditorKey::TogglePin,
 ];
 
 /// The preview key context (spec 022 contracts/desktop.md "Keys"): bound
@@ -357,6 +379,44 @@ mod tests {
             EditorKey::ShowHover,
         ] {
             assert!(EDITOR.iter().any(|(_, a)| *a == k));
+        }
+    }
+
+    #[test]
+    fn ctrl_tab_is_recency_and_page_keys_stay_positional() {
+        let key_of = |a: EditorKey| -> Vec<&str> {
+            EDITOR
+                .iter()
+                .filter(|(_, k)| *k == a)
+                .map(|(key, _)| *key)
+                .collect()
+        };
+        assert_eq!(key_of(EditorKey::SwitchNext), ["ctrl-tab"]);
+        assert_eq!(key_of(EditorKey::SwitchPrevious), ["ctrl-shift-tab"]);
+        assert_eq!(
+            key_of(EditorKey::NextTab),
+            [pick("cmd-alt-right", "ctrl-pagedown")]
+        );
+        for key in ["ctrl-tab", "ctrl-shift-tab"] {
+            assert!(!WORKSPACE.contains(&key), "{key} stays an editor key");
+        }
+        let search = pick("cmd-e", "ctrl-e");
+        assert!(EDITOR.contains(&(search, EditorKey::SearchTabs)));
+        assert!(!WORKSPACE.contains(&search), "Ctrl+E reaches terminals");
+        assert_ne!(search, TERMINAL_CLEAR);
+    }
+
+    #[test]
+    fn smart_tab_keys_are_editor_only() {
+        for action in SMART_TAB_KEYS {
+            let keys: Vec<&str> = EDITOR
+                .iter()
+                .filter(|(_, a)| *a == action)
+                .map(|(k, _)| *k)
+                .collect();
+            assert_eq!(keys.len(), 1, "{action:?}");
+            assert!(!WORKSPACE.contains(&keys[0]), "{action:?} never global");
+            assert_ne!(keys[0], "ctrl-k");
         }
     }
 

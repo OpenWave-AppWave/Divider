@@ -316,6 +316,13 @@ pub fn ansi16(mode: Mode) -> [Rgb; 16] {
     out
 }
 
+/// A tab group's colour dot (spec 024 research R6): one of the cool ANSI hues — green, blue,
+/// violet, cyan — already ΔE-separated from the status colours; never warm, never a fill.
+#[must_use]
+pub fn group_colour(mode: Mode, index: u8) -> Rgb {
+    ansi16(mode)[[2, 4, 5, 6][usize::from(index % 4)]]
+}
+
 /// The terminal colours of `mode`: the content tint as background, the soft terminal
 /// foreground, text-coloured cursor, a starlight selection, the ANSI 16 above. Indices
 /// 16..=255 keep the standard xterm cube and grey ramp.
@@ -473,6 +480,23 @@ mod tests {
                     assert!(d >= 0.06, "{mode:?} ansi {i} vs {name}: ΔE {d:.3}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn group_colours_are_cool_marks_with_contrast() {
+        for mode in [Mode::Dark, Mode::Light] {
+            let t = mode.tokens();
+            for i in 0..4 {
+                let c = group_colour(mode, i);
+                assert!(
+                    delta_e(c, t.red_light) >= 0.06,
+                    "{mode:?} {i}: not the warm hue"
+                );
+                let ratio = contrast(c, t.content);
+                assert!(ratio >= 3.0, "{mode:?} {i}: mark contrast {ratio:.2}");
+            }
+            assert_eq!(group_colour(mode, 4), group_colour(mode, 0));
         }
     }
 

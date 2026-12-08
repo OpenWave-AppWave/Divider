@@ -2972,7 +2972,7 @@ pub fn open_quick(explorer: Entity<ExplorerView>, window: &mut Window, cx: &mut 
 }
 
 /// A quick-open row: file name, then its folder; matched characters by weight.
-fn quick_row(rel: &str, positions: &[u32], look: &Look) -> impl IntoElement + use<> {
+pub(crate) fn quick_row(rel: &str, positions: &[u32], look: &Look) -> impl IntoElement + use<> {
     let split = rel.rfind(['/', '\\']).map_or(0, |i| i + 1);
     let chars: Vec<char> = rel.chars().collect();
     let split_chars = rel[..split].chars().count();

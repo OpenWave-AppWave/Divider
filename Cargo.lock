@@ -1915,6 +1915,7 @@ dependencies = [
  "image",
  "lsp-types",
  "markdown",
+ "nucleo-matcher",
  "raw-window-handle",
  "resvg 0.46.0",
  "ropey",

@@ -9,6 +9,7 @@ pub mod large;
 pub mod model;
 pub mod problems;
 pub mod sync;
+pub mod tabs;
 pub mod text;
 pub mod workspace_edit;
 

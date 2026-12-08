@@ -39,10 +39,13 @@ use crate::ui::window::Place;
 use crate::ui::workspace::Kind;
 use crate::windowing::{placement, state};
 
-gpui_kit::assets::icon_assets!(ExtraIcons, [Film, Key, Music, Pin, PinOff]);
+gpui_kit::assets::icon_assets!(
+    ExtraIcons,
+    [Film, Key, Music, Pin, PinOff, FilePen, GitBranch]
+);
 
-/// The component icon bundle plus the icons spec 011 adds (sign-in key, pin toggle) and the
-/// media card's glyphs (spec 022).
+/// The component icon bundle plus the icons spec 011 adds (sign-in key, pin toggle), the
+/// media card's glyphs (spec 022) and the agent counter and tab-set marks (spec 024).
 struct AppAssets;
 
 impl AssetSource for AppAssets {

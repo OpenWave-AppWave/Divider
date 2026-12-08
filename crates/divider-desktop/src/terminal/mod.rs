@@ -68,7 +68,7 @@ pub use frame::{
     ImageLayer, ImagePlacement, RowId, TerminalColors, TerminalFrame, TerminalImage, Viewport,
 };
 pub use input::TerminalInput;
-pub use links::{FileLink, file_link};
+pub use links::{FileLink, PathRef, file_link};
 pub use options::EngineOptions;
 pub use source::{FixtureSource, FrameHandle, FrameSink, FrameSource, StartOptions};
 pub use stream::{StreamEvent, StreamPeer, StreamSource};
