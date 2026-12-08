@@ -733,6 +733,27 @@ impl Workspace {
             .unwrap_or(RowKey::Pane(pane.entity_id().as_u64()))
     }
 
+    /// Repository roots the window knows (spec 024 FR-009): its sessions' projects (spec 005:
+    /// the repository root) and the explorer's root.
+    fn known_roots(&self, cx: &App) -> Vec<(String, String)> {
+        let mut roots: Vec<(String, String)> = self
+            .roster
+            .read(cx)
+            .roster
+            .palette_order()
+            .into_iter()
+            .filter(|r| matches!(r.key, RowKey::Session { .. }) && !r.project.is_empty())
+            .map(|r| (r.host.clone(), r.project.clone()))
+            .collect();
+        let explorer = self.explorer.read(cx);
+        if let Some(root) = explorer.root() {
+            roots.push((explorer.host().to_owned(), root));
+        }
+        roots.sort();
+        roots.dedup();
+        roots
+    }
+
     /// Pushes rows into panes, keeps the selection in the roster model, redraws.
     fn sync(&mut self, cx: &mut Context<Self>) {
         type PaneUpdate = (
@@ -798,6 +819,12 @@ impl Workspace {
             );
             self.registry.update(cx, |r, _| r.explorer = explorer);
         }
+        let roots = self.known_roots(cx);
+        self.registry.update(cx, |r, _| {
+            if r.roots != roots {
+                r.roots = roots;
+            }
+        });
         // The sidebar shows the active window's selection.
         if self.active || self.shell.read(cx).windows().len() <= 1 {
             self.roster.update(cx, |state, cx| {
@@ -970,21 +997,38 @@ impl Workspace {
         let names: Vec<&str> = names.iter().map(String::as_str).collect();
         // A `/C:/…` path only ever names a Windows drive, so every host strips its slash.
         match crate::terminal::file_link(url, &names, true) {
-            crate::terminal::FileLink::Host(path) => {
-                let request = OpenRequest {
-                    host: host.to_owned(),
-                    path,
-                    client: crate::remote::connected_client(host),
-                    goto: None,
-                    mode: OpenMode::Preview,
-                    origin: None,
-                };
-                self.open_document(request, window, cx);
-            }
+            crate::terminal::FileLink::Host(path) => self.open_path(host, &path, "", window, cx),
             crate::terminal::FileLink::OtherMachine(name) => window
                 .push_notification(format!("This link points to another machine ({name})."), cx),
             crate::terminal::FileLink::NotFile => {}
         }
+    }
+
+    /// A path from a terminal (spec 024 FR-008, `file://` links included): relative paths join
+    /// the session's starting folder `cwd`; the file opens in a preview tab, or its open tab is
+    /// focused, with the cursor on the line and column.
+    fn open_path(
+        &mut self,
+        host: &str,
+        path: &crate::terminal::PathRef,
+        cwd: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(full) = path.resolve(cwd) else {
+            return;
+        };
+        let request = OpenRequest {
+            host: host.to_owned(),
+            path: full,
+            client: crate::remote::connected_client(host),
+            goto: path
+                .line
+                .map(|line| crate::ui::editor::Goto::at(line, path.col)),
+            mode: OpenMode::Preview,
+            origin: None,
+        };
+        self.open_document(request, window, cx);
     }
 
     /// A new editor card split right of the focused card.
@@ -2038,6 +2082,23 @@ impl Workspace {
                         if let Some(host) = host {
                             this.open_file_link(&host, url, window, cx);
                         }
+                    }
+                    TerminalEvent::OpenPath(path) => {
+                        let Some(pane) = weak_pane.upgrade() else {
+                            return;
+                        };
+                        let SourceKind::Remote(host) = pane.read(cx).kind().clone() else {
+                            return;
+                        };
+                        let key = Self::key_of(&pane, cx);
+                        let cwd = this
+                            .roster
+                            .read(cx)
+                            .roster
+                            .get(&key)
+                            .map(|r| r.cwd.clone())
+                            .unwrap_or_default();
+                        this.open_path(&host, path, &cwd, window, cx);
                     }
                     _ => {}
                 },

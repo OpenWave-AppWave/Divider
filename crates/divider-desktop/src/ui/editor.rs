@@ -6,7 +6,7 @@
 //! in `crate::editor` (tested without GPUI); language features in
 //! `ui::editor_lsp`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -37,7 +37,7 @@ use crate::editor::model::{
     SaveOutcome, SaveStart, Tabs,
 };
 use crate::editor::problems::{Problem, Severity};
-use crate::editor::tabs::Switcher;
+use crate::editor::tabs::{GroupKey, Switcher};
 use crate::editor::text::{self, EDIT_MAX_BYTES, Indent};
 use crate::editor::{compare, edits, sync};
 use crate::files::explorer::{name_of, parent_of};
@@ -232,6 +232,15 @@ impl Goto {
             enc: Encoding::Utf32,
         }
     }
+
+    /// A 1-based line and column (terminal path links, spec 024); column 1 when absent.
+    pub fn at(line: u32, col: Option<u32>) -> Goto {
+        Goto {
+            start: (line.saturating_sub(1), col.unwrap_or(1).saturating_sub(1)),
+            end: None,
+            enc: Encoding::Utf32,
+        }
+    }
 }
 
 /// `editor::open` (contracts/desktop.md "Opening files").
@@ -255,6 +264,9 @@ pub struct EditorRegistry {
     pub explorer: (String, Option<String>),
     /// Every document of the window (soft wrap applies to all).
     docs: Vec<WeakEntity<Document>>,
+    /// Repository roots the window knows, (host, root): session projects and the explorer's
+    /// root; tabs group by them (spec 024 FR-009).
+    pub roots: Vec<(String, String)>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -267,6 +279,7 @@ impl EventEmitter<RegistryEvent> for EditorRegistry {}
 impl EditorRegistry {
     pub fn new() -> Self {
         Self {
+            roots: Vec::new(),
             hubs: HashMap::new(),
             explorer: (String::new(), None),
             docs: Vec::new(),
@@ -1427,6 +1440,10 @@ pub struct EditorCard {
     added_matches: Option<(EntityId, Vec<std::ops::Range<usize>>)>,
     /// The open Ctrl+Tab switcher and when it opened (spec 024).
     switcher: Option<(Switcher, Instant)>,
+    /// Tabs opened from an agent turn and their group label (spec 024 FR-011).
+    agent_groups: HashMap<u64, String>,
+    /// Collapsed tab groups (not persisted).
+    collapsed: HashSet<GroupKey>,
 }
 
 impl EventEmitter<PanelEvent> for EditorCard {}
@@ -1506,6 +1523,8 @@ impl EditorCard {
             next_compare: 1 << 63,
             added_matches: None,
             switcher: None,
+            agent_groups: HashMap::new(),
+            collapsed: HashSet::new(),
             subscriptions: HashMap::new(),
         }
     }
@@ -1654,6 +1673,7 @@ impl EditorCard {
     fn drop_item(&mut self, id: u64, cx: &mut Context<Self>) {
         self.tabs.close(id);
         self.subscriptions.remove(&id);
+        self.agent_groups.remove(&id);
         if let Some(i) = self.items.iter().position(|(x, _)| *x == id) {
             let (_, item) = self.items.remove(i);
             if let Item::Doc(d) = item {
@@ -2734,15 +2754,140 @@ impl EditorCard {
         )
     }
 
-    fn tab_strip(&self, look: &Look, cx: &mut Context<Self>) -> impl IntoElement {
-        let suffixes = self.suffix_map(cx);
-        let tabs: Vec<AnyElement> = self
+    /// The automatic group of a tab (FR-009): an agent turn's label, else the window's repository
+    /// root holding the file and its first folder; a compare tab goes with its document.
+    fn group_key(&self, id: u64, roots: &[(String, String)], cx: &App) -> GroupKey {
+        if let Some(label) = self.agent_groups.get(&id) {
+            return GroupKey::Agent(label.clone());
+        }
+        match self.item(id) {
+            Some(Item::Doc(d)) => {
+                let d = d.read(cx);
+                crate::editor::tabs::group_of(&d.host, &d.path, roots)
+            }
+            Some(Item::Compare(c)) => match c.doc.upgrade() {
+                Some(d) => self.group_key(d.entity_id().as_u64(), roots, cx),
+                None => GroupKey::Other {
+                    host: String::new(),
+                },
+            },
+            None => GroupKey::Other {
+                host: String::new(),
+            },
+        }
+    }
+
+    /// Every tab's group, with the strip reordered so each group is contiguous.
+    fn regroup(&mut self, cx: &App) -> HashMap<u64, GroupKey> {
+        let roots = self
+            .registry
+            .upgrade()
+            .map(|r| r.read(cx).roots.clone())
+            .unwrap_or_default();
+        let keys: HashMap<u64, GroupKey> = self
             .tabs
             .tabs
-            .clone()
-            .into_iter()
-            .filter_map(|id| self.tab_view(id, suffixes.get(&id), look, cx))
+            .iter()
+            .map(|id| (*id, self.group_key(*id, &roots, cx)))
             .collect();
+        self.tabs.regroup(|id| keys.get(&id).cloned());
+        keys
+    }
+
+    /// A group's label chip (FR-009): colour dot, label (with the count when collapsed),
+    /// chevron; a click collapses or expands the group.
+    fn group_chip(
+        &self,
+        index: usize,
+        key: &GroupKey,
+        label: &crate::editor::tabs::GroupLabel,
+        count: usize,
+        look: &Look,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let collapsed = self.collapsed.contains(key);
+        let dot =
+            crate::ui::theme::hsla(crate::palette::group_colour(look.mode, label.colour), 1.0);
+        let text = if collapsed {
+            format!("{} ({count})", label.text)
+        } else {
+            label.text.clone()
+        };
+        let key = key.clone();
+        h_flex()
+            .id(("editor-group", index))
+            .flex_none()
+            .h(px(24.))
+            .px(px(6.))
+            .gap(px(6.))
+            .items_center()
+            .rounded(px(RADIUS_SM))
+            .cursor_pointer()
+            .text_size(px(TEXT_SMALL))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(look.muted)
+            .hover(|s| s.text_color(look.text).bg(look.hover))
+            .child(div().flex_none().size(px(6.)).rounded_full().bg(dot))
+            .child(div().flex_none().child(text))
+            .child(
+                Icon::new(if collapsed {
+                    gpui_kit::assets::IconName::ChevronRight
+                } else {
+                    gpui_kit::assets::IconName::ChevronDown
+                })
+                .xsmall(),
+            )
+            .tooltip(move |window, cx| {
+                Tooltip::new(if collapsed {
+                    "Expand group"
+                } else {
+                    "Collapse group"
+                })
+                .build(window, cx)
+            })
+            .on_click(cx.listener(move |card, _, _, cx| {
+                cx.stop_propagation();
+                if !card.collapsed.remove(&key) {
+                    card.collapsed.insert(key.clone());
+                }
+                cx.notify();
+            }))
+            .into_any_element()
+    }
+
+    fn tab_strip(
+        &self,
+        keys: &HashMap<u64, GroupKey>,
+        look: &Look,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let suffixes = self.suffix_map(cx);
+        let other = GroupKey::Other {
+            host: String::new(),
+        };
+        let runs = crate::editor::tabs::runs(&self.tabs.tabs, |id| {
+            keys.get(&id).unwrap_or(&other).clone()
+        });
+        let grouped = runs.len() > 1;
+        let labels = if grouped {
+            crate::editor::tabs::labels(&runs.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>())
+        } else {
+            Vec::new()
+        };
+        let active = self.tabs.active_id();
+        let mut tabs: Vec<AnyElement> = Vec::new();
+        for (i, (key, ids)) in runs.iter().enumerate() {
+            let collapsed = grouped && self.collapsed.contains(key);
+            if let Some(label) = labels.get(i) {
+                tabs.push(self.group_chip(i, key, label, ids.len(), look, cx));
+            }
+            for id in ids {
+                if collapsed && active != Some(*id) {
+                    continue;
+                }
+                tabs.extend(self.tab_view(*id, suffixes.get(id), look, cx));
+            }
+        }
         let card = cx.entity().downgrade();
         let controls =
             crate::ui::dock_chrome::controls(&self.slot, "Close card", move |window, cx| {
@@ -3523,6 +3668,7 @@ impl Render for EditorCard {
         {
             cx.defer_in(window, |card, window, cx| card.end_switch(true, window, cx));
         }
+        let groups = self.regroup(cx);
         let switcher = self.switcher_view(&look, cx);
         div()
             .size_full()
@@ -3642,7 +3788,7 @@ impl Render for EditorCard {
                     .flex()
                     .flex_col()
                     .overflow_hidden()
-                    .child(self.tab_strip(&look, cx))
+                    .child(self.tab_strip(&groups, &look, cx))
                     .children(path_bar)
                     .children(bar)
                     .child(

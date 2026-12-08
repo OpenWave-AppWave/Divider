@@ -60,6 +60,8 @@ pub enum TerminalEvent {
     PasteCancel,
     /// Ctrl+click on a `file://` link (spec 022 FR-031): the host opens it in Divider.
     OpenFile(String),
+    /// Ctrl+click on a path in the output (spec 024 FR-008): the host opens it at its line.
+    OpenPath(crate::terminal::links::PathRef),
 }
 
 /// Colors and appearance a terminal starts with.
@@ -1044,7 +1046,9 @@ impl TerminalState {
             self.hover_link(event.position, true, cx);
             if let Some((_, link)) = self.hovered_link.clone() {
                 self.selection = None;
-                if link.url.starts_with("file://") {
+                if let Some(path) = link.path {
+                    cx.emit(TerminalEvent::OpenPath(path));
+                } else if link.url.starts_with("file://") {
                     cx.emit(TerminalEvent::OpenFile(link.url.clone()));
                 } else {
                     cx.open_url(&link.url);

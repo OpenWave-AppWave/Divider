@@ -1,7 +1,7 @@
 //! Smart file tabs (spec 024), the platform-independent part: the recency
-//! switcher, the search over open tabs, name disambiguation and the tab
-//! limit. The tab list itself is `editor::model::Tabs`; the GPUI views are in
-//! `ui::editor`.
+//! switcher, the search over open tabs, name disambiguation, the tab limit and
+//! the automatic groups. The tab list itself is `editor::model::Tabs`; the
+//! GPUI views are in `ui::editor`.
 
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
@@ -155,6 +155,196 @@ pub fn evict(
         .collect()
 }
 
+/// The automatic group of a tab (spec 024 FR-009).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum GroupKey {
+    /// Files opened from an agent turn (FR-011): "claude-1 · turn 3".
+    Agent(String),
+    /// A repository root known to the window and the first folder below it (none for files
+    /// at the root).
+    Repo {
+        host: String,
+        root: String,
+        folder: Option<String>,
+    },
+    /// Outside every known repository.
+    Other { host: String },
+}
+
+/// What follows `root` in `path` at a folder boundary (`/` or `\`).
+fn under<'a>(path: &'a str, root: &str) -> Option<&'a str> {
+    let root = root.trim_end_matches(['/', '\\']);
+    let rest = path.strip_prefix(root)?;
+    if rest.is_empty() {
+        return Some(rest);
+    }
+    rest.strip_prefix(['/', '\\'])
+}
+
+/// The group of `path` on `host`: the longest of `roots` (host, root) holding it and its first
+/// folder below that root; `Other` outside them.
+#[must_use]
+pub fn group_of(host: &str, path: &str, roots: &[(String, String)]) -> GroupKey {
+    let best = roots
+        .iter()
+        .filter(|(h, _)| h == host)
+        .filter_map(|(_, r)| Some((r, under(path, r)?)))
+        .max_by_key(|(r, _)| r.len());
+    match best {
+        Some((root, rest)) => {
+            let parts: Vec<&str> = rest.split(['/', '\\']).filter(|s| !s.is_empty()).collect();
+            GroupKey::Repo {
+                host: host.to_owned(),
+                root: root.clone(),
+                folder: (parts.len() > 1).then(|| parts[0].to_owned()),
+            }
+        }
+        None => GroupKey::Other {
+            host: host.to_owned(),
+        },
+    }
+}
+
+/// A group's label and colour index (0–3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupLabel {
+    pub text: String,
+    pub colour: u8,
+}
+
+/// Labels of distinct groups: `repo · folder`, the repository alone for its root-level files;
+/// the repository is left out when every repository group shares it. One colour per
+/// repository (stable across runs); agent turns and "Other files" get their own.
+#[must_use]
+pub fn labels(keys: &[GroupKey]) -> Vec<GroupLabel> {
+    let mut repos: Vec<(&str, &str)> = Vec::new();
+    for k in keys {
+        if let GroupKey::Repo { host, root, .. } = k
+            && !repos.contains(&(host.as_str(), root.as_str()))
+        {
+            repos.push((host, root));
+        }
+    }
+    let one_repo = repos.len() == 1;
+    keys.iter()
+        .map(|k| match k {
+            GroupKey::Agent(label) => GroupLabel {
+                text: label.clone(),
+                colour: colour_of(label),
+            },
+            GroupKey::Repo { host, root, folder } => {
+                let repo = segments(root)
+                    .last()
+                    .copied()
+                    .unwrap_or(root.as_str())
+                    .to_owned();
+                let text = match (folder, one_repo) {
+                    (Some(f), true) => f.clone(),
+                    (Some(f), false) => format!("{repo} · {f}"),
+                    (None, _) => repo,
+                };
+                GroupLabel {
+                    text,
+                    colour: colour_of(&format!("{host}\n{root}")),
+                }
+            }
+            GroupKey::Other { host } => GroupLabel {
+                text: "Other files".to_owned(),
+                colour: colour_of(host),
+            },
+        })
+        .collect()
+}
+
+/// A stable colour index (FNV-1a), so a repository keeps its colour between runs.
+fn colour_of(s: &str) -> u8 {
+    let h = s.bytes().fold(0x811c_9dc5_u32, |h, b| {
+        (h ^ u32::from(b)).wrapping_mul(0x0100_0193)
+    });
+    (h % 4) as u8
+}
+
+/// Consecutive runs of equal keys: the strip's groups after `Tabs::regroup`.
+#[must_use]
+pub fn runs<K: PartialEq + Clone>(ids: &[u64], key: impl Fn(u64) -> K) -> Vec<(K, Vec<u64>)> {
+    let mut out: Vec<(K, Vec<u64>)> = Vec::new();
+    for id in ids {
+        let k = key(*id);
+        match out.last_mut() {
+            Some((last, members)) if *last == k => members.push(*id),
+            _ => out.push((k, vec![*id])),
+        }
+    }
+    out
+}
+
+/// An agent turn that changed files (spec 024 FR-010): the status line's counter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentTurn {
+    pub host: String,
+    /// The repository root of the turn list.
+    pub root: String,
+    /// spec 017 namespace of the session's turns.
+    pub ns: String,
+    /// The session's name ("claude-1").
+    pub session: String,
+    pub turn: u64,
+    pub files: u32,
+}
+
+impl AgentTurn {
+    /// The tab group's label: "claude-1 · turn 3".
+    #[must_use]
+    pub fn label(&self) -> String {
+        format!("{} · turn {}", self.session, self.turn)
+    }
+
+    /// "Agent changed 1 file" / "Agent changed 4 files".
+    #[must_use]
+    pub fn counter(&self) -> String {
+        match self.files {
+            1 => "Agent changed 1 file".to_owned(),
+            n => format!("Agent changed {n} files"),
+        }
+    }
+
+    /// Opened or dismissed turns stay hidden for the run.
+    #[must_use]
+    pub fn seen_key(&self) -> (String, String, String, u64) {
+        (
+            self.host.clone(),
+            self.root.clone(),
+            self.ns.clone(),
+            self.turn,
+        )
+    }
+}
+
+/// The newest ended turn of `session` that changed files, among its namespaces in `turns`.
+#[must_use]
+pub fn newest_turn(
+    host: &str,
+    turns: &divider_client::changes::TurnsResult,
+    session: u64,
+) -> Option<AgentTurn> {
+    use divider_client::changes::TurnState;
+    turns
+        .namespaces
+        .iter()
+        .filter(|n| n.session == Some(session))
+        .flat_map(|n| n.turns.iter().map(move |t| (n, t)))
+        .filter(|(_, t)| t.state == TurnState::Ended && t.files.unwrap_or(0) > 0)
+        .max_by_key(|(_, t)| (t.end_ms.unwrap_or(t.start_ms), t.turn))
+        .map(|(n, t)| AgentTurn {
+            host: host.to_owned(),
+            root: turns.root.clone(),
+            ns: n.ns.clone(),
+            session: n.name.clone(),
+            turn: t.turn,
+            files: t.files.unwrap_or(0),
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -261,5 +451,137 @@ mod tests {
             [2, 4],
             "pinned, unsaved and active stay above the limit"
         );
+    }
+
+    fn roots() -> Vec<(String, String)> {
+        [
+            ("vps", "/r"),
+            ("vps", "/r/vendor/lib"),
+            ("vps", "/other"),
+            ("pc", "/r"),
+        ]
+        .iter()
+        .map(|(h, r)| ((*h).to_owned(), (*r).to_owned()))
+        .collect()
+    }
+
+    #[test]
+    fn groups_follow_the_longest_root_and_its_first_folder() {
+        let repo = |root: &str, folder: Option<&str>| GroupKey::Repo {
+            host: "vps".into(),
+            root: root.into(),
+            folder: folder.map(str::to_owned),
+        };
+        let r = roots();
+        assert_eq!(
+            group_of("vps", "/r/crates/a.rs", &r),
+            repo("/r", Some("crates"))
+        );
+        assert_eq!(group_of("vps", "/r/Cargo.toml", &r), repo("/r", None));
+        assert_eq!(
+            group_of("vps", "/r/vendor/lib/src/x.rs", &r),
+            repo("/r/vendor/lib", Some("src")),
+            "the longest root wins"
+        );
+        assert_eq!(
+            group_of("vps", "/rx/a.rs", &r),
+            GroupKey::Other { host: "vps".into() },
+            "a folder boundary, not a prefix"
+        );
+        assert_eq!(
+            group_of("other-host", "/r/a.rs", &r),
+            GroupKey::Other {
+                host: "other-host".into()
+            }
+        );
+        let win = vec![("pc".to_owned(), r"C:\work\app\".to_owned())];
+        assert_eq!(
+            group_of("pc", r"C:\work\app\src\main.rs", &win),
+            GroupKey::Repo {
+                host: "pc".into(),
+                root: r"C:\work\app\".into(),
+                folder: Some("src".into())
+            }
+        );
+    }
+
+    #[test]
+    fn labels_drop_a_shared_repository_and_keep_colours_stable() {
+        let r = roots();
+        let a = group_of("vps", "/r/crates/a.rs", &r);
+        let b = group_of("vps", "/r/docs/b.md", &r);
+        let c = group_of("vps", "/other/src/c.ts", &r);
+        let one = labels(&[a.clone(), b.clone()]);
+        assert_eq!(one[0].text, "crates");
+        assert_eq!(one[1].text, "docs");
+        assert_eq!(one[0].colour, one[1].colour, "one colour per repository");
+        let two = labels(&[a.clone(), c, GroupKey::Agent("claude-1 · turn 3".into())]);
+        assert_eq!(two[0].text, "r · crates");
+        assert_eq!(two[1].text, "other · src");
+        assert_eq!(two[2].text, "claude-1 · turn 3");
+        assert!(two.iter().all(|l| l.colour < 4));
+        assert_eq!(labels(&[a])[0].colour, one[0].colour, "stable");
+        let root_file = group_of("vps", "/r/README.md", &r);
+        assert_eq!(labels(&[root_file, b])[0].text, "r");
+    }
+
+    #[test]
+    fn runs_split_consecutive_groups() {
+        let r = runs(&[1, 3, 5, 2, 4], |id| id % 2);
+        assert_eq!(r, vec![(1, vec![1, 3, 5]), (0, vec![2, 4])]);
+        assert!(runs(&[], |id| id).is_empty());
+    }
+
+    #[test]
+    fn the_newest_ended_turn_with_files_feeds_the_counter() {
+        use divider_client::changes::{Namespace, Turn, TurnState, TurnsResult};
+        let turn = |turn: u64, state: TurnState, end: Option<u64>, files: Option<u32>| Turn {
+            turn,
+            state,
+            start_ms: turn * 10,
+            end_ms: end,
+            files,
+            adds: None,
+            dels: None,
+            late: false,
+            overlap: Vec::new(),
+            skipped: 0,
+            error: None,
+        };
+        let ns = |ns: &str, session: Option<u64>, turns: Vec<Turn>| Namespace {
+            ns: ns.into(),
+            session,
+            name: "claude-1".into(),
+            agent: None,
+            ended: false,
+            turns,
+        };
+        let result = TurnsResult {
+            root: "/r".into(),
+            namespaces: vec![
+                ns(
+                    "a-7",
+                    Some(7),
+                    vec![
+                        turn(4, TurnState::Running, None, None),
+                        turn(3, TurnState::Ended, Some(35), Some(0)),
+                        turn(2, TurnState::Ended, Some(25), Some(4)),
+                        turn(1, TurnState::Ended, Some(15), Some(1)),
+                    ],
+                ),
+                ns(
+                    "a-8",
+                    Some(8),
+                    vec![turn(9, TurnState::Ended, Some(99), Some(2))],
+                ),
+            ],
+        };
+        let t = newest_turn("vps", &result, 7).expect("a turn");
+        assert_eq!((t.ns.as_str(), t.turn, t.files), ("a-7", 2, 4));
+        assert_eq!(t.counter(), "Agent changed 4 files");
+        assert_eq!(t.label(), "claude-1 · turn 2");
+        assert!(newest_turn("vps", &result, 9).is_none(), "another session");
+        let one = AgentTurn { files: 1, ..t };
+        assert_eq!(one.counter(), "Agent changed 1 file");
     }
 }
