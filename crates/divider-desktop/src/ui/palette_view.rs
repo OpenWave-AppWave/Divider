@@ -97,6 +97,8 @@ pub enum PaletteCommand {
     },
     /// Show or hide the quake window (Windows, when its key is registered).
     Quake,
+    /// "Open agent's changed files" while the status line shows the counter (spec 024).
+    OpenAgentFiles,
 }
 
 const COMMANDS: [(&str, PaletteCommand); 30] = [
@@ -237,6 +239,7 @@ pub fn open(
     task_hosts: Vec<(String, String, bool)>,
     updates: Vec<(&'static str, PaletteCommand)>,
     windows: Vec<(&'static str, PaletteCommand)>,
+    editor_extra: Vec<(&'static str, PaletteCommand)>,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -286,8 +289,11 @@ pub fn open(
         let editor_group = CommandGroup::new().label("Editor").items(
             crate::ui::editor::COMMANDS
                 .iter()
-                .map(|(label, _)| CommandItem::new().label(*label)),
+                .map(|(label, _)| *label)
+                .chain(editor_extra.iter().map(|(label, _)| *label))
+                .map(|label| CommandItem::new().label(label)),
         );
+        let editor_commands: Vec<PaletteCommand> = editor_extra.iter().map(|(_, c)| *c).collect();
         let update_group = CommandGroup::new().label("Updates").items(
             updates
                 .iter()
@@ -399,8 +405,15 @@ pub fn open(
                                 ws.run_command(command, window, cx);
                             }
                             Some(Section::Editor) => {
+                                let editor = crate::ui::editor::COMMANDS.len();
                                 if let Some((_, c)) = crate::ui::editor::COMMANDS.get(path.row) {
                                     ws.run_command(PaletteCommand::Editor(*c), window, cx);
+                                } else if let Some(c) = path
+                                    .row
+                                    .checked_sub(editor)
+                                    .and_then(|i| editor_commands.get(i))
+                                {
+                                    ws.run_command(*c, window, cx);
                                 }
                             }
                             Some(Section::Updates) => {

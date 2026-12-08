@@ -7,6 +7,7 @@ use std::sync::Arc;
 use gpui_kit::base::dock::PanelView;
 
 use super::*;
+use crate::editor::tabs::{SetKey, Sets, TabStash};
 use crate::windowing::layout::{Axis as LayoutAxis, CardRef, Child, LayoutNode, Node};
 use crate::windowing::state::{ExplorerRecord, PanelSide, WindowRecord};
 
@@ -26,8 +27,9 @@ pub(crate) struct Pending {
     /// Terminal leaves waiting for their hosts' session lists.
     restore: Restore,
     terminal_leaf: Vec<usize>,
-    /// Editor leaves waiting for their hosts: (leaf, host, files, active).
-    editors: Vec<(usize, String, Vec<String>, u32)>,
+    /// Editor leaves waiting for their hosts: leaf, host, the files with their pins, recency
+    /// and active tab (the stash's `key` is unused), and the card's tab sets.
+    editors: Vec<(usize, String, TabStash, Sets)>,
     /// The owner changed the layout meanwhile: late cards are added beside it.
     frozen: bool,
 }
@@ -108,24 +110,17 @@ impl Workspace {
             .iter()
             .find(|c| PanelId::from(c.entity_id()) == panel)?;
         let c = card.read(cx);
-        let active = c.active_doc();
-        let mut host = None;
-        let mut files = Vec::new();
-        let mut active_ix = 0;
-        for doc in c.docs() {
-            let d = doc.read(cx);
-            if host.get_or_insert_with(|| d.host.clone()) != &d.host {
-                continue;
-            }
-            if active.as_ref() == Some(doc) {
-                active_ix = files.len() as u32;
-            }
-            files.push(d.path.clone());
-        }
+        let host = c.host(cx)?;
+        let tabs = c.snapshot(&host, cx);
+        let sets = c.sets();
         Some(CardRef::Editor {
-            host: host?,
-            files,
-            active: active_ix,
+            host,
+            files: tabs.files,
+            active: tabs.active,
+            pinned: tabs.pinned,
+            recent: tabs.recent,
+            set: sets.current.clone(),
+            sets: sets.stashes.clone(),
         })
     }
 
@@ -230,7 +225,28 @@ impl Workspace {
                     host,
                     files,
                     active,
-                } => editors.push((leaf, host, files, active)),
+                    pinned,
+                    recent,
+                    set,
+                    sets,
+                } => {
+                    let tabs = TabStash {
+                        key: SetKey {
+                            host: host.clone(),
+                            root: String::new(),
+                            branch: None,
+                        },
+                        files,
+                        pinned,
+                        recent,
+                        active,
+                    };
+                    let sets = Sets {
+                        current: set,
+                        stashes: sets,
+                    };
+                    editors.push((leaf, host, tabs, sets));
+                }
             }
             Some(leaf)
         }) else {
@@ -312,9 +328,8 @@ impl Workspace {
             let (mine, rest): (Vec<_>, Vec<_>) =
                 p.editors.drain(..).partition(|(_, h, _, _)| h == host);
             p.editors = rest;
-            for (leaf, host, files, active) in mine {
-                if let Some(card) = self.restored_editor(&host, &files, active, &client, window, cx)
-                {
+            for (leaf, host, tabs, sets) in mine {
+                if let Some(card) = self.restored_editor(&host, &tabs, sets, &client, window, cx) {
                     p.views
                         .insert(leaf, (PanelId::from(card.entity_id()), panel_handle(card)));
                 }
@@ -331,51 +346,30 @@ impl Workspace {
         }
     }
 
-    /// An editor card with `files` read fresh from `host` (documents another window has open
-    /// stay there); `None` when none is left.
+    /// An editor card with its files read fresh from `host` (documents another window has
+    /// open stay there) and its pins, recency and tab sets; `None` when neither a file nor a
+    /// stashed set is left.
     fn restored_editor(
         &mut self,
         host: &str,
-        files: &[String],
-        active: u32,
+        tabs: &TabStash,
+        sets: Sets,
         client: &divider_client::Client,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Entity<EditorCard>> {
-        let files: Vec<&String> = files
-            .iter()
-            .filter(|f| {
-                self.shell
-                    .read(cx)
-                    .window_editing(host, f, self.id, cx)
-                    .is_none()
-            })
-            .collect();
-        if files.is_empty() {
+        let any_file = tabs.files.iter().any(|f| {
+            self.shell
+                .read(cx)
+                .window_editing(host, f, self.id, cx)
+                .is_none()
+        });
+        if !any_file && sets.stashes.is_empty() {
             return None;
         }
         let card = self.editor_card(window, cx);
-        let mut docs = Vec::new();
-        for path in files {
-            let request = OpenRequest {
-                host: host.to_owned(),
-                path: path.clone(),
-                client: Some(client.clone()),
-                goto: None,
-                mode: OpenMode::Pinned,
-                origin: None,
-            };
-            let hub = self
-                .registry
-                .update(cx, |r, cx| r.hub(host, Some(client.clone()), cx));
-            let registry = self.registry.downgrade();
-            let doc = cx.new(|cx| Document::new(&request, hub, registry, window, cx));
-            card.update(cx, |c, cx| c.add(doc.clone(), OpenMode::Pinned, window, cx));
-            docs.push(doc);
-        }
-        if let Some(doc) = docs.get(active as usize).or(docs.first()) {
-            card.update(cx, |c, cx| c.show(doc, OpenMode::Pinned, window, cx));
-        }
+        card.update(cx, |c, _| c.set_sets(sets));
+        self.open_stash(&card, host, tabs, Some(client.clone()), window, cx);
         Some(card)
     }
 

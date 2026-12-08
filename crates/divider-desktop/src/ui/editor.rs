@@ -37,7 +37,7 @@ use crate::editor::model::{
     SaveOutcome, SaveStart, Tabs,
 };
 use crate::editor::problems::{Problem, Severity};
-use crate::editor::tabs::{GroupKey, Switcher};
+use crate::editor::tabs::{GroupKey, SetKey, Sets, Switcher, TabStash};
 use crate::editor::text::{self, EDIT_MAX_BYTES, Indent};
 use crate::editor::{compare, edits, sync};
 use crate::files::explorer::{name_of, parent_of};
@@ -1418,6 +1418,8 @@ pub enum CardEvent {
     },
     /// HTML "Open in browser" (spec 022 R17): the workspace serves and forwards it.
     OpenInBrowser(WeakEntity<Document>),
+    /// "Back to <previous>" (spec 024 FR-013): every card of the window shows this set.
+    BackToSet(SetKey),
 }
 
 /// The keyboard hover popover.
@@ -1444,6 +1446,8 @@ pub struct EditorCard {
     agent_groups: HashMap<u64, String>,
     /// Collapsed tab groups (not persisted).
     collapsed: HashSet<GroupKey>,
+    /// The tab set shown and the stashed ones (spec 024 FR-012).
+    sets: Sets,
 }
 
 impl EventEmitter<PanelEvent> for EditorCard {}
@@ -1525,6 +1529,7 @@ impl EditorCard {
             switcher: None,
             agent_groups: HashMap::new(),
             collapsed: HashSet::new(),
+            sets: Sets::default(),
             subscriptions: HashMap::new(),
         }
     }
@@ -1594,6 +1599,20 @@ impl EditorCard {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.insert(doc, mode, window, cx);
+        self.enforce_limit(cx);
+        self.focus_active(window, cx);
+        cx.notify();
+    }
+
+    /// A document's tab and its subscriptions, without the limit or focus.
+    fn insert(
+        &mut self,
+        doc: Entity<Document>,
+        mode: OpenMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let id = doc.entity_id().as_u64();
         let subs = vec![
             cx.observe(&doc, |_, _, cx| cx.notify()),
@@ -1624,8 +1643,128 @@ impl EditorCard {
         if let Some(replaced) = self.tabs.open(id, mode) {
             self.drop_item(replaced, cx);
         }
+    }
+
+    /// The tab set shown and the stashed ones (spec 024 FR-012).
+    pub fn sets(&self) -> &Sets {
+        &self.sets
+    }
+
+    /// A new card joins the window's set; a restored one gets its remembered sets.
+    pub fn set_sets(&mut self, sets: Sets) {
+        self.sets = sets;
+    }
+
+    /// The host the card's files are on: its first document's, else its set's.
+    pub fn host(&self, cx: &App) -> Option<String> {
+        self.tabs
+            .tabs
+            .iter()
+            .find_map(|id| match self.item(*id) {
+                Some(Item::Doc(d)) => Some(d.read(cx).host.clone()),
+                _ => None,
+            })
+            .or_else(|| self.sets.current.as_ref().map(|k| k.host.clone()))
+    }
+
+    /// The documents on `host` as a stash (strip order, pins, recency, active; its `key` names
+    /// only the host), their ids and which of them are unsaved.
+    fn stash_of(&self, host: &str, cx: &App) -> (TabStash, Vec<u64>, Vec<bool>) {
+        let mut ids = Vec::new();
+        let mut files = Vec::new();
+        let mut modified = Vec::new();
+        for id in &self.tabs.tabs {
+            if let Some(Item::Doc(d)) = self.item(*id) {
+                let d = d.read(cx);
+                if d.host == host {
+                    ids.push(*id);
+                    files.push(d.path.clone());
+                    modified.push(d.modified);
+                }
+            }
+        }
+        let ix = |id: &u64| ids.iter().position(|i| i == id).map(|i| i as u32);
+        let stash = TabStash {
+            key: SetKey {
+                host: host.to_owned(),
+                root: String::new(),
+                branch: None,
+            },
+            files,
+            pinned: self.tabs.pinned.iter().filter_map(ix).collect(),
+            recent: self.tabs.recent.iter().filter_map(ix).collect(),
+            active: self.tabs.active_id().as_ref().and_then(ix).unwrap_or(0),
+        };
+        (stash, ids, modified)
+    }
+
+    /// The card's files on `host` for spec 021's record (see `stash_of`).
+    pub fn snapshot(&self, host: &str, cx: &App) -> TabStash {
+        self.stash_of(host, cx).0
+    }
+
+    /// FR-012: stashes the shown set's tabs and closes the saved ones (unsaved tabs and other
+    /// hosts' stay), then hands back `key`'s stash for the workspace to read fresh. Nothing
+    /// when `key` is shown; a card without a set adopts its tabs.
+    pub fn leave_set(&mut self, key: SetKey, cx: &mut Context<Self>) -> Option<TabStash> {
+        let host = self.sets.current.as_ref().unwrap_or(&key).host.clone();
+        let (tabs, ids, modified) = self.stash_of(&host, cx);
+        let plan = self.sets.switch(key, tabs, &modified)?;
+        for i in plan.close {
+            self.drop_item(ids[i], cx);
+        }
+        cx.notify();
+        plan.open
+    }
+
+    /// Documents read fresh by the workspace, arranged as `stash` remembers (FR-012, spec 021
+    /// restore): strip order, pins, recency and the active tab, matched by path on `host`;
+    /// tabs open already follow them. Focus stays where it is.
+    pub fn restore_tabs(
+        &mut self,
+        host: &str,
+        docs: Vec<Entity<Document>>,
+        stash: &TabStash,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let was = self.tabs.active_id();
+        for doc in docs {
+            self.insert(doc, OpenMode::Pinned, window, cx);
+        }
+        let ids: Vec<Option<u64>> = stash
+            .files
+            .iter()
+            .map(|p| self.find(host, p, cx).map(|d| d.entity_id().as_u64()))
+            .collect();
+        let at = |i: &u32| ids.get(*i as usize).copied().flatten();
+        let mut order: Vec<u64> = Vec::with_capacity(self.tabs.tabs.len());
+        for id in ids.iter().flatten().chain(&self.tabs.tabs) {
+            if !order.contains(id) {
+                order.push(*id);
+            }
+        }
+        self.tabs.tabs = order;
+        for id in stash.pinned.iter().filter_map(at) {
+            if !self.tabs.is_pinned(id) {
+                self.tabs.pinned.push(id);
+            }
+        }
+        let mut recent: Vec<u64> = Vec::with_capacity(self.tabs.recent.len());
+        for id in stash
+            .recent
+            .iter()
+            .filter_map(at)
+            .chain(self.tabs.recent.iter().copied())
+        {
+            if !recent.contains(&id) {
+                recent.push(id);
+            }
+        }
+        self.tabs.recent = recent;
+        let active = at(&stash.active).or(was);
+        self.tabs.active = active.and_then(|id| self.tabs.index(id)).unwrap_or(0);
         self.enforce_limit(cx);
-        self.focus_active(window, cx);
         cx.notify();
     }
 
@@ -1705,7 +1844,8 @@ impl EditorCard {
                 }
             }
         }
-        if self.items.is_empty() {
+        // A card with stashed sets stays to show "No files on <branch>" and its Back.
+        if self.items.is_empty() && self.sets.stashes.is_empty() {
             cx.emit(CardEvent::Empty);
         }
         cx.notify();
@@ -1826,8 +1966,14 @@ impl EditorCard {
         }
     }
 
-    /// Closes every tab (the card goes when the last one does).
+    /// Closes every tab (the card goes when the last one does, or now when only stashed sets
+    /// kept it; once, as the dock's removal comes back here).
     pub fn close_all(&mut self, cx: &mut Context<Self>) {
+        let only_sets = self.items.is_empty() && !self.sets.stashes.is_empty();
+        self.sets.stashes.clear();
+        if only_sets {
+            cx.emit(CardEvent::Empty);
+        }
         let ids: Vec<u64> = self.items.iter().map(|(i, _)| *i).collect();
         for id in ids {
             self.drop_item(id, cx);
@@ -1909,6 +2055,7 @@ impl EditorCard {
             .selected
             .saturating_sub(SWITCHER_ROWS - 1)
             .min(s.order.len().saturating_sub(SWITCHER_ROWS));
+        let suffixes = self.suffix_map(cx);
         let rows: Vec<AnyElement> = s
             .order
             .iter()
@@ -1916,8 +2063,8 @@ impl EditorCard {
             .skip(first)
             .take(SWITCHER_ROWS)
             .filter_map(|(i, id)| {
-                let (name, path, _) = self.tab_info(*id, cx)?;
-                let folder = parent_of(&path).unwrap_or("").to_owned();
+                let (name, _, _) = self.tab_info(*id, cx)?;
+                let suffix = suffixes.get(id).map(|s| format!("· {s}"));
                 let selected = i == s.selected;
                 Some(
                     h_flex()
@@ -1940,14 +2087,16 @@ impl EditorCard {
                                 .text_color(if selected { look.text } else { look.muted })
                                 .child(name),
                         )
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(TEXT_SMALL))
-                                .text_color(look.muted)
-                                .child(folder),
-                        )
+                        .when_some(suffix, |r, suffix| {
+                            r.child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(TEXT_SMALL))
+                                    .text_color(look.muted)
+                                    .child(suffix),
+                            )
+                        })
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |card, _, window, cx| {
@@ -2928,7 +3077,82 @@ impl EditorCard {
                     .text_size(px(TEXT_BODY))
                     .children(tabs),
             )
+            .children(self.set_controls(look, cx))
             .child(controls)
+    }
+
+    /// "Back to <previous>" (FR-013): every card of the window shows the set stashed last.
+    fn back_button(&self, id: &'static str, cx: &mut Context<Self>) -> Option<Button> {
+        let previous = self.sets.previous()?.clone();
+        Some(
+            Button::new(id)
+                .ghost()
+                .xsmall()
+                .icon(gpui_kit::assets::IconName::ArrowLeft)
+                .label(format!("Back to {}", previous.label()))
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    cx.stop_propagation();
+                    cx.emit(CardEvent::BackToSet(previous.clone()));
+                })),
+        )
+    }
+
+    /// FR-013: the shown set's chip (branch; tooltip: root on host) and its Back button.
+    fn set_controls(&self, look: &Look, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let key = self.sets.current.as_ref()?;
+        let tip = format!("{} on {}", key.root, crate::remote::host_label(&key.host));
+        Some(
+            h_flex()
+                .flex_none()
+                .gap(px(2.))
+                .items_center()
+                .child(
+                    h_flex()
+                        .id("editor-set")
+                        .h(px(24.))
+                        .px(px(6.))
+                        .gap(px(4.))
+                        .items_center()
+                        .text_size(px(TEXT_SMALL))
+                        .text_color(look.muted)
+                        .child(Icon::new(gpui_kit::assets::IconName::GitBranch).xsmall())
+                        .child(key.label())
+                        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx)),
+                )
+                .children(self.back_button("editor-set-back", cx))
+                .into_any_element(),
+        )
+    }
+
+    /// A set without files (FR-013): the card stays with "No files on <branch>" and Back.
+    fn empty_set(&self, look: &Look, cx: &mut Context<Self>) -> AnyElement {
+        let label = self
+            .sets
+            .current
+            .as_ref()
+            .map(SetKey::label)
+            .unwrap_or_default();
+        v_flex()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .gap(px(8.))
+            .font_family(crate::ui::theme::UI_FAMILY)
+            .child(
+                div()
+                    .text_size(px(16.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(look.text)
+                    .child(format!("No files on {label}")),
+            )
+            .child(
+                div()
+                    .text_size(px(TEXT_BODY))
+                    .text_color(look.muted)
+                    .child("Files you open here belong to this branch's tabs."),
+            )
+            .children(self.back_button("editor-empty-back", cx))
+            .into_any_element()
     }
 
     fn path_bar(
@@ -3626,6 +3850,7 @@ impl Render for EditorCard {
                     )
                 }
                 Some(Item::Compare(c)) => (None, self.compare_view(c, &look), None),
+                None if self.sets.current.is_some() => (None, self.empty_set(&look, cx), None),
                 None => (None, div().into_any_element(), None),
             };
         let hover = self.hover.as_ref().and_then(|h| {

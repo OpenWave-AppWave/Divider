@@ -4,6 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::editor::tabs::{MAX_STASHES, SetKey, TabStash};
 use crate::updater::PaneRef;
 
 /// Splits deeper than this are flattened into their parent at load.
@@ -54,30 +55,89 @@ pub type LayoutNode = Node<CardRef>;
 pub enum CardRef {
     /// spec 013's pane reference, matched by `updater::match_pane`.
     Terminal { pane: PaneRef },
-    /// Absolute paths on `host`, read fresh at restore (never unsaved text).
+    /// Absolute paths on `host` in strip order, read fresh at restore (never unsaved text);
+    /// spec 024 adds pins and recency (indices into `files`), the shown tab set and the
+    /// stashed others. Older records load without them, older builds ignore them.
     Editor {
         host: String,
         files: Vec<String>,
         #[serde(default)]
         active: u32,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pinned: Vec<u32>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        recent: Vec<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        set: Option<SetKey>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        sets: Vec<TabStash>,
     },
 }
 
 impl CardRef {
-    /// Limits of one card: ≤ 64 files, `active` in range; an editor card without files is gone.
+    /// Limits of one card: ≤ 64 files, indices in range, ≤ 8 stashed sets (not the shown
+    /// one); an editor card with neither files nor stashed sets is gone.
     fn normalised(mut self) -> Option<Self> {
-        if let CardRef::Editor { files, active, .. } = &mut self {
-            files.retain(|f| !f.is_empty());
-            files.truncate(MAX_FILES);
-            if files.is_empty() {
-                return None;
+        if let CardRef::Editor {
+            files,
+            active,
+            pinned,
+            recent,
+            set,
+            sets,
+            ..
+        } = &mut self
+        {
+            normalise_files(files, pinned, recent, active);
+            sets.retain(|s| Some(&s.key) != set.as_ref());
+            let extra = sets.len().saturating_sub(MAX_STASHES);
+            sets.drain(..extra);
+            for s in sets.iter_mut() {
+                normalise_files(&mut s.files, &mut s.pinned, &mut s.recent, &mut s.active);
             }
-            if *active as usize >= files.len() {
-                *active = 0;
+            if files.is_empty() && sets.is_empty() {
+                return None;
             }
         }
         Some(self)
     }
+}
+
+/// Drops empty paths and those past `MAX_FILES`; pin and recency indices follow their files
+/// (dangling or repeated ones go); a dangling `active` becomes 0.
+fn normalise_files(
+    files: &mut Vec<String>,
+    pinned: &mut Vec<u32>,
+    recent: &mut Vec<u32>,
+    active: &mut u32,
+) {
+    let mut kept = 0u32;
+    let map: Vec<Option<u32>> = files
+        .iter()
+        .map(|f| {
+            let keep = !f.is_empty() && (kept as usize) < MAX_FILES;
+            keep.then(|| {
+                kept += 1;
+                kept - 1
+            })
+        })
+        .collect();
+    let mut i = 0;
+    files.retain(|_| {
+        i += 1;
+        map[i - 1].is_some()
+    });
+    let at = |ix: &u32| map.get(*ix as usize).copied().flatten();
+    for list in [pinned, recent] {
+        let mut out: Vec<u32> = Vec::with_capacity(list.len());
+        for ix in list.iter().filter_map(at) {
+            if !out.contains(&ix) {
+                out.push(ix);
+            }
+        }
+        *list = out;
+    }
+    *active = at(active).unwrap_or(0);
 }
 
 impl<L> Node<L> {

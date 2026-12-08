@@ -253,6 +253,11 @@ pub struct Workspace {
     agent_turn: Option<crate::editor::tabs::AgentTurn>,
     agent_probe: Option<(String, u64, divider_client::AgentState)>,
     agent_seen: HashSet<(String, String, String, u64)>,
+    /// The window's tab set (spec 024 FR-012), the focused session's (host, folder) it was
+    /// resolved for, and this window for applying a resolution that arrives later.
+    tab_set: Option<crate::editor::tabs::SetKey>,
+    tab_set_probe: Option<(String, String)>,
+    window_handle: AnyWindowHandle,
     /// The window's documents, language hubs and opens from servers (spec 016).
     registry: Entity<EditorRegistry>,
     /// Panes of a pre-021 restart record waiting for their hosts (spec 013, read once).
@@ -473,6 +478,9 @@ impl Workspace {
             agent_turn: None,
             agent_probe: None,
             agent_seen: HashSet::new(),
+            tab_set: None,
+            tab_set_probe: None,
+            window_handle: window.window_handle(),
             registry,
             restore: None,
             closing: false,
@@ -835,6 +843,7 @@ impl Workspace {
             }
         });
         self.probe_agent_turn(cx);
+        self.probe_tab_set(cx);
         // The sidebar shows the active window's selection.
         if self.active || self.shell.read(cx).windows().len() <= 1 {
             self.roster.update(cx, |state, cx| {
@@ -1057,7 +1066,15 @@ impl Workspace {
     /// An editor card the workspace knows (focus order, its requests), not docked yet.
     fn editor_card(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<EditorCard> {
         let registry = self.registry.downgrade();
-        let card = cx.new(|cx| EditorCard::new(registry, cx));
+        let sets = crate::editor::tabs::Sets {
+            current: self.tab_set.clone(),
+            stashes: Vec::new(),
+        };
+        let card = cx.new(|cx| {
+            let mut card = EditorCard::new(registry, cx);
+            card.set_sets(sets);
+            card
+        });
         let id = card.entity_id();
         self.card_subscriptions
             .entry(id)
@@ -1090,6 +1107,7 @@ impl Workspace {
                         this.add_project_session(&host, &cwd, command, Vec::new(), window, cx);
                     }
                     CardEvent::OpenInBrowser(doc) => this.open_in_browser(doc.clone(), window, cx),
+                    CardEvent::BackToSet(key) => this.switch_tab_set(key.clone(), window, cx),
                 },
             ));
         self.editor_cards.push(card.clone());
@@ -2618,6 +2636,7 @@ impl Workspace {
             PaletteCommand::MoveTo { group } => self.pick_move_target(group, window, cx),
             // Deferred: the quake window's opening reads every window, this one included.
             PaletteCommand::Quake => cx.defer(crate::ui::quake::toggle),
+            PaletteCommand::OpenAgentFiles => self.open_agent_turn(window, cx),
         }
     }
 
@@ -2675,6 +2694,11 @@ impl Workspace {
             }
         }
         let windows = self.window_commands(cx);
+        let editor_extra = if self.agent_turn.is_some() {
+            vec![("Open agent's changed files", PaletteCommand::OpenAgentFiles)]
+        } else {
+            Vec::new()
+        };
         palette_view::open(
             cx.entity().downgrade(),
             rows,
@@ -2683,6 +2707,7 @@ impl Workspace {
             task_hosts,
             updates,
             windows,
+            editor_extra,
             window,
             cx,
         );

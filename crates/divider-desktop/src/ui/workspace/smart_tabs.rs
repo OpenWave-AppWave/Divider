@@ -1,8 +1,9 @@
 //! Smart file tabs in the window (spec 024): the status line's agent-turn counter (FR-010,
-//! FR-011). The rules live in `crate::editor::tabs`.
+//! FR-011) and the tab sets that follow the focused session's worktree (FR-012, FR-013). The
+//! rules live in `crate::editor::tabs`.
 
 use super::*;
-use crate::editor::tabs::{AgentTurn, newest_turn};
+use crate::editor::tabs::{AgentTurn, SetKey, TabStash, newest_turn};
 
 impl Workspace {
     /// The focused terminal session: host, id and its roster row.
@@ -80,7 +81,7 @@ impl Workspace {
     }
 
     /// FR-011: the turn's files open as kept tabs in one group, with the turn's diff card.
-    fn open_agent_turn(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn open_agent_turn(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(turn) = self.agent_turn.take() else {
             return;
         };
@@ -202,5 +203,120 @@ impl Workspace {
                 )
                 .into_any_element(),
         )
+    }
+
+    /// FR-012: the focused session's folder is asked for its worktree and branch
+    /// (`task.repo`) when the focus moves to another session or folder; hosts without `tasks`
+    /// and folders outside git leave the set alone.
+    pub(super) fn probe_tab_set(&mut self, cx: &mut Context<Self>) {
+        let Some((host, _, row)) = self.focused_session(cx) else {
+            return;
+        };
+        let folder = if row.project.is_empty() {
+            row.cwd
+        } else {
+            row.project
+        };
+        if folder.is_empty() {
+            return;
+        }
+        let probe = (host.clone(), folder.clone());
+        if self.tab_set_probe.as_ref() == Some(&probe) {
+            return;
+        }
+        self.tab_set_probe = Some(probe.clone());
+        let Some(client) =
+            crate::remote::connected_client(&host).filter(divider_client::Client::has_tasks)
+        else {
+            return;
+        };
+        let rx = files_ui::run(async move { client.task_repo(&folder, None).await });
+        let handle = self.window_handle;
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(repo)) = rx.await else { return };
+            let key = SetKey {
+                host,
+                root: repo.root,
+                branch: repo.head_branch,
+            };
+            // Applied from the task, outside any entity's update: the switch updates every
+            // editor card and reads the other windows.
+            let _ = cx.update_window(handle, |_, window, cx| {
+                let _ = this.update(cx, |ws, cx| {
+                    if ws.tab_set_probe.as_ref() == Some(&probe) {
+                        ws.switch_tab_set(key, window, cx);
+                    }
+                });
+            });
+        })
+        .detach();
+    }
+
+    /// FR-012 / FR-013: every editor card of the window stashes its set and shows `key`'s,
+    /// read fresh from the host.
+    pub(super) fn switch_tab_set(
+        &mut self,
+        key: SetKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.tab_set = Some(key.clone());
+        let client = crate::remote::connected_client(&key.host);
+        for card in self.editor_cards.clone() {
+            let Some(stash) = card.update(cx, |c, cx| c.leave_set(key.clone(), cx)) else {
+                continue;
+            };
+            self.open_stash(&card, &key.host, &stash, client.clone(), window, cx);
+        }
+        self.remember(cx);
+        cx.notify();
+    }
+
+    /// Reads `stash`'s files on `host` fresh into `card` (FR-012, spec 021 restore), except
+    /// those open in this window or another; pins, recency and the active tab as remembered.
+    pub(super) fn open_stash(
+        &mut self,
+        card: &Entity<EditorCard>,
+        host: &str,
+        stash: &TabStash,
+        client: Option<divider_client::Client>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let files: Vec<String> = {
+            let shell = self.shell.read(cx);
+            stash
+                .files
+                .iter()
+                .filter(|f| {
+                    !self
+                        .editor_cards
+                        .iter()
+                        .any(|c| c.read(cx).find(host, f, cx).is_some())
+                        && shell.window_editing(host, f, self.id, cx).is_none()
+                })
+                .cloned()
+                .collect()
+        };
+        let hub = self
+            .registry
+            .update(cx, |r, cx| r.hub(host, client.clone(), cx));
+        let docs: Vec<Entity<Document>> = files
+            .into_iter()
+            .map(|path| {
+                let request = OpenRequest {
+                    host: host.to_owned(),
+                    path,
+                    client: client.clone(),
+                    goto: None,
+                    mode: OpenMode::Pinned,
+                    origin: None,
+                };
+                let registry = self.registry.downgrade();
+                let hub = hub.clone();
+                cx.new(|cx| Document::new(&request, hub, registry, window, cx))
+            })
+            .collect();
+        card.update(cx, |c, cx| c.restore_tabs(host, docs, stash, window, cx));
     }
 }

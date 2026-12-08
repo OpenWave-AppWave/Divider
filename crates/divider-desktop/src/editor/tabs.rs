@@ -1,10 +1,11 @@
 //! Smart file tabs (spec 024), the platform-independent part: the recency
-//! switcher, the search over open tabs, name disambiguation, the tab limit and
-//! the automatic groups. The tab list itself is `editor::model::Tabs`; the
-//! GPUI views are in `ui::editor`.
+//! switcher, the search over open tabs, name disambiguation, the tab limit,
+//! the automatic groups and the tab sets per worktree. The tab list itself is
+//! `editor::model::Tabs`; the GPUI views are in `ui::editor`.
 
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
+use serde::{Deserialize, Serialize};
 
 /// The Ctrl+Tab switcher (spec 024 FR-002): the recency order captured when
 /// it opened and the highlighted entry.
@@ -345,6 +346,96 @@ pub fn newest_turn(
         })
 }
 
+/// A tab set (spec 024 FR-012): host, worktree root and branch (none on a detached HEAD).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SetKey {
+    pub host: String,
+    pub root: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+}
+
+impl SetKey {
+    /// The branch, else the root's last folder.
+    #[must_use]
+    pub fn label(&self) -> String {
+        match &self.branch {
+            Some(b) => b.clone(),
+            None => segments(&self.root)
+                .last()
+                .map_or_else(|| self.root.clone(), |s| (*s).to_owned()),
+        }
+    }
+}
+
+/// A set's tabs while another set is shown: files in strip order, pins and recency (most
+/// recent first) as indices into `files`, the active tab.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TabStash {
+    pub key: SetKey,
+    pub files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pinned: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent: Vec<u32>,
+    #[serde(default)]
+    pub active: u32,
+}
+
+/// Stashed sets per card; the least recently stashed goes first.
+pub const MAX_STASHES: usize = 8;
+
+/// A card's tab sets: the one shown and the stashed others (least recently stashed first).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Sets {
+    pub current: Option<SetKey>,
+    pub stashes: Vec<TabStash>,
+}
+
+/// What a card does to move to another set: close these tabs (indices into the tabs it
+/// gave), then open this stash fresh from the host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SwitchPlan {
+    pub close: Vec<usize>,
+    pub open: Option<TabStash>,
+}
+
+impl Sets {
+    /// The set "Back" returns to: the one stashed last.
+    #[must_use]
+    pub fn previous(&self) -> Option<&SetKey> {
+        self.stashes.last().map(|s| &s.key)
+    }
+
+    /// FR-012: moves to `key`. `tabs` are the card's tabs on the shown set's host (its `key`
+    /// is ignored); `keep[i]` marks unsaved ones, which stay open in the new set. `None` when
+    /// `key` is shown already; a card without a set adopts its tabs and closes nothing.
+    pub fn switch(&mut self, key: SetKey, tabs: TabStash, keep: &[bool]) -> Option<SwitchPlan> {
+        if self.current.as_ref() == Some(&key) {
+            return None;
+        }
+        let Some(old) = self.current.replace(key.clone()) else {
+            return Some(SwitchPlan {
+                close: Vec::new(),
+                open: None,
+            });
+        };
+        let open = self
+            .stashes
+            .iter()
+            .position(|s| s.key == key)
+            .map(|i| self.stashes.remove(i));
+        let close = (0..tabs.files.len())
+            .filter(|i| !keep.get(*i).copied().unwrap_or(false))
+            .collect();
+        self.stashes.retain(|s| s.key != old);
+        self.stashes.push(TabStash { key: old, ..tabs });
+        let extra = self.stashes.len().saturating_sub(MAX_STASHES);
+        self.stashes.drain(..extra);
+        Some(SwitchPlan { close, open })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -583,5 +674,104 @@ mod tests {
         assert!(newest_turn("vps", &result, 9).is_none(), "another session");
         let one = AgentTurn { files: 1, ..t };
         assert_eq!(one.counter(), "Agent changed 1 file");
+    }
+
+    fn key(branch: &str) -> SetKey {
+        SetKey {
+            host: "vps".into(),
+            root: format!("/r/{branch}"),
+            branch: Some(branch.into()),
+        }
+    }
+
+    fn tabs(files: &[&str]) -> TabStash {
+        TabStash {
+            key: key("ignored"),
+            files: files.iter().map(|f| (*f).to_owned()).collect(),
+            pinned: Vec::new(),
+            recent: Vec::new(),
+            active: 0,
+        }
+    }
+
+    #[test]
+    fn the_first_set_adopts_the_open_tabs() {
+        let mut sets = Sets::default();
+        let plan = sets.switch(key("main"), tabs(&["/a"]), &[false]).unwrap();
+        assert_eq!(
+            plan,
+            SwitchPlan {
+                close: vec![],
+                open: None
+            }
+        );
+        assert_eq!(sets.current, Some(key("main")));
+        assert!(sets.stashes.is_empty() && sets.previous().is_none());
+        assert_eq!(sets.switch(key("main"), tabs(&[]), &[]), None, "same set");
+    }
+
+    #[test]
+    fn sets_stash_and_come_back_with_pins_recency_and_active() {
+        let mut sets = Sets {
+            current: Some(key("main")),
+            stashes: Vec::new(),
+        };
+        let main = TabStash {
+            pinned: vec![0],
+            recent: vec![1, 0],
+            active: 1,
+            ..tabs(&["/r/main/a", "/r/main/b"])
+        };
+        let plan = sets
+            .switch(key("x"), main.clone(), &[false, false])
+            .unwrap();
+        assert_eq!(plan.close, vec![0, 1]);
+        assert_eq!(plan.open, None, "x is new: empty");
+        assert_eq!(sets.previous(), Some(&key("main")));
+        let back = sets
+            .switch(key("main"), tabs(&["/r/x/c"]), &[false])
+            .unwrap();
+        assert_eq!(
+            back.open,
+            Some(TabStash {
+                key: key("main"),
+                ..main
+            })
+        );
+        assert_eq!(sets.previous(), Some(&key("x")), "Back goes to x now");
+        assert_eq!(sets.stashes.len(), 1, "main's stash was taken out");
+        assert_eq!(sets.stashes[0].files, vec!["/r/x/c".to_owned()]);
+    }
+
+    #[test]
+    fn unsaved_tabs_stay_open_and_stashes_are_capped() {
+        let mut sets = Sets {
+            current: Some(key("main")),
+            stashes: Vec::new(),
+        };
+        let plan = sets
+            .switch(key("x"), tabs(&["/a", "/b", "/c"]), &[false, true, false])
+            .unwrap();
+        assert_eq!(plan.close, vec![0, 2], "the unsaved /b stays");
+        for i in 0..12 {
+            sets.switch(key(&format!("k{i}")), tabs(&[]), &[]);
+        }
+        assert_eq!(sets.stashes.len(), MAX_STASHES);
+        assert_eq!(
+            sets.stashes[0].key,
+            key("k3"),
+            "least recently stashed dropped"
+        );
+        assert_eq!(sets.previous(), Some(&key("k10")));
+    }
+
+    #[test]
+    fn a_set_without_a_branch_is_named_after_its_folder() {
+        let detached = SetKey {
+            branch: None,
+            ..key("x")
+        };
+        assert_eq!(detached.label(), "x");
+        assert_eq!(key("main").label(), "main");
     }
 }
