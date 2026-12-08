@@ -317,10 +317,15 @@ pub enum OpenMode {
 /// The tabs of one editor card, by document id.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Tabs {
+    /// Drawn order (spec 024: contiguous by group, see `regroup`).
     pub tabs: Vec<u64>,
     pub active: usize,
     /// The preview tab's id.
     pub preview: Option<u64>,
+    /// Most recently active first; the same ids as `tabs` (spec 024 FR-001).
+    pub recent: Vec<u64>,
+    /// Pinned by the owner: never auto-closed (spec 024 FR-007).
+    pub pinned: Vec<u64>,
 }
 
 impl Tabs {
@@ -333,6 +338,7 @@ impl Tabs {
             (OpenMode::Preview, Some(p)) => {
                 let i = self.index(p).expect("preview is a tab");
                 self.tabs[i] = id;
+                self.forget(p);
                 replaced = Some(p);
                 i
             }
@@ -348,6 +354,7 @@ impl Tabs {
         };
         self.preview = (mode == OpenMode::Preview).then_some(id);
         self.active = at;
+        self.touch(id);
         replaced
     }
 
@@ -355,20 +362,44 @@ impl Tabs {
         self.tabs.iter().position(|t| *t == id)
     }
 
-    /// Focuses an open tab; a non-preview open pins it.
+    /// Focuses an open tab; a non-preview open keeps it.
     pub fn focus(&mut self, id: u64, mode: OpenMode) {
-        if let Some(i) = self.index(id) {
-            self.active = i;
-            if mode != OpenMode::Preview && self.preview == Some(id) {
-                self.preview = None;
-            }
+        if self.select(id) && mode != OpenMode::Preview {
+            self.keep(id);
         }
     }
 
-    /// Editing or double-clicking pins the preview tab.
-    pub fn pin(&mut self, id: u64) {
+    /// Makes `id` the active tab (and the most recent); false when it is not a tab.
+    pub fn select(&mut self, id: u64) -> bool {
+        let Some(i) = self.index(id) else {
+            return false;
+        };
+        self.active = i;
+        self.touch(id);
+        true
+    }
+
+    /// Editing or double-clicking keeps the preview tab (spec 016 "pin").
+    pub fn keep(&mut self, id: u64) {
         if self.preview == Some(id) {
             self.preview = None;
+        }
+    }
+
+    pub fn is_pinned(&self, id: u64) -> bool {
+        self.pinned.contains(&id)
+    }
+
+    /// Pin tab / Unpin tab; pinning a preview tab keeps it.
+    pub fn toggle_pinned(&mut self, id: u64) {
+        if self.index(id).is_none() {
+            return;
+        }
+        if let Some(i) = self.pinned.iter().position(|p| *p == id) {
+            self.pinned.remove(i);
+        } else {
+            self.keep(id);
+            self.pinned.push(id);
         }
     }
 
@@ -378,6 +409,7 @@ impl Tabs {
             return;
         };
         self.tabs.remove(i);
+        self.forget(id);
         if self.preview == Some(id) {
             self.preview = None;
         }
@@ -391,7 +423,7 @@ impl Tabs {
         self.tabs.get(self.active).copied()
     }
 
-    /// Ctrl+Tab / Ctrl+Shift+Tab (wrapping).
+    /// Ctrl+PgDn / Ctrl+PgUp (wrapping, by drawn position).
     pub fn cycle(&mut self, forward: bool) {
         let n = self.tabs.len();
         if n > 0 {
@@ -400,7 +432,40 @@ impl Tabs {
             } else {
                 (self.active + n - 1) % n
             };
+            if let Some(id) = self.active_id() {
+                self.touch(id);
+            }
         }
+    }
+
+    /// Reorders the tabs so equal keys are contiguous, groups in order of first appearance and
+    /// tabs in their relative order (stable); the active tab stays active.
+    pub fn regroup<K: PartialEq>(&mut self, key: impl Fn(u64) -> K) {
+        let active = self.active_id();
+        let keys: Vec<K> = self.tabs.iter().map(|id| key(*id)).collect();
+        let mut firsts: Vec<usize> = Vec::with_capacity(keys.len());
+        for (i, k) in keys.iter().enumerate() {
+            firsts.push(keys[..i].iter().position(|o| o == k).unwrap_or(i));
+        }
+        let mut order: Vec<usize> = (0..self.tabs.len()).collect();
+        order.sort_by_key(|i| firsts[*i]);
+        if order.iter().enumerate().all(|(a, b)| a == *b) {
+            return;
+        }
+        self.tabs = order.iter().map(|i| self.tabs[*i]).collect();
+        if let Some(a) = active.and_then(|a| self.index(a)) {
+            self.active = a;
+        }
+    }
+
+    fn touch(&mut self, id: u64) {
+        self.recent.retain(|r| *r != id);
+        self.recent.insert(0, id);
+    }
+
+    fn forget(&mut self, id: u64) {
+        self.recent.retain(|r| *r != id);
+        self.pinned.retain(|p| *p != id);
     }
 }
 
@@ -744,7 +809,7 @@ mod tests {
             "the preview tab is replaced"
         );
         assert_eq!(t.tabs, [2]);
-        t.pin(2);
+        t.keep(2);
         assert_eq!(t.open(3, OpenMode::Preview), None);
         assert_eq!(t.tabs, [2, 3]);
         t.open(4, OpenMode::Pinned);
@@ -788,5 +853,46 @@ mod tests {
                 names: "f0, f1, f2, f3, f4 and 2 more".into()
             }
         );
+    }
+
+    #[test]
+    fn tabs_recency_follows_use_and_close() {
+        let mut t = Tabs::default();
+        t.open(1, OpenMode::Pinned);
+        t.open(2, OpenMode::Pinned);
+        t.open(3, OpenMode::Pinned);
+        assert_eq!(t.recent, [3, 2, 1]);
+        t.select(1);
+        assert_eq!((t.active_id(), t.recent.clone()), (Some(1), vec![1, 3, 2]));
+        t.cycle(true);
+        assert_eq!(t.recent[0], t.active_id().unwrap());
+        t.close(3);
+        assert!(!t.recent.contains(&3));
+        assert!(!t.select(9), "not a tab");
+        // A replaced preview leaves the recency list and the pins.
+        t.open(4, OpenMode::Preview);
+        t.toggle_pinned(4);
+        assert_eq!((t.preview, t.is_pinned(4)), (None, true), "pinning keeps");
+        t.toggle_pinned(4);
+        t.open(5, OpenMode::Preview);
+        assert_eq!(t.open(6, OpenMode::Preview), Some(5));
+        assert!(!t.recent.contains(&5) && !t.pinned.contains(&5));
+        assert_eq!(t.recent.len(), t.tabs.len());
+    }
+
+    #[test]
+    fn regroup_is_stable_and_keeps_the_active_tab() {
+        let mut t = Tabs::default();
+        for id in [1, 2, 3, 4, 5] {
+            t.open(id, OpenMode::Pinned);
+        }
+        // Tabs are 1..5 in order; groups: odd / even.
+        t.select(4);
+        t.regroup(|id| id % 2);
+        assert_eq!(t.tabs, [1, 3, 5, 2, 4]);
+        assert_eq!(t.active_id(), Some(4));
+        let before = t.clone();
+        t.regroup(|id| id % 2);
+        assert_eq!(t, before, "already grouped: unchanged");
     }
 }

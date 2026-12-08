@@ -37,6 +37,7 @@ use crate::editor::model::{
     SaveOutcome, SaveStart, Tabs,
 };
 use crate::editor::problems::{Problem, Severity};
+use crate::editor::tabs::Switcher;
 use crate::editor::text::{self, EDIT_MAX_BYTES, Indent};
 use crate::editor::{compare, edits, sync};
 use crate::files::explorer::{name_of, parent_of};
@@ -65,6 +66,9 @@ gpui_kit::actions!(
         CloseTab,
         NextTab,
         PreviousTab,
+        /// Ctrl+Tab: the recency switcher (spec 024).
+        SwitchNext,
+        SwitchPrevious,
         GoToLine,
         AddNextMatch,
         ToggleComment,
@@ -86,6 +90,8 @@ gpui_kit::actions!(
         ReopenWithEditor,
         /// Markdown: the preview beside the editor on/off (Ctrl+K V, spec 022).
         TogglePreview,
+        /// Search the card's open tabs (Ctrl+E, spec 024).
+        SearchTabs,
     ]
 );
 
@@ -97,6 +103,10 @@ const LARGE_RELOAD_MAX: u64 = 16 * 1024 * 1024;
 const FORMAT_WAIT: Duration = Duration::from_secs(2);
 /// Rename waits this long.
 const RENAME_WAIT: Duration = Duration::from_secs(30);
+/// The Ctrl+Tab list shows once the key is held this long (spec 024 FR-002).
+const SWITCHER_DELAY: Duration = Duration::from_millis(150);
+/// Rows of the Ctrl+Tab list.
+const SWITCHER_ROWS: usize = 12;
 
 /// The editor keys (contracts/desktop.md "Keys", `crate::keys::EDITOR`).
 pub fn key_bindings() -> Vec<KeyBinding> {
@@ -110,6 +120,8 @@ pub fn key_bindings() -> Vec<KeyBinding> {
                 EditorKey::CloseTab => KeyBinding::new(key, CloseTab, ctx),
                 EditorKey::NextTab => KeyBinding::new(key, NextTab, ctx),
                 EditorKey::PreviousTab => KeyBinding::new(key, PreviousTab, ctx),
+                EditorKey::SwitchNext => KeyBinding::new(key, SwitchNext, ctx),
+                EditorKey::SwitchPrevious => KeyBinding::new(key, SwitchPrevious, ctx),
                 EditorKey::Replace => KeyBinding::new(key, Replace, ctx),
                 EditorKey::GoToLine => KeyBinding::new(key, GoToLine, ctx),
                 EditorKey::AddNextMatch => KeyBinding::new(key, AddNextMatch, ctx),
@@ -126,6 +138,7 @@ pub fn key_bindings() -> Vec<KeyBinding> {
                 EditorKey::Unfold => KeyBinding::new(key, UnfoldAtCursor, ctx),
                 EditorKey::SoftWrap => KeyBinding::new(key, ToggleSoftWrap, ctx),
                 EditorKey::TogglePreview => KeyBinding::new(key, TogglePreview, ctx),
+                EditorKey::SearchTabs => KeyBinding::new(key, SearchTabs, ctx),
                 // gpui-kit binds these keys to its own add-cursor actions.
                 EditorKey::AddCursorAbove | EditorKey::AddCursorBelow => return None,
             })
@@ -144,7 +157,7 @@ pub fn key_bindings() -> Vec<KeyBinding> {
 }
 
 /// The palette's editor commands (contracts/desktop.md "Keys").
-pub const COMMANDS: [(&str, EditorCommand); 18] = [
+pub const COMMANDS: [(&str, EditorCommand); 19] = [
     ("Save", EditorCommand::Save),
     ("Save all", EditorCommand::SaveAll),
     ("Close tab", EditorCommand::CloseTab),
@@ -163,6 +176,7 @@ pub const COMMANDS: [(&str, EditorCommand); 18] = [
     ("Restart language server", EditorCommand::RestartServer),
     ("Open server log", EditorCommand::ServerLog),
     ("Reopen with editor", EditorCommand::Reopen),
+    ("Search open tabs…", EditorCommand::SearchTabs),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -185,6 +199,7 @@ pub enum EditorCommand {
     RestartServer,
     ServerLog,
     Reopen,
+    SearchTabs,
 }
 
 fn error_text(e: &divider_client::Error) -> String {
@@ -1405,6 +1420,8 @@ pub struct EditorCard {
     subscriptions: HashMap<u64, Vec<Subscription>>,
     /// Repeated Ctrl+D: the document and the matches added so far.
     added_matches: Option<(EntityId, Vec<std::ops::Range<usize>>)>,
+    /// The open Ctrl+Tab switcher and when it opened (spec 024).
+    switcher: Option<(Switcher, Instant)>,
 }
 
 impl EventEmitter<PanelEvent> for EditorCard {}
@@ -1483,6 +1500,7 @@ impl EditorCard {
             // Compare tabs get ids that no entity has (top bit set).
             next_compare: 1 << 63,
             added_matches: None,
+            switcher: None,
             subscriptions: HashMap::new(),
         }
     }
@@ -1560,7 +1578,7 @@ impl EditorCard {
                 window,
                 move |card, doc, ev: &DocEvent, window, cx| match ev {
                     DocEvent::Edited => {
-                        card.tabs.pin(id);
+                        card.tabs.keep(id);
                         cx.notify();
                     }
                     DocEvent::Loaded => {
@@ -1762,6 +1780,165 @@ impl EditorCard {
         cx.notify();
     }
 
+    /// Ctrl+Tab / Ctrl+Shift+Tab: opens the recency switcher, or moves its highlight. Focus moves
+    /// to the card itself so the editor's own Enter, Esc and arrows stay out of it.
+    fn switch(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((s, _)) = &mut self.switcher {
+            s.step(forward);
+            cx.notify();
+            return;
+        }
+        let order: Vec<u64> = self
+            .tabs
+            .recent
+            .iter()
+            .copied()
+            .filter(|id| self.item(*id).is_some())
+            .collect();
+        let Some(s) = Switcher::new(order, forward) else {
+            return;
+        };
+        self.hover = None;
+        self.switcher = Some((s, Instant::now()));
+        window.focus(&self.focus, cx);
+        cx.spawn(async move |card, cx| {
+            cx.background_executor().timer(SWITCHER_DELAY).await;
+            let _ = card.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Ctrl released, Enter or a click (`commit`), or Esc: the switcher closes.
+    fn end_switch(&mut self, commit: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((s, _)) = self.switcher.take() else {
+            return;
+        };
+        if commit {
+            self.tabs.select(s.target());
+        }
+        self.focus_active(window, cx);
+        cx.notify();
+    }
+
+    /// A tab's file name, path and host (compare tabs: the document's name and path).
+    fn tab_info(&self, id: u64, cx: &App) -> Option<(String, String, String)> {
+        Some(match self.item(id)? {
+            Item::Doc(d) => {
+                let d = d.read(cx);
+                (d.name().to_owned(), d.path.clone(), d.host.clone())
+            }
+            Item::Compare(c) => {
+                let (path, host) = c
+                    .doc
+                    .upgrade()
+                    .map(|d| (d.read(cx).path.clone(), d.read(cx).host.clone()))
+                    .unwrap_or_default();
+                (format!("{} (on disk ↔ yours)", c.name), path, host)
+            }
+        })
+    }
+
+    /// The Ctrl+Tab list (contracts/desktop.md "Switcher overlay"), once it was held long enough.
+    fn switcher_view(&self, look: &Look, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (s, opened) = self.switcher.as_ref()?;
+        if opened.elapsed() < SWITCHER_DELAY {
+            return None;
+        }
+        let first = s
+            .selected
+            .saturating_sub(SWITCHER_ROWS - 1)
+            .min(s.order.len().saturating_sub(SWITCHER_ROWS));
+        let rows: Vec<AnyElement> = s
+            .order
+            .iter()
+            .enumerate()
+            .skip(first)
+            .take(SWITCHER_ROWS)
+            .filter_map(|(i, id)| {
+                let (name, path, _) = self.tab_info(*id, cx)?;
+                let folder = parent_of(&path).unwrap_or("").to_owned();
+                let selected = i == s.selected;
+                Some(
+                    h_flex()
+                        .id(("editor-switcher-row", i))
+                        .h(px(28.))
+                        .px(px(10.))
+                        .gap(px(8.))
+                        .items_center()
+                        .rounded(px(RADIUS_SM))
+                        .cursor_pointer()
+                        .when(selected, |r| r.bg(look.hover))
+                        .child(
+                            div()
+                                .text_color(look.muted)
+                                .child(Icon::new(IconName::File).xsmall()),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_color(if selected { look.text } else { look.muted })
+                                .child(name),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(TEXT_SMALL))
+                                .text_color(look.muted)
+                                .child(folder),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |card, _, window, cx| {
+                                cx.stop_propagation();
+                                if let Some((s, _)) = &mut card.switcher {
+                                    s.selected = i;
+                                }
+                                card.end_switch(true, window, cx);
+                            }),
+                        )
+                        .into_any_element(),
+                )
+            })
+            .collect();
+        Some(
+            deferred(
+                div()
+                    .absolute()
+                    .top(px(44.))
+                    .left_0()
+                    .right_0()
+                    .flex()
+                    .justify_center()
+                    .child(
+                        v_flex()
+                            .id("editor-switcher")
+                            .w(px(420.))
+                            .p(px(6.))
+                            .gap(px(2.))
+                            .rounded(px(RADIUS_SM))
+                            .bg(look.fill(Surface::Overlay))
+                            .border_1()
+                            .border_color(look.edge_outer)
+                            .shadow(look.overlay_shadow())
+                            .text_size(px(TEXT_BODY))
+                            .font_family(crate::ui::theme::UI_FAMILY)
+                            .child(
+                                div()
+                                    .px(px(10.))
+                                    .py(px(4.))
+                                    .text_size(px(TEXT_SMALL))
+                                    .text_color(look.muted)
+                                    .child("Recently used"),
+                            )
+                            .children(rows),
+                    ),
+            )
+            .into_any_element(),
+        )
+    }
+
     fn open_compare(
         &mut self,
         doc: &Entity<Document>,
@@ -1853,7 +2030,84 @@ impl EditorCard {
                     d.update(cx, |d, cx| d.reopen(true, window, cx));
                 }
             }
+            EditorCommand::SearchTabs => self.search_tabs(window, cx),
         }
+    }
+
+    /// Ctrl+E (spec 024 FR-004): a fuzzy search over this card's tabs, recency order while the
+    /// query is empty; Enter focuses the tab.
+    fn search_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rows: Rc<Vec<(u64, String, String)>> = Rc::new(
+            self.tabs
+                .recent
+                .iter()
+                .filter_map(|id| {
+                    let (name, path, _) = self.tab_info(*id, cx)?;
+                    Some((*id, name, path))
+                })
+                .collect(),
+        );
+        if rows.is_empty() {
+            return;
+        }
+        let card = cx.entity().downgrade();
+        let state = cx.new(|cx| CommandState::new(window, cx));
+        let first = std::cell::Cell::new(true);
+        window.open_dialog(cx, move |dialog, window, cx| {
+            if first.replace(false) {
+                state.update(cx, |s, cx| s.focus(window, cx));
+            }
+            let look = Look::get(cx).clone();
+            let query = state.read(cx).query(cx).to_string();
+            let entries: Vec<(&str, &str)> = rows
+                .iter()
+                .map(|(_, name, path)| (name.as_str(), path.as_str()))
+                .collect();
+            let hits = crate::editor::tabs::search(&query, &entries);
+            let targets: Rc<Vec<u64>> = Rc::new(hits.iter().map(|h| rows[h.index].0).collect());
+            let items: Vec<CommandItem> = hits
+                .into_iter()
+                .map(|h| {
+                    let (path, look) = (rows[h.index].2.clone(), look.clone());
+                    CommandItem::new()
+                        .label(path.clone())
+                        .child(move |_, _| crate::ui::files::quick_row(&path, &h.positions, &look))
+                })
+                .collect();
+            let (card, hint) = (card.clone(), look.muted);
+            overlay_dialog(dialog, cx)
+                .w(px(600.))
+                .p_0()
+                .close_button(false)
+                .child(
+                    Command::new(&state)
+                        .placeholder("Search open tabs…")
+                        .bordered(false)
+                        .filterable(false)
+                        .max_h(px(420.))
+                        .items(items)
+                        .on_query(|_, window, _| window.refresh())
+                        .on_confirm(move |path, window, cx| {
+                            window.close_dialog(cx);
+                            if let Some(id) = targets.get(path.row).copied() {
+                                let _ = card.update(cx, |c, cx| {
+                                    c.tabs.select(id);
+                                    c.focus_active(window, cx);
+                                    cx.notify();
+                                });
+                            }
+                        })
+                        .on_cancel(|window, cx| window.close_dialog(cx))
+                        .footer(move |_, _, _| {
+                            div()
+                                .px(px(16.))
+                                .py(px(10.))
+                                .text_size(px(TEXT_SMALL))
+                                .text_color(hint)
+                                .child("↑↓ select · ↵ open · Esc close")
+                        }),
+                )
+        });
     }
 
     fn open_server_log(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2360,11 +2614,9 @@ impl EditorCard {
                             // A double-click pins the tab; it must not zoom the card too.
                             cx.stop_propagation();
                             if ev.click_count() >= 2 {
-                                card.tabs.pin(id);
+                                card.tabs.keep(id);
                             }
-                            if let Some(i) = card.tabs.index(id) {
-                                card.tabs.active = i;
-                            }
+                            card.tabs.select(id);
                             card.focus_active(window, cx);
                             cx.notify();
                         }))
@@ -3147,16 +3399,49 @@ impl Render for EditorCard {
                 ),
             ))
         });
-        let _ = window;
+        // Ctrl released while the window was elsewhere: the switcher still opens its choice.
+        if self
+            .switcher
+            .as_ref()
+            .is_some_and(|(_, at)| at.elapsed() >= SWITCHER_DELAY)
+            && !window.modifiers().control
+        {
+            cx.defer_in(window, |card, window, cx| card.end_switch(true, window, cx));
+        }
+        let switcher = self.switcher_view(&look, cx);
         div()
             .size_full()
+            .relative()
             .p(px(GAP / 2.))
             .key_context(keys::EDITOR_CONTEXT)
             .track_focus(&self.focus)
-            .capture_key_down(cx.listener(|card, _: &KeyDownEvent, _, cx| {
+            .capture_key_down(cx.listener(|card, ev: &KeyDownEvent, window, cx| {
                 if card.hover.take().is_some() {
                     cx.notify();
                 }
+                if card.switcher.is_none() {
+                    return;
+                }
+                match ev.keystroke.key.as_str() {
+                    "escape" => card.end_switch(false, window, cx),
+                    "enter" => card.end_switch(true, window, cx),
+                    "up" | "down" => {
+                        if let Some((s, _)) = &mut card.switcher {
+                            s.step(ev.keystroke.key == "down");
+                        }
+                        cx.notify();
+                    }
+                    _ => return,
+                }
+                cx.stop_propagation();
+            }))
+            .on_modifiers_changed(cx.listener(|card, ev: &ModifiersChangedEvent, window, cx| {
+                if card.switcher.is_some() && !ev.modifiers.control {
+                    card.end_switch(true, window, cx);
+                }
+            }))
+            .on_mouse_down_out(cx.listener(|card, _, window, cx| {
+                card.end_switch(false, window, cx);
             }))
             .on_mouse_down(
                 MouseButton::Left,
@@ -3171,6 +3456,8 @@ impl Render for EditorCard {
             )
             .on_action(cx.listener(|c, _: &NextTab, w, cx| c.cycle(true, w, cx)))
             .on_action(cx.listener(|c, _: &PreviousTab, w, cx| c.cycle(false, w, cx)))
+            .on_action(cx.listener(|c, _: &SwitchNext, w, cx| c.switch(true, w, cx)))
+            .on_action(cx.listener(|c, _: &SwitchPrevious, w, cx| c.switch(false, w, cx)))
             .on_action(
                 cx.listener(|c, _: &GoToLine, w, cx| c.command(EditorCommand::GoToLine, w, cx)),
             )
@@ -3230,6 +3517,7 @@ impl Render for EditorCard {
                 }
             }))
             .on_action(cx.listener(|c, _: &TogglePreview, w, cx| c.toggle_preview(w, cx)))
+            .on_action(cx.listener(|c, _: &SearchTabs, w, cx| c.search_tabs(w, cx)))
             .child(
                 look.card(Surface::Content)
                     .size_full()
@@ -3249,6 +3537,7 @@ impl Render for EditorCard {
                     ),
             )
             .children(hover)
+            .children(switcher)
     }
 }
 

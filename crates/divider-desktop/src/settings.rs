@@ -156,7 +156,7 @@ pub enum HtmlView {
 }
 
 /// `editor` (spec 016 data-model.md "Settings").
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EditorSettings {
     /// Format with the language server before saving.
     #[serde(default)]
@@ -164,6 +164,31 @@ pub struct EditorSettings {
     /// Wrap long lines (Alt+Z).
     #[serde(default)]
     pub soft_wrap: bool,
+    /// Tabs per editor card before the least recently used close (spec 024 FR-006); 0 = off.
+    #[serde(default = "default_tab_limit")]
+    pub tab_limit: u8,
+}
+
+impl Default for EditorSettings {
+    fn default() -> Self {
+        Self {
+            format_on_save: false,
+            soft_wrap: false,
+            tab_limit: default_tab_limit(),
+        }
+    }
+}
+
+impl EditorSettings {
+    /// The tab limit in force: 0 = off, at most a card's persisted file count.
+    #[must_use]
+    pub fn tab_limit(&self) -> usize {
+        usize::from(self.tab_limit).min(crate::windowing::layout::MAX_FILES)
+    }
+}
+
+fn default_tab_limit() -> u8 {
+    12
 }
 
 /// `explorer` (spec 015 data-model.md "Settings").
@@ -395,6 +420,11 @@ mod tests {
         let old = Settings::parse(r#"{"terminal_opacity": 80, "explorer": {"visible": false}}"#);
         assert_eq!(old.editor, EditorSettings::default());
         assert!(!old.editor.format_on_save && !old.editor.soft_wrap);
+        assert_eq!(old.editor.tab_limit(), 12, "absent: the default limit");
+        let limited = Settings::parse(r#"{"editor": {"tab_limit": 200}}"#);
+        assert_eq!(limited.editor.tab_limit(), 64, "clamped");
+        let off = Settings::parse(r#"{"editor": {"tab_limit": 0}}"#);
+        assert_eq!(off.editor.tab_limit(), 0);
         let mut s = old.clone();
         s.editor.soft_wrap = true;
         let back = Settings::parse(&serde_json::to_string(&s).unwrap());
