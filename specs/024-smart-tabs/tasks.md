@@ -98,9 +98,10 @@ US8 tab sets.
 ## Phase 11: Polish
 
 - [x] T025 ADR-036 (Polish) after ADR-035; research "Decisions taken during implementation" — `docs/decisions.md`, `specs/024-smart-tabs/research.md`.
-- [ ] T026 Gates: `scripts/xwin.sh clippy -p divider-desktop -p divider-client -p divider-core -- -D warnings`,
+- [x] T026 Gates: `scripts/xwin.sh clippy -p divider-desktop -p divider-client -p divider-core -- -D warnings`,
   `cargo fmt --all --check`, `cargo clippy -p divider-desktop --no-default-features --all-targets -- -D warnings`,
-  `cargo test -p divider-desktop --no-default-features`.
+  `cargo test -p divider-desktop --no-default-features`. *2026-12-08 at 9933e7f: all clean; 405 tests
+  pass. GUI behaviour is compile-checked only (owner: quickstart.md on Windows).*
 
 ## Dependencies
 
