@@ -5,6 +5,7 @@
 //! [`Shell`]; each window has its own workspace (spec 021).
 
 mod persist;
+mod smart_tabs;
 pub(crate) mod transfer;
 
 use std::cell::RefCell;
@@ -247,6 +248,11 @@ pub struct Workspace {
     viewer_cards: Vec<Entity<ViewerCard>>,
     /// Hosts that refused `session.record` with `HISTORY_OFF` this run.
     history_off: HashSet<String>,
+    /// The focused session's newest turn that changed files (spec 024 FR-010), the focused
+    /// session and agent state it was read at, and the turns opened or dismissed this run.
+    agent_turn: Option<crate::editor::tabs::AgentTurn>,
+    agent_probe: Option<(String, u64, divider_client::AgentState)>,
+    agent_seen: HashSet<(String, String, String, u64)>,
     /// The window's documents, language hubs and opens from servers (spec 016).
     registry: Entity<EditorRegistry>,
     /// Panes of a pre-021 restart record waiting for their hosts (spec 013, read once).
@@ -464,6 +470,9 @@ impl Workspace {
             diff_focus: Vec::new(),
             viewer_cards: Vec::new(),
             history_off: HashSet::new(),
+            agent_turn: None,
+            agent_probe: None,
+            agent_seen: HashSet::new(),
             registry,
             restore: None,
             closing: false,
@@ -825,6 +834,7 @@ impl Workspace {
                 r.roots = roots;
             }
         });
+        self.probe_agent_turn(cx);
         // The sidebar shows the active window's selection.
         if self.active || self.shell.read(cx).windows().len() <= 1 {
             self.roster.update(cx, |state, cx| {
@@ -3422,6 +3432,7 @@ impl Workspace {
                     .child(format!("{n} {label}"))
             })
         };
+        let agent = self.agent_item(look, cx);
         let update_state = self.updates(cx).state.clone();
         let update = match &update_state {
             UpdateState::Ready { version, .. } => {
@@ -3455,6 +3466,7 @@ impl Workspace {
             .child(
                 h_flex()
                     .gap(px(18.))
+                    .children(agent)
                     .children(update)
                     .children(item(
                         Mark::Diamond,

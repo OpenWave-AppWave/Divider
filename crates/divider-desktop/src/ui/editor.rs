@@ -1662,6 +1662,20 @@ impl EditorCard {
         cx.notify();
     }
 
+    /// Tabs opened from an agent turn form one group labelled with the turn (spec 024 FR-011).
+    pub fn set_agent_group(
+        &mut self,
+        doc: &Entity<Document>,
+        label: String,
+        cx: &mut Context<Self>,
+    ) {
+        let id = doc.entity_id().as_u64();
+        if self.tabs.index(id).is_some() {
+            self.agent_groups.insert(id, label);
+            cx.notify();
+        }
+    }
+
     fn focus_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.hover = None;
         let handle = self.focus_handle(cx);
