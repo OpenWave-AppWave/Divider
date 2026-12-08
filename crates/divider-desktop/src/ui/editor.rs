@@ -23,7 +23,7 @@ use gpui_kit::component::input::{
     Editor, EditorState, Input, InputEditsEvent, InputState, Position, Replace, Rope,
     ShowCompletions, TabSize,
 };
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::tooltip::Tooltip;
@@ -92,6 +92,8 @@ gpui_kit::actions!(
         TogglePreview,
         /// Search the card's open tabs (Ctrl+E, spec 024).
         SearchTabs,
+        /// Pin / unpin the active tab (Ctrl+K Shift+Enter, spec 024).
+        TogglePin,
     ]
 );
 
@@ -139,6 +141,7 @@ pub fn key_bindings() -> Vec<KeyBinding> {
                 EditorKey::SoftWrap => KeyBinding::new(key, ToggleSoftWrap, ctx),
                 EditorKey::TogglePreview => KeyBinding::new(key, TogglePreview, ctx),
                 EditorKey::SearchTabs => KeyBinding::new(key, SearchTabs, ctx),
+                EditorKey::TogglePin => KeyBinding::new(key, TogglePin, ctx),
                 // gpui-kit binds these keys to its own add-cursor actions.
                 EditorKey::AddCursorAbove | EditorKey::AddCursorBelow => return None,
             })
@@ -157,7 +160,7 @@ pub fn key_bindings() -> Vec<KeyBinding> {
 }
 
 /// The palette's editor commands (contracts/desktop.md "Keys").
-pub const COMMANDS: [(&str, EditorCommand); 19] = [
+pub const COMMANDS: [(&str, EditorCommand); 20] = [
     ("Save", EditorCommand::Save),
     ("Save all", EditorCommand::SaveAll),
     ("Close tab", EditorCommand::CloseTab),
@@ -177,6 +180,7 @@ pub const COMMANDS: [(&str, EditorCommand); 19] = [
     ("Open server log", EditorCommand::ServerLog),
     ("Reopen with editor", EditorCommand::Reopen),
     ("Search open tabs…", EditorCommand::SearchTabs),
+    ("Pin / unpin tab", EditorCommand::TogglePin),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -200,6 +204,7 @@ pub enum EditorCommand {
     ServerLog,
     Reopen,
     SearchTabs,
+    TogglePin,
 }
 
 fn error_text(e: &divider_client::Error) -> String {
@@ -1600,8 +1605,29 @@ impl EditorCard {
         if let Some(replaced) = self.tabs.open(id, mode) {
             self.drop_item(replaced, cx);
         }
+        self.enforce_limit(cx);
         self.focus_active(window, cx);
         cx.notify();
+    }
+
+    /// FR-006: least recently used document tabs above `editor.tab_limit` close; never a pinned,
+    /// unsaved or active one, never a compare tab.
+    fn enforce_limit(&mut self, cx: &mut Context<Self>) {
+        let limit = Settings::load().editor.tab_limit();
+        let active = self.tabs.active_id();
+        let docs = self
+            .items
+            .iter()
+            .filter(|(_, it)| matches!(it, Item::Doc(_)))
+            .count();
+        let close = crate::editor::tabs::evict(&self.tabs.recent, docs, limit, |id| {
+            Some(id) != active
+                && !self.tabs.is_pinned(id)
+                && matches!(self.item(id), Some(Item::Doc(d)) if !d.read(cx).modified)
+        });
+        for id in close {
+            self.drop_item(id, cx);
+        }
     }
 
     /// Focuses an open document's tab (pinning it unless `mode` is Preview).
@@ -2031,6 +2057,14 @@ impl EditorCard {
                 }
             }
             EditorCommand::SearchTabs => self.search_tabs(window, cx),
+            EditorCommand::TogglePin => {
+                if let Some(id) = self.tabs.active_id()
+                    && matches!(self.item(id), Some(Item::Doc(_)))
+                {
+                    self.tabs.toggle_pinned(id);
+                    cx.notify();
+                }
+            }
         }
     }
 
@@ -2520,113 +2554,194 @@ impl EditorCard {
 
     // ----- render ---------------------------------------------------------------------------
 
+    /// FR-005: the distinguishing folder (or host) of each document tab whose name collides.
+    fn suffix_map(&self, cx: &App) -> HashMap<u64, String> {
+        let rows: Vec<(u64, String, String)> = self
+            .items
+            .iter()
+            .filter_map(|(id, it)| match it {
+                Item::Doc(d) => {
+                    let d = d.read(cx);
+                    Some((*id, crate::remote::host_label(&d.host), d.path.clone()))
+                }
+                Item::Compare(_) => None,
+            })
+            .collect();
+        let entries: Vec<(&str, &str)> = rows
+            .iter()
+            .map(|(_, h, p)| (h.as_str(), p.as_str()))
+            .collect();
+        crate::editor::tabs::suffixes(&entries)
+            .into_iter()
+            .zip(&rows)
+            .filter_map(|(s, (id, _, _))| Some((*id, s?)))
+            .collect()
+    }
+
+    /// One tab of the strip: icon, name (italic preview), the muted distinguishing folder, then
+    /// the modified dot, the pin (spec 024) or ×; right-click offers pin and close.
+    fn tab_view(
+        &self,
+        id: u64,
+        suffix: Option<&String>,
+        look: &Look,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let item = self.item(id)?;
+        let (name, tip, modified) = match item {
+            Item::Doc(d) => {
+                let d = d.read(cx);
+                (
+                    d.name().to_owned(),
+                    format!("{} on {}", d.path, crate::remote::host_label(&d.host)),
+                    d.modified,
+                )
+            }
+            Item::Compare(c) => (
+                format!("{} (on disk ↔ yours)", c.name),
+                c.name.clone(),
+                false,
+            ),
+        };
+        let is_active = self.tabs.active_id() == Some(id);
+        let preview = self.tabs.preview == Some(id);
+        let pinned = self.tabs.is_pinned(id);
+        let trailing = if modified {
+            div()
+                .flex_none()
+                .size(px(16.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(div().size(px(8.)).rounded_full().bg(look.text))
+                .into_any_element()
+        } else {
+            let icon = if pinned {
+                Icon::new(gpui_kit::assets::IconName::Pin)
+            } else {
+                Icon::new(IconName::Close)
+            };
+            div()
+                .id(("editor-tab-close", id))
+                .flex_none()
+                .size(px(16.))
+                .rounded(px(4.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(look.muted)
+                .hover(|s| s.text_color(look.text).bg(look.hover))
+                .child(icon.xsmall())
+                .tooltip(move |window, cx| {
+                    Tooltip::new(if pinned { "Unpin tab" } else { "Close tab" }).build(window, cx)
+                })
+                .on_click(cx.listener(move |card, _, window, cx| {
+                    cx.stop_propagation();
+                    if pinned {
+                        card.tabs.toggle_pinned(id);
+                        cx.notify();
+                    } else {
+                        card.close_tab(id, window, cx);
+                    }
+                }))
+                .into_any_element()
+        };
+        let menu_card = cx.entity().downgrade();
+        let is_doc = matches!(item, Item::Doc(_));
+        Some(
+            h_flex()
+                .id(("editor-tab", id))
+                .group("editor-tab")
+                .flex_none()
+                .max_w(px(240.))
+                .h(px(28.))
+                .pl(px(10.))
+                .pr(px(6.))
+                .gap(px(6.))
+                .items_center()
+                .rounded(px(RADIUS_SM))
+                .cursor_pointer()
+                .text_color(if is_active && !preview {
+                    look.text
+                } else {
+                    look.muted
+                })
+                .when(is_active, |s| {
+                    s.bg(look.chip())
+                        .border_1()
+                        .border_color(look.edge_outer)
+                        .shadow(vec![look.catch_light_edge()])
+                })
+                .when(!is_active, |s| {
+                    s.hover(|s| s.text_color(look.text).bg(look.hover))
+                })
+                .child(Icon::new(IconName::File).xsmall())
+                .child(
+                    h_flex()
+                        .min_w_0()
+                        .gap(px(4.))
+                        .items_baseline()
+                        .child(div().flex_none().when(preview, |s| s.italic()).child(name))
+                        .when_some(suffix.cloned(), |s, suffix| {
+                            s.child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(TEXT_SMALL))
+                                    .text_color(look.muted)
+                                    .child(format!("· {suffix}")),
+                            )
+                        }),
+                )
+                .child(trailing)
+                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                .on_click(cx.listener(move |card, ev: &ClickEvent, window, cx| {
+                    // A double-click keeps the tab; it must not zoom the card too.
+                    cx.stop_propagation();
+                    if ev.click_count() >= 2 {
+                        card.tabs.keep(id);
+                    }
+                    card.tabs.select(id);
+                    card.focus_active(window, cx);
+                    cx.notify();
+                }))
+                .on_mouse_down(
+                    MouseButton::Middle,
+                    cx.listener(move |card, _, window, cx| card.close_tab(id, window, cx)),
+                )
+                .context_menu(move |menu, _, _| {
+                    let (c1, c2) = (menu_card.clone(), menu_card.clone());
+                    let menu = if is_doc {
+                        menu.item(
+                            PopupMenuItem::new(if pinned { "Unpin tab" } else { "Pin tab" })
+                                .on_click(move |_, _, cx| {
+                                    let _ = c1.update(cx, |c, cx| {
+                                        c.tabs.toggle_pinned(id);
+                                        cx.notify();
+                                    });
+                                }),
+                        )
+                    } else {
+                        menu
+                    };
+                    menu.item(
+                        PopupMenuItem::new("Close tab").on_click(move |_, window, cx| {
+                            let _ = c2.update(cx, |c, cx| c.close_tab(id, window, cx));
+                        }),
+                    )
+                })
+                .into_any_element(),
+        )
+    }
+
     fn tab_strip(&self, look: &Look, cx: &mut Context<Self>) -> impl IntoElement {
-        let active = self.tabs.active_id();
+        let suffixes = self.suffix_map(cx);
         let tabs: Vec<AnyElement> = self
             .tabs
             .tabs
-            .iter()
-            .filter_map(|id| {
-                let id = *id;
-                let item = self.item(id)?;
-                let (name, tip, modified) = match item {
-                    Item::Doc(d) => {
-                        let d = d.read(cx);
-                        (
-                            d.name().to_owned(),
-                            format!("{} on {}", d.path, crate::remote::host_label(&d.host)),
-                            d.modified,
-                        )
-                    }
-                    Item::Compare(c) => (
-                        format!("{} (on disk ↔ yours)", c.name),
-                        c.name.clone(),
-                        false,
-                    ),
-                };
-                let is_active = active == Some(id);
-                let preview = self.tabs.preview == Some(id);
-                let close = div()
-                    .id(("editor-tab-close", id))
-                    .flex_none()
-                    .size(px(16.))
-                    .rounded(px(4.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_color(look.muted)
-                    .hover(|s| s.text_color(look.text).bg(look.hover))
-                    .child(Icon::new(IconName::Close).xsmall())
-                    .on_click(cx.listener(move |card, _, window, cx| {
-                        cx.stop_propagation();
-                        card.close_tab(id, window, cx);
-                    }));
-                let dot = div()
-                    .flex_none()
-                    .size(px(16.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(div().size(px(8.)).rounded_full().bg(look.text));
-                let tip = tip.clone();
-                Some(
-                    h_flex()
-                        .id(("editor-tab", id))
-                        .group("editor-tab")
-                        .flex_none()
-                        .max_w(px(200.))
-                        .h(px(28.))
-                        .pl(px(10.))
-                        .pr(px(6.))
-                        .gap(px(6.))
-                        .items_center()
-                        .rounded(px(RADIUS_SM))
-                        .cursor_pointer()
-                        .text_color(if is_active && !preview {
-                            look.text
-                        } else {
-                            look.muted
-                        })
-                        .when(is_active, |s| {
-                            s.bg(look.chip())
-                                .border_1()
-                                .border_color(look.edge_outer)
-                                .shadow(vec![look.catch_light_edge()])
-                        })
-                        .when(!is_active, |s| {
-                            s.hover(|s| s.text_color(look.text).bg(look.hover))
-                        })
-                        .child(Icon::new(IconName::File).xsmall())
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .when(preview, |s| s.italic())
-                                .child(name),
-                        )
-                        .child(if modified {
-                            dot.into_any_element()
-                        } else {
-                            close.into_any_element()
-                        })
-                        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                        .on_click(cx.listener(move |card, ev: &ClickEvent, window, cx| {
-                            // A double-click pins the tab; it must not zoom the card too.
-                            cx.stop_propagation();
-                            if ev.click_count() >= 2 {
-                                card.tabs.keep(id);
-                            }
-                            card.tabs.select(id);
-                            card.focus_active(window, cx);
-                            cx.notify();
-                        }))
-                        .on_mouse_down(
-                            MouseButton::Middle,
-                            cx.listener(move |card, _, window, cx| card.close_tab(id, window, cx)),
-                        )
-                        .into_any_element(),
-                )
-            })
+            .clone()
+            .into_iter()
+            .filter_map(|id| self.tab_view(id, suffixes.get(&id), look, cx))
             .collect();
         let card = cx.entity().downgrade();
         let controls =
@@ -3518,6 +3633,9 @@ impl Render for EditorCard {
             }))
             .on_action(cx.listener(|c, _: &TogglePreview, w, cx| c.toggle_preview(w, cx)))
             .on_action(cx.listener(|c, _: &SearchTabs, w, cx| c.search_tabs(w, cx)))
+            .on_action(
+                cx.listener(|c, _: &TogglePin, w, cx| c.command(EditorCommand::TogglePin, w, cx)),
+            )
             .child(
                 look.card(Surface::Content)
                     .size_full()

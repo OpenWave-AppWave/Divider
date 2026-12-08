@@ -149,6 +149,8 @@ pub enum EditorKey {
     TogglePreview,
     /// Search the card's open tabs (spec 024).
     SearchTabs,
+    /// Pin / unpin the active tab (spec 024).
+    TogglePin,
 }
 
 /// The editor key table (Windows/Linux keys; macOS uses Cmd and the noted
@@ -186,6 +188,19 @@ pub const EDITOR: &[(&str, EditorKey)] = &[
     (pick("cmd-k v", "ctrl-k v"), EditorKey::TogglePreview),
     // Ctrl+E only in the editor: terminals keep readline's end of line (spec 024 R3).
     (pick("cmd-e", "ctrl-e"), EditorKey::SearchTabs),
+    (
+        pick("cmd-k shift-enter", "ctrl-k shift-enter"),
+        EditorKey::TogglePin,
+    ),
+];
+
+/// Keys spec 024 adds to the editor table (tested against the other tables).
+#[cfg(test)]
+const SMART_TAB_KEYS: [EditorKey; 4] = [
+    EditorKey::SwitchNext,
+    EditorKey::SwitchPrevious,
+    EditorKey::SearchTabs,
+    EditorKey::TogglePin,
 ];
 
 /// The preview key context (spec 022 contracts/desktop.md "Keys"): bound
@@ -389,6 +404,20 @@ mod tests {
         assert!(EDITOR.contains(&(search, EditorKey::SearchTabs)));
         assert!(!WORKSPACE.contains(&search), "Ctrl+E reaches terminals");
         assert_ne!(search, TERMINAL_CLEAR);
+    }
+
+    #[test]
+    fn smart_tab_keys_are_editor_only() {
+        for action in SMART_TAB_KEYS {
+            let keys: Vec<&str> = EDITOR
+                .iter()
+                .filter(|(_, a)| *a == action)
+                .map(|(k, _)| *k)
+                .collect();
+            assert_eq!(keys.len(), 1, "{action:?}");
+            assert!(!WORKSPACE.contains(&keys[0]), "{action:?} never global");
+            assert_ne!(keys[0], "ctrl-k");
+        }
     }
 
     #[test]
